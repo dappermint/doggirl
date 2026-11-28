@@ -1528,6 +1528,8 @@ pub struct DynamicCallLayout {
     pub function_environment_this_value: u32,
     /// `FunctionPrototype::apply` raw native function pointer, or 0 if call stubs do not unwrap `apply`.
     pub apply_function_address: u64,
+    /// `FunctionPrototype::call` raw native function pointer, or 0 if the call stub does not forward it.
+    pub call_function_address: u64,
     /// The address of the call stub (see `codegen::generate_call_stub()`),
     /// or 0 if JIT code makes every call it does not make directly through
     /// `RuntimeInfo::jit_call`.

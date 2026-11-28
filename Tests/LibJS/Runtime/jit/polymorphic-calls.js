@@ -159,6 +159,45 @@ describe("polymorphic calls from JIT code", () => {
         expect(() => caller(null, {}, "x")).toThrow(TypeError);
     });
 
+    test("dynamic Function.prototype.call keeps the receiver separate from its arguments", () => {
+        function target(first, second) {
+            "use strict";
+            return [this, arguments.length, first, second];
+        }
+        function alternate(first, second) {
+            "use strict";
+            return [this, arguments.length, first, second];
+        }
+        target.invoke = Function.prototype.call;
+        alternate.invoke = function (receiver, ...args) {
+            return Reflect.apply(this, receiver, args);
+        };
+
+        function withoutArguments(callee) {
+            return callee.invoke();
+        }
+        function withArguments(callee, receiver, first, second) {
+            return callee.invoke(receiver, first, second);
+        }
+
+        jit.prepare(withoutArguments);
+        jit.prepare(withArguments);
+        for (let i = 0; i < 20; ++i) {
+            const callee = i & 1 ? target : alternate;
+            withoutArguments(callee);
+            withArguments(callee, null, i, i + 1);
+        }
+        expect(jit.compile(withoutArguments)).toBe(jit.enabled);
+        expect(jit.compile(withArguments)).toBe(jit.enabled);
+
+        const receiver = { name: "receiver" };
+        const argument = { name: "argument" };
+        gc();
+        expect(withoutArguments(target)).toEqual([undefined, 0, undefined, undefined]);
+        expect(withArguments(target, receiver, argument, 42)).toEqual([receiver, 2, argument, 42]);
+        expect(withArguments(target, null, 7, 8)).toEqual([null, 2, 7, 8]);
+    });
+
     test("native callees that throw", () => {
         const callees = [JSON.parse, Math.abs, String.prototype.toUpperCase];
         function caller(f, value) {

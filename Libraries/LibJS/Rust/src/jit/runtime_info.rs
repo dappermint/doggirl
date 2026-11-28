@@ -674,6 +674,7 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
         function_environment_function_object: offset(FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET),
         function_environment_this_value: offset(FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET),
         apply_function_address: crate::runtime::function_prototype::APPLY_FUNCTION.map_or(0, |f| f as usize as u64),
+        call_function_address: crate::runtime::function_prototype::CALL_FUNCTION.map_or(0, |f| f as usize as u64),
         call_stub: 0,
         call_forwarding_stub: 0,
         get_by_id_accessor_stub: 0,

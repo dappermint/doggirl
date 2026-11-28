@@ -59,6 +59,9 @@ use crate::snapshot::Snapshot;
 use ak::ZoneMap;
 use ak::ZoneSet;
 
+/// Selects the caller's stack arguments after the receiver of a forwarded call.
+const STACK_ARGUMENTS_AFTER_RECEIVER: u64 = 1;
+
 /// Where the stub keeps its inputs and what must survive calls into the
 /// runtime and the callee, relative to the stack pointer.
 mod local {
@@ -75,7 +78,7 @@ mod local {
     pub const EXECUTABLE: u32 = 56;
     /// The new target of a construct.
     pub const NEW_TARGET: u32 = 64;
-    /// Boxed packed Array value for the `Function.prototype.apply` fast path, or 0 for caller stack arguments.
+    /// A boxed packed Array for `apply`, `STACK_ARGUMENTS_AFTER_RECEIVER` for `call`, or 0 for all caller stack arguments.
     pub const ARG_SOURCE: u32 = 72;
     /// Caller's `vm.current_realm` saved across cross-realm ECMAScript calls.
     pub const CALLER_REALM: u32 = 80;
@@ -529,17 +532,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
         }
 
-        // Raw native functions are called in their lightweight frame, except
-        // `Function.prototype.apply` with nullish or packed Array argArray,
-        // which unwraps straight to its target function with one argument copy.
+        // Raw native functions use a lightweight frame. The call stub can forward `Function.prototype.call` and
+        // `Function.prototype.apply` with nullish or packed Array argArray straight to their targets.
         let ecmascript_function = self.masm.new_label();
-        let native_function_no_apply = self.masm.new_label();
-        let has_apply_fast_path = kind == StubKind::Call
+        let native_function_without_forwarding = self.masm.new_label();
+        let can_forward = kind == StubKind::Call
             && layout.object_flag_is_raw_native_function != 0
-            && runtime.raw_native_exception != 0
-            && layout.apply_function_address != 0
-            && runtime.layout.object_indexed_elements != 0;
-        let apply_unwrap = has_apply_fast_path.then(|| self.masm.new_label());
+            && runtime.raw_native_exception != 0;
+        let apply_unwrap =
+            (can_forward && layout.apply_function_address != 0 && runtime.layout.object_indexed_elements != 0)
+                .then(|| self.masm.new_label());
+        let call_unwrap = (can_forward && layout.call_function_address != 0).then(|| self.masm.new_label());
         self.masm.branch_test32(
             Condition::NonZero,
             temp,
@@ -553,7 +556,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 u32::from(layout.object_flag_is_raw_native_function),
                 slow,
             );
-            if let Some(apply_unwrap) = apply_unwrap {
+            if apply_unwrap.is_some() || call_unwrap.is_some() {
                 self.masm.load32(
                     temp,
                     &Address::new(function_register, layout.raw_native_function_index as i32),
@@ -573,88 +576,120 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                         displacement: layout.native_function_table_entry_function as i32,
                     },
                 );
-                self.masm.move_imm64(temp, layout.apply_function_address);
-                self.masm.branch64(Condition::Equal, scratch, temp, apply_unwrap);
+                if let Some(apply_unwrap) = apply_unwrap {
+                    self.masm.move_imm64(temp, layout.apply_function_address);
+                    self.masm.branch64(Condition::Equal, scratch, temp, apply_unwrap);
+                }
+                if let Some(call_unwrap) = call_unwrap {
+                    self.masm.move_imm64(temp, layout.call_function_address);
+                    self.masm.branch64(Condition::Equal, scratch, temp, call_unwrap);
+                }
             }
-            self.masm.bind(native_function_no_apply);
+            self.masm.bind(native_function_without_forwarding);
             self.emit_stub_native_call(kind, slow, leave)?;
-            if let Some(apply_unwrap) = apply_unwrap {
-                self.masm.bind(apply_unwrap);
+            if apply_unwrap.is_some() || call_unwrap.is_some() {
                 let this_local = self.stub_local(local::THIS);
                 let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
                 let callee_local = self.stub_local(local::CALLEE);
                 let arg_source_local = self.stub_local(local::ARG_SOURCE);
-                let rt_layout = runtime.layout;
+                let no_forwarded_arguments = self.masm.new_label();
+                let forwarded_arguments_ready = self.masm.new_label();
 
-                // 1. target_fn = this_value (must be an object).
-                self.masm.load64(function_register, &this_local);
-                self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, scratch, slow);
+                if let Some(apply_unwrap) = apply_unwrap {
+                    self.masm.bind(apply_unwrap);
+                    let rt_layout = runtime.layout;
+                    // The value passed as this is the function being called.
+                    self.masm.load64(function_register, &this_local);
+                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, scratch, slow);
 
-                // 2. target_this = arg0 (or undefined), arg_array = arg1 (or undefined).
-                let apply_empty_args = self.masm.new_label();
-                let apply_ready = self.masm.new_label();
-                self.masm.move_imm64(other, value::UNDEFINED);
-                self.masm.load64(temp, &argument_count_local);
-                self.masm.branch32_imm(Condition::Equal, temp, 0, apply_empty_args);
-                self.masm.load64(
-                    other,
-                    &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
-                );
-                self.masm.branch32_imm(Condition::Below, temp, 2, apply_empty_args);
-                self.masm.load64(
-                    receiver,
-                    &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
-                );
-                // Nullish argArray -> 0 arguments.
-                self.masm.shr64_imm(scratch, receiver, 48);
-                self.masm.or32_imm(scratch, scratch, 1);
-                self.masm
-                    .branch32_imm(Condition::Equal, scratch, i32::from(value::NULL_TAG), apply_empty_args);
-                // Otherwise require a non-interfering packed Array with length <= 64 and length <= capacity.
-                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, scratch, slow);
-                self.emit_unbox_cell(temp, receiver);
-                let required = u32::from(rt_layout.object_flag_has_magical_length);
-                let forbidden = u32::from(rt_layout.object_flag_may_interfere);
-                self.masm
-                    .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
-                self.masm.and32_imm(scratch, scratch, required | forbidden);
-                self.masm
-                    .branch32_imm(Condition::NotEqual, scratch, required as i32, slow);
-                self.masm.load32(
-                    callee_frame,
-                    &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
-                );
-                self.masm
-                    .branch32_imm(Condition::Equal, callee_frame, 0, apply_empty_args);
-                self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);
-                self.masm.load8(
-                    scratch,
-                    &Address::new(temp, rt_layout.object_indexed_storage_kind as i32),
-                );
-                self.masm.branch32_imm(
-                    Condition::NotEqual,
-                    scratch,
-                    i32::from(rt_layout.indexed_storage_kind_packed),
-                    slow,
-                );
-                self.masm.load64(
-                    temp,
-                    &Address::new(temp, rt_layout.object_indexed_elements as i32),
-                );
-                self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
-                self.masm
-                    .load32(scratch, &Address::new(temp, rt_layout.indexed_elements_capacity));
-                self.masm
-                    .branch32(Condition::Above, callee_frame, scratch, slow);
-                self.masm.store64(&argument_count_local, callee_frame);
-                self.masm.store64(&arg_source_local, receiver);
-                self.masm.jump(apply_ready);
+                    // The first two arguments are the target's receiver and argument array.
+                    self.masm.move_imm64(other, value::UNDEFINED);
+                    self.masm.load64(temp, &argument_count_local);
+                    self.masm
+                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
+                    self.masm.load64(
+                        other,
+                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
+                    );
+                    self.masm
+                        .branch32_imm(Condition::Below, temp, 2, no_forwarded_arguments);
+                    self.masm.load64(
+                        receiver,
+                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
+                    );
+                    // Nullish argArray -> 0 arguments.
+                    self.masm.shr64_imm(scratch, receiver, 48);
+                    self.masm.or32_imm(scratch, scratch, 1);
+                    self.masm.branch32_imm(
+                        Condition::Equal,
+                        scratch,
+                        i32::from(value::NULL_TAG),
+                        no_forwarded_arguments,
+                    );
+                    // Otherwise require a non-interfering packed Array with length <= 64 and length <= capacity.
+                    self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, scratch, slow);
+                    self.emit_unbox_cell(temp, receiver);
+                    let required = u32::from(rt_layout.object_flag_has_magical_length);
+                    let forbidden = u32::from(rt_layout.object_flag_may_interfere);
+                    self.masm
+                        .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
+                    self.masm.and32_imm(scratch, scratch, required | forbidden);
+                    self.masm
+                        .branch32_imm(Condition::NotEqual, scratch, required as i32, slow);
+                    self.masm.load32(
+                        callee_frame,
+                        &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+                    );
+                    self.masm
+                        .branch32_imm(Condition::Equal, callee_frame, 0, no_forwarded_arguments);
+                    self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);
+                    self.masm.load8(
+                        scratch,
+                        &Address::new(temp, rt_layout.object_indexed_storage_kind as i32),
+                    );
+                    self.masm.branch32_imm(
+                        Condition::NotEqual,
+                        scratch,
+                        i32::from(rt_layout.indexed_storage_kind_packed),
+                        slow,
+                    );
+                    self.masm
+                        .load64(temp, &Address::new(temp, rt_layout.object_indexed_elements as i32));
+                    self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
+                    self.masm
+                        .load32(scratch, &Address::new(temp, rt_layout.indexed_elements_capacity));
+                    self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
+                    self.masm.store64(&argument_count_local, callee_frame);
+                    self.masm.store64(&arg_source_local, receiver);
+                    self.masm.jump(forwarded_arguments_ready);
+                }
 
-                self.masm.bind(apply_empty_args);
+                if let Some(call_unwrap) = call_unwrap {
+                    self.masm.bind(call_unwrap);
+                    self.masm.load64(function_register, &this_local);
+                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, scratch, slow);
+
+                    self.masm.move_imm64(other, value::UNDEFINED);
+                    self.masm.load64(temp, &argument_count_local);
+                    self.masm
+                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
+                    self.masm.load64(
+                        other,
+                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
+                    );
+                    self.masm.sub32_imm(temp, temp, 1);
+                    self.masm
+                        .branch32_imm(Condition::Equal, temp, 0, no_forwarded_arguments);
+                    self.masm.store64(&argument_count_local, temp);
+                    self.masm.store_imm64(&arg_source_local, STACK_ARGUMENTS_AFTER_RECEIVER);
+                    self.masm.jump(forwarded_arguments_ready);
+                }
+
+                self.masm.bind(no_forwarded_arguments);
                 self.masm.store_imm64(&argument_count_local, 0);
                 self.masm.store_imm64(&arg_source_local, 0);
 
-                self.masm.bind(apply_ready);
+                self.masm.bind(forwarded_arguments_ready);
                 self.masm.store64(&callee_local, function_register);
                 self.masm.store64(&this_local, other);
                 self.emit_unbox_cell(function_register, function_register);
@@ -670,7 +705,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     Condition::NonZero,
                     temp,
                     u32::from(layout.object_flag_is_raw_native_function),
-                    native_function_no_apply,
+                    native_function_without_forwarding,
                 );
                 self.masm.jump(slow);
             }
@@ -1255,15 +1290,33 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             StubKind::Call => {
                 let arg_source = self.stub_local(local::ARG_SOURCE);
                 let from_stack = self.masm.new_label();
+                let after_receiver =
+                    (self.runtime.dynamic_calls.call_function_address != 0).then(|| self.masm.new_label());
                 let have_source = self.masm.new_label();
                 self.masm.load64(source_base, &arg_source);
                 self.masm.branch64_imm(Condition::Equal, source_base, 0, from_stack);
+                if let Some(after_receiver) = after_receiver {
+                    self.masm.branch64_imm(
+                        Condition::Equal,
+                        source_base,
+                        STACK_ARGUMENTS_AFTER_RECEIVER as i64,
+                        after_receiver,
+                    );
+                }
                 self.emit_unbox_cell(source_base, source_base);
                 self.masm.load64(
                     source_base,
                     &Address::new(source_base, self.runtime.layout.object_indexed_elements as i32),
                 );
                 self.masm.jump(have_source);
+                if let Some(after_receiver) = after_receiver {
+                    self.masm.bind(after_receiver);
+                    self.masm.load_effective_address(
+                        source_base,
+                        &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
+                    );
+                    self.masm.jump(have_source);
+                }
                 self.masm.bind(from_stack);
                 self.masm.load_effective_address(
                     source_base,
