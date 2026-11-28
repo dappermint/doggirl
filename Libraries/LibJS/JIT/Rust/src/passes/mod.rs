@@ -329,6 +329,7 @@ fn run_passes(
     work.scope(|work| frame_initialization::run(graph, layout, work));
     check(graph, layout, verify, work, "frame initialization");
     work.scope(|work| edit::remove_unused_frame_states(graph, work));
+    work.scope(|work| exit_unboxing::sink_return_boxings(graph, work));
     // NB: Only the final block order puts the cold code last; passes see
     //     every block after its predecessors (except over back edges).
     //     On-stack replacement entries run once per entry, so they are cold
