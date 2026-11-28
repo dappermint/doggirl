@@ -22,6 +22,12 @@ pub struct ParseFirstNumberResult {
     pub characters_parsed: usize,
 }
 
+fn decimal_digits_value(units: &[u16], initial: u64) -> u64 {
+    units
+        .iter()
+        .fold(initial, |value, &unit| value * 10 + u64::from(unit - u16::from(b'0')))
+}
+
 /// AK::parse_first_number<double>(string, TrimWhitespace::No): the longest prefix that fast_float parses, which has
 /// to start the string. Out-of-range values become infinities and zeros, as AK lets them.
 pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResult> {
@@ -32,8 +38,9 @@ pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResu
     };
     let is_at = |index: usize, character: u8| code_units.get(index) == Some(&u16::from(character));
 
+    let negative = is_at(0, b'-');
     let mut index = 0;
-    if is_at(index, b'-') || is_at(index, b'+') {
+    if negative || is_at(0, b'+') {
         index += 1;
     }
 
@@ -41,25 +48,30 @@ pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResu
     while is_digit_at(index) {
         index += 1;
     }
-    let mut digit_count = index - integer_start;
+    let integer = &code_units[integer_start..index];
 
-    if is_at(index, b'.') {
+    let fraction = if is_at(index, b'.') {
         index += 1;
         let fraction_start = index;
         while is_digit_at(index) {
             index += 1;
         }
-        digit_count += index - fraction_start;
-    }
+        &code_units[fraction_start..index]
+    } else {
+        &[]
+    };
 
+    let digit_count = integer.len() + fraction.len();
     if digit_count == 0 {
         return None;
     }
 
+    let mut exponent = Some(0);
     if is_at(index, b'e') || is_at(index, b'E') {
         let exponent_marker = index;
         index += 1;
-        if is_at(index, b'-') || is_at(index, b'+') {
+        let exponent_negative = is_at(index, b'-');
+        if exponent_negative || is_at(index, b'+') {
             index += 1;
         }
         let exponent_start = index;
@@ -69,6 +81,37 @@ pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResu
         // fast_float stops before an exponent marker that has no digits, which leaves the string partially consumed.
         if index == exponent_start {
             index = exponent_marker;
+        } else {
+            let digits = &code_units[exponent_start..index];
+            exponent = (digits.len() <= 2).then(|| {
+                let magnitude = decimal_digits_value(digits, 0) as i32;
+                if exponent_negative { -magnitude } else { magnitude }
+            });
+        }
+    }
+
+    if digit_count <= 16
+        && let Some(exponent) = exponent
+    {
+        const POWERS_OF_TEN: [f64; 16] = [
+            1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+        ];
+        let scale = fraction.len() as i32 - exponent;
+        if let Some(&factor) = POWERS_OF_TEN.get(scale.unsigned_abs() as usize) {
+            let mantissa = decimal_digits_value(fraction, decimal_digits_value(integer, 0));
+            if mantissa <= (1 << 53) {
+                // The operands are exactly representable as f64. Multiplication or division rounds once.
+                let value = mantissa as f64;
+                let value = match scale.cmp(&0) {
+                    core::cmp::Ordering::Less => value * factor,
+                    core::cmp::Ordering::Equal => value,
+                    core::cmp::Ordering::Greater => value / factor,
+                };
+                return Some(ParseFirstNumberResult {
+                    value: if negative { -value } else { value },
+                    characters_parsed: index,
+                });
+            }
         }
     }
 
