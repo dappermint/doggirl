@@ -4,7 +4,7 @@
 
 doggirl is [dappermint](https://github.com/dappermint)'s hard fork of [ladybird](https://github.com/LadybirdBrowser/ladybird), an independent web browser built around its own standards-based engine. the fork focuses on browser performance and interaction latency. it keeps ladybird's [multi-process architecture](Documentation/ProcessArchitecture.md) and works on hot paths in the javascript engine, layout, style and rendering
 
-v0.4.1 fixes crashes and regressions in layout, rendering and javascript. it also updates the engine to ladybird [`690336455f`](https://github.com/LadybirdBrowser/ladybird/commit/690336455f478a3ee00403e2ef40b494550b8bc3) and adds three terrier barks to the about page. [release history](https://github.com/dappermint/doggirl/releases)
+v0.4.2 speeds up selected javascript calls, prototype property lookups and number parsing. [release history](https://github.com/dappermint/doggirl/releases)
 
 > [!IMPORTANT]
 > doggirl is pre-alpha. expect compatibility gaps and crashes
@@ -14,13 +14,13 @@ v0.4.1 fixes crashes and regressions in layout, rendering and javascript. it als
 the nix flake installs a prebuilt macOS bundle on `aarch64-darwin` using a SHA-256 pin. try the release without installing it
 
 ```sh
-nix run github:dappermint/doggirl/v0.4.1#doggirl
+nix run github:dappermint/doggirl/v0.4.2#doggirl
 ```
 
 install the same release in your user profile
 
 ```sh
-nix profile install github:dappermint/doggirl/v0.4.1#doggirl
+nix profile install github:dappermint/doggirl/v0.4.2#doggirl
 doggirl
 ```
 
@@ -29,7 +29,7 @@ doggirl
 pin the release in your `flake.nix` inputs
 
 ```nix
-inputs.doggirl.url = "github:dappermint/doggirl/v0.4.1";
+inputs.doggirl.url = "github:dappermint/doggirl/v0.4.2";
 ```
 
 add `doggirl` to your `outputs` arguments. add the module and option below to your existing `nix-darwin` configuration's `modules` list
@@ -46,6 +46,17 @@ apply your configuration with `sudo darwin-rebuild switch --flake .#my-mac`, usi
 
 for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environment.systemPackages` or `home.packages`
 
+## v0.4.2 test results
+
+| check | result |
+| --- | --- |
+| libweb | 20,662 passed, 118 skipped, 0 failed, 0 crashed |
+| libjs runtime | 9,294 passed and 3 expected failures, with the same counts under moving gc |
+| libjs ast, bytecode and jit | 101 ast and 171 bytecode files passed. all 801 jit stress tests and 102 ir tests passed |
+| nix on apple silicon | 7 flake checks passed. the installed browser passed checks for http, javascript, flex layout, canvas and about-page audio |
+
+[full test results](https://github.com/dappermint/doggirl/releases/download/v0.4.2/test-results.json)
+
 ## v0.4.1 test results
 
 | check | result |
@@ -58,6 +69,22 @@ for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environmen
 all 59 libweb cases that failed or crashed in v0.4.0 passed in v0.4.1. [test results](https://github.com/dappermint/doggirl/releases/download/v0.4.1/test-results.json)
 
 ## speedometer 3.1
+
+### v0.4.2 against v0.4.1, upstream, chromium and firefox
+
+| browser | median score | launch range |
+| --- | ---: | ---: |
+| doggirl v0.4.2 | 34.06 | 33.98 to 34.10 |
+| doggirl v0.4.1 | 34.06 | 33.81 to 34.19 |
+| upstream ladybird `690336455f` | 23.09 | 22.83 to 23.24 |
+| chromium 160.0.8190.0 | 47.93 | 47.68 to 48.10 |
+| firefox 161.0 | 53.56 | 52.95 to 53.70 |
+
+across matched blocks, v0.4.2 scored +0.02% against v0.4.1 (95% confidence interval -0.45% to +0.49%) and +47.45% against upstream. it reached 71.1% of chromium's score (95% confidence interval 70.7% to 71.4%)
+
+all five builds ran on the same apple m5 pro with macOS 27.3 on 29 november 2026. each build occupied each launch position once across five blocks. scored launches used fresh headless profiles, a 1280 × 900 css-pixel viewport at scale 1 and ten complete iterations
+
+[raw runs and build hashes](https://github.com/dappermint/doggirl/releases/download/v0.4.2/speedometer-3.1.json)
 
 ### v0.4.1 against v0.4.0 and upstream
 
@@ -99,6 +126,18 @@ the v0.4.0 comparison ran on 28 november 2026 on an apple m5 pro running macOS 2
 | firefox 161.0 | 53.34 | 48.90 to 53.69 |
 
 doggirl scored +46.2% versus upstream ladybird across matched blocks (95% interval +44.6% to +47.8%). these results apply to the builds and headless settings above. [raw runs and build hashes](https://github.com/dappermint/doggirl/releases/download/v0.4.0/speedometer-3.1.json)
+
+## v0.4.2 typing and chart responsiveness
+
+six alternating pairs per scenario measured trusted input to the first changed browser frame at 120 hz. both builds used the same instrumented hub to timestamp frames. the table gives the median launch p95 and the mean paired change with its 95% confidence interval
+
+| interaction | v0.4.1 | v0.4.2 | paired change |
+| --- | ---: | ---: | ---: |
+| codemirror typing | 113.47 ms | 113.74 ms | +5.97 ms (-9.54 to +21.47) |
+| perf dashboard drag | 16.79 ms | 17.37 ms | +0.20 ms (-1.16 to +1.56) |
+| perf dashboard keyboard | 16.69 ms | 16.44 ms | +0.05 ms (-1.43 to +1.52) |
+
+[raw interaction measurements](https://github.com/dappermint/doggirl/releases/download/v0.4.2/responsiveness.json)
 
 ## build and contribute
 
