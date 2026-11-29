@@ -7,6 +7,8 @@
 //! The parts of AK/StringConversions.cpp that the numeric conversions build on: decimal parsing as fast_float does
 //! it, and the shortest decimal form of a double as fmt's Dragonbox computes it.
 
+use crate::utf16::Utf16View;
+
 /// AK::parse_number<double>(string, TrimWhitespace::No). AK parses with fast_float in its general format with a
 /// leading plus allowed and no "inf" or "nan", and requires the whole string to be consumed. Both fast_float and
 /// Rust's parser round correctly, so only the grammar has to be checked here.
@@ -22,21 +24,39 @@ pub struct ParseFirstNumberResult {
     pub characters_parsed: usize,
 }
 
-fn decimal_digits_value(units: &[u16], initial: u64) -> u64 {
-    units
-        .iter()
-        .fold(initial, |value, &unit| value * 10 + u64::from(unit - u16::from(b'0')))
+fn decimal_digits_value<C: Copy + Into<u16>>(units: &[C], initial: u64) -> u64 {
+    units.iter().fold(initial, |value, &unit| {
+        value * 10 + u64::from(unit.into() - u16::from(b'0'))
+    })
 }
 
 /// AK::parse_first_number<double>(string, TrimWhitespace::No): the longest prefix that fast_float parses, which has
 /// to start the string. Out-of-range values become infinities and zeros, as AK lets them.
 pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResult> {
+    parse_decimal_prefix(code_units, parse_wide_ascii_f64)
+}
+
+pub(super) fn parse_first_number_from_view(view: Utf16View<'_>) -> Option<ParseFirstNumberResult> {
+    match view {
+        Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => parse_decimal_prefix(bytes, parse_ascii_f64),
+        Utf16View::Utf16(units) => parse_first_number_f64(units),
+    }
+}
+
+fn parse_decimal_prefix<C: Copy + Into<u16>>(
+    code_units: &[C],
+    parse_long_decimal: impl FnOnce(&[C]) -> Option<f64>,
+) -> Option<ParseFirstNumberResult> {
     let is_digit_at = |index: usize| {
         code_units
             .get(index)
-            .is_some_and(|code_unit| is_ascii_digit(*code_unit))
+            .is_some_and(|&code_unit| is_ascii_digit(code_unit.into()))
     };
-    let is_at = |index: usize, character: u8| code_units.get(index) == Some(&u16::from(character));
+    let is_at = |index: usize, character: u8| {
+        code_units
+            .get(index)
+            .is_some_and(|&unit| unit.into() == u16::from(character))
+    };
 
     let negative = is_at(0, b'-');
     let mut index = 0;
@@ -115,26 +135,27 @@ pub fn parse_first_number_f64(code_units: &[u16]) -> Option<ParseFirstNumberResu
         }
     }
 
-    // NB: The prefix is ASCII: a sign, digits, a point and an exponent.
-    let parse = |text: &[u8]| core::str::from_utf8(text).ok()?.parse::<f64>().ok();
-    let mut text = [0; 64];
-    let value = if index <= text.len() {
-        for (byte, &code_unit) in text.iter_mut().zip(&code_units[..index]) {
-            *byte = code_unit as u8;
-        }
-        parse(&text[..index])
-    } else {
-        parse(
-            &code_units[..index]
-                .iter()
-                .map(|&code_unit| code_unit as u8)
-                .collect::<Vec<_>>(),
-        )
-    }?;
     Some(ParseFirstNumberResult {
-        value,
+        value: parse_long_decimal(&code_units[..index])?,
         characters_parsed: index,
     })
+}
+
+fn parse_ascii_f64(text: &[u8]) -> Option<f64> {
+    core::str::from_utf8(text).ok()?.parse::<f64>().ok()
+}
+
+fn parse_wide_ascii_f64(code_units: &[u16]) -> Option<f64> {
+    // The prefix is ASCII: a sign, digits, a point and an exponent.
+    let mut text = [0; 64];
+    if code_units.len() <= text.len() {
+        for (byte, &code_unit) in text.iter_mut().zip(code_units) {
+            *byte = code_unit as u8;
+        }
+        parse_ascii_f64(&text[..code_units.len()])
+    } else {
+        parse_ascii_f64(&code_units.iter().map(|&code_unit| code_unit as u8).collect::<Vec<_>>())
+    }
 }
 
 fn is_ascii_digit(code_unit: u16) -> bool {

@@ -25,7 +25,7 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
-use crate::runtime::string_conversions::parse_first_number_f64;
+use crate::runtime::string_conversions::parse_first_number_from_view;
 use crate::runtime::value_conversions::is_js_whitespace;
 use crate::utf16::Utf16View;
 
@@ -453,10 +453,18 @@ impl GlobalObject {
         }
 
         // 1. Let inputString be ? ToString(string).
-        let input_string = string.to_utf16_string(vm)?;
+        let primitive;
+        let owned;
+        let input_string = if string.is_string() {
+            primitive = string.as_string();
+            primitive.utf16_string_view()
+        } else {
+            owned = string.to_utf16_string(vm)?;
+            Utf16View::of_string(&owned)
+        };
 
         // 2. Let trimmedString be ! TrimString(inputString, start).
-        let trimmed_string = trim_string_start(Utf16View::of_string(&input_string));
+        let trimmed_string = trim_string_start(input_string);
         if trimmed_string.is_empty() {
             return Ok(js_nan());
         }
@@ -466,30 +474,25 @@ impl GlobalObject {
         // 5. Let parsedNumber be ParseText(StringToCodePoints(numberString), StrDecimalLiteral).
         // 6. Assert: parsedNumber is a Parse Node.
         // 7. Return StringNumericValue of parsedNumber.
-        Ok(trimmed_string.with_utf16_code_units(|trimmed_string_view| {
-            if let Some(parsed_number) = parse_first_number_f64(trimmed_string_view) {
-                return Value::from_f64(parsed_number.value);
-            }
+        if let Some(parsed_number) = parse_first_number_from_view(trimmed_string) {
+            return Ok(Value::from_f64(parsed_number.value));
+        }
 
-            let first_code_point = trimmed_string_view[0];
-            let mut trimmed_string_view = trimmed_string_view;
-            if first_code_point == u16::from(b'-') || first_code_point == u16::from(b'+') {
-                trimmed_string_view = &trimmed_string_view[1..];
-            }
+        let first_code_unit = trimmed_string.code_unit_at(0);
+        let mut magnitude = trimmed_string;
+        if first_code_unit == u16::from(b'-') || first_code_unit == u16::from(b'+') {
+            magnitude = trimmed_string.substring_view(1, trimmed_string.length_in_code_units() - 1);
+        }
 
-            if Utf16View::Utf16(trimmed_string_view).length_in_code_units() >= 8
-                && Utf16View::Utf16(&trimmed_string_view[..8]) == "Infinity"
-            {
-                // Only an immediate - means we should return negative infinity
-                return Value::from_f64(if first_code_point == u16::from(b'-') {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                });
-            }
+        if magnitude.starts_with(Utf16View::Ascii(b"Infinity")) {
+            return Ok(Value::from_f64(if first_code_unit == u16::from(b'-') {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }));
+        }
 
-            js_nan()
-        }))
+        Ok(js_nan())
     }
 
     // 19.2.5 parseInt ( string, radix ), https://tc39.es/ecma262/#sec-parseint-string-radix
