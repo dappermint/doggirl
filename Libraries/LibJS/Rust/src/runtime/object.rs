@@ -53,7 +53,7 @@ use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, Propert
 use crate::runtime::property_descriptor::{PropertyDescriptor, to_property_descriptor};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
-use crate::runtime::shape::{AssignCopy, Shape};
+use crate::runtime::shape::{AssignCopy, Shape, ShapeLookup};
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::symbol::Symbol;
 use crate::runtime::value::{PreferredType, is_strictly_equal, same_value};
@@ -2605,6 +2605,7 @@ impl Object {
         // OPTIMIZATION: Walk ordinary objects and prototypes iteratively via Shape::lookup without constructing
         //               PropertyDescriptors or recursing through [[Get]] for non-indexed named/symbol keys.
         if !property_key.is_number() {
+            let lookup = ShapeLookup::new(property_key);
             let mut current = self.as_gc();
             let mut current_phase = phase;
             loop {
@@ -2616,7 +2617,7 @@ impl Object {
                     }
                     return current.ordinary_get_slow(vm, property_key, receiver, cacheable_metadata, current_phase);
                 }
-                if let Some(metadata) = current.shape().lookup(property_key) {
+                if let Some(metadata) = lookup.find(&current.shape()) {
                     let mut value = current.get_direct(metadata.offset);
                     if current.has_intrinsic_accessors()
                         && value.is_undefined()

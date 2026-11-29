@@ -635,6 +635,33 @@ fn property_key_bloom_mask(raw_bits: usize) -> u64 {
     (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63))
 }
 
+pub(super) struct ShapeLookup<'a> {
+    key: &'a PropertyKey,
+    bloom_mask: u64,
+}
+
+impl<'a> ShapeLookup<'a> {
+    #[inline]
+    pub(super) fn new(key: &'a PropertyKey) -> Self {
+        Self {
+            key,
+            bloom_mask: property_key_bloom_mask(key.raw_bits()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn find(&self, shape: &Shape) -> Option<PropertyMetadata> {
+        let count = shape.property_count();
+        if count == 0 || shape.key_bloom.get() & self.bloom_mask != self.bloom_mask {
+            return None;
+        }
+        if shape.is_dictionary() {
+            return shape.dictionary_property_table().table.borrow().get(self.key).copied();
+        }
+        shape.descriptors()?.lookup(self.key, count)
+    }
+}
+
 impl Shape {
     #[inline(always)]
     fn add_key_to_bloom(&self, property_key: &PropertyKey) {
@@ -1719,18 +1746,7 @@ impl Shape {
 
     #[inline]
     pub fn lookup(&self, property_key: &PropertyKey) -> Option<PropertyMetadata> {
-        if self.property_count() == 0 || !self.may_contain_key(property_key) {
-            return None;
-        }
-        if self.is_dictionary() {
-            return self
-                .dictionary_property_table()
-                .table
-                .borrow()
-                .get(property_key)
-                .copied();
-        }
-        self.descriptors()?.lookup(property_key, self.property_count())
+        ShapeLookup::new(property_key).find(self)
     }
 
     pub fn property_metadata_at_offset(&self, offset: u32) -> Option<PropertyMetadata> {
