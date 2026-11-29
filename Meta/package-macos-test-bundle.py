@@ -334,7 +334,12 @@ def main() -> int:
     verify(app)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["tar", "-czf", str(args.output), "-C", str(app.parent), app.name], check=True)
+    # Keep AppleDouble sidecars out of the archive so extractors preserve the resource seal.
+    subprocess.run(
+        ["tar", "-czf", str(args.output), "-C", str(app.parent), app.name],
+        check=True,
+        env={**os.environ, "COPYFILE_DISABLE": "1"},
+    )
 
     size = os.path.getsize(args.output) / (1024 * 1024)
     print(f"rewrote the rpaths of {len(rewritten)} binaries")
