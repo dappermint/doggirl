@@ -478,7 +478,6 @@ impl Live {
         self.scratch.install = Default::default();
         self.scratch.replaced = Default::default();
         self.scratch.kept = Vec::new();
-        super::traversal::clear_scratch_buffer_pool();
     }
 
     /// The matched declarations cache the passes keep for the next.

@@ -19,7 +19,7 @@
 //! NB: An update works at the granularity of the rules a change names: an appended sheet's rules
 //!     join the buckets the index has, and nothing else is indexed again.
 
-use super::super::index::dispatch_bloom_bit;
+use super::super::index::{dispatch_bloom_bit, dispatch_key_kind_bit};
 use super::super::selector_analysis::{EntryFacts, collect_tested_ids, state_dispatch_key, subject_dispatch_keys};
 use super::super::weak_pool::WeakPool;
 use super::super::*;
@@ -522,28 +522,56 @@ impl BucketEntry {
 ///
 /// A slot is one word for an entry its key proves, its number and flags, which no element reaching
 /// it is rejected from. Any other is [`BUCKET_SLOT_WORDS`] words at fixed places, so a scan rejecting
-/// candidates reads what it rejects on with nothing to decode.
-///
-/// NB: The buckets of a sheet segment never change once it is built, and take the smaller shape.
 #[derive(Clone)]
-pub(super) enum Buckets {
+enum BucketsMap {
     Growing(ExtentMap<DispatchKey, u32>),
     Frozen(FrozenExtentMap<DispatchKey, u32>),
 }
 
+/// candidates reads what it rejects on with nothing to decode.
+///
+/// NB: The buckets of a sheet segment never change once it is built, and take the smaller shape.
+#[derive(Clone)]
+pub(super) struct Buckets {
+    map: BucketsMap,
+    present_kinds: u16,
+    key_bloom: u64,
+}
+
 impl Default for Buckets {
     fn default() -> Self {
-        Self::Growing(ExtentMap::default())
+        Self {
+            map: BucketsMap::Growing(ExtentMap::default()),
+            present_kinds: 0,
+            key_bloom: 0,
+        }
     }
 }
 
 impl Buckets {
+    #[inline]
+    fn bloom_bits(hash: KeyHash) -> u64 {
+        let h = hash.raw();
+        (1_u64 << (h & 63)) | (1_u64 << ((h >> 50) & 63))
+    }
+
+    #[inline]
+    pub(super) fn present_kinds(&self) -> u16 {
+        self.present_kinds
+    }
+
+    #[inline]
+    pub(super) fn may_contain_hash(&self, hash: KeyHash) -> bool {
+        let bits = Self::bloom_bits(hash);
+        self.key_bloom & bits == bits
+    }
+
     /// The slots of `key`, where it has any.
     #[inline]
     pub(super) fn get(&self, key: &DispatchKey) -> Option<BucketSlots<'_>> {
-        let words = match self {
-            Self::Growing(map) => map.get(key),
-            Self::Frozen(map) => map.get(key),
+        let words = match &self.map {
+            BucketsMap::Growing(map) => map.get(key),
+            BucketsMap::Frozen(map) => map.get(key),
         };
         words.map(|words| BucketSlots { words })
     }
@@ -557,58 +585,72 @@ impl Buckets {
     /// The slots of `key`, whose hash is `hash`, where it has any.
     #[inline]
     pub(super) fn get_hashed(&self, key: &DispatchKey, hash: KeyHash) -> Option<BucketSlots<'_>> {
-        let words = match self {
-            Self::Growing(map) => map.get(key),
-            Self::Frozen(map) => map.get_hashed(key, hash),
+        if !self.may_contain_hash(hash) {
+            return None;
+        }
+        let words = match &self.map {
+            BucketsMap::Growing(map) => map.get(key),
+            BucketsMap::Frozen(map) => map.get_hashed(key, hash),
         };
         words.map(|words| BucketSlots { words })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        match self {
-            Self::Growing(map) => map.is_empty(),
-            Self::Frozen(map) => map.is_empty(),
+        match &self.map {
+            BucketsMap::Growing(map) => map.is_empty(),
+            BucketsMap::Frozen(map) => map.is_empty(),
         }
     }
 
     pub(super) fn keys(&self) -> Box<dyn Iterator<Item = &DispatchKey> + '_> {
-        match self {
-            Self::Growing(map) => Box::new(map.keys()),
-            Self::Frozen(map) => Box::new(map.keys()),
+        match &self.map {
+            BucketsMap::Growing(map) => Box::new(map.keys()),
+            BucketsMap::Frozen(map) => Box::new(map.keys()),
         }
     }
 
     fn heap_size(&self) -> usize {
-        match self {
-            Self::Growing(map) => map.heap_size(),
-            Self::Frozen(map) => map.heap_size(),
+        match &self.map {
+            BucketsMap::Growing(map) => map.heap_size(),
+            BucketsMap::Frozen(map) => map.heap_size(),
         }
     }
 
     fn shrink_to_fit(&mut self) {
-        if let Self::Growing(map) = self {
+        if let BucketsMap::Growing(map) = &mut self.map {
             map.shrink_to_fit();
         }
     }
 
     fn freeze(&mut self) {
-        if let Self::Growing(map) = self {
-            *self = Self::Frozen(FrozenExtentMap::of(std::mem::take(map)));
+        if let BucketsMap::Growing(map) = &mut self.map {
+            let frozen = FrozenExtentMap::of(std::mem::take(map));
+            let mut present_kinds = 0_u16;
+            let mut key_bloom = 0_u64;
+            for key in frozen.keys() {
+                present_kinds |= dispatch_key_kind_bit(key);
+                key_bloom |= Self::bloom_bits(Self::hash_of(key));
+            }
+            self.present_kinds = present_kinds;
+            self.key_bloom = key_bloom;
+            self.map = BucketsMap::Frozen(frozen);
         }
     }
 
     fn has_slack(&self) -> bool {
-        matches!(self, Self::Growing(map) if map.has_slack())
+        matches!(&self.map, BucketsMap::Growing(map) if map.has_slack())
     }
 
     fn growing(&mut self) -> &mut ExtentMap<DispatchKey, u32> {
-        match self {
-            Self::Growing(map) => map,
-            Self::Frozen(_) => unreachable!("the buckets of a segment do not change"),
+        match &mut self.map {
+            BucketsMap::Growing(map) => map,
+            BucketsMap::Frozen(_) => unreachable!("the buckets of a segment do not change"),
         }
     }
 
     fn push(&mut self, key: DispatchKey, slot: &BucketEntry) {
+        self.present_kinds |= dispatch_key_kind_bit(&key);
+        self.key_bloom |= Self::bloom_bits(Self::hash_of(&key));
         let words = self.growing();
         if slot.entry & BucketEntry::COVERED != 0 {
             words.push(key, slot.entry);
@@ -647,6 +689,10 @@ impl Buckets {
         self.growing().remove(key);
         for slot in &kept {
             self.push(*key, slot);
+        }
+        if self.is_empty() {
+            self.present_kinds = 0;
+            self.key_bloom = 0;
         }
     }
 

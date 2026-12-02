@@ -1194,6 +1194,7 @@ impl RetainedState {
 /// What moving between the records of `record_move` damages, for an element with the given facts.
 fn compare_record_views(
     record_move: RecordMove<'_>,
+    all_groups_equal: bool,
     font_lists_equal: bool,
     element_folds_transform_into_layout: bool,
     element_propagates_overflow_to_viewport: bool,
@@ -1203,6 +1204,7 @@ fn compare_record_views(
     let packed = record_move_damage(
         record_move,
         [old_longhands, new_longhands],
+        all_groups_equal,
         font_lists_equal,
         element_folds_transform_into_layout,
         element_propagates_overflow_to_viewport,
@@ -1230,6 +1232,7 @@ fn compare_record_views(
 fn record_move_damage(
     record_move: RecordMove<'_>,
     [old_table, new_table]: [ViewLonghands<'_>; 2],
+    all_groups_equal: bool,
     font_lists_equal: bool,
     element_folds_transform_into_layout: bool,
     element_propagates_overflow_to_viewport: bool,
@@ -1239,7 +1242,6 @@ fn record_move_damage(
     let old_values = record_move.old.computed_values();
     let new_values = record_move.new.computed_values();
 
-    let all_groups_equal = old_record.payloads.holds_equal_payloads_as(new_record.payloads);
     let can_skip = all_groups_equal
         && old_table.same_record_as(new_table)
         && font_lists_equal
@@ -1453,13 +1455,14 @@ fn record_move_damage(
 /// `record_move` damages. What the element's box was built with is left to the host: the counter
 /// styles it resolved.
 pub(crate) fn element_record_damage_of_views(facts: ElementDamageFacts, record_move: RecordMove<'_>) -> u32 {
+    let all_groups_equal = record_move
+        .old
+        .payloads
+        .holds_equal_payloads_as(record_move.new.payloads);
     if !facts.verifies_reads
         && record_move.old.animated_overlay.is_none()
         && record_move.new.animated_overlay.is_none()
-        && record_move
-            .old
-            .payloads
-            .holds_equal_payloads_as(record_move.new.payloads)
+        && all_groups_equal
         && record_move.old.longhands().same_record_as(record_move.new.longhands())
     {
         return 0;
@@ -1470,6 +1473,7 @@ pub(crate) fn element_record_damage_of_views(facts: ElementDamageFacts, record_m
         || old_values.font().font_cascade_resolves_like(new_values.font());
     let packed = compare_record_views(
         record_move,
+        all_groups_equal,
         font_lists_equal,
         facts.folds_transform_into_layout,
         facts.propagates_overflow_to_viewport,

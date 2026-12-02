@@ -887,10 +887,27 @@ fn on_render_side<R: Send>(tree_depth: u32, job: impl FnOnce() -> R + Send) -> R
     // OPTIMIZATION: A host waits for a job it hands the Render thread anyway, so running it right here saves both
     //               threads a hand-off, which costs more than a small job such as a forced layout read takes.
     // A job claimed by the Render thread holds the slot as it runs, so the slot orders this one after it.
-    if (thread.ran_every_job_handed_from_here() || thread.only_claimed_jobs_unfinished_from_here())
-        && stack_has_room_for_render_job(tree_depth)
-    {
-        return owner::hold(job);
+    if stack_has_room_for_render_job(tree_depth) {
+        if thread.ran_every_job_handed_from_here() || thread.only_claimed_jobs_unfinished_from_here() {
+            return owner::hold(job);
+        }
+        let reclaimed = thread.reclaim_tail_for_owner();
+        if thread.ran_every_job_handed_from_here() || thread.only_claimed_jobs_unfinished_from_here() {
+            return owner::hold(|| {
+                for pending in reclaimed {
+                    pending();
+                }
+                job()
+            });
+        }
+        if !reclaimed.is_empty() {
+            return thread.run(move || {
+                for pending in reclaimed {
+                    pending();
+                }
+                job()
+            });
+        }
     }
     thread.run(job)
 }
@@ -951,7 +968,12 @@ fn post_to_render_side(job: impl FnOnce() + Send + 'static) {
     if cfg!(test) {
         return job();
     }
-    crate::stage_thread::render_thread().post(job);
+    let thread = crate::stage_thread::render_thread();
+    if thread.is_current() {
+        thread.post(job);
+    } else {
+        thread.post_reclaimable_on_owner(job, |run| owner::hold(run));
+    }
 }
 
 /// What a frame flies with: a style update of the host's document, or the first layout round of a rendering update
@@ -977,6 +999,7 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
     #[cfg(not(test))]
     let claim_held = !lays_out_alone && crate::painting::recording_slot::take_style_flight_claim_hold_for_testing();
     host.note_flight_tree_depth(host.tree_depth_bound(&changes));
+    host.note_flight_moves_selectors(changes.iter().any(|change| matches!(change, ArenaChange::Rule(_))));
     host.let_frame_fly(|document, seed, marks| {
         // A host that waits for the frame says the stop word, and the frame comes back without running its round.
         let run = move |stop: &crate::stage_thread::StopWord| {

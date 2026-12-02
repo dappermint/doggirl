@@ -108,6 +108,7 @@ pub(super) struct Cascade {
     /// The longhands with a declaration offered, in the order they were first.
     offered: Vec<u16>,
     custom_candidates: Vec<CustomCandidate>,
+    custom_scratch: Vec<CustomCandidate>,
     /// The declaration that won each decided longhand, highest priority first.
     pub(super) winners: Vec<Winner>,
     /// The custom property declaration that won each name, highest priority first, with the
@@ -152,6 +153,7 @@ impl Cascade {
             best: Box::new_uninit_slice(LONGHAND_COUNT),
             offered: Vec::new(),
             custom_candidates: Vec::new(),
+            custom_scratch: Vec::new(),
             winners: Vec::new(),
             custom_winners: Vec::new(),
             decided_names: Vec::new(),
@@ -169,6 +171,7 @@ impl Cascade {
         self.decided = [0; LONGHAND_WORDS];
         self.offered.clear();
         self.custom_candidates.clear();
+        self.custom_scratch.clear();
         self.winners.clear();
         self.custom_winners.clear();
         self.decided_names.clear();
@@ -527,56 +530,68 @@ impl Cascade {
             }
         }
 
-        // https://drafts.csswg.org/css-variables-2/#defining-variables
-        // A custom property cascades by its name, the way a longhand does.
-        self.custom_candidates
-            .sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
-        for mut candidate in std::mem::take(&mut self.custom_candidates) {
-            if is_revert(candidate.declaration.operator()) {
-                let mut reverted: SmallVec<[Reverting; 2]> =
-                    smallvec::smallvec![(candidate.priority, candidate.declaration.operator())];
-                match self.custom_property_below(state, index, node, candidate.declaration.name, &mut reverted) {
-                    Some(below) => candidate = below,
-                    // Nothing below declares the name, which then inherits.
-                    None => continue,
+        if !self.custom_candidates.is_empty() {
+            // https://drafts.csswg.org/css-variables-2/#defining-variables
+            // A custom property cascades by its name, the way a longhand does.
+            self.custom_candidates
+                .sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.priority));
+            let mut custom_scratch = std::mem::take(&mut self.custom_scratch);
+            custom_scratch.clear();
+            std::mem::swap(&mut self.custom_candidates, &mut custom_scratch);
+            for mut candidate in custom_scratch.drain(..) {
+                if is_revert(candidate.declaration.operator()) {
+                    let mut reverted: SmallVec<[Reverting; 2]> =
+                        smallvec::smallvec![(candidate.priority, candidate.declaration.operator())];
+                    match self.custom_property_below(state, index, node, candidate.declaration.name, &mut reverted) {
+                        Some(below) => candidate = below,
+                        // Nothing below declares the name, which then inherits.
+                        None => continue,
+                    }
+                }
+                let declaration = candidate.declaration;
+                match declaration.operator() {
+                    CascadeOperator::Declared => self.custom_winners.push((declaration, candidate.written)),
+                    // A registered name's CSS-wide keywords take its registration's initial value, or
+                    // the parent's value of one that does not inherit, which the store resolves from
+                    // the keyword written.
+                    CascadeOperator::Inherit | CascadeOperator::Unset | CascadeOperator::Initial
+                        if state.custom_property_name_is_registered(declaration.name) =>
+                    {
+                        self.custom_winners.push((declaration, candidate.written));
+                    }
+                    // https://drafts.csswg.org/css-variables-2/#defining-variables
+                    // Custom properties are inherited, so these keep the inherited value.
+                    CascadeOperator::Inherit | CascadeOperator::Unset => {}
+                    // The initial value of a custom property is the guaranteed-invalid value.
+                    CascadeOperator::Initial => self.custom_winners.push((
+                        declaration,
+                        RetainedStyleValueData::from_owned(crate::css::style_value::StyleValueData::GuaranteedInvalid),
+                    )),
+                    CascadeOperator::Revert | CascadeOperator::RevertLayer => {
+                        unreachable!("a reverting custom declaration rolls back above")
+                    }
                 }
             }
-            let declaration = candidate.declaration;
-            match declaration.operator() {
-                CascadeOperator::Declared => self.custom_winners.push((declaration, candidate.written)),
-                // A registered name's CSS-wide keywords take its registration's initial value, or
-                // the parent's value of one that does not inherit, which the store resolves from
-                // the keyword written.
-                CascadeOperator::Inherit | CascadeOperator::Unset | CascadeOperator::Initial
-                    if state.custom_property_name_is_registered(declaration.name) =>
-                {
-                    self.custom_winners.push((declaration, candidate.written));
-                }
-                // https://drafts.csswg.org/css-variables-2/#defining-variables
-                // Custom properties are inherited, so these keep the inherited value.
-                CascadeOperator::Inherit | CascadeOperator::Unset => {}
-                // The initial value of a custom property is the guaranteed-invalid value.
-                CascadeOperator::Initial => self.custom_winners.push((
-                    declaration,
-                    RetainedStyleValueData::from_owned(crate::css::style_value::StyleValueData::GuaranteedInvalid),
-                )),
-                CascadeOperator::Revert | CascadeOperator::RevertLayer => {
-                    unreachable!("a reverting custom declaration rolls back above")
-                }
-            }
+            self.custom_scratch = custom_scratch;
         }
 
         let animation_name_slot = usize::from(ANIMATION_NAME - FIRST_LONGHAND_PROPERTY_ID);
-        if self.offered.contains(&(animation_name_slot as u16)) {
+        if self.decided[animation_name_slot / 64] & (1_u64 << (animation_name_slot % 64)) != 0 {
             let best = self.best(animation_name_slot);
             self.animation_name_scope = declaration_scope(&index.entries, best.entry, best.scope);
         }
-        let mut winners: SmallVec<[Candidate; 16]> =
-            self.offered.iter().map(|&slot| *self.best(usize::from(slot))).collect();
         // Highest priority first, and a block's later declarations before its earlier ones, as the
         // ordered cascade has them.
-        winners.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then(b.index.cmp(&a.index)));
-        self.winners.extend(winners.iter().map(|candidate| {
+        let best = &self.best;
+        self.offered.sort_unstable_by(|&a, &b| {
+            // SAFETY: Every slot in `self.offered` has its `decided` bit set and was initialized in `self.best`.
+            let ca = unsafe { best[usize::from(a)].assume_init_ref() };
+            let cb = unsafe { best[usize::from(b)].assume_init_ref() };
+            cb.priority.cmp(&ca.priority).then(cb.index.cmp(&ca.index))
+        });
+        self.winners.extend(self.offered.iter().map(|&slot| {
+            // SAFETY: Same invariant as above.
+            let candidate = unsafe { best[usize::from(slot)].assume_init_ref() };
             let property = match candidate.source {
                 WinnerSource::Rule(rule) => state.rules.declared_properties_of(rule)[candidate.index].property(),
                 WinnerSource::Element(_) => {

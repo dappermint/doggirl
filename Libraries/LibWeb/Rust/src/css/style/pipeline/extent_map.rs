@@ -20,6 +20,13 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 pub(super) struct KeyHash(u64);
 
+impl KeyHash {
+    #[inline]
+    pub(super) const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Where one key's list stands in the backing, and how much room it has there.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct Extent {

@@ -2164,7 +2164,7 @@ impl GroupCache {
 
     /// How many payloads a thread keeps from one pass to the next: what a restyle of a few
     /// elements finds again, without a large page's groups outliving its pass.
-    const KEPT_ACROSS_PASSES: usize = 256;
+    const KEPT_ACROSS_PASSES: usize = 1024;
 
     /// Counts the cache's tables and the groups only it holds toward the worker caches.
     pub(in crate::css::style) fn report_memory(&self, report: &mut crate::css::style::memory_report::MemoryReport) {

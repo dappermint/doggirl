@@ -56,6 +56,9 @@ pub(crate) struct HostAtoms {
     /// The attribute names the host withheld from the engine as nothing read them, by the raw identities of their local
     /// names and namespaces, zero for none: once something may read one, the host publishes it for every element.
     withheld_attribute_names: FastMap<(usize, usize), (RetainedUtf16FlyString, Option<RetainedUtf16FlyString>)>,
+    /// Last `(selector_attribute_value_text_requirements_version, attr_names_read_generation)` at which
+    /// `document_host_take_withheld_attribute_names_now_read` verified no withheld attribute is read.
+    withheld_checked_versions: Option<(u64, u64)>,
 }
 
 /// The other names an attribute name answers to, and the local name an `attr()` reads it by where it is in no namespace.
@@ -115,6 +118,7 @@ impl HostAtoms {
         });
         self.names_read.retain(|name| !reclaimed.contains(name));
         self.names_known_unread.retain(|name| !reclaimed.contains(name));
+        self.withheld_checked_versions = None;
         self.generation += 1;
     }
 }
@@ -418,7 +422,10 @@ fn value_text_is_known_unread(host: &DocumentHost, name: StyleAtomID) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_learn_selector_requirements(host: &DocumentHost, read: &BegunRead) {
     if host.known_selectors_test_local_link().is_none() {
-        host.ask_shallow(read, |_| ());
+        host.take_frame_in_with(read);
+        if host.known_selectors_test_local_link().is_none() {
+            host.ask_shallow(read, |_| ());
+        }
     }
 }
 
@@ -491,6 +498,7 @@ pub(crate) fn attribute_is_known_unread(host: &DocumentHost, name: StyleAtomID) 
 /// `AK::Utf16FlyString`, and `namespace` that of a live non-empty one, or zero for no namespace.
 pub(crate) unsafe fn note_attribute_withheld(host: &DocumentHost, local_name: usize, namespace: usize) {
     let mut atoms = host.engine_memo().atoms.borrow_mut();
+    atoms.withheld_checked_versions = None;
     atoms
         .withheld_attribute_names
         .entry((local_name, namespace))
@@ -518,17 +526,19 @@ pub unsafe extern "C" fn document_host_take_withheld_attribute_names_now_read(
     context: *mut std::ffi::c_void,
     append: unsafe extern "C" fn(*mut std::ffi::c_void, usize, usize),
 ) {
-    let withheld: Vec<(usize, usize)> = host
-        .engine_memo()
-        .atoms
-        .borrow()
-        .withheld_attribute_names
-        .keys()
-        .copied()
-        .collect();
-    if withheld.is_empty() {
-        return;
-    }
+    let (withheld, attr_gen): (Vec<(usize, usize)>, u64) = {
+        let atoms = host.engine_memo().atoms.borrow();
+        if atoms.withheld_attribute_names.is_empty() {
+            return;
+        }
+        let attr_gen = atoms.attr_names_read.generation();
+        if let Some(sel_ver) = host.known_selector_attribute_value_text_requirements_version()
+            && atoms.withheld_checked_versions == Some((sel_ver, attr_gen))
+        {
+            return;
+        }
+        (atoms.withheld_attribute_names.keys().copied().collect(), attr_gen)
+    };
     document_host_learn_selector_requirements(host, read);
     for (local_name, namespace) in withheld {
         // SAFETY: The host holds a reference to each name it withheld.
@@ -545,6 +555,12 @@ pub unsafe extern "C" fn document_host_take_withheld_attribute_names_now_read(
         // SAFETY: Guaranteed by the caller. The names live until the entry is dropped after the call.
         unsafe { append(context, local_name, namespace) };
         drop(names);
+    }
+    if let Some(sel_ver) = host.known_selector_attribute_value_text_requirements_version() {
+        let mut atoms = host.engine_memo().atoms.borrow_mut();
+        if atoms.attr_names_read.generation() == attr_gen {
+            atoms.withheld_checked_versions = Some((sel_ver, attr_gen));
+        }
     }
 }
 
@@ -667,7 +683,9 @@ pub(crate) fn note_attr_names_read_by_tokens(
 
 /// Forgets which attribute names the host knew nothing reads, once the engine's selectors test other names.
 pub(crate) fn forget_attribute_names_known_unread(host: &DocumentHost) {
-    host.engine_memo().atoms.borrow_mut().names_known_unread.clear();
+    let mut atoms = host.engine_memo().atoms.borrow_mut();
+    atoms.names_known_unread.clear();
+    atoms.withheld_checked_versions = None;
 }
 
 /// Brings what the host knows of the engine's requirements of attribute value text up to date, and hands the engine

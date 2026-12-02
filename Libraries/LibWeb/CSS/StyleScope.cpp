@@ -625,6 +625,8 @@ void StyleScope::build_counter_style_cache(Layout::BegunRead const& read)
     Parser::ValueParserFFI::RegisteredCounterStyles const* counter_styles = nullptr;
     if (registers_only_user_agent_counter_styles && user_agent_counter_styles) {
         counter_styles = Parser::ValueParserFFI::rust_counter_styles_retain(user_agent_counter_styles);
+    } else if (!is_document && !m_sheets_define_counter_styles) {
+        counter_styles = nullptr;
     } else {
         // NB: Only the document's style scope registers the predefined counter styles, so that overrides of them are
         //     inherited by shadow roots.

@@ -24,7 +24,7 @@ use crate::painting::visual_context::{VisualContextState, VisualContextTree};
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use libgfx_rust::{FloatPoint, IntSize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 /// What a paint pass writes, which decides what the host lets go of before it sends the pass, and whether the paint and
@@ -352,6 +352,8 @@ pub(crate) struct PaintPreparationNotes {
     pub(crate) visual_contexts_need_update: Cell<bool>,
     /// Whether the visual context tree changed since a frame last took it to the compositor.
     pub(crate) visual_context_tree_needs_compositor_update: Cell<bool>,
+    /// Visual context tree read during the latest current preparation, invalidated on render-state writes.
+    pub(crate) cached_visual_context_tree: RefCell<Option<Arc<VisualContextTree>>>,
 }
 
 /// The document's viewport row, where its box is committed.
@@ -365,6 +367,7 @@ enum FusedPaintPrepStep {
         prep_outcome: Option<RenderingPreparationOutcome>,
         vc_outcome: Option<(VisualContextUpdateOutcome, Option<std::time::Instant>)>,
         refreshed: Option<(Option<Vec<FloatPoint>>, CompositorScrollRefreshOutcome)>,
+        visual_context_tree: Option<Arc<VisualContextTree>>,
     },
     PausedForClampedScrolls {
         prep_outcome: RenderingPreparationOutcome,
@@ -548,10 +551,12 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
                 device_viewport_size,
             )
         });
+        let visual_context_tree = arena.paint_state().visual_context.tree.clone();
         FusedPaintPrepStep::Done {
             prep_outcome,
             vc_outcome,
             refreshed,
+            visual_context_tree,
         }
     });
 
@@ -560,7 +565,9 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
             prep_outcome,
             vc_outcome,
             refreshed,
+            visual_context_tree,
         } => {
+            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
             if let Some(outcome) = &prep_outcome {
                 apply_prep_outcome(main_thread, host, &callbacks, outcome);
             }
@@ -583,14 +590,18 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
             if visual_contexts_need_update {
                 update_visual_contexts(main_thread, host, read, &callbacks);
             }
-            let refreshed = run(read, host, PassEffect::RewritesRows, |arena| {
-                committed_viewport(arena)?;
-                Some(refresh_scroll_state(
-                    arena,
-                    inputs.device_pixels_per_css_pixel,
-                    device_viewport_size,
-                ))
+            let (refreshed, visual_context_tree) = run(read, host, PassEffect::RewritesRows, |arena| {
+                let refreshed = committed_viewport(arena).map(|_| {
+                    refresh_scroll_state(
+                        arena,
+                        inputs.device_pixels_per_css_pixel,
+                        device_viewport_size,
+                    )
+                });
+                let tree = arena.paint_state().visual_context.tree.clone();
+                (refreshed, tree)
             });
+            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
             finish_scroll_state_refresh(main_thread, host, &callbacks, refreshed);
         }
         FusedPaintPrepStep::PausedForSvgResources { prep_outcome, requests } => {
@@ -602,9 +613,9 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
                 publish_resolved_svg_paint_resources(arena, resolved)
             });
             let started = painting_timing_enabled().then(std::time::Instant::now);
-            let (vc_outcome, refreshed) = run(read, host, PassEffect::RewritesRows, |arena| {
+            let (vc_outcome, refreshed, visual_context_tree) = run(read, host, PassEffect::RewritesRows, |arena| {
                 let Some(viewport_slot) = committed_viewport(arena) else {
-                    return (None, None);
+                    return (None, None, arena.paint_state().visual_context.tree.clone());
                 };
                 let outcome = update_accumulated_visual_contexts(arena, viewport_slot, inputs);
                 let refreshed = refresh_scroll_state(
@@ -612,8 +623,10 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
                     inputs.device_pixels_per_css_pixel,
                     device_viewport_size,
                 );
-                (Some(outcome), Some(refreshed))
+                let tree = arena.paint_state().visual_context.tree.clone();
+                (Some(outcome), Some(refreshed), tree)
             });
+            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
             if let Some(outcome) = vc_outcome {
                 apply_vc_outcome(
                     main_thread,

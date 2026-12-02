@@ -249,6 +249,24 @@ pub(super) struct SiblingSequenceSource<Children, TypeOf> {
 }
 
 impl MatchScratch {
+    /// Clears cached sibling and relative answers while retaining backing allocations for reuse across passes.
+    pub(in crate::css::style) fn clear(&mut self) {
+        if !self.sibling_geometry.sequences.is_empty() {
+            self.sibling_geometry.sequences.clear();
+            self.sibling_geometry.memberships.clear();
+        }
+        self.type_positions.clear();
+        if !self.relative_answers.is_empty() {
+            self.relative_answers.clear();
+        }
+        self.relative_walks = 0;
+        if !self.sibling_tables.is_empty() {
+            self.sibling_tables.clear();
+            self.sibling_answers.clear();
+            self.sibling_answer_pages.clear();
+        }
+    }
+
     /// The bytes the scratch keeps on the heap: the sibling sequences, positions and answers it
     /// measured.
     pub(super) fn heap_size(&self) -> usize {

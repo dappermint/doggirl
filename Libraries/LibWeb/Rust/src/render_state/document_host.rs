@@ -121,6 +121,10 @@ pub struct DocumentHost {
     engine_memo: crate::css::style::engine_calls::EngineMemo,
     /// The facts of the render state as the host's last job or frame left it, which a frame in flight forgets.
     facts: Cell<Option<StateFacts>>,
+    /// Selector-derived facts cached across frames that carry no `ArenaChange::Rule` writes.
+    selector_facts: Cell<Option<SelectorFacts>>,
+    /// Whether the currently flying frame carried any `ArenaChange::Rule` write.
+    flight_moves_selectors: Cell<bool>,
     /// The attribute names whose value text the engine's selectors read, as the host's last job or frame left them.
     selector_value_text_names: RefCell<crate::css::style::SelectorAttributeNames>,
     /// The attribute names the engine's selectors test in any way, as its last job left them.
@@ -159,6 +163,15 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
+}
+
+/// Selector-derived facts that only change when `ArenaChange::Rule` writes move the style engine's rules.
+#[derive(Clone, Copy)]
+struct SelectorFacts {
+    selector_attribute_value_text_requirements_version: u64,
+    relational_arrival_keys_version: u64,
+    selectors_test_local_link: bool,
+    selectors_test_validity: bool,
 }
 
 /// Writes the host streamed to the render state, with what the state is made from where they are the first.
@@ -234,6 +247,8 @@ impl DocumentHost {
             published_rules: PublishedRules::default(),
             engine_memo: Default::default(),
             facts: Cell::new(None),
+            selector_facts: Cell::new(None),
+            flight_moves_selectors: Cell::new(false),
             selector_value_text_names: RefCell::default(),
             selector_tested_attribute_names: RefCell::default(),
             relational_arrival_keys: RefCell::default(),
@@ -356,6 +371,13 @@ impl DocumentHost {
                 });
             },
         );
+        crate::stage_thread::render_thread().register_pending_reclaimable(
+            stream.clone(),
+            move |StreamedWrites { changes, seed }| {
+                super::clock::note_host_write(document);
+                owner::with_state(document, seed, |state| state.apply_streamed(changes));
+            },
+        );
         let mut streams = self.streams.borrow_mut();
         streams.retain(|stream| !stream.is_taken());
         streams.push(stream);
@@ -415,17 +437,20 @@ impl DocumentHost {
         }
         let (document, seed) = (self.document, self.seed.take());
         let ticks = Arc::clone(&self.ticks);
-        crate::stage_thread::render_thread().submit_relayed(move |relay| {
-            if !changes.is_empty() {
-                super::clock::note_host_write(document);
-            }
-            owner::with_state(document, seed, |state| {
+        crate::stage_thread::render_thread().submit_relayed_reclaimable(
+            move |relay| {
                 if !changes.is_empty() {
-                    state.apply_streamed(changes);
+                    super::clock::note_host_write(document);
                 }
-                commit.sample(state, relay, &ticks);
-            });
-        })
+                owner::with_state(document, seed, |state| {
+                    if !changes.is_empty() {
+                        state.apply_streamed(changes);
+                    }
+                    commit.sample(state, relay, &ticks);
+                });
+            },
+            |job| owner::hold(job),
+        )
     }
 
     /// Whether the render state may apply the writes the host queued now: no job runs, as a host callback of one does,
@@ -461,6 +486,7 @@ impl DocumentHost {
     /// from it stale.
     pub(super) fn note_render_state_write(&self) {
         self.paint_preparation_is_current.set(false);
+        self.paint_preparation.cached_visual_context_tree.borrow_mut().take();
     }
 
     /// Writes `write` to the document's style sheets in its style engine, behind the writes queued before it.
@@ -493,6 +519,14 @@ impl DocumentHost {
         self.engine_memo
             .forget_released_animation_overlay_records(&released_animation_overlay_records);
         self.engine_memo.take_back_released_style_nodes(&released_style_nodes);
+        self.selector_facts.set(Some(SelectorFacts {
+            selector_attribute_value_text_requirements_version: facts
+                .selector_attribute_value_text_requirements_version,
+            relational_arrival_keys_version: facts.relational_arrival_keys_version,
+            selectors_test_local_link: facts.selectors_test_local_link,
+            selectors_test_validity: facts.selectors_test_validity,
+        }));
+        self.flight_moves_selectors.set(false);
         self.facts.set(Some(facts));
         *self.selector_value_text_names.borrow_mut() = selector_value_text_names;
         let tested_attribute_names_moved = !std::sync::Arc::ptr_eq(
@@ -519,6 +553,11 @@ impl DocumentHost {
     /// Notes how deep the document's style tree may be once the frame about to fly applied what it flies with.
     pub(super) fn note_flight_tree_depth(&self, tree_depth: u32) {
         self.away_tree_depth.set(tree_depth);
+    }
+
+    /// Notes whether the frame about to fly carries any `ArenaChange::Rule` write.
+    pub(super) fn note_flight_moves_selectors(&self, moves_selectors: bool) {
+        self.flight_moves_selectors.set(moves_selectors);
     }
 
     /// Lets the frame fly beside the host, in the job `flight` submits to the owner with the document's name, until the
@@ -689,6 +728,7 @@ impl DocumentHost {
     ) {
         self.changes.give_back(changes);
         self.take_marks_back(marks);
+        self.flight_moves_selectors.set(false);
         if let Some((round, rows)) = round {
             // The layout round that flew with the frame wrote the render state the paint properties are prepared from.
             self.note_render_state_write();
@@ -825,10 +865,20 @@ impl DocumentHost {
         (!up_to_date || moves.rows == RowWrite::None || !moves.arena_facts).then_some(up_to_date)
     }
 
+    /// Selector-derived facts when no job runs, no rule write was queued since the last job, and any flying frame
+    /// carries no rule writes.
+    fn selector_facts_known(&self) -> Option<SelectorFacts> {
+        let mut moves = self.changes.moves();
+        moves.selectors |= self.flight_moves_selectors.get();
+        (!self.in_job.get() && !moves.selectors)
+            .then(|| self.selector_facts.get())
+            .flatten()
+    }
+
     /// Where the engine's selectors' requirements of attribute value text are, where the host knows: none runs, and it
     /// queued no rule since its last job or frame, which is all that compiles a selector.
     pub(crate) fn known_selector_attribute_value_text_requirements_version(&self) -> Option<u64> {
-        self.facts_where(|moves| !moves.selectors)
+        self.selector_facts_known()
             .map(|facts| facts.selector_attribute_value_text_requirements_version)
     }
 
@@ -837,9 +887,7 @@ impl DocumentHost {
     pub(crate) fn known_relational_arrival_keys(
         &self,
     ) -> Option<(u64, std::sync::Arc<crate::css::style::RelationalArrivalKeys>)> {
-        let version = self
-            .facts_where(|moves| !moves.selectors)?
-            .relational_arrival_keys_version;
+        let version = self.selector_facts_known()?.relational_arrival_keys_version;
         Some((version, std::sync::Arc::clone(&self.relational_arrival_keys.borrow())))
     }
 
@@ -865,15 +913,13 @@ impl DocumentHost {
 
     /// Whether the engine's selectors test `:local-link`, where the host knows: as it knows where their requirements are.
     pub(crate) fn known_selectors_test_local_link(&self) -> Option<bool> {
-        self.facts_where(|moves| !moves.selectors)
-            .map(|facts| facts.selectors_test_local_link)
+        self.selector_facts_known().map(|facts| facts.selectors_test_local_link)
     }
 
     /// Whether the engine's selectors test a control's validity, where the host knows: as it knows where their
     /// requirements are.
     pub(crate) fn known_selectors_test_validity(&self) -> Option<bool> {
-        self.facts_where(|moves| !moves.selectors)
-            .map(|facts| facts.selectors_test_validity)
+        self.selector_facts_known().map(|facts| facts.selectors_test_validity)
     }
 
     /// Whether the engine's selectors test an attribute that answers to any of `keys`, where the host knows: as it knows

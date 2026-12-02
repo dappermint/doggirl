@@ -37,14 +37,12 @@ use super::super::element_host_facts::HostFactSetID;
 use super::super::element_host_facts::HostFactSets;
 use super::super::fast_hash::FastMap as HashMap;
 use super::super::fast_hash::FastSet as HashSet;
-use super::super::index::AttributeFact;
-use super::super::index::AttributeNameForms;
-use super::super::index::DispatchKey;
-use super::super::index::LocalFeatureKey;
-use super::super::index::StateSet;
-use super::super::index::StyleAtomID;
-use super::super::index::dispatch_bloom_bit;
-use super::super::index::subtree_key_bits;
+use super::super::index::{
+    AttributeFact, AttributeNameForms, DISPATCH_KIND_ATTRIBUTE_NAME, DISPATCH_KIND_CLASS,
+    DISPATCH_KIND_CUSTOM_STATE, DISPATCH_KIND_DIRECTIONALITY, DISPATCH_KIND_HEADING, DISPATCH_KIND_ID,
+    DISPATCH_KIND_PART, DISPATCH_KIND_ROOT, DISPATCH_KIND_STATE, DISPATCH_KIND_TAG_NAME, DISPATCH_KIND_UNIVERSAL,
+    DispatchKey, LocalFeatureKey, StateSet, StyleAtomID, dispatch_bloom_bit, subtree_key_bits,
+};
 use super::super::input_types::StateFact;
 use super::super::input_types::TransactionFactSide;
 use super::super::input_types::TreeRelations;
@@ -1627,13 +1625,25 @@ impl Projection {
 
     /// Visit every dispatch probe the element carries: each dispatch key, an attribute's under every
     /// name a selector can reach it by, with the value of the attribute that supplied it.
+    #[cfg(test)]
     pub(in crate::css::style) fn for_each_dispatch_probe(
         &self,
         facts: &ElementFacts,
         is_document_root: bool,
         visit: impl FnMut(DispatchKey, Option<StyleAtomID>),
     ) {
-        for_each_dispatch_probe(facts, &self.catalogs.name_forms, is_document_root, visit);
+        for_each_dispatch_probe_masked(facts, &self.catalogs.name_forms, is_document_root, u16::MAX, visit);
+    }
+
+    /// Visit the dispatch probes the element carries whose kinds appear in `present_kinds`.
+    pub(in crate::css::style) fn for_each_dispatch_probe_masked(
+        &self,
+        facts: &ElementFacts,
+        is_document_root: bool,
+        present_kinds: u16,
+        visit: impl FnMut(DispatchKey, Option<StyleAtomID>),
+    ) {
+        for_each_dispatch_probe_masked(facts, &self.catalogs.name_forms, is_document_root, present_kinds, visit);
     }
 
     /// Add the atoms the rows hold to `atoms`, with the other forms of each attribute name one
@@ -2316,50 +2326,65 @@ fn subtree_keys_of(lists: &FactLists, name_forms: &Catalog<AttributeNameForms>) 
     keys
 }
 
-/// See [`Projection::for_each_dispatch_probe`].
-fn for_each_dispatch_probe(
+/// See [`Projection::for_each_dispatch_probe_masked`].
+fn for_each_dispatch_probe_masked(
     facts: &ElementFacts,
     name_forms: &Catalog<AttributeNameForms>,
     is_document_root: bool,
+    present_kinds: u16,
     mut visit: impl FnMut(DispatchKey, Option<StyleAtomID>),
 ) {
-    visit(DispatchKey::Universal, None);
-    for fact in facts.states.facts() {
-        visit(DispatchKey::State(fact), None);
+    if present_kinds & DISPATCH_KIND_UNIVERSAL != 0 {
+        visit(DispatchKey::Universal, None);
     }
-    if is_document_root {
+    if present_kinds & DISPATCH_KIND_STATE != 0 {
+        for fact in facts.states.facts() {
+            visit(DispatchKey::State(fact), None);
+        }
+    }
+    if is_document_root && (present_kinds & DISPATCH_KIND_ROOT != 0) {
         visit(DispatchKey::Root, None);
     }
-    if facts.heading_level() != 0 {
+    if present_kinds & DISPATCH_KIND_HEADING != 0 && facts.heading_level() != 0 {
         visit(DispatchKey::Heading, None);
     }
-    visit(DispatchKey::TagName(facts.tag), None);
-    let folded_tag = facts.folded_tag();
-    if !folded_tag.is_none() {
-        visit(DispatchKey::TagName(folded_tag), None);
+    if present_kinds & DISPATCH_KIND_TAG_NAME != 0 {
+        visit(DispatchKey::TagName(facts.tag), None);
+        let folded_tag = facts.folded_tag();
+        if !folded_tag.is_none() {
+            visit(DispatchKey::TagName(folded_tag), None);
+        }
     }
-    if !facts.id().is_none() {
+    if present_kinds & DISPATCH_KIND_ID != 0 && !facts.id().is_none() {
         visit(DispatchKey::Id(facts.id()), None);
     }
-    for &class in facts.classes() {
-        visit(DispatchKey::Class(class), None);
+    if present_kinds & DISPATCH_KIND_CLASS != 0 {
+        for &class in facts.classes() {
+            visit(DispatchKey::Class(class), None);
+        }
     }
-    if !facts.directionality().is_none() {
+    if present_kinds & DISPATCH_KIND_DIRECTIONALITY != 0 && !facts.directionality().is_none() {
         visit(DispatchKey::Directionality(facts.directionality()), None);
     }
-    for &state in facts.custom_states() {
-        visit(DispatchKey::CustomState(state), None);
+    if present_kinds & DISPATCH_KIND_CUSTOM_STATE != 0 {
+        for &state in facts.custom_states() {
+            visit(DispatchKey::CustomState(state), None);
+        }
     }
-    for &part in facts.parts() {
-        visit(DispatchKey::Part(part), None);
+    if present_kinds & DISPATCH_KIND_PART != 0 {
+        for &part in facts.parts() {
+            visit(DispatchKey::Part(part), None);
+        }
     }
-    for attribute in facts.attributes() {
-        // Every name a selector can reach this attribute by, since a compound dispatches under one
-        // of them and which one depends on how the selector wrote it.
-        let keys = attribute_name_keys(name_forms, attribute.name);
-        for (index, &name) in keys.iter().enumerate() {
-            if !name.is_none() && !keys[..index].contains(&name) {
-                visit(DispatchKey::AttributeName(name), Some(attribute.value));
+    if present_kinds & DISPATCH_KIND_ATTRIBUTE_NAME != 0 {
+        for attribute in facts.attributes() {
+            // Every name a selector can reach this attribute by, since a compound dispatches under one
+            // of them and which one depends on how the selector wrote it.
+            let keys = attribute_name_keys(name_forms, attribute.name);
+            for (index, &name) in keys.iter().enumerate() {
+                if !name.is_none() && !keys[..index].contains(&name) {
+                    visit(DispatchKey::AttributeName(name), Some(attribute.value));
+                }
             }
         }
     }
@@ -2444,12 +2469,17 @@ impl<'a> ProjectionEvaluator<'a> {
     }
 
     /// Keep sibling positions, and the answers of positional tests, in a workspace of the
-    /// evaluator's own for `side`, for as long as it lives. The projection must not change
-    /// meanwhile, as the positions are not taken again.
+    /// evaluator's own for `side`, for as long as it lives, reusing caller-supplied `workspace`
+    /// storage. The projection must not change meanwhile, as the positions are not taken again.
     #[must_use]
-    pub(in crate::css::style) fn with_owned_match_workspace(mut self) -> Self {
-        self.subject.owned_match_workspace = Some(MatchScratch::default());
+    pub(in crate::css::style) fn with_owned_match_workspace_buf(mut self, workspace: MatchScratch) -> Self {
+        self.subject.owned_match_workspace = Some(workspace);
         self
+    }
+
+    /// Takes back the owned [`MatchScratch`] workspace so its heap buffers can be pooled.
+    pub(in crate::css::style) fn take_owned_match_workspace(&mut self) -> Option<MatchScratch> {
+        self.subject.owned_match_workspace.take()
     }
 
     /// How many walks of a `:has()` argument the workspace the evaluator owns remembers the answers of.
@@ -2571,7 +2601,12 @@ impl ElementFeatures for ProjectionRow<'_> {
 
     #[inline]
     fn has_class(&self, class: StyleAtomID) -> bool {
-        self.facts.classes().binary_search(&class).is_ok()
+        let classes = self.facts.classes();
+        if classes.len() <= 8 {
+            classes.contains(&class)
+        } else {
+            classes.binary_search(&class).is_ok()
+        }
     }
 
     /// `[*|x]` names the attribute called `x` in each namespace the element carries it in, and they

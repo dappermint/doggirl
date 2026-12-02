@@ -85,8 +85,9 @@ impl Shared {
 
 /// How many of the jobs a thread made for each stage thread have yet to run, by the address of what the stage thread
 /// shares.
-/// Beside each count, how many of those jobs are reclaimable ones that claimed their payload and have yet to finish.
-type UnfinishedJobCounts = SmallVec<[(usize, HandedCounts); 2]>;
+/// Beside each count, how many of those jobs are reclaimable ones that claimed their payload and have yet to finish,
+/// plus the tail-reclaimable jobs registered from this thread in FIFO submission order.
+type UnfinishedJobCounts = SmallVec<[(usize, HandedCounts, Vec<Box<dyn PendingReclaimable>>); 2]>;
 
 #[derive(Clone, Default)]
 struct HandedCounts {
@@ -265,8 +266,9 @@ impl StageThread {
         let flight = Flight::pending();
         let landing = Arc::clone(&flight);
         let job: FlightJob<R> = Box::new(job);
-        // NB: A submitted job lands its answer after it gave up the hold, so it never counts as claimed.
-        let reclaimable = self.post_reclaimable_counting(job, false, move |mut claim| {
+        // NB: `claim` stays alive until `hold` releases, then drops right before landing so another document on the
+        //     submitting thread sees `unfinished == claimed` while this job holds the owner's slot.
+        let reclaimable = self.post_reclaimable_counting(job, true, move |mut claim| {
             let mut answer = None;
             hold(&mut || {
                 if let Some(job) = claim.claim() {
@@ -285,6 +287,78 @@ impl StageThread {
             reclaimable: Some(reclaimable),
             not_send_or_sync: PhantomData,
         }
+    }
+
+    /// Posts `job` to run under `hold`, and registers it as tail-reclaimable from the calling thread.
+    pub(crate) fn post_reclaimable_on_owner(
+        &self,
+        job: impl FnOnce() + Send + 'static,
+        hold: fn(&mut dyn FnMut()),
+    ) {
+        let job: ReclaimRunner = Box::new(job);
+        let handle = self.post_reclaimable(job, move |mut claim| {
+            hold(&mut || {
+                if let Some(job) = claim.claim() {
+                    job();
+                }
+            });
+        });
+        self.push_pending_reclaimable(Box::new(handle));
+    }
+
+    /// Registers a `post_reclaimable` handle in the calling thread's tail-reclaimable queue alongside `run`.
+    pub(crate) fn register_pending_reclaimable<T: Send + 'static>(
+        &self,
+        handle: Reclaimable<T>,
+        run: impl FnOnce(T) + Send + 'static,
+    ) {
+        self.push_pending_reclaimable(Box::new(PendingReclaimAdapter {
+            handle,
+            run: Some(run),
+        }));
+    }
+
+    /// Appends `item` to the calling thread's tail-reclaimable queue for this stage thread after dropping already-taken
+    /// head entries.
+    fn push_pending_reclaimable(&self, item: Box<dyn PendingReclaimable>) {
+        let key = self.key();
+        UNFINISHED_HANDED.with_borrow_mut(|handed| {
+            if let Some((_, _, pending)) = handed.iter_mut().find(|(of, _, _)| *of == key) {
+                let first_pending = pending.iter().position(|entry| !entry.is_taken()).unwrap_or(pending.len());
+                if first_pending > 0 {
+                    pending.drain(..first_pending);
+                }
+                pending.push(item);
+            } else {
+                handed.push((key, HandedCounts::default(), vec![item]));
+            }
+        });
+    }
+
+    /// Reclaims contiguous unstarted tail-reclaimable jobs submitted by the calling thread, stopping at the first job
+    /// already claimed by the stage thread, and returns them in original FIFO submission order.
+    pub(crate) fn reclaim_tail_for_owner(&self) -> Vec<ReclaimRunner> {
+        let key = self.key();
+        let mut reclaimed = Vec::new();
+        UNFINISHED_HANDED.with_borrow_mut(|handed| {
+            let Some((_, _, pending)) = handed.iter_mut().find(|(of, _, _)| *of == key) else {
+                return;
+            };
+            while let Some(item) = pending.pop() {
+                match item.try_reclaim_runner() {
+                    ReclaimAttempt::Reclaimed(runner) => reclaimed.push(runner),
+                    ReclaimAttempt::AlreadyReclaimed => {}
+                    ReclaimAttempt::ClaimedByStageThread => {
+                        // The stage thread processes jobs in FIFO order, so every earlier pending entry has already been
+                        // claimed or reclaimed.
+                        pending.clear();
+                        break;
+                    }
+                }
+            }
+        });
+        reclaimed.reverse();
+        reclaimed
     }
 
     /// Posts `job` to this thread and goes on: the job owns what it reads, runs after the jobs handed to the thread
@@ -357,11 +431,11 @@ impl StageThread {
     /// The counts of the jobs the calling thread made for this thread.
     fn handed_counts(&self) -> HandedCounts {
         let key = self.key();
-        UNFINISHED_HANDED.with_borrow_mut(|handed| match handed.iter().find(|(of, _)| *of == key) {
-            Some((_, counts)) => counts.clone(),
+        UNFINISHED_HANDED.with_borrow_mut(|handed| match handed.iter().find(|(of, _, _)| *of == key) {
+            Some((_, counts, _)) => counts.clone(),
             None => {
                 let counts = HandedCounts::default();
-                handed.push((key, counts.clone()));
+                handed.push((key, counts.clone(), Vec::new()));
                 counts
             }
         })
@@ -374,8 +448,8 @@ impl StageThread {
         let done = UNFINISHED_HANDED.with_borrow(|unfinished| {
             unfinished
                 .iter()
-                .find(|(of, _)| *of == key)
-                .is_none_or(|(_, counts)| counts.unfinished.load(Ordering::Acquire) == 0)
+                .find(|(of, _, _)| *of == key)
+                .is_none_or(|(_, counts, _)| counts.unfinished.load(Ordering::Acquire) == 0)
         });
         if done {
             tsan::acquire(&self.shared.tsan_key);
@@ -389,7 +463,7 @@ impl StageThread {
     pub(crate) fn only_claimed_jobs_unfinished_from_here(&self) -> bool {
         let key = self.key();
         UNFINISHED_HANDED.with_borrow(|handed| {
-            handed.iter().find(|(of, _)| *of == key).is_none_or(|(_, counts)| {
+            handed.iter().find(|(of, _, _)| *of == key).is_none_or(|(_, counts, _)| {
                 // NB: The jobs unfinished are counted before the claimed ones. No job is made meanwhile, so every job
                 //     counted claimed then was unfinished before: as many claimed as were unfinished means all were.
                 let unfinished = counts.unfinished.load(Ordering::Acquire);
@@ -601,21 +675,98 @@ impl<T> ReclaimableJob<T> {
     }
 }
 
+/// Outcome of attempting to reclaim a [`Reclaimable`] job from the posting thread.
+pub(crate) enum ReclaimAttempt<T> {
+    Reclaimed(T),
+    AlreadyReclaimed,
+    ClaimedByStageThread,
+}
+
+pub(crate) type ReclaimRunner = Box<dyn FnOnce() + Send>;
+
+trait PendingReclaimable {
+    fn is_taken(&self) -> bool;
+    fn try_reclaim_runner(self: Box<Self>) -> ReclaimAttempt<ReclaimRunner>;
+}
+
 /// The handle the thread that posted a reclaimable job keeps of it.
 pub(crate) struct Reclaimable<T>(Arc<ReclaimableJob<T>>);
 
+impl<T> Clone for Reclaimable<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
 impl<T> Reclaimable<T> {
+    /// Takes the job's payload back where the job has not claimed it yet, reporting why if not.
+    pub(crate) fn try_reclaim(&self) -> ReclaimAttempt<T> {
+        match self.0.state.compare_exchange(
+            ReclaimableJob::<T>::PENDING,
+            ReclaimableJob::<T>::RECLAIMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let payload = self
+                    .0
+                    .payload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("a pending reclaimable job holds its payload");
+                self.0.unfinished.fetch_sub(1, Ordering::Release);
+                ReclaimAttempt::Reclaimed(payload)
+            }
+            Err(state) if state == ReclaimableJob::<T>::RECLAIMED => ReclaimAttempt::AlreadyReclaimed,
+            Err(_) => ReclaimAttempt::ClaimedByStageThread,
+        }
+    }
+
     /// Takes the job's payload back where the job has not claimed it yet, so that the job does nothing and counts as
     /// run.
     pub(crate) fn reclaim(&self) -> Option<T> {
-        let payload = self.0.take(ReclaimableJob::<T>::RECLAIMED)?;
-        self.0.unfinished.fetch_sub(1, Ordering::Release);
-        Some(payload)
+        match self.try_reclaim() {
+            ReclaimAttempt::Reclaimed(payload) => Some(payload),
+            ReclaimAttempt::AlreadyReclaimed | ReclaimAttempt::ClaimedByStageThread => None,
+        }
     }
 
     /// Whether the job claimed its payload or had it taken back.
     pub(crate) fn is_taken(&self) -> bool {
         self.0.state.load(Ordering::Acquire) != ReclaimableJob::<T>::PENDING
+    }
+}
+
+impl PendingReclaimable for Reclaimable<ReclaimRunner> {
+    fn is_taken(&self) -> bool {
+        Reclaimable::is_taken(self)
+    }
+
+    fn try_reclaim_runner(self: Box<Self>) -> ReclaimAttempt<ReclaimRunner> {
+        self.try_reclaim()
+    }
+}
+
+struct PendingReclaimAdapter<T, F> {
+    handle: Reclaimable<T>,
+    run: Option<F>,
+}
+
+impl<T: Send + 'static, F: FnOnce(T) + Send + 'static> PendingReclaimable for PendingReclaimAdapter<T, F> {
+    fn is_taken(&self) -> bool {
+        self.handle.is_taken()
+    }
+
+    fn try_reclaim_runner(mut self: Box<Self>) -> ReclaimAttempt<ReclaimRunner> {
+        match self.handle.try_reclaim() {
+            ReclaimAttempt::Reclaimed(payload) => {
+                let run = self.run.take().expect("adapter runs once");
+                ReclaimAttempt::Reclaimed(Box::new(move || run(payload)))
+            }
+            ReclaimAttempt::AlreadyReclaimed => ReclaimAttempt::AlreadyReclaimed,
+            ReclaimAttempt::ClaimedByStageThread => ReclaimAttempt::ClaimedByStageThread,
+        }
     }
 }
 
@@ -824,11 +975,31 @@ impl StageThread {
     /// what it answers: the job hands the relay on to the thread that answers, as the commit of a rendering update hands
     /// the frame it sampled on the Render thread to the Paint thread, which records it. The flight lands as the
     /// relay does.
+    #[cfg(test)]
     pub(crate) fn submit_relayed<R: Send + 'static>(&self, job: impl FnOnce(Relay<R>) + Send + 'static) -> InFlight<R> {
         let flight = Flight::pending();
         let relay = Relay(Some(Arc::clone(&flight)));
         // A job that panics drops the relay, which lands the panic.
         self.post(move || drop(std::panic::catch_unwind(AssertUnwindSafe(|| job(relay)))));
+        InFlight {
+            flight,
+            reclaimable: None,
+            not_send_or_sync: PhantomData,
+        }
+    }
+
+    /// Submits a relayed job as [`Self::submit_relayed`] does, registered as tail-reclaimable under `hold`.
+    pub(crate) fn submit_relayed_reclaimable<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(Relay<R>) + Send + 'static,
+        hold: fn(&mut dyn FnMut()),
+    ) -> InFlight<R> {
+        let flight = Flight::pending();
+        let relay = Relay(Some(Arc::clone(&flight)));
+        self.post_reclaimable_on_owner(
+            move || drop(std::panic::catch_unwind(AssertUnwindSafe(|| job(relay)))),
+            hold,
+        );
         InFlight {
             flight,
             reclaimable: None,

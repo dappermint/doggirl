@@ -129,6 +129,7 @@ struct CachedFamilySources<'a> {
     scope: TreeScopeID,
     family: Family,
     sources: SmallVec<[BucketSource<'a>; 8]>,
+    present_kinds: u16,
 }
 
 pub(super) struct Matcher<'a> {
@@ -157,7 +158,32 @@ impl<'a> Matcher<'a> {
 
     /// A matcher of the entries of `index` that the buckets of `buckets` hold alone.
     pub(super) fn reaching(index: &'a RuleIndex, buckets: &'a RuleIndex, state: &'a RetainedState) -> Self {
+        Self::reaching_with_buffers(
+            index,
+            buckets,
+            state,
+            vec![0; index.entries.len()],
+            0,
+            crate::css::style::MatchScratch::default(),
+        )
+    }
+
+    /// A matcher reusing pooled `offered` stamp storage, starting `stamp`, and `workspace`.
+    pub(super) fn reaching_with_buffers(
+        index: &'a RuleIndex,
+        buckets: &'a RuleIndex,
+        state: &'a RetainedState,
+        mut offered: Vec<u32>,
+        stamp: u32,
+        workspace: crate::css::style::MatchScratch,
+    ) -> Self {
         let projection = &state.projection;
+        let needed = index.entries.len();
+        if offered.len() < needed {
+            offered.resize(needed, 0);
+        } else {
+            offered.truncate(needed);
+        }
         Self {
             index,
             buckets,
@@ -165,15 +191,21 @@ impl<'a> Matcher<'a> {
             // NB: A matcher lives for one pass, over which the projection holds still, so its
             //     evaluator keeps the sibling positions and positional answers it finds for the
             //     elements after: a long sibling list costs one walk, not one per element.
-            evaluator: projection.evaluator().with_owned_match_workspace(),
+            evaluator: projection.evaluator().with_owned_match_workspace_buf(workspace),
             projection,
-            offered: vec![0; index.entries.len()],
-            stamp: 0,
+            offered,
+            stamp,
             last_earlier_siblings: None,
             last_family_sources: None,
 
             statistics: MatchCounters::default(),
         }
+    }
+
+    /// Returns the pooled matcher scratch buffers after finishing a pass.
+    pub(super) fn into_buffers(mut self) -> (Vec<u32>, u32, crate::css::style::MatchScratch) {
+        let workspace = self.evaluator.take_owned_match_workspace().unwrap_or_default();
+        (self.offered, self.stamp, workspace)
     }
 
     /// What the matcher measured, with the walks its evaluator took.
@@ -420,17 +452,19 @@ impl<'a> Matcher<'a> {
             out.truncate(start);
         }
         result?;
-        out[start..].sort_unstable_by_key(|matched| (matched.entry, matched.scope));
-        // An entry of the document's sheets can reach an element from more than one tree. One of a
-        // group of shadow trees decides from each tree of the group that reaches the element.
-        let mut kept = start;
-        for index in start..out.len() {
-            if kept == start || (out[kept - 1].entry, out[kept - 1].scope) != (out[index].entry, out[index].scope) {
-                out[kept] = out[index];
-                kept += 1;
+        if out.len() - start > 1 {
+            out[start..].sort_unstable_by_key(|matched| (matched.entry, matched.scope));
+            // An entry of the document's sheets can reach an element from more than one tree. One of a
+            // group of shadow trees decides from each tree of the group that reaches the element.
+            let mut kept = start;
+            for index in start..out.len() {
+                if kept == start || (out[kept - 1].entry, out[kept - 1].scope) != (out[index].entry, out[index].scope) {
+                    out[kept] = out[index];
+                    kept += 1;
+                }
             }
+            out.truncate(kept);
         }
-        out.truncate(kept);
         Ok(())
     }
 
@@ -484,10 +518,20 @@ impl<'a> Matcher<'a> {
             {
                 sources.push(source);
             }
-            self.last_family_sources = Some(CachedFamilySources { scope, family, sources });
+            let present_kinds = sources
+                .iter()
+                .fold(0_u16, |acc, s| acc | s.buckets.family(family).present_kinds());
+            self.last_family_sources = Some(CachedFamilySources {
+                scope,
+                family,
+                sources,
+                present_kinds,
+            });
         }
-        let source_count = self.last_family_sources.as_ref().unwrap().sources.len();
-        if source_count == 0 {
+        let cached = self.last_family_sources.as_ref().unwrap();
+        let source_count = cached.sources.len();
+        let present_kinds = cached.present_kinds;
+        if source_count == 0 || present_kinds == 0 {
             return Ok(());
         }
         // NB: An entry is offered once for each tree that reaches the element: the shadow trees of
@@ -511,7 +555,7 @@ impl<'a> Matcher<'a> {
         };
         // NB: Each source is asked for the same keys, which are read from the element and hashed once.
         let mut probes: SmallVec<[(DispatchKey, KeyHash); 16]> = SmallVec::new();
-        projection.for_each_dispatch_probe(facts, is_document_root, |key, _| {
+        projection.for_each_dispatch_probe_masked(facts, is_document_root, present_kinds, |key, _| {
             probes.push((key, Buckets::hash_of(&key)));
         });
         for source_index in 0..source_count {

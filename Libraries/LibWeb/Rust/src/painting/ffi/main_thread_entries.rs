@@ -418,6 +418,9 @@ pub(crate) unsafe fn main_visual_context_tree(
 ) -> Option<std::sync::Arc<crate::painting::visual_context::VisualContextTree>> {
     // SAFETY: Guaranteed by the caller.
     unsafe { prepare_paint_properties(host, read) };
+    if host.paint_preparation_is_current() && !host.paint_preparation().visual_contexts_need_update.get() {
+        return host.paint_preparation().cached_visual_context_tree.borrow().clone();
+    }
     if let Some(tree) = host.read_known_rows(|rows, _| rows.visual_context_tree.clone()) {
         return tree;
     }
@@ -463,6 +466,14 @@ pub unsafe extern "C" fn render_state_visual_context_tree_structural_epoch(
 ) -> u64 {
     // SAFETY: Guaranteed by the caller.
     unsafe { prepare_paint_properties(host, read) };
+    if host.paint_preparation_is_current() && !host.paint_preparation().visual_contexts_need_update.get() {
+        return host
+            .paint_preparation()
+            .cached_visual_context_tree
+            .borrow()
+            .as_ref()
+            .map_or(0, |tree| tree.structural_epoch);
+    }
     let known = host.read_known_rows(|rows, _| {
         rows.visual_context_tree
             .as_ref()

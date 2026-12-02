@@ -144,6 +144,7 @@ static SLOT: LazyLock<Slot> = LazyLock::new(|| Slot {
 /// ask for this when they go idle, as either can stay busy for long while the workers have nothing to do.
 #[cfg(feature = "allocator")]
 pub(crate) fn release_unused_memory_of_style_layout_threads() {
+    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
     if let Some(pool) = SLOT.style_layout_pool.started() {
         pool.spawn_broadcast(|_| ak::release_unused_allocator_memory());
     }
@@ -151,11 +152,14 @@ pub(crate) fn release_unused_memory_of_style_layout_threads() {
 
 /// Standalone Rust tests do not link the C++ allocator, so there is nothing to release.
 #[cfg(not(feature = "allocator"))]
-pub(crate) fn release_unused_memory_of_style_layout_threads() {}
+pub(crate) fn release_unused_memory_of_style_layout_threads() {
+    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
+}
 
 /// Has the style and layout threads of the process let go of what they keep to work faster, and give that memory
 /// back, for a process that is short of memory. Each does so between its jobs, and this does not wait for them.
 pub(crate) fn release_caches_of_style_layout_threads() {
+    crate::css::style::pipeline::traversal::clear_scratch_buffer_pool();
     if let Some(pool) = SLOT.style_layout_pool.started() {
         pool.spawn_broadcast(|_| {
             libgfx_rust::text_layout::clear_shaping_cache();

@@ -48,7 +48,7 @@ mod shared_prefix;
 mod sharing;
 #[cfg(test)]
 mod test_support;
-mod traversal;
+pub(crate) mod traversal;
 pub(in crate::css::style) mod winner_store;
 mod write_once;
 

@@ -4749,6 +4749,8 @@ pub(crate) struct GroupValues<'a> {
     /// is written over. Borrowed entries are valid for `'a` (tracked by `_borrowed_values`).
     writes: smallvec::SmallVec<[ValueWrite; WRITES_INLINE]>,
     _borrowed_values: std::marker::PhantomData<&'a RetainedStyleValueData>,
+    /// Start/end bounds in `writes` for each group (sorted by group order).
+    group_offsets: [u16; group_index::COUNT + 1],
     /// The groups `writes` writes into, one bit per group.
     written_groups: u32,
     /// Conservative bitmask of physical longhands present in `writes`, one bit per longhand.
@@ -4767,12 +4769,13 @@ impl GroupValues<'_> {
     }
 
     /// The writes into `group`, in place order.
+    #[inline]
     fn writes_of(&self, group: usize) -> &[ValueWrite] {
         if self.written_groups & (1 << group) == 0 {
             return &[];
         }
-        let start = self.writes.partition_point(|write| write.place.group() < group);
-        let end = self.writes.partition_point(|write| write.place.group() <= group);
+        let start = usize::from(self.group_offsets[group]);
+        let end = usize::from(self.group_offsets[group + 1]);
         &self.writes[start..end]
     }
 
@@ -4834,10 +4837,11 @@ impl GroupValues<'_> {
         if let Some(field) = place.bit_field() {
             return self.bits.value(field);
         }
-        if self.written_groups & (1 << place.group()) != 0 {
+        let group = place.group();
+        if self.written_groups & (1 << group) != 0 {
             let index = LonghandID::new(resolved_property).index();
             if self.written_longhands[index / 64] & (1 << (index % 64)) != 0
-                && let Some(write) = self.writes.iter().find(|write| write.place == place)
+                && let Some(write) = self.writes_of(group).iter().find(|write| write.place == place)
             {
                 return write.as_ref();
             }
@@ -5858,6 +5862,22 @@ impl<'a> GroupValuesWriter<'a> {
             self.writes
                 .retain(|write| shared_groups & (1 << write.place.group()) == 0);
         }
+        let mut group_offsets = [0_u16; group_index::COUNT + 1];
+        if !self.writes.is_empty() {
+            let mut current_group = 0_usize;
+            for (index, write) in self.writes.iter().enumerate() {
+                let group = write.place.group();
+                while current_group < group {
+                    current_group += 1;
+                    group_offsets[current_group] = index as u16;
+                }
+            }
+            let end = self.writes.len() as u16;
+            while current_group < group_index::COUNT {
+                current_group += 1;
+                group_offsets[current_group] = end;
+            }
+        }
         let native_appearance_disabled =
             self.dependency_flags & crate::css::computed_longhand_table::NATIVE_APPEARANCE_DISABLED != 0;
         (
@@ -5865,6 +5885,7 @@ impl<'a> GroupValuesWriter<'a> {
                 seeds: self.seeded,
                 writes: self.writes,
                 _borrowed_values: std::marker::PhantomData,
+                group_offsets,
                 written_groups: written_groups & !shared_groups,
                 written_longhands: self.written_longhands,
                 bits: self.bits,

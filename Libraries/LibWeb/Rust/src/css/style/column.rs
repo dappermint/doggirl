@@ -177,6 +177,14 @@ impl<P: PagedColumnPage> PagedColumn<P> {
     pub(super) fn page_count(&self) -> usize {
         self.page_count
     }
+
+    /// Clears allocated pages while keeping the directory backing buffer for reuse.
+    pub(super) fn clear(&mut self) {
+        if self.page_count != 0 {
+            self.pages.clear();
+            self.page_count = 0;
+        }
+    }
 }
 
 impl<P: RemovablePagedColumnPage> PagedColumn<P> {

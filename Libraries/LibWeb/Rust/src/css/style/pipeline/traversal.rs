@@ -642,6 +642,9 @@ struct ReusableScratchBuffers {
     applied: Vec<ElementMatch>,
     sharing: SharingCache,
     revalidation_matches: Vec<ElementMatch>,
+    matcher_offered: Vec<u32>,
+    matcher_stamp: u32,
+    match_workspace: crate::css::style::MatchScratch,
 }
 
 // SAFETY: Buffers contain no borrowed references and are only accessed while held exclusively.
@@ -658,6 +661,9 @@ impl ReusableScratchBuffers {
             applied: Vec::new(),
             sharing: SharingCache::default(),
             revalidation_matches: Vec::new(),
+            matcher_offered: Vec::new(),
+            matcher_stamp: 0,
+            match_workspace: crate::css::style::MatchScratch::default(),
         }
     }
 
@@ -688,13 +694,19 @@ impl ReusableScratchBuffers {
         if self.revalidation_matches.capacity() > MAX_KEPT_CAPACITY {
             self.revalidation_matches.shrink_to(MAX_KEPT_CAPACITY);
         }
+        if self.matcher_offered.capacity() > MAX_KEPT_CAPACITY * 8 {
+            self.matcher_offered.clear();
+            self.matcher_offered.shrink_to(MAX_KEPT_CAPACITY * 2);
+            self.matcher_stamp = 0;
+        }
+        self.match_workspace.clear();
     }
 }
 
 static SCRATCH_BUFFER_POOL: [Mutex<Option<ReusableScratchBuffers>>; SCRATCH_BUFFER_POOL_SLOTS] =
     [const { Mutex::new(None) }; SCRATCH_BUFFER_POOL_SLOTS];
 
-pub(in crate::css::style) fn clear_scratch_buffer_pool() {
+pub(crate) fn clear_scratch_buffer_pool() {
     for slot in &SCRATCH_BUFFER_POOL {
         if let Ok(mut guard) = slot.try_lock() {
             *guard = None;
@@ -729,7 +741,14 @@ impl<'a> Scratch<'a> {
         let state = context.state;
         let buffers = take_reusable_scratch_buffers(slot);
         Self {
-            matcher: Matcher::new(context.index, state),
+            matcher: Matcher::reaching_with_buffers(
+                context.index,
+                context.index,
+                state,
+                buffers.matcher_offered,
+                buffers.matcher_stamp,
+                buffers.match_workspace,
+            ),
             cascade: buffers.cascade,
             filter: buffers.filter,
             ancestors: buffers.ancestors,
@@ -760,6 +779,7 @@ impl<'a> Scratch<'a> {
     }
 
     fn recycle_buffers(self, slot: usize) {
+        let (matcher_offered, matcher_stamp, match_workspace) = self.matcher.into_buffers();
         return_reusable_scratch_buffers(
             slot,
             ReusableScratchBuffers {
@@ -771,6 +791,9 @@ impl<'a> Scratch<'a> {
                 applied: self.applied,
                 sharing: self.sharing,
                 revalidation_matches: self.revalidation_matches,
+                matcher_offered,
+                matcher_stamp,
+                match_workspace,
             },
         );
     }

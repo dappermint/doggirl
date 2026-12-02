@@ -9,7 +9,7 @@
 
 use super::animations::KeyframesRow;
 use super::bridge::FfiCustomFunctionEntry;
-use super::engine_calls::{EngineWrite, queue, with_engine};
+use super::engine_calls::{EngineWrite, queue};
 use super::index::StyleAtomID;
 use super::pipeline::rule_store::CascadeLayerID;
 use super::position_try::{PositionTryRow, PositionTryRule};
@@ -303,8 +303,16 @@ pub(crate) fn layer_precedences<'a>(
     names: impl Iterator<Item = &'a [u16]>,
 ) -> Vec<u32> {
     let layers: Vec<_> = names.map(|name| intern_layer(host, name)).collect();
-    with_engine(read, host, |engine| {
-        let layers = layers.into_iter();
-        layers.map(|layer| engine.layer_index(tree_scope, layer)).collect()
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    if layers.iter().all(|&layer| layer == CascadeLayerID::UNLAYERED) {
+        return vec![u32::MAX; layers.len()];
+    }
+    super::engine_calls::with_engine_shallow(read, host, |engine| {
+        layers
+            .into_iter()
+            .map(|layer| engine.layer_index(tree_scope, layer))
+            .collect()
     })
 }

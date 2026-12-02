@@ -257,6 +257,37 @@ fn dispatch_key_hash(key: DispatchKey) -> u64 {
     hash ^ (hash >> 31)
 }
 
+pub(in crate::css::style) const DISPATCH_KIND_PART: u16 = 1 << 0;
+pub(in crate::css::style) const DISPATCH_KIND_CUSTOM_STATE: u16 = 1 << 1;
+pub(in crate::css::style) const DISPATCH_KIND_ID: u16 = 1 << 2;
+pub(in crate::css::style) const DISPATCH_KIND_CLASS: u16 = 1 << 3;
+pub(in crate::css::style) const DISPATCH_KIND_ATTRIBUTE_NAME: u16 = 1 << 4;
+pub(in crate::css::style) const DISPATCH_KIND_TAG_NAME: u16 = 1 << 5;
+pub(in crate::css::style) const DISPATCH_KIND_DIRECTIONALITY: u16 = 1 << 6;
+pub(in crate::css::style) const DISPATCH_KIND_ROOT: u16 = 1 << 7;
+pub(in crate::css::style) const DISPATCH_KIND_STATE: u16 = 1 << 8;
+pub(in crate::css::style) const DISPATCH_KIND_HEADING: u16 = 1 << 9;
+pub(in crate::css::style) const DISPATCH_KIND_UNIVERSAL: u16 = 1 << 10;
+
+/// One bit identifying the dispatch-key kind of `key`.
+#[inline]
+pub(in crate::css::style) fn dispatch_key_kind_bit(key: &DispatchKey) -> u16 {
+    match key {
+        DispatchKey::Part(_) => DISPATCH_KIND_PART,
+        DispatchKey::CustomState(_) => DISPATCH_KIND_CUSTOM_STATE,
+        DispatchKey::Id(_) => DISPATCH_KIND_ID,
+        DispatchKey::Class(_) => DISPATCH_KIND_CLASS,
+        DispatchKey::AttributeName(_) => DISPATCH_KIND_ATTRIBUTE_NAME,
+        DispatchKey::TagName(_) => DISPATCH_KIND_TAG_NAME,
+        DispatchKey::Directionality(_) => DISPATCH_KIND_DIRECTIONALITY,
+        DispatchKey::Root => DISPATCH_KIND_ROOT,
+        DispatchKey::State(_) => DISPATCH_KIND_STATE,
+        DispatchKey::Heading => DISPATCH_KIND_HEADING,
+        DispatchKey::Universal => DISPATCH_KIND_UNIVERSAL,
+        _ => unreachable!("non-dispatch feature key"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

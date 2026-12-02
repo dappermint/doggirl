@@ -939,21 +939,23 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 Err(_) => known = false,
             }
         }
-        for view in deferred {
-            let simple = &view.decode();
-            match decided(simple) {
-                DecodedTest::Run => {}
-                DecodedTest::Holds => continue,
-                DecodedTest::Unknown => {
-                    known = false;
-                    continue;
+        if !deferred.is_empty() {
+            for view in deferred {
+                let simple = &view.decode();
+                match decided(simple) {
+                    DecodedTest::Run => {}
+                    DecodedTest::Holds => continue,
+                    DecodedTest::Unknown => {
+                        known = false;
+                        continue;
+                    }
                 }
-            }
-            match self.matches_simple_component(simple, node, context) {
-                Ok(true) => {}
-                Ok(false) => return Ok(Some(false)),
-                Err(incomplete) if !goes_on_unknown => return Err(incomplete),
-                Err(_) => known = false,
+                match self.matches_simple_component(simple, node, context) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Some(false)),
+                    Err(incomplete) if !goes_on_unknown => return Err(incomplete),
+                    Err(_) => known = false,
+                }
             }
         }
         Ok(known.then_some(true))
