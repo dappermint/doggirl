@@ -71,6 +71,11 @@ public:
     bool is_conditional_finalize() const { return m_conditional_finalize; }
     void set_conditional_finalize() { m_conditional_finalize = true; }
 
+    // Optional non-reentrant batch destructor invoked once per 64-cell bitmap word during sweep.
+    using DestroyDeadCellsFn = void (*)(size_t cell_base, size_t cell_size, size_t word_index, u64 dead);
+    DestroyDeadCellsFn destroy_dead_cells() const { return m_destroy_dead_cells; }
+    void set_destroy_dead_cells(DestroyDeadCellsFn fn) { m_destroy_dead_cells = fn; }
+
     // Whether the allocator hands out large cells, each of its own size in blocks of its own, see
     // gc_allocator_set_large(). The cell size is then the smallest size of its cells.
     bool is_large() const { return m_large; }
@@ -99,6 +104,7 @@ private:
     bool m_conditional_destructor { false };
     bool m_conditional_finalize { false };
     bool m_large { false };
+    DestroyDeadCellsFn m_destroy_dead_cells { nullptr };
 };
 
 // The cells of one type in one heap. LibGC's Rust core keeps the allocator's blocks, hands out their free cells in runs

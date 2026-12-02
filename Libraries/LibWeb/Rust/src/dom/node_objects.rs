@@ -229,6 +229,7 @@ pub unsafe extern "C" fn rust_dom_register_node_objects(hooks: &'static NodeObje
     unsafe {
         let text_allocator = allocator_of::<TextObject>();
         capi::gc_allocator_set_conditional_destructor(text_allocator.as_raw());
+        capi::gc_allocator_set_destroy_dead_cells(text_allocator.as_raw(), cell::destroy_dead_cells::<TextObject>);
         *NODE_OBJECTS.0.get() = Some(NodeObjects {
             hooks,
             null_weak_impl,

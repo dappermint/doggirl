@@ -167,8 +167,36 @@ EventTarget::EventTarget()
     static_assert(offsetof(Data, event_listener_list) == 0);
 }
 
+static thread_local size_t s_live_css_animation_or_transition_event_listeners { 0 };
+
+static bool is_css_animation_or_transition_event_type(Utf16FlyString const& type)
+{
+    if (type.length_in_code_units() < 12)
+        return false;
+    return AK::first_is_one_of(type,
+        HTML::EventNames::animationcancel,
+        HTML::EventNames::animationend,
+        HTML::EventNames::animationiteration,
+        HTML::EventNames::animationstart,
+        HTML::EventNames::transitioncancel,
+        HTML::EventNames::transitionend,
+        HTML::EventNames::transitionrun,
+        HTML::EventNames::transitionstart,
+        HTML::EventNames::webkitAnimationEnd,
+        HTML::EventNames::webkitAnimationIteration,
+        HTML::EventNames::webkitAnimationStart,
+        HTML::EventNames::webkitTransitionEnd);
+}
+
+bool EventTarget::has_any_css_animation_or_transition_event_listeners()
+{
+    return s_live_css_animation_or_transition_event_listeners != 0;
+}
+
 EventTarget::Data::~Data()
 {
+    if (css_animation_or_transition_listener_count != 0)
+        s_live_css_animation_or_transition_event_listeners -= css_animation_or_transition_listener_count;
     RustFFI::rust_dom_event_listener_list_destroy(&event_listener_list);
 }
 
@@ -459,6 +487,16 @@ void EventTarget::remove_an_event_listener(DOMEventListener& listener)
 
 void EventTarget::run_event_listener_list_changed_steps(DOMEventListener const& listener, bool added)
 {
+    if (is_css_animation_or_transition_event_type(listener.type)) {
+        if (added) {
+            ++ensure_data().css_animation_or_transition_listener_count;
+            ++s_live_css_animation_or_transition_event_listeners;
+        } else {
+            VERIFY(m_data && m_data->css_animation_or_transition_listener_count > 0);
+            --m_data->css_animation_or_transition_listener_count;
+            --s_live_css_animation_or_transition_event_listeners;
+        }
+    }
     if (added)
         prepare_to_observe_css_animation_events(*this, listener);
     invalidate_compositor_keyboard_scroll_state(*this, listener);

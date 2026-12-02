@@ -119,6 +119,7 @@ GC_API void gc_get_layout(GCLayout*, size_t layout_size);
 // region on first use.
 GC_API uintptr_t gc_heap_region_base(void);
 GC_API uintptr_t gc_primitive_storage_cage_base(void);
+GC_API void const* gc_block_descriptors(void);
 
 GC_API GCHeap* gc_heap_create(GCGatherRootsCallback, void* context, bool become_thread_default);
 // Finalizes and destroys every remaining cell. Roots created with gc_root_create() must be destroyed first. The final
@@ -185,6 +186,10 @@ GC_API void gc_allocator_set_movable(GCAllocator*);
 // gc_cell_mark_needs_destruction(). Must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_conditional_destructor(GCAllocator*);
 GC_API void gc_cell_mark_needs_destruction(GCCell const*);
+// Sets a non-reentrant batch destructor invoked once per 64-cell bitmap word during sweep. Must be called before
+// the allocator allocates a cell.
+typedef void (*GCDestroyDeadCells)(size_t cell_base, size_t cell_size, size_t word_index, uint64_t dead);
+GC_API void gc_allocator_set_destroy_dead_cells(GCAllocator*, GCDestroyDeadCells);
 // Lets post-mark finalization skip blocks of the allocator where no cell has been marked with
 // gc_cell_mark_needs_finalization(). Must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_conditional_finalize(GCAllocator*);

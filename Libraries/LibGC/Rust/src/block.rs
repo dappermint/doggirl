@@ -74,7 +74,8 @@ pub struct BlockDescriptor {
     pub being_swept: bool,
     /// Whether the block is on its allocator's list of blocks with free cells.
     pub usable: bool,
-    pub reserved: u8,
+    /// Lower-bound bitmap word index where the next free cell may reside.
+    pub next_free_word: u8,
     /// For the first block of a large cell, how many blocks the cell takes. Otherwise 1.
     pub run_blocks: u32,
     /// For a later block of a large cell, how many blocks after the first one it is. Read atomically, as is the kind.
@@ -99,6 +100,8 @@ pub const BLOCK_KIND_LARGE_CELL_HEAD: u8 = 1;
 pub const BLOCK_KIND_LARGE_CELL_TAIL: u8 = 2;
 
 const _: () = assert!(size_of::<BlockDescriptor>() == 256);
+const _: () = assert!(core::mem::offset_of!(BlockDescriptor, cell_index_magic) == 20);
+const _: () = assert!(core::mem::offset_of!(BlockDescriptor, marked) == 40);
 const _: () = assert!(core::mem::offset_of!(BlockDescriptor, has_cells_needing_destruction) == 233);
 
 impl BlockDescriptor {

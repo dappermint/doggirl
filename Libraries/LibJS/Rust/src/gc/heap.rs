@@ -164,6 +164,14 @@ enum AllocationKind {
     Storage,
 }
 
+/// Marks the GC block containing `cell` as holding at least one cell that owns resources outside the GC heap and must
+/// run its destructor during sweeping.
+#[inline(always)]
+pub(crate) fn mark_cell_needs_destruction<T>(cell: &T) {
+    // SAFETY: `cell` is a live GC cell in this heap.
+    unsafe { capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(cell).cast()) };
+}
+
 impl Heap {
     /// Creates a heap that calls `gather_roots` with `context` whenever it gathers its roots. A heap that becomes the
     /// default of its thread is the one GC::Heap::the() returns to C++ code on that thread.
@@ -600,6 +608,16 @@ impl Heap {
         if class.is_movable() && !class_in_tail {
             // SAFETY: The allocator is live and has not allocated yet.
             unsafe { capi::gc_allocator_set_movable(raw.as_ptr()) };
+        }
+        if class.has_conditional_destructor() {
+            // SAFETY: The allocator is live and has not allocated yet.
+            unsafe { capi::gc_allocator_set_conditional_destructor(raw.as_ptr()) };
+        }
+        if class.has_non_reentrant_destructor()
+            && let Some(destroy_dead_cells) = class.destroy_dead_cells
+        {
+            // SAFETY: The allocator is live and has not allocated yet.
+            unsafe { capi::gc_allocator_set_destroy_dead_cells(raw.as_ptr(), destroy_dead_cells) };
         }
         // SAFETY: The heap and the allocator are live.
         let local_free_list = unsafe { capi::gc_heap_allocator_local_free_list(self.raw.as_ptr(), raw.as_ptr()) };

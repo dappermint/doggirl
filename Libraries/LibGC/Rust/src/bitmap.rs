@@ -83,6 +83,12 @@ pub fn clear_range(bits: &mut CellBits, begin: usize, end: usize) {
     bits[last_word] &= !end_mask;
 }
 
+/// The first clear bit within `begin..end`.
+#[inline]
+pub fn first_clear(bits: &CellBits, begin: usize, end: usize) -> Option<usize> {
+    first_with::<false>(bits, begin, end)
+}
+
 /// The first run of clear bits within `begin..end`, as the range of their indices.
 pub fn first_clear_run(bits: &CellBits, begin: usize, end: usize) -> Option<(usize, usize)> {
     let start = first_with::<false>(bits, begin, end)?;

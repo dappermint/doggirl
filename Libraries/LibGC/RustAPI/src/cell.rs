@@ -60,6 +60,24 @@ pub unsafe extern "C" fn destroy<T>(cell: *mut c_void) {
     unsafe { core::ptr::drop_in_place(cell.cast::<T>()) };
 }
 
+/// Non-reentrant batch destructor for one 64-cell bitmap word, used by allocators whose cell destructor never
+/// allocates GC cells or re-enters the allocator.
+///
+/// # Safety
+///
+/// Only LibGC calls it during sweep, where every bit in `dead` corresponds to a live, unmarked cell of type `T`,
+/// and `T::drop` does not allocate GC cells or re-enter the allocator.
+pub unsafe extern "C" fn destroy_dead_cells<T>(cell_base: usize, cell_size: usize, word_index: usize, mut dead: u64) {
+    let word_base = cell_base + word_index * 64 * cell_size;
+    while dead != 0 {
+        let bit = dead.trailing_zeros() as usize;
+        dead &= dead - 1;
+        let cell = core::ptr::with_exposed_provenance_mut::<T>(word_base + bit * cell_size);
+        // SAFETY: LibGC destroys each dead cell of this type once, and `T::drop` is non-reentrant.
+        unsafe { core::ptr::drop_in_place(cell) };
+    }
+}
+
 unsafe extern "C" fn class_name<T: RustCell>(_cell: *const c_void, length: *mut usize) -> *const c_char {
     // SAFETY: LibGC passes somewhere to store the length.
     unsafe { length.write(T::NAME.len()) };

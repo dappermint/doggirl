@@ -259,6 +259,11 @@ uintptr_t gc_primitive_storage_cage_base(void)
     return js_primitive_storage_cage_base;
 }
 
+void const* gc_block_descriptors(void)
+{
+    return g_block_descriptors;
+}
+
 GCHeap* gc_heap_create(GCGatherRootsCallback gather_roots, void* context, bool become_thread_default)
 {
     auto* heap = new Heap(
@@ -420,6 +425,11 @@ void gc_allocator_set_conditional_destructor(GCAllocator* allocator)
 void gc_cell_mark_needs_destruction(GCCell const* cell)
 {
     GC::mark_cell_needs_destruction(reinterpret_cast<Cell const*>(cell));
+}
+
+void gc_allocator_set_destroy_dead_cells(GCAllocator* allocator, GCDestroyDeadCells destroy_dead_cells)
+{
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_destroy_dead_cells(destroy_dead_cells);
 }
 
 void gc_allocator_set_conditional_finalize(GCAllocator* allocator)

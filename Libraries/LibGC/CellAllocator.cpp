@@ -144,6 +144,7 @@ CellAllocator::CellAllocator(Heap& heap, CellAllocatorDescriptorBase& descriptor
         .initialize_block = initialize_block,
         .free_cell = free_cell,
         .destroy_cell = reinterpret_cast<void (*)(void*)>(type_info().destroy),
+        .destroy_dead_cells = descriptor.destroy_dead_cells(),
     };
     m_allocator = FFI::rust_gc_allocator_create(&config);
 }

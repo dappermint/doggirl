@@ -311,7 +311,7 @@ struct PendingAnimationEventHost {
 extern "C" {
 
 // Defined in Bindings/Rust/src/animations/animation.rs.
-void web_animation_dispatch_pending_animation_events(JSVM*, Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*);
+void web_animation_dispatch_pending_animation_events(JSVM*, Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*, bool dispatch_css_events);
 }
 
 void Document::PendingScrollEvent::visit_edges(GC::Cell::Visitor& visitor) const
@@ -886,7 +886,6 @@ Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relev
     , m_fonts(CSS::FontFaceSet::create(relevant_settings_object()))
     , m_temporary_document_for_fragment_parsing(temporary_document_for_fragment_parsing == TemporaryDocumentForFragmentParsing::Yes)
     , m_editing_host_manager(EditingHostManager::create(*this))
-    , m_dynamic_view_transition_style_sheet(parse_css_stylesheet(CSS::Parser::ParsingParams {}, ""sv, {}))
     , m_style_scope(*this)
 {
     m_rust_custom_property_registry = CSS::ComputedValuesFFI::rust_custom_property_registry_create();
@@ -3011,6 +3010,8 @@ void Document::note_animations_that_can_skip_per_frame_style_updates()
     if (!m_needs_throttled_animation_style_update_check || m_has_throttled_animation_style_update || !layout_is_up_to_date())
         return;
     m_needs_throttled_animation_style_update_check = false;
+    if (associated_animation_count_in_subtree() == 0)
+        return;
     if (Animations::RustFFI::animations_document_animations_query(m_animations, Animations::RustFFI::DocumentAnimationsQuery::AnyCanSkipPerFrameStyleUpdate))
         note_throttled_animation_style_update();
 }
@@ -3031,6 +3032,9 @@ void Document::flush_throttled_animation_style_update()
 
 void Document::flush_throttled_animation_style_update_for_node(Node const& node)
 {
+    if (!m_has_throttled_animation_style_update
+        && (!m_needs_throttled_animation_style_update_check || associated_animation_count_in_subtree() == 0))
+        return;
     Layout::ForcedReadScope read { *this };
     // Only an animation that can skip a per-frame style update has anything for this read to catch
     // up on. Sampling and painting record whether any can, as do reads after a visibility or layout
@@ -3119,7 +3123,8 @@ bool Document::compositor_animation_observation_timer_is_active() const
 void Document::throttled_animation_visibility_changed()
 {
     if (!m_has_throttled_animation_style_update) {
-        m_needs_throttled_animation_style_update_check = true;
+        if (associated_animation_count_in_subtree() != 0)
+            m_needs_throttled_animation_style_update_check = true;
         return;
     }
     flush_throttled_animation_style_update();
@@ -8568,6 +8573,9 @@ Animations::NamedTimelines& Document::named_timelines()
 
 int Document::compare_elements_in_tree_order_for_composite_order(Element& first, Element& second)
 {
+    if (&first == &second)
+        return 0;
+
     // NB: Comparisons cost less than a walk of the document until enough of them have gone by at one version of the
     //     tree, which is more of them the more elements the last walk found.
     static constexpr u32 minimum_compares_before_tree_positions = 256;
@@ -8579,16 +8587,18 @@ int Document::compare_elements_in_tree_order_for_composite_order(Element& first,
         //     with the order of elements within a tree. Elements of other trees than the document's, as of shadow trees
         //     and removed subtrees, sort after the document's instead, by their trees, so that the order is total.
         //     Elements of different documents sort by their documents, whichever document compares them.
-        auto& first_root = first.root();
-        auto& second_root = second.root();
-        if (&first_root != &second_root) {
-            if (&first.document() != &second.document())
-                return &first.document() < &second.document() ? -1 : 1;
-            if (&first_root == this)
-                return -1;
-            if (&second_root == this)
-                return 1;
-            return &first_root < &second_root ? -1 : 1;
+        if (!(first.in_a_document_tree() && second.in_a_document_tree() && &first.document() == &second.document())) {
+            auto& first_root = first.root();
+            auto& second_root = second.root();
+            if (&first_root != &second_root) {
+                if (&first.document() != &second.document())
+                    return &first.document() < &second.document() ? -1 : 1;
+                if (&first_root == this)
+                    return -1;
+                if (&second_root == this)
+                    return 1;
+                return &first_root < &second_root ? -1 : 1;
+            }
         }
         auto position = first.compare_document_position(second);
         if (position & Node::DOCUMENT_POSITION_FOLLOWING)
@@ -8600,7 +8610,7 @@ int Document::compare_elements_in_tree_order_for_composite_order(Element& first,
 
     if (m_document_core.element_tree_positions_dom_tree_version != dom_tree_version()) {
         m_document_core.element_tree_positions_dom_tree_version = dom_tree_version();
-        m_element_tree_positions.clear();
+        m_element_tree_positions.clear_with_capacity();
         m_tree_order_compares_at_dom_tree_version = 0;
     }
     if (m_element_tree_positions.is_empty()) {
@@ -9355,7 +9365,7 @@ void Document::update_animations_and_send_events(double timestamp)
         .dispatch_at_element = [](void*, void* element, void* event) { static_cast<Element*>(element)->dispatch_event(*static_cast<Event*>(event)); },
         .dispatch_time_event = [](void*, Animations::RustFFI::AnimationCell const* animation, Animations::RustFFI::FfiPendingAnimationEvent const* event) { static_cast<SVG::SVGAnimationElement*>(Animations::RustFFI::animations_smil_animation_element(animation))->dispatch_pending_time_event(*event); },
     };
-    web_animation_dispatch_pending_animation_events(JS::HostABI::vm_to_abi(JS::VM::the()), this, m_animations, Animations::compare_elements_in_tree_order_for_composite_order, &host);
+    web_animation_dispatch_pending_animation_events(JS::HostABI::vm_to_abi(JS::VM::the()), this, m_animations, Animations::compare_elements_in_tree_order_for_composite_order, &host, EventTarget::has_any_css_animation_or_transition_event_listeners());
 
     // AD-HOC: Nothing else re-requests a rendering update while time-driven animations are running, since
     //         Document::set_needs_animated_style_update() only requests a frame when its flag flips from
@@ -10011,6 +10021,13 @@ GC::Ref<WebIDL::ObservableArray> Document::adopted_style_sheets() const
     return *m_adopted_style_sheets;
 }
 
+CSS::StyleSheetState* Document::dynamic_view_transition_style_sheet() const
+{
+    if (!m_dynamic_view_transition_style_sheet)
+        m_dynamic_view_transition_style_sheet = parse_css_stylesheet(CSS::Parser::ParsingParams {}, ""sv, {});
+    return m_dynamic_view_transition_style_sheet.ptr();
+}
+
 void Document::for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const
 {
     for (auto& style_sheet : m_style_scope.style_sheets()) {
@@ -10298,6 +10315,8 @@ HTML::HTMLParser::AllowDeclarativeShadowRoots Document::allow_declarative_shadow
 
 bool Document::is_render_blocking_element(GC::Ref<Element> element) const
 {
+    if (m_render_blocking_elements.is_empty())
+        return false;
     return m_render_blocking_elements.contains(element);
 }
 
@@ -10917,22 +10936,36 @@ void Document::schedule_accumulated_visual_context_update(Layout::Node const& la
     };
     note_style_change(layout_node);
     // A table box's wrapper carries table properties of its own, such as its clip and what makes its stacking context,
-    // so the visual contexts they make move with the table's.
-    if (auto const* wrapper = layout_node.parent(); wrapper && wrapper->is_table_wrapper()
-        && Painting::display(layout_node).is_table_inside() && Painting::has_committed_box(*wrapper))
-        note_style_change(*wrapper);
+    // so the visual contexts they make move with the table's. Check table-inside before asking for parent(), because
+    // resolving parent() drains queued style changes and materializes a C++ shell for every element.
+    if (auto const* node_with_style = as_if<Layout::NodeWithStyle>(layout_node);
+        node_with_style && node_with_style->display().is_table_inside()) {
+        if (auto const* wrapper = layout_node.parent(); wrapper && wrapper->is_table_wrapper()
+            && Painting::has_committed_box(*wrapper))
+            note_style_change(*wrapper);
+    }
 
     set_needs_accumulated_visual_contexts_update();
 }
 
 void Document::schedule_accumulated_visual_context_update(Layout::BegunRead const& read, Element& element, AccumulatedVisualContextUpdateScope scope)
 {
-    if (auto* layout_node = element.unsafe_layout_node(read))
-        schedule_accumulated_visual_context_update(*layout_node, scope);
-    element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
-        if (auto* pseudo_element_layout_node = pseudo_element.unsafe_layout_node(read))
-            schedule_accumulated_visual_context_update(*pseudo_element_layout_node, scope);
+    auto* arena = layout_node_arena_if_created();
+    if (!arena)
+        return;
+    auto const style_node = element.style_node_id().value();
+    if (style_node == 0)
+        return;
+    bool const changes_structure = scope == AccumulatedVisualContextUpdateScope::Structure;
+    bool scheduled = Layout::RustFFI::render_state_note_visual_context_style_change_for_style_node(
+        arena->host(), &read, style_node, 0, changes_structure);
+    element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element, SyntheticPseudoElement const&) {
+        if (Layout::RustFFI::render_state_note_visual_context_style_change_for_style_node(
+                arena->host(), &read, style_node, Layout::Node::encode_generated_for(pseudo_element), changes_structure))
+            scheduled = true;
     });
+    if (scheduled)
+        set_needs_accumulated_visual_contexts_update();
 }
 
 Compositing::SnappedAreas const& Document::snapped_areas_of_scroll_container(Web::AsyncScrollNodeStableID const& stable_node_id) const

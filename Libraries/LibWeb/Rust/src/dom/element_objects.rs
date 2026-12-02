@@ -568,8 +568,21 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
                 "C++ writes the vtable pointers of {name}"
             );
         }
+        let destroy_dead_cells =
+            if flags & NODE_OBJECT_HAS_PAYLOAD == 0 && element_steps::payload_class(class_id).is_none() {
+                Some(match layout {
+                    NodeClassId::HTMLElement => cell::destroy_dead_cells::<HTMLElementObject> as capi::GCDestroyDeadCells,
+                    NodeClassId::MathMLElement => cell::destroy_dead_cells::<MathMLElementObject>,
+                    _ => {
+                        debug_assert!(layout == NodeClassId::Element);
+                        cell::destroy_dead_cells::<ElementObject>
+                    }
+                })
+            } else {
+                None
+            };
         // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
-        let allocator = CachedAllocator::new(unsafe { allocator_of_class(&type_infos[index], name, flags) });
+        let allocator = CachedAllocator::new(unsafe { allocator_of_class(&type_infos[index], name, flags, destroy_dead_cells) });
         ElementClass {
             vtables,
             allocator,
@@ -595,7 +608,12 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
 /// # Safety
 ///
 /// `type_info` must live for the rest of the process, at an address unique to the class.
-unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static str, flags: u32) -> Allocator {
+unsafe fn allocator_of_class(
+    type_info: &'static CellTypeInfo,
+    name: &'static str,
+    flags: u32,
+    destroy_dead_cells: Option<capi::GCDestroyDeadCells>,
+) -> Allocator {
     // SAFETY: The allocator lives for the rest of the process, as the heaps it allocates from may, and the address of the
     //         type info, which lives as long, is unique to the class. Guaranteed by the caller.
     let allocator = unsafe { Allocator::new(type_info, name, core::ptr::from_ref(type_info).cast()) };
@@ -606,6 +624,10 @@ unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static st
     if flags & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE == 0 {
         // SAFETY: Classes without a C++ payload finalizer only finalize when C++ or node directory slots opt in.
         unsafe { capi::gc_allocator_set_conditional_finalize(allocator.as_raw()) };
+    }
+    if let Some(destroy_dead_cells) = destroy_dead_cells {
+        // SAFETY: Shell classes without C++ or Rust payloads never allocate GC cells during destruction.
+        unsafe { capi::gc_allocator_set_destroy_dead_cells(allocator.as_raw(), destroy_dead_cells) };
     }
     allocator
 }

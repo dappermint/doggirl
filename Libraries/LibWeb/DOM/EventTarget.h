@@ -89,6 +89,7 @@ public:
     bool has_blocking_wheel_event_listener() const;
     bool has_blocking_keyboard_event_listener() const;
     bool has_event_listeners() const { return (m_event_target_core.capture_listener_types | m_event_target_core.bubble_listener_types) != 0; }
+    static bool has_any_css_animation_or_transition_event_listeners();
 
     // Whether the target may have a listener of any of the types whose bits are set in types, see
     // event_type_summary_bit(). A type whose bit is clear has none.
@@ -128,6 +129,7 @@ private:
         // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-map
         // Spec Note: The order of the entries of event handler map could be arbitrary. It is not observable through any algorithms that operate on the map.
         HashMap<Utf16FlyString, GC::Ref<HTML::EventHandler>> event_handler_map;
+        u32 css_animation_or_transition_listener_count { 0 };
     };
 
     Data& ensure_data();

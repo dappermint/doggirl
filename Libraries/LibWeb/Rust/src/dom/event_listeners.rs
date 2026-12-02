@@ -492,7 +492,7 @@ fn event_listener_list_change_has_steps(target: EventTargetRef, listener: EventL
     {
         return true;
     }
-    // NB: A listener for CSS animation events makes the document observe them, and wakes the animation frame pump.
+    // NB: A listener for CSS animation or transition events makes the document observe them, and wakes the animation frame pump.
     if is_one_of(
         event_type,
         &[
@@ -500,9 +500,14 @@ fn event_listener_list_change_has_steps(target: EventTargetRef, listener: EventL
             "animationend",
             "animationiteration",
             "animationstart",
+            "transitioncancel",
+            "transitionend",
+            "transitionrun",
+            "transitionstart",
             "webkitAnimationEnd",
             "webkitAnimationIteration",
             "webkitAnimationStart",
+            "webkitTransitionEnd",
         ],
     ) {
         return true;

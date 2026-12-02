@@ -191,7 +191,14 @@ pub unsafe extern "C" fn rust_gc_cell_identity_hash(heap_region_base: usize, cel
 /// # Safety
 ///
 /// `heap` must be a live LibGC heap, used on this thread.
+#[inline]
 pub unsafe fn has_cells_moved_since_hashed(heap: *mut c_void) -> bool {
+    #[cfg(test)]
+    {
+        let _ = heap;
+        false
+    }
+    #[cfg(not(test))]
     // SAFETY: The caller passes a live heap, whose table only its thread uses.
     unsafe {
         let table = *gc_heap_identity_hashes(heap).cast::<*mut IdentityHashes>();

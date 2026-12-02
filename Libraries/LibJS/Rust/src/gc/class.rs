@@ -43,6 +43,8 @@ pub struct Class {
     /// The trace of the cells of this class, which type_info.visit_edges calls with the visitor LibGC passes, for
     /// tracing them with a visitor that is not one of LibGC's (see record_cell_slots()).
     pub trace: unsafe fn(cell: *const c_void, visitor: &mut Visitor<'_>),
+    /// Non-reentrant batch destructor for one 64-cell bitmap word, used when `has_non_reentrant_destructor()` is true.
+    pub destroy_dead_cells: Option<unsafe extern "C" fn(usize, usize, usize, u64)>,
 }
 
 // The layout module's mirror of the class, through which Layout.h tells an embedder where a class keeps its id and
@@ -114,6 +116,11 @@ impl Class {
             owner_thread_only: false,
             shares_allocator,
             trace: trace::<T>,
+            destroy_dead_cells: if core::mem::needs_drop::<T>() {
+                Some(libgc_api::cell::destroy_dead_cells::<T>)
+            } else {
+                None
+            },
         }
     }
 
@@ -233,6 +240,43 @@ impl Class {
         )
     }
 
+    /// Whether cells of this class only require per-cell destruction when their block has been marked via
+    /// `mark_cell_needs_destruction()`. Only valid for classes whose `Drop` is a no-op unless explicitly flagged.
+    pub fn has_conditional_destructor(&self) -> bool {
+        if self.is_derived_at_run_time() {
+            return false;
+        }
+        matches!(
+            self.id,
+            ClassId::PrimitiveString | ClassId::RopeString | ClassId::Substring | ClassId::InlineString
+        )
+    }
+
+    /// Whether this class's `Drop` never allocates GC cells or re-enters the allocator, allowing LibGC to sweep dead
+    /// cells in a 64-cell bitmap word with a single batch call.
+    pub fn has_non_reentrant_destructor(&self) -> bool {
+        if self.is_derived_at_run_time() {
+            return false;
+        }
+        matches!(
+            self.id,
+            ClassId::PrimitiveString
+                | ClassId::RopeString
+                | ClassId::Substring
+                | ClassId::InlineString
+                | ClassId::Shape
+                | ClassId::DescriptorArray
+                | ClassId::DictionaryPropertyTable
+                | ClassId::DeclarativeEnvironment
+                | ClassId::FunctionEnvironment
+                | ClassId::DeclarativeEnvironmentRareData
+                | ClassId::SharedFunctionInstanceData
+                | ClassId::Executable
+                | ClassId::RegExpObject
+                | ClassId::ArrayBuffer
+        )
+    }
+
     /// What Cell::class_name() returns for the cells of this class, which printing and messages show. It is the name
     /// of the class unless the Rust type is spelled differently.
     pub fn class_name(&self) -> &'static str {
@@ -344,6 +388,7 @@ impl Class {
             // NB: Heap::allocate_in() chooses the allocator of a class derived at run time.
             shares_allocator: false,
             trace: parent.trace,
+            destroy_dead_cells: parent.destroy_dead_cells,
         }));
         #[cfg(feature = "address-sanitizer")]
         // SAFETY: The class is a live allocation, which the process keeps for as long as it runs.

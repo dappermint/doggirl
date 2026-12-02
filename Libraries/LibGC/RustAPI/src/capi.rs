@@ -108,11 +108,13 @@ pub struct GCPrimitiveStorageLayout {
 
 pub type GCCallback = unsafe extern "C" fn(context: *mut c_void);
 pub type GCGatherRootsCallback = unsafe extern "C" fn(context: *mut c_void, root_visitor: *mut GCVisitor);
+pub type GCDestroyDeadCells = unsafe extern "C" fn(cell_base: usize, cell_size: usize, word_index: usize, dead: u64);
 
 unsafe extern "C" {
     pub safe fn gc_get_layout(layout: &mut GCLayout, layout_size: usize);
     pub safe fn gc_heap_region_base() -> usize;
     pub safe fn gc_primitive_storage_cage_base() -> usize;
+    pub safe fn gc_block_descriptors() -> *const c_void;
 
     pub fn gc_heap_create(
         gather_roots: GCGatherRootsCallback,
@@ -158,6 +160,7 @@ unsafe extern "C" {
     pub fn gc_allocator_set_movable(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_conditional_destructor(allocator: *mut GCAllocator);
     pub fn gc_cell_mark_needs_destruction(cell: *const c_void);
+    pub fn gc_allocator_set_destroy_dead_cells(allocator: *mut GCAllocator, destroy_dead_cells: GCDestroyDeadCells);
     pub fn gc_allocator_set_conditional_finalize(allocator: *mut GCAllocator);
     pub fn gc_cell_mark_needs_finalization(cell: *const c_void);
     pub fn gc_allocator_set_large(allocator: *mut GCAllocator);
