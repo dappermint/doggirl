@@ -305,6 +305,8 @@ public:
     // An identified element leaves the tree, from the relations the engine reads from the DOM, assigned to
     // `assigned_slot`.
     void record_element_departure(DOM::Element const&, PreviousSiblings, StyleNodeID assigned_slot);
+    // Stages the departure of all identified elements under `parent` when all of its children are removed together.
+    void record_all_children_departures(StyleNodeID parent, ReadonlySpan<u32> departing_elements);
     // An identified element that stays in the tree relinks, from being assigned to `old_assigned_slot` and standing in
     // `old_tree_scope` where one is given, to standing where the engine reads it from the DOM, assigned to
     // `assigned_slot`. A delta that relinks is the only one that updates the engine's relation columns.

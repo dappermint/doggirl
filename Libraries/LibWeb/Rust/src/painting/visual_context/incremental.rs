@@ -141,10 +141,14 @@ fn expand_dirty_entries(
 ) -> Result<WorkPlan, VisualContextUpdateScope> {
     let mut work: HashMap<NodeSlotId, BoxDirtyBits> =
         HashMap::with_capacity_and_hasher(dirty.boxes.len(), Default::default());
+    let check_svg_resources = layout_arena.may_have_svg_resource_box();
     let mut svg_resource_users = SvgResourceUsers::default();
     // Whether `slot` is inside of an SVG resource, whose user is then dirty in its place.
     let mut is_inside_svg_resource =
         |work: &mut HashMap<NodeSlotId, BoxDirtyBits>, slot: NodeSlotId| -> Result<bool, VisualContextUpdateScope> {
+            if !check_svg_resources {
+                return Ok(false);
+            }
             match svg_resource_users.of(layout_arena, slot) {
                 None => Ok(false),
                 Some(SvgResourceUser::NoNode) => Ok(true),

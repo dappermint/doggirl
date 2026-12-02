@@ -82,8 +82,11 @@ pub struct BlockDescriptor {
     /// Whether any cell in the block has asked to run a finalizer before it dies, for allocators with conditional
     /// finalization.
     pub has_cells_needing_finalization: bool,
+    /// Whether any cell in the block has asked to run its destructor when freed, for allocators with
+    /// conditional destructors.
+    pub has_cells_needing_destruction: bool,
     /// Rounds the descriptor up to 256 bytes, four whole cache lines in the table.
-    pub reserved2: [u8; 23],
+    pub reserved2: [u8; 22],
 }
 
 /// The kinds of block, see BlockDescriptor::kind. A block of cells of one size, or no block at all.
@@ -96,6 +99,7 @@ pub const BLOCK_KIND_LARGE_CELL_HEAD: u8 = 1;
 pub const BLOCK_KIND_LARGE_CELL_TAIL: u8 = 2;
 
 const _: () = assert!(size_of::<BlockDescriptor>() == 256);
+const _: () = assert!(core::mem::offset_of!(BlockDescriptor, has_cells_needing_destruction) == 233);
 
 impl BlockDescriptor {
     pub fn heap(&self) -> *mut c_void {

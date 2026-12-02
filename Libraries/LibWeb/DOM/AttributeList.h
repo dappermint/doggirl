@@ -37,7 +37,11 @@ public:
     static constexpr size_t inline_capacity = 3;
 
     AttributeList() = default;
-    ~AttributeList();
+    ~AttributeList()
+    {
+        if (m_list)
+            destroy();
+    }
 
     bool is_inline() const { return reinterpret_cast<uintptr_t>(m_list) <= inline_capacity; }
     size_t size() const { return is_inline() ? reinterpret_cast<uintptr_t>(m_list) : m_list->size; }
@@ -64,6 +68,8 @@ public:
     GC::Member<NamedNodeMap>* attribute_map_slot() const;
 
 private:
+    void destroy();
+
     struct Header {
         u32 size;
         u32 capacity;

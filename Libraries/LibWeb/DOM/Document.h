@@ -1105,6 +1105,8 @@ public:
     void register_svg_use_element(Badge<SVG::SVGUseElement>, SVG::SVGUseElement&);
     void unregister_svg_use_element(Badge<SVG::SVGUseElement>, SVG::SVGUseElement&);
     SVG::SVGUseElement::DocumentUseElementList& svg_use_elements() { return m_svg_use_elements; }
+    bool has_svg_paint_resource_element() const { return m_has_svg_paint_resource_element; }
+    void set_has_svg_paint_resource_element() { m_has_svg_paint_resource_element = true; }
 
     bool has_completed_style_update() const { return m_has_completed_style_update; }
     bool has_dirty_style_attributes() const { return !m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(); }
@@ -2289,6 +2291,7 @@ private:
     // removal. This lets SVG elements notify interested use elements about mutations without traversing the entire
     // document. Not visited: registered elements are connected and thus kept alive by the tree.
     SVG::SVGUseElement::DocumentUseElementList m_svg_use_elements;
+    bool m_has_svg_paint_resource_element { false };
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool m_is_initial_about_blank { false };

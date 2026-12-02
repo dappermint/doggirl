@@ -181,6 +181,10 @@ GC_API void gc_allocator_set_traced_on_owner_thread_only(GCAllocator*);
 // may only be movable if everything that keeps its address without visiting it as a slot either pins it or forgets it
 // (see gc_cell_will_move()). It must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_movable(GCAllocator*);
+// Lets sweeping skip per-cell destructors on blocks of the allocator where no cell has been marked with
+// gc_cell_mark_needs_destruction(). Must be called before the allocator allocates a cell.
+GC_API void gc_allocator_set_conditional_destructor(GCAllocator*);
+GC_API void gc_cell_mark_needs_destruction(GCCell const*);
 // Lets post-mark finalization skip blocks of the allocator where no cell has been marked with
 // gc_cell_mark_needs_finalization(). Must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_conditional_finalize(GCAllocator*);

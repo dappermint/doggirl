@@ -227,13 +227,15 @@ pub unsafe extern "C" fn rust_dom_register_node_objects(hooks: &'static NodeObje
     let null_weak_impl = capi::gc_weak_impl_null().addr() as u64;
     // SAFETY: Guaranteed by the caller.
     unsafe {
+        let text_allocator = allocator_of::<TextObject>();
+        capi::gc_allocator_set_conditional_destructor(text_allocator.as_raw());
         *NODE_OBJECTS.0.get() = Some(NodeObjects {
             hooks,
             null_weak_impl,
             inline_heap: Cell::new(core::ptr::null_mut()),
             inline_document: Cell::new(core::ptr::null()),
             inline_info: Cell::new(InlineAllocationInfo::empty()),
-            text: CachedAllocator::new(allocator_of::<TextObject>()),
+            text: CachedAllocator::new(text_allocator),
             cdata_section: CachedAllocator::new(allocator_of::<CDATASectionObject>()),
             comment: CachedAllocator::new(allocator_of::<CommentObject>()),
             processing_instruction: CachedAllocator::new(allocator_of::<ProcessingInstructionObject>()),
@@ -985,7 +987,8 @@ fn text_prefix(
 pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
     let document_pointer = document.pointer();
-    allocate(main_thread, document, &objects.text, |node| TextObject {
+    let needs_destruction = !super::strings::is_short_raw(data.raw_identity());
+    let node = allocate(main_thread, document, &objects.text, |node| TextObject {
         text: text_prefix(
             objects.words(objects.hooks.text_vtable),
             objects.hooks.text_slottable_mixin_vtable,
@@ -995,7 +998,12 @@ pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, d
             document_pointer,
             data,
         ),
-    })
+    });
+    if needs_destruction {
+        // SAFETY: `node` is a newly allocated live cell whose data is a heap-allocated string.
+        unsafe { capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(node.cell()).cast()) };
+    }
+    node
 }
 
 /// A new CDATASection node with the node document `document` and the data `data`.

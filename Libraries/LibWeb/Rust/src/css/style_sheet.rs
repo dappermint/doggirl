@@ -288,6 +288,18 @@ impl NativeStyleSheet {
         }
     }
 
+    pub(crate) fn has_layer_names(&self) -> bool {
+        if !self.media.matches() {
+            return false;
+        }
+        let mut found = false;
+        let _ = self.rules.visit_layer_holding_rules(&mut |_| {
+            found = true;
+            ControlFlow::Break(())
+        });
+        found
+    }
+
     pub(crate) fn visit_layer_names(&self, prefix: &mut Vec<u16>, visit_name: &mut impl FnMut(&[u16])) {
         fn append_name(prefix: &mut Vec<u16>, name: &[u16]) {
             if !prefix.is_empty() {
@@ -704,6 +716,11 @@ pub unsafe extern "C" fn rust_style_sheets_visit_font_face_rules(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_sheet_has_layer_names(sheet: &NativeStyleSheet) -> bool {
+    sheet.has_layer_names()
+}
+
 /// Publish the layer order of the host's ordered, active author sheets.
 ///
 /// # Safety
@@ -724,6 +741,9 @@ pub unsafe extern "C" fn rust_style_sheet_publish_layer_order(
     } else {
         unsafe { ak::slice_from_raw_parts(sheets, count) }
     };
+    if !previously_had_layers && !sheets.iter().any(|&sheet| unsafe { &*sheet }.has_layer_names()) {
+        return false;
+    }
     let names = cascade_layer_order(sheets.iter().map(|&sheet| unsafe { &*sheet }));
     let has_layers = names.len() > 1;
     // Unlayered attachment needs no topology transaction, but removing the last named layer

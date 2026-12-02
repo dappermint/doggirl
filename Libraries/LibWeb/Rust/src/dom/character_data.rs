@@ -36,6 +36,7 @@ use super::remove::remove;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::StringField;
+use super::strings::is_short_raw;
 use super::strings::raw_strings_equal;
 use crate::css::style::dom_inputs;
 use crate::stage::MainThread;
@@ -122,7 +123,11 @@ pub(crate) fn replace_data(
     //         new data are live strings.
     let (old_data, data_changed) = unsafe {
         let old_data = (*field).replace(new_data);
-        let data_changed = !raw_strings_equal(old_data.raw_identity(), (*field).raw());
+        let new_raw = (*field).raw();
+        let data_changed = !raw_strings_equal(old_data.raw_identity(), new_raw);
+        if !is_short_raw(new_raw) {
+            libgc_api::capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(node.cell()).cast());
+        }
         (old_data, data_changed)
     };
 

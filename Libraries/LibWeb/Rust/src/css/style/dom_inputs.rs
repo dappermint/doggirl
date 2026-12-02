@@ -341,6 +341,24 @@ pub unsafe extern "C" fn style_engine_stage_element_departure(
         });
 }
 
+/// Stages the departure of every identified element under `parent` when all of its children are removed together.
+///
+/// # Safety
+///
+/// `host` must be a live document host, on its document's thread, and `departing_elements` valid raw `StyleNodeID`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_stage_all_children_departures(
+    host: &DocumentHost,
+    parent: u32,
+    departing_elements: ak::Span<'_, u32>,
+) {
+    host.engine_memo()
+        .projection
+        .borrow_mut()
+        .writes()
+        .record_all_children_departures(StyleNodeID::from_raw(parent), departing_elements.as_slice());
+}
+
 /// Writes the departure of the shadow root `shadow_root` from the tree, as a tree delta to standing in no tree from
 /// standing in its own scope.
 ///

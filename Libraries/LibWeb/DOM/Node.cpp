@@ -287,8 +287,10 @@ OwnPtr<Node::RareData> Node::create_rare_data() const
 
 Node::RareData& Node::ensure_rare_data() const
 {
-    if (!m_rare_data)
+    if (!m_rare_data) {
         m_rare_data = create_rare_data();
+        GC::mark_cell_needs_destruction(this);
+    }
     return *m_rare_data;
 }
 
@@ -3150,19 +3152,7 @@ public:
         if (parent->is_tracked_by_style_engine()) {
             for (auto* child = parent->first_child(); child; child = child->next_sibling())
                 child->update_layout_tree_for_removal(*parent);
-            if (auto* arena = document.layout_node_arena_if_created()) {
-                Vector<u32> style_nodes;
-                for (auto* child = parent->first_child(); child; child = child->next_sibling()) {
-                    child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
-                        if (auto style_node = Layout::Node::style_node_of(&node).value())
-                            style_nodes.append(style_node);
-                        return TraversalDecision::Continue;
-                    });
-                }
-                if (!style_nodes.is_empty())
-                    Layout::RustFFI::render_state_detach_remaining_rows_for_removal(arena->host(), style_nodes.span());
-            }
-            CSS::record_all_children_disconnecting(*parent);
+            CSS::record_all_children_disconnecting(*parent, document.layout_node_arena_if_created());
             children_removal.children_style_and_layout_detached = true;
             children_removal.was_tracked_by_style_engine = true;
         }

@@ -427,6 +427,13 @@ void StyleEngine::record_element_departure(DOM::Element const& element, Previous
     StyleEngineFFI::style_engine_stage_element_departure(host(), &element, previous_siblings == PreviousSiblings::Departed, assigned_slot.value());
 }
 
+void StyleEngine::record_all_children_departures(StyleNodeID parent, ReadonlySpan<u32> departing_elements)
+{
+    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    StyleEngineFFI::style_engine_stage_all_children_departures(host(), parent.value(), departing_elements);
+}
+
 void StyleEngine::record_element_relinked(DOM::Element const& element, StyleNodeID assigned_slot, StyleNodeID old_assigned_slot, Optional<TreeScopeID> old_tree_scope)
 {
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);

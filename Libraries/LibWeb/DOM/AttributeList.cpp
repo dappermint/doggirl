@@ -10,7 +10,7 @@
 
 namespace Web::DOM {
 
-AttributeList::~AttributeList()
+void AttributeList::destroy()
 {
     // NB: libweb_rust defines this layout (see Rust/src/dom/element_core.rs), which it asserts too.
     static_assert(sizeof(AttributeList) == 56 && alignof(AttributeList) == 8);
@@ -23,8 +23,7 @@ AttributeList::~AttributeList()
     static_assert(offsetof(Attribute, value) == 8);
     static_assert(RustFFI::ATTRIBUTE_LIST_PREFIX_SIZE == 8);
 
-    if (m_list)
-        RustFFI::rust_dom_attribute_list_destroy(this);
+    RustFFI::rust_dom_attribute_list_destroy(this);
 }
 
 size_t AttributeList::capacity() const

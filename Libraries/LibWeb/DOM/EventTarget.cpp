@@ -1097,8 +1097,10 @@ void EventTarget::activation_behavior(Event const&)
 
 auto EventTarget::ensure_data() -> Data&
 {
-    if (!m_data)
+    if (!m_data) {
         m_data = make<Data>();
+        GC::mark_cell_needs_destruction(this);
+    }
     return *m_data;
 }
 

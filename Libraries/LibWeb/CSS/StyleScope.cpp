@@ -484,6 +484,16 @@ bool StyleRuleCache::has_size_container_queries() const
 
 void StyleScope::publish_cascade_layer_order(StyleSheetState* pending_attachment)
 {
+    if (!m_has_published_named_layer_order && pending_attachment) {
+        if (pending_attachment->disabled() || !pending_attachment->native_media_list().matches())
+            return;
+        auto const* pending_native = pending_attachment->shared_compiled_style_sheet()
+            ? pending_attachment->shared_compiled_style_sheet()->contents().native_sheet().handle()
+            : pending_attachment->native_sheet().handle();
+        if (!Parser::ValueParserFFI::rust_style_sheet_has_layer_names(pending_native))
+            return;
+    }
+
     Vector<Parser::ValueParserFFI::NativeStyleSheet const*> sheets;
     // An adopted sheet is announced before ObservableArray stores it. Include that pending
     // attachment so its layer order crosses the same transaction boundary as its rules.

@@ -5,8 +5,11 @@
  */
 
 #include <AK/HashTable.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
+#include <AK/ScopeGuard.h>
 #include <AK/SetUnion.h>
+#include <LibGC/DeferGC.h>
 #include <LibGC/RootHashTable.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/Animations/AnimationEffect.h>
@@ -52,6 +55,9 @@
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/MathML/TagNames.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
@@ -2219,46 +2225,109 @@ void record_subtree_disconnecting(DOM::Node& root)
         record_shadow_root_disconnecting(shadow_root);
 }
 
-void record_all_children_disconnecting(DOM::Node& parent)
+void record_all_children_disconnecting(DOM::Node& parent, Layout::NodeArena* layout_arena)
 {
     auto* style_engine = style_engine_for(parent);
-    if (auto const* hovered = style_engine ? hovered_element_of(parent.document().hovered_node()) : nullptr;
-        hovered && hovered != &parent && parent.is_shadow_including_inclusive_ancestor_of(*hovered)) {
-        style_engine->record_hover({});
+    if (!style_engine && !layout_arena)
+        return;
+
+    if (style_engine) {
+        if (auto const* hovered = hovered_element_of(parent.document().hovered_node()); hovered && hovered != &parent && parent.is_shadow_including_inclusive_ancestor_of(*hovered))
+            style_engine->record_hover({});
     }
-    if (auto* parent_element = as_if<DOM::Element>(parent); parent_element && style_engine_for_identified(*parent_element)) {
-        bool had_text = false;
-        for (auto const* child = parent.first_child(); child; child = child->next_sibling()) {
-            if (auto const* text = as_if<DOM::Text>(*child); text && !text->data().is_empty()) {
-                had_text = true;
-                break;
-            }
+
+    GC::DeferGC defer_gc(parent.heap());
+    struct DisconnectScratch {
+        Vector<u32> layout_style_nodes;
+        Vector<StyleNodeID> unlinked_top_level;
+        Vector<StyleNodeID> departing_element_ids;
+        Vector<DOM::Element*> departing_elements;
+        Vector<StyleNodeID> departing_text_ids;
+        Vector<DOM::Text*> departing_texts;
+        Vector<DOM::ShadowRoot*> shadow_roots;
+
+        void clear_keeping_capacity()
+        {
+            layout_style_nodes.clear_with_capacity();
+            unlinked_top_level.clear_with_capacity();
+            departing_element_ids.clear_with_capacity();
+            departing_elements.clear_with_capacity();
+            departing_text_ids.clear_with_capacity();
+            departing_texts.clear_with_capacity();
+            shadow_roots.clear_with_capacity();
         }
-        if (had_text)
-            record_feature(*parent_element, StyleEngineFFI::FfiFeatureKind::Emptiness, 0, StyleEngineFFI::FfiFeatureValueKind::Present, 0);
-    }
+    };
+    static thread_local NeverDestroyed<Optional<DisconnectScratch>> s_scratch;
+    DisconnectScratch scratch = s_scratch->has_value() ? s_scratch->release_value() : DisconnectScratch {};
+    ScopeGuard return_scratch = [&] {
+        scratch.clear_keeping_capacity();
+        if (!s_scratch->has_value())
+            *s_scratch = move(scratch);
+    };
+    auto& layout_style_nodes = scratch.layout_style_nodes;
+    auto& unlinked_top_level = scratch.unlinked_top_level;
+    auto& departing_element_ids = scratch.departing_element_ids;
+    auto& departing_elements = scratch.departing_elements;
+    auto& departing_text_ids = scratch.departing_text_ids;
+    auto& departing_texts = scratch.departing_texts;
+    auto& shadow_roots = scratch.shadow_roots;
+
     auto parent_id = parent.style_node_id();
     auto root_tree_scope = tree_scope_of(parent.root());
-    GC::RootVector<GC::Ref<DOM::ShadowRoot>> shadow_roots;
-    Vector<StyleNodeID, 64> departing_elements;
-    Vector<StyleNodeID, 64> departing_texts;
     auto& batch_document = parent.document();
+    bool had_non_empty_direct_text_child = false;
+
     for (auto* child = parent.first_child(); child; child = child->next_sibling()) {
-        if (auto identity = child->style_node_id(); style_engine && identity != no_style_node && !child->is_shadow_root())
-            StyleEngineFFI::style_engine_unlink_style_node_from_dom_order(style_engine->host(), identity, parent_id);
+        if (auto* direct_text = as_if<DOM::Text>(*child); direct_text && !direct_text->data().is_empty())
+            had_non_empty_direct_text_child = true;
+        if (style_engine) {
+            if (auto identity = child->style_node_id(); identity != no_style_node && !child->is_shadow_root())
+                unlinked_top_level.append(identity);
+        }
         auto disconnect_node = [&](DOM::Node& node, TreeScopeID) {
+            if (!style_engine) {
+                if (layout_arena) {
+                    if (auto style_node = Layout::Node::style_node_of(&node).value())
+                        layout_style_nodes.append(style_node);
+                }
+                return;
+            }
             if (auto* element = as_if<DOM::Element>(node)) {
                 element->set_child_style_arrivals_wait(false);
-                auto* batch = style_engine && &element->document() == &batch_document ? &departing_elements : nullptr;
-                record_element_disconnecting_with(*element, &node == child ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed, batch);
+                if (auto id = element->style_node_id(); id != no_style_node) {
+                    if (layout_arena)
+                        layout_style_nodes.append(id.value());
+                    if (&element->document() != &batch_document) {
+                        record_element_disconnecting_with(*element, &node == child ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed, nullptr);
+                        return;
+                    }
+                    if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
+                        HTML::assign_slottables_if_needed(*slot);
+                        for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
+                            auto* assigned_element = as_if<DOM::Element>(*slottable);
+                            if (!assigned_element || assigned_element->style_node_id() == no_style_node)
+                                continue;
+                            identify_style_tree_parent_of(*assigned_element, *style_engine);
+                            style_engine->record_element_relinked(*assigned_element, no_style_node, assigned_slot_identity_of(*assigned_element));
+                        }
+                    }
+                    style_engine->cancel_deferred_element_initial_features(*element);
+                    departing_element_ids.append(id);
+                    departing_elements.append(element);
+                }
             } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
-                shadow_roots.append(*shadow_root);
-            } else if (auto* text = as_if<DOM::Text>(node); text && style_engine && text->style_node_id() != no_style_node) {
-                auto text_style_node = text->style_node_id();
-                departing_texts.append(text_style_node);
-                if (&text->document() != &batch_document)
-                    text->document().style_computer().unregister_style_node(text_style_node);
-                text->set_style_node_id(no_style_node);
+                shadow_roots.append(shadow_root);
+            } else if (auto* text = as_if<DOM::Text>(node); text && text->style_node_id() != no_style_node) {
+                auto id = text->style_node_id();
+                if (layout_arena)
+                    layout_style_nodes.append(id.value());
+                departing_text_ids.append(id);
+                if (&text->document() != &batch_document) {
+                    text->document().style_computer().unregister_style_node(id);
+                    text->set_style_node_id(no_style_node);
+                } else {
+                    departing_texts.append(text);
+                }
             }
         };
         for (DOM::Node* node = child; node; node = next_in_light_dom_subtree(node, *child)) {
@@ -2269,17 +2338,49 @@ void record_all_children_disconnecting(DOM::Node& parent)
             }
         }
     }
-    if (style_engine) {
-        auto& style_computer = batch_document.style_computer();
-        if (!departing_elements.is_empty())
-            style_computer.unregister_element_style_nodes(departing_elements.span());
-        if (!departing_texts.is_empty()) {
-            style_computer.unregister_text_style_nodes(departing_texts.span());
-            StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
-        }
+
+    if (layout_arena && !layout_style_nodes.is_empty())
+        Layout::RustFFI::render_state_detach_remaining_rows_for_removal(layout_arena->host(), layout_style_nodes.span());
+
+    if (!style_engine)
+        return;
+
+    if (!unlinked_top_level.is_empty())
+        StyleEngineFFI::style_engine_unlink_style_nodes_from_dom_order(style_engine->host(), unlinked_top_level.span(), parent_id);
+
+    auto& style_computer = batch_document.style_computer();
+    if (!departing_element_ids.is_empty()) {
+        static_assert(sizeof(StyleNodeID) == sizeof(u32) && alignof(StyleNodeID) == alignof(u32));
+        ReadonlySpan<u32> departing_raw_ids { reinterpret_cast<u32 const*>(departing_element_ids.data()), departing_element_ids.size() };
+        auto style_tree_parent = (is<DOM::Element>(parent) || is<DOM::ShadowRoot>(parent)) ? parent_id : no_style_node;
+        style_engine->record_all_children_departures(style_tree_parent, departing_raw_ids);
+        style_computer.unregister_element_style_nodes(departing_element_ids.span());
+        for (auto* element : departing_elements)
+            element->set_style_node_id(no_style_node);
     }
-    for (auto const& shadow_root : shadow_roots)
-        record_shadow_root_disconnecting(shadow_root);
+
+    if (!departing_text_ids.is_empty()) {
+        Vector<StyleNodeID, 64> batch_text_ids;
+        if (departing_texts.size() == departing_text_ids.size()) {
+            style_computer.unregister_text_style_nodes(departing_text_ids.span());
+        } else if (!departing_texts.is_empty()) {
+            batch_text_ids.ensure_capacity(departing_texts.size());
+            for (auto* text : departing_texts)
+                batch_text_ids.unchecked_append(text->style_node_id());
+            style_computer.unregister_text_style_nodes(batch_text_ids.span());
+        }
+        for (auto* text : departing_texts)
+            text->set_style_node_id(no_style_node);
+        StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_text_ids.span());
+    }
+
+    for (auto* shadow_root : shadow_roots)
+        record_shadow_root_disconnecting(*shadow_root);
+
+    if (had_non_empty_direct_text_child) {
+        if (auto* parent_element = as_if<DOM::Element>(parent); parent_element && style_engine_for_identified(*parent_element))
+            record_feature(*parent_element, StyleEngineFFI::FfiFeatureKind::Emptiness, 0, StyleEngineFFI::FfiFeatureValueKind::Present, 0);
+    }
 }
 
 void record_shadow_root_connected(DOM::ShadowRoot& shadow_root)

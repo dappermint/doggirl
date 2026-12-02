@@ -1497,6 +1497,8 @@ void Heap::evacuate()
             set_marked(cell_move.to);
             if (block_descriptor_for(cell_move.from).has_cells_needing_finalization)
                 block_descriptor_for(cell_move.to).has_cells_needing_finalization = true;
+            if (block_descriptor_for(cell_move.from).has_cells_needing_destruction)
+                block_descriptor_for(cell_move.to).has_cells_needing_destruction = true;
             stats.moved.add(cell_size);
         }
         FFI::rust_gc_evacuation_forward_cells(m_evacuation, moves.data(), moves.size(), cell_size);
@@ -2172,24 +2174,9 @@ void Heap::finalize_unmarked_cells()
         auto* finalize = allocator.type_info().finalize;
         if (!finalize)
             continue;
-        bool const conditional = allocator.is_conditional_finalize();
-        allocator.for_each_block([&](auto& block) {
-            auto& descriptor = block_descriptor_for(&block);
-            if (conditional && !descriptor.has_cells_needing_finalization)
-                return IterationDecision::Continue;
-            auto first_cell = bit_cast<FlatPtr>(&block) + HeapBlock::cells_offset();
-            size_t const word_count = (descriptor.first_cell_index + descriptor.cell_count + 63) / 64;
-            VERIFY(word_count <= FFI::CELL_BITMAP_WORDS);
-            for (size_t word = 0; word < word_count; ++word) {
-                u64 dead = descriptor.allocated[word] & ~__atomic_load_n(&descriptor.marked[word], __ATOMIC_RELAXED);
-                while (dead) {
-                    size_t index = word * 64 + count_trailing_zeroes(dead);
-                    dead &= dead - 1;
-                    finalize(bit_cast<Cell*>(first_cell + (index - descriptor.first_cell_index) * descriptor.cell_size));
-                }
-            }
-            return IterationDecision::Continue;
-        });
+        FFI::rust_gc_allocator_finalize_unmarked(
+            allocator.rust_allocator({}),
+            reinterpret_cast<void (*)(void*)>(finalize));
     }
 }
 

@@ -62,6 +62,8 @@ pub struct AllocatorConfig {
     pub cell_state_dead: u8,
     pub traced_on_owner_thread_only: bool,
     pub movable: bool,
+    pub conditional_destructor: bool,
+    pub conditional_finalize: bool,
     /// Whether the allocator hands out large cells, each of its own size in blocks of its own, rather than cells of
     /// cell_size, which is then the smallest size of its cells. See allocate_large().
     pub large: bool,
@@ -272,6 +274,7 @@ impl Allocator {
             (*descriptor).being_swept = false;
             (*descriptor).usable = false;
             (*descriptor).has_cells_needing_finalization = false;
+            (*descriptor).has_cells_needing_destruction = false;
             AtomicPtr::from_ptr(&raw mut (*descriptor).evacuation).store(core::ptr::null_mut(), Ordering::Relaxed);
             (*descriptor).allocated = [0; CELL_BITMAP_WORDS];
         }
@@ -350,6 +353,7 @@ impl Allocator {
         unsafe {
             debug_assert!(!(*descriptor).usable && !(*descriptor).pending_sweep);
             (*descriptor).has_cells_needing_finalization = false;
+            (*descriptor).has_cells_needing_destruction = false;
             AtomicPtr::from_ptr(&raw mut (*descriptor).heap).store(core::ptr::null_mut(), Ordering::Release);
         }
         let blocks = self.release_tails(block);
@@ -551,19 +555,43 @@ impl Allocator {
         // SAFETY: As above.
         let cell_size = unsafe { (*descriptor).cell_size } as usize;
         let collected_before = stats.collected_cells;
-        if self.frees_without_touching_cells() {
+        if self.frees_without_touching_cells(descriptor) {
             // OPTIMIZATION: Cells without a destructor need nothing done but their allocated bits cleared, so the sweep
             //               never reads the cells that died, whose cache misses were most of its time.
             let allocated = self.allocated(block);
+            let mut live = 0usize;
             for word in 0..word_count {
-                let dead = allocated[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
-                if dead == 0 {
-                    continue;
+                let alloc = allocated[word];
+                let mark = self.mark_word(block, word).load(Ordering::Relaxed);
+                let surviving = alloc & mark;
+                let dead = alloc ^ surviving;
+                if mark != 0 {
+                    self.mark_word(block, word).store(0, Ordering::Relaxed);
                 }
-                kept_cell_died |= kept.is_some_and(|kept| kept[word] & dead != 0);
-                allocated[word] &= !dead;
-                stats.collected_cells += dead.count_ones() as usize;
+                live += surviving.count_ones() as usize;
+                if dead != 0 {
+                    kept_cell_died |= kept.is_some_and(|kept| kept[word] & dead != 0);
+                    allocated[word] = surviving;
+                    stats.collected_cells += dead.count_ones() as usize;
+                }
             }
+            // SAFETY: As above.
+            unsafe { (*descriptor).being_swept = false };
+            stats.collected_bytes += (stats.collected_cells - collected_before) * cell_size;
+            if kept_cell_died {
+                self.forget_cells_kept_by_pins(block);
+            }
+            stats.swept_blocks += 1;
+            if live == 0 {
+                stats.freed_blocks += self.release_block(block, defer_decommit);
+                return;
+            }
+            stats.live_cells += live;
+            stats.live_bytes += live * cell_size;
+            if live < self.cell_count && self.lists.borrow().local_block != block {
+                self.make_usable(block);
+            }
+            return;
         } else if !self.config.has_address_sanitizer
             && self.config.cell_state_offset != 0
             && let Some(destroy_cell) = self.config.destroy_cell
@@ -678,13 +706,61 @@ impl Allocator {
         }
     }
 
-    /// Whether sweeping can free dead cells by clearing their allocated bits alone: they have no destructor to run, no
-    /// cell of the heap has a side table entry to drop, and no sanitizer wants freed cells poisoned.
-    fn frees_without_touching_cells(&self) -> bool {
-        // SAFETY: An allocator whose cells have no destructor belongs to a live LibGC heap, used on this thread.
-        !cfg!(feature = "address-sanitizer")
-            && !self.destroys_cells
-            && !unsafe { has_cells_moved_since_hashed(self.config.heap) }
+    /// Whether sweeping can free dead cells by clearing their allocated bits alone: they have no destructor to run
+    /// (or none flagged in this block), no cell of the allocator has a side table entry to drop, and no sanitizer wants
+    /// freed cells poisoned.
+    fn frees_without_touching_cells(&self, descriptor: *const BlockDescriptor) -> bool {
+        // SAFETY: Only the owner thread accesses `has_cells_needing_destruction` and the heap's identity hash state.
+        !self.config.has_address_sanitizer
+            && !cfg!(feature = "address-sanitizer")
+            && (!self.destroys_cells
+                || (self.config.conditional_destructor && !unsafe { (*descriptor).has_cells_needing_destruction }))
+            && !(self.config.movable && unsafe { has_cells_moved_since_hashed(self.config.heap) })
+    }
+
+    fn finalize_unmarked(&self, finalize: unsafe extern "C" fn(*mut c_void)) {
+        let blocks = {
+            let lists = self.lists.borrow();
+            if lists.blocks.is_empty() {
+                return;
+            }
+            if self.config.conditional_finalize {
+                let mut flagged = Vec::new();
+                for &block in &lists.blocks {
+                    // SAFETY: Only the owner thread accesses `has_cells_needing_finalization`.
+                    if unsafe { (*self.descriptor(block)).has_cells_needing_finalization } {
+                        flagged.push(block);
+                    }
+                }
+                if flagged.is_empty() {
+                    return;
+                }
+                flagged
+            } else {
+                lists.blocks.clone()
+            }
+        };
+        let word_count = self.bitmap_word_count;
+        for block in blocks {
+            let descriptor = self.descriptor(block);
+            for word in 0..word_count {
+                // SAFETY: Only the owner thread accesses allocated and mark bits during post-mark finalization.
+                let (allocated, marked) = unsafe {
+                    (
+                        (*descriptor).allocated[word],
+                        (*descriptor).mark_word(word).load(Ordering::Relaxed),
+                    )
+                };
+                let mut dead = allocated & !marked;
+                while dead != 0 {
+                    let bit = dead.trailing_zeros() as usize;
+                    dead &= dead - 1;
+                    let cell = self.cell_address(block, word * 64 + bit);
+                    // SAFETY: The cell is allocated and unmarked, and `finalize` is the block's finalizer.
+                    unsafe { finalize(cell as *mut c_void) };
+                }
+            }
+        }
     }
 
     fn clear_marks(&self, block: usize) {
@@ -972,6 +1048,18 @@ pub unsafe extern "C" fn rust_gc_allocator_release_moved_cell(allocator: *const 
 
 /// # Safety
 ///
+/// As for allocator_from(), and `finalize` must be the block's finalizer function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_gc_allocator_finalize_unmarked(
+    allocator: *const Allocator,
+    finalize: unsafe extern "C" fn(*mut c_void),
+) {
+    // SAFETY: Forwarded from the caller.
+    abort_on_panic(|| unsafe { allocator_from(allocator) }.finalize_unmarked(finalize));
+}
+
+/// # Safety
+///
 /// As for allocator_from(), and `block` must be one of the allocator's blocks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_allocator_keep_cells_pinned(allocator: *const Allocator, block: *mut c_void) {
@@ -1038,6 +1126,16 @@ mod tests {
         }
 
         fn with_kind(cell_size: u32, large: bool) -> Box<TestHeap> {
+            Self::with_options(cell_size, large, !large, false, false)
+        }
+
+        fn with_options(
+            cell_size: u32,
+            large: bool,
+            movable: bool,
+            conditional_destructor: bool,
+            conditional_finalize: bool,
+        ) -> Box<TestHeap> {
             let base = region_base();
             let mut heap = Box::new(TestHeap {
                 allocator: core::ptr::null_mut(),
@@ -1063,7 +1161,9 @@ mod tests {
                 cell_state_live: 0,
                 cell_state_dead: 1,
                 traced_on_owner_thread_only: false,
-                movable: !large,
+                movable,
+                conditional_destructor,
+                conditional_finalize,
                 large,
                 has_address_sanitizer: false,
                 context: &raw mut *heap as *mut c_void,
@@ -1376,5 +1476,40 @@ mod tests {
         // One of the cells it kept dies.
         heap.collect(&cells[1..]);
         assert!(!kept_by_pins());
+    }
+
+    #[test]
+    fn conditional_destructor_and_finalize_skip_unflagged_blocks_and_run_flagged_ones() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static FINALIZED_CELLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_finalize(_: *mut c_void) {
+            FINALIZED_CELLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        FINALIZED_CELLS.store(0, Ordering::Relaxed);
+        let heap = TestHeap::with_options(128, false, false, true, true);
+        let cell_count = heap.allocator().cell_count;
+        let cells: Vec<usize> = (0..cell_count * 2).map(|_| heap.allocate()).collect();
+        let first_block = cells[0] & !(BLOCK_SIZE - 1);
+        let second_block = cells[cell_count] & !(BLOCK_SIZE - 1);
+        assert_ne!(first_block, second_block);
+
+        // SAFETY: Only this test accesses the descriptors.
+        unsafe {
+            (*heap.allocator().descriptor(second_block)).has_cells_needing_destruction = true;
+            (*heap.allocator().descriptor(second_block)).has_cells_needing_finalization = true;
+        }
+        heap.allocator().give_back_local_free_cells();
+        heap.mark(cells[0]);
+        heap.mark(cells[cell_count]);
+        heap.allocator().finalize_unmarked(count_finalize);
+        assert_eq!(FINALIZED_CELLS.load(Ordering::Relaxed), cell_count - 1);
+
+        heap.allocator().start_sweep();
+        let mut stats = SweepStats::default();
+        while heap.allocator().sweep_next_block(true, &mut stats) {}
+        assert_eq!(stats.collected_cells, 2 * (cell_count - 1));
+        assert_eq!(heap.freed.borrow().len(), cell_count - 1);
+        assert!(heap.freed.borrow().iter().all(|&(cell, _)| (cell & !(BLOCK_SIZE - 1)) == second_block));
     }
 }

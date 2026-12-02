@@ -23,19 +23,6 @@ ClassNames& ClassNames::operator=(ClassNames&& other)
     return *this;
 }
 
-ClassNames::~ClassNames()
-{
-    // NB: libweb_rust keeps the classes, with a mirror of this layout (see Rust/src/dom/element_core.rs).
-    static_assert(sizeof(ClassNames) == 24 && alignof(ClassNames) == 8);
-    static_assert(offsetof(ClassNames, m_size) == 0);
-    static_assert(offsetof(ClassNames, m_capacity) == 4);
-    static_assert(offsetof(ClassNames, m_outline_buffer) == 8);
-    static_assert(offsetof(ClassNames, m_inline_class) == 16);
-    // NB: Classes that never held one hold no storage.
-    if (m_size != 0)
-        clear();
-}
-
 void ClassNames::take_classes_of(ClassNames& other)
 {
     m_size = exchange(other.m_size, 0);
@@ -51,6 +38,12 @@ void ClassNames::append(Utf16FlyString class_name)
 
 void ClassNames::clear()
 {
+    // NB: libweb_rust keeps the classes, with a mirror of this layout (see Rust/src/dom/element_core.rs).
+    static_assert(sizeof(ClassNames) == 24 && alignof(ClassNames) == 8);
+    static_assert(offsetof(ClassNames, m_size) == 0);
+    static_assert(offsetof(ClassNames, m_capacity) == 4);
+    static_assert(offsetof(ClassNames, m_outline_buffer) == 8);
+    static_assert(offsetof(ClassNames, m_inline_class) == 16);
     RustFFI::rust_dom_class_names_clear(this);
 }
 

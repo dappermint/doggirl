@@ -9,6 +9,7 @@
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
@@ -44,6 +45,7 @@ namespace Web::SVG {
 SVGFilterElement::SVGFilterElement(DOM::RustMadePrefix prefix)
     : SVGElement(prefix)
 {
+    document().set_has_svg_paint_resource_element();
 }
 
 void SVGFilterElement::visit_edges(Cell::Visitor& visitor)

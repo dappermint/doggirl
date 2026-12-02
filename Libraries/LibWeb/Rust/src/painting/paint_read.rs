@@ -258,6 +258,11 @@ pub(crate) trait PaintRead: GeometryRead {
         true
     }
 
+    /// Whether any row in the document has ever been an SVG resource box (`<mask>`, `<clipPath>`, `<pattern>`).
+    fn may_have_svg_resource_box(&self) -> bool {
+        true
+    }
+
     /// The box whose content box supplies a node's layout coordinate space. An in-flow node uses the nearest ancestor
     /// that forms a containing block for its children. An absolutely positioned node uses its positioning containing
     /// block, or that inline's in-flow containing block when the positioning containing block is inline. A fixed-position
@@ -541,6 +546,10 @@ impl<Live: AsRef<LayoutNodeArena> + LiveAbsoluteRects> PaintRead for Live {
 
     fn may_have_non_normal_mix_blend_mode(&self) -> bool {
         self.as_ref().may_have_non_normal_mix_blend_mode()
+    }
+
+    fn may_have_svg_resource_box(&self) -> bool {
+        self.as_ref().may_have_svg_resource_box()
     }
 }
 

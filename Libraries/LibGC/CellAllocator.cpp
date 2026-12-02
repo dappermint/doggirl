@@ -131,6 +131,8 @@ CellAllocator::CellAllocator(Heap& heap, CellAllocatorDescriptorBase& descriptor
         .cell_state_dead = to_underlying(Cell::State::Dead),
         .traced_on_owner_thread_only = descriptor.trace_thread() == TraceThread::OwnerThreadOnly,
         .movable = descriptor.is_movable(),
+        .conditional_destructor = descriptor.is_conditional_destructor(),
+        .conditional_finalize = descriptor.is_conditional_finalize(),
         .large = descriptor.is_large(),
 #ifdef HAS_ADDRESS_SANITIZER
         .has_address_sanitizer = true,

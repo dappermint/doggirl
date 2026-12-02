@@ -1365,6 +1365,8 @@ pub(crate) struct LayoutNodeArena {
     may_have_scroll_snap_areas: bool,
     /// Whether a row has ever been given a style with a non-normal `mix-blend-mode`.
     may_have_non_normal_mix_blend_mode: bool,
+    /// Whether any row in the arena has ever been stamped as an SVG resource box (`<mask>`, `<clipPath>`, `<pattern>`).
+    may_have_svg_resource_box: bool,
     /// The rows whose replaced content facts each layout derives again, each once, which a row leaves as it dies: see
     /// [`Self::enroll_node_for_replaced_content_facts_sync`].
     nodes_enrolled_for_replaced_content_facts_sync: Vec<NodeSlotId>,
@@ -1529,6 +1531,7 @@ impl LayoutNodeArena {
             may_have_auto_content_visibility: false,
             may_have_scroll_snap_areas: false,
             may_have_non_normal_mix_blend_mode: false,
+            may_have_svg_resource_box: false,
             nodes_enrolled_for_replaced_content_facts_sync: Vec::new(),
             owned_image_natural_sizes: Default::default(),
             document_svg_root_natural_size: None,
@@ -1650,6 +1653,7 @@ impl LayoutNodeArena {
             self.slot_is_live(slot),
             "layout node arena bound a shell to a dead slot"
         );
+        self.may_have_svg_resource_box |= super::node_facts::kind_is_svg_resource_box(construction_facts.kind);
         let mut data = self.write_shape(slot);
         data.set_kind(construction_facts.kind);
         data.set_flags(super::node_facts::construction_flags(
@@ -4786,6 +4790,7 @@ impl LayoutNodeArena {
         let construction_facts = style_node.map_or(0, |style_node| {
             self.with_style_store(|engine| engine.element_construction_facts(style_node))
         });
+        self.may_have_svg_resource_box |= super::node_facts::kind_is_svg_resource_box(kind);
         let mut data = self.write_shape(slot);
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, false, construction_facts));
@@ -4871,6 +4876,7 @@ impl LayoutNodeArena {
         );
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, true, 0));
+        self.may_have_svg_resource_box |= super::node_facts::kind_is_svg_resource_box(kind);
         self.set_node_generated_for(slot, generated_for, Some(generator));
         let published = self.with_style_engine(|engine| {
             let record = engine
@@ -4936,6 +4942,7 @@ impl LayoutNodeArena {
         assert!(derived.record != 0);
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, true, 0));
+        self.may_have_svg_resource_box |= super::node_facts::kind_is_svg_resource_box(kind);
         self.replace_style_record(slot.slot_index() as usize, derived.record);
         self.style_record_pins[slot.slot_index() as usize] = ArenaStylePin::Derived;
         let mut data = self.write_shape(slot);
@@ -6473,6 +6480,10 @@ impl LayoutNodeArena {
 
     pub(crate) fn may_have_non_normal_mix_blend_mode(&self) -> bool {
         self.may_have_non_normal_mix_blend_mode
+    }
+
+    pub(crate) fn may_have_svg_resource_box(&self) -> bool {
+        self.may_have_svg_resource_box
     }
 
     #[inline]

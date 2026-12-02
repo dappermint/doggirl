@@ -288,6 +288,8 @@ pub(super) fn connected_insertion_steps_do_nothing(
     node: NodeRef,
     subtree_root: NodeRef,
     facts: &ConnectedInsertionFacts,
+    subtree_root_verified_document: bool,
+    may_have_form_or_fieldset_in_subtree: bool,
 ) -> bool {
     if !facts.eligible {
         return false;
@@ -296,10 +298,11 @@ pub(super) fn connected_insertion_steps_do_nothing(
         return false;
     };
     if !node.is_connected()
-        || node.root().node_type() != NodeType::DOCUMENT_NODE
+        || (!subtree_root_verified_document
+            && (node.root().node_type() != NodeType::DOCUMENT_NODE
+                || node.document_core().may_have_blocking_wheel_event_listener()))
         || parent.core().is_in_editable_subtree()
         || node.core().style_node_id().is_some()
-        || node.document_core().may_have_blocking_wheel_event_listener()
         || node.associated_animation_count_in_subtree().get() != 0
     {
         return false;
@@ -329,7 +332,7 @@ pub(super) fn connected_insertion_steps_do_nothing(
     };
     if class_id.steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS) != 0 {
         if facts.parent_has_form_or_fieldset_ancestor
-            || has_form_or_fieldset_ancestor_within_subtree(node, subtree_root)
+            || (may_have_form_or_fieldset_in_subtree && has_form_or_fieldset_ancestor_within_subtree(node, subtree_root))
         {
             return false;
         }

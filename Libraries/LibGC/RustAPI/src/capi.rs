@@ -156,6 +156,8 @@ unsafe extern "C" {
     pub fn gc_allocator_destroy(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_traced_on_owner_thread_only(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_movable(allocator: *mut GCAllocator);
+    pub fn gc_allocator_set_conditional_destructor(allocator: *mut GCAllocator);
+    pub fn gc_cell_mark_needs_destruction(cell: *const c_void);
     pub fn gc_allocator_set_conditional_finalize(allocator: *mut GCAllocator);
     pub fn gc_cell_mark_needs_finalization(cell: *const c_void);
     pub fn gc_allocator_set_large(allocator: *mut GCAllocator);

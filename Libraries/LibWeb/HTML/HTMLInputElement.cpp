@@ -139,42 +139,48 @@ void HTMLInputElement::set_user_validity(bool flag)
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
+void HTMLInputElement::RareInputData::visit_edges(Cell::Visitor& visitor)
+{
+    visitor.visit(search_clear_button);
+    visitor.visit(date_time_fields_container);
+    for (auto const& field : date_time_fields)
+        visitor.visit(field.element);
+    visitor.visit(image_button_alt_text_node);
+    visitor.visit(up_button_element);
+    visitor.visit(down_button_element);
+    visitor.visit(color_well_element);
+    visitor.visit(file_button);
+    visitor.visit(file_label);
+    visitor.visit(slider_runnable_track);
+    visitor.visit(slider_progress_element);
+    visitor.visit(slider_thumb_container);
+    visitor.visit(slider_thumb);
+    visitor.visit(slider_ticks_element);
+    visitor.visit(slider_drag_mousemove_listener);
+    visitor.visit(slider_drag_mouseup_listener);
+    visitor.visit(resource_request);
+    visitor.visit(selected_files);
+}
+
 void HTMLInputElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_inner_text_element);
     FormAssociatedTextControlElement::visit_edges(visitor);
-    visitor.visit(m_date_time_fields_container);
-    for (auto const& field : m_date_time_fields)
-        visitor.visit(field.element);
-    visitor.visit(m_image_button_alt_text_node);
     visitor.visit(m_placeholder_element);
-    visitor.visit(m_search_clear_button);
     visitor.visit(m_placeholder_text_node);
-    visitor.visit(m_up_button_element);
-    visitor.visit(m_down_button_element);
-    visitor.visit(m_color_well_element);
-    visitor.visit(m_file_button);
-    visitor.visit(m_file_label);
     visitor.visit(m_radio_button_group_membership.legacy_pre_activation_behavior_checked_element_in_group);
     visitor.visit(m_radio_button_group_membership.scope);
-    visitor.visit(m_selected_files);
-    visitor.visit(m_slider_runnable_track);
-    visitor.visit(m_slider_progress_element);
-    visitor.visit(m_slider_thumb_container);
-    visitor.visit(m_slider_thumb);
-    visitor.visit(m_slider_ticks_element);
-    visitor.visit(m_slider_drag_mousemove_listener);
-    visitor.visit(m_slider_drag_mouseup_listener);
-    visitor.visit(m_resource_request);
+    if (m_rare_input_data)
+        m_rare_input_data->visit_edges(visitor);
 }
 
 void HTMLInputElement::adopted_from(DOM::Document& old_document)
 {
     Base::adopted_from(old_document);
 
-    if (m_load_event_delayer.has_value())
-        m_load_event_delayer.emplace(document());
+    if (m_rare_input_data && m_rare_input_data->load_event_delayer.has_value())
+        m_rare_input_data->load_event_delayer.emplace(document());
 
     // NB: See handle_src_attribute().
     if (old_document.is_temporary_document_for_fragment_parsing()) {
@@ -346,7 +352,7 @@ Optional<regex::ECMAScriptRegex> HTMLInputElement::compiled_pattern_regular_expr
 //     of its line, which keeps the name's extension in view.
 bool HTMLInputElement::should_apply_middle_ellipsis() const
 {
-    return type_state() == TypeAttributeState::FileUpload && (!m_selected_files || m_selected_files->length() <= 1);
+    return type_state() == TypeAttributeState::FileUpload && (!m_rare_input_data || !m_rare_input_data->selected_files || m_rare_input_data->selected_files->length() <= 1);
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
@@ -358,9 +364,10 @@ GC::Ptr<FileAPI::FileList> HTMLInputElement::files()
     if (type_state() != TypeAttributeState::FileUpload)
         return nullptr;
 
-    if (!m_selected_files)
-        m_selected_files = FileAPI::FileList::create();
-    return m_selected_files;
+    auto& rare_data = ensure_rare_input_data();
+    if (!rare_data.selected_files)
+        rare_data.selected_files = FileAPI::FileList::create();
+    return rare_data.selected_files;
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-files
@@ -371,7 +378,7 @@ void HTMLInputElement::set_files(GC::Ptr<FileAPI::FileList> files)
         return;
 
     // 2. Replace the element's selected files with the given value.
-    m_selected_files = files;
+    ensure_rare_input_data().selected_files = files;
     update_file_input_shadow_tree();
 }
 
@@ -584,7 +591,7 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
             CSSPixels x { mouse_event->offset_x() };
             CSSPixels y { mouse_event->offset_y() };
 
-            m_selected_coordinate = { x.to_int(), y.to_int() };
+            ensure_rare_input_data().selected_coordinate = { x.to_int(), y.to_int() };
         }
 
         // 4. Submit the element's form owner from the element with userInvolvement set to event's user navigation involvement.
@@ -700,11 +707,12 @@ void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, Multi
     auto multiple = has_attribute(HTML::AttributeNames::multiple);
 
     // 1. Update element's selected files so that it represents the user's selection.
-    if (m_selected_files && multiple && multiple_handling == MultipleHandling::Append) {
+    auto& rare_data = ensure_rare_input_data();
+    if (rare_data.selected_files && multiple && multiple_handling == MultipleHandling::Append) {
         for (size_t i = 0; i < files->length(); ++i)
-            m_selected_files->add_file(*files->item(i));
+            rare_data.selected_files->add_file(*files->item(i));
     } else {
-        m_selected_files = files;
+        rare_data.selected_files = files;
     }
 
     update_file_input_shadow_tree();
@@ -748,11 +756,12 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
         set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return false;
     case DOM::RustFFI::InputStep::EmptySelectedFiles:
-        if (m_selected_files)
-            m_selected_files = FileAPI::FileList::create();
+        if (m_rare_input_data && m_rare_input_data->selected_files)
+            m_rare_input_data->selected_files = FileAPI::FileList::create();
         return false;
     case DOM::RustFFI::InputStep::ClearSelectedFiles:
-        m_selected_files = nullptr;
+        if (m_rare_input_data)
+            m_rare_input_data->selected_files = nullptr;
         update_file_input_shadow_tree();
         return false;
     case DOM::RustFFI::InputStep::ShowValueSetByScript: {
@@ -773,10 +782,10 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
                 set_the_selection_range(value.length_in_code_units(), value.length_in_code_units(), SelectionDirection::None, SelectionSource::ValueChange);
 
             update_shadow_tree();
-        } else if (!m_date_time_fields.is_empty()) {
+        } else if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty()) {
             // NB: Setting the value replaces what the user typed into the date and time fields, even when the value
             //     stays the same, as it does for fields that do not yet make a value.
-            m_date_time_fields_value = {};
+            m_rare_input_data->date_time_fields_value = {};
             CSS::Invalidation::invalidate_style_after_validity_change(*this);
             update_shadow_tree();
         }
@@ -793,7 +802,8 @@ bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
             relevant_value_was_changed();
 
         // NB: Resetting the value also forgets what the user typed into the date and time fields.
-        m_date_time_fields_value = {};
+        if (m_rare_input_data)
+            m_rare_input_data->date_time_fields_value = {};
         update_shadow_tree();
         return false;
     case DOM::RustFFI::InputStep::UserInteractionDidChangeValue:
@@ -816,8 +826,8 @@ Utf16String HTMLInputElement::input_string(DOM::RustFFI::InputString string, Utf
     case DOM::RustFFI::InputString::UpdateColorWellControlColor:
         return update_a_color_well_control_color(value);
     case DOM::RustFFI::InputString::Filename:
-        if (m_selected_files && m_selected_files->item(0))
-            return Utf16String::formatted("C:\\fakepath\\{}", m_selected_files->item(0)->name());
+        if (m_rare_input_data && m_rare_input_data->selected_files && m_rare_input_data->selected_files->item(0))
+            return Utf16String::formatted("C:\\fakepath\\{}", m_rare_input_data->selected_files->item(0)->name());
         return {};
     }
     VERIFY_NOT_REACHED();
@@ -937,11 +947,11 @@ void HTMLInputElement::update_text_input_decorations()
     // so `:placeholder-shown` moves with it and the style engine has to be told.
     CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
 
-    if (m_search_clear_button) {
+    if (m_rare_input_data && m_rare_input_data->search_clear_button) {
         if (m_text_control_core.value.is_empty())
-            set_own_inline_style(*m_search_clear_button, hidden_text_input_decoration_style());
+            set_own_inline_style(*m_rare_input_data->search_clear_button, hidden_text_input_decoration_style());
         else
-            m_search_clear_button->set_inline_style(nullptr);
+            m_rare_input_data->search_clear_button->set_inline_style(nullptr);
     }
 
     if (!m_placeholder_element)
@@ -991,14 +1001,14 @@ void HTMLInputElement::update_text_input_shadow_tree()
     update_text_input_decorations();
     update_date_time_fields();
 
-    if (type_state() == TypeAttributeState::Number && m_up_button_element && m_down_button_element) {
+    if (type_state() == TypeAttributeState::Number && m_rare_input_data && m_rare_input_data->up_button_element && m_rare_input_data->down_button_element) {
         // The `textfield` appearance is used to hide the stepper buttons.
         if (auto style = computed_style(); style && style->appearance() == CSS::Appearance::Textfield) {
-            set_own_inline_style(*m_up_button_element, stepper_button_style_when_hidden());
-            set_own_inline_style(*m_down_button_element, stepper_button_style_when_hidden());
+            set_own_inline_style(*m_rare_input_data->up_button_element, stepper_button_style_when_hidden());
+            set_own_inline_style(*m_rare_input_data->down_button_element, stepper_button_style_when_hidden());
         } else {
-            set_own_inline_style(*m_up_button_element, stepper_button_style_when_visible());
-            set_own_inline_style(*m_down_button_element, stepper_button_style_when_visible());
+            set_own_inline_style(*m_rare_input_data->up_button_element, stepper_button_style_when_visible());
+            set_own_inline_style(*m_rare_input_data->down_button_element, stepper_button_style_when_visible());
         }
     }
 }
@@ -1132,18 +1142,19 @@ void HTMLInputElement::create_image_button_alt_text_shadow_tree()
     // Keep the wrapper from introducing a block or a bidi isolate so the fallback behaves as
     // ordinary phrasing content.
     wrapper->set_attribute_value(HTML::AttributeNames::style, "display: inline; unicode-bidi: normal;"_utf16);
-    m_image_button_alt_text_node = DOM::Text::create(document(), get_attribute_value(HTML::AttributeNames::alt));
-    MUST(wrapper->append_child(*m_image_button_alt_text_node));
+    auto& alt_text_node = ensure_rare_input_data().image_button_alt_text_node;
+    alt_text_node = DOM::Text::create(document(), get_attribute_value(HTML::AttributeNames::alt));
+    MUST(wrapper->append_child(*alt_text_node));
     MUST(shadow_root->append_child(*wrapper));
 }
 
 void HTMLInputElement::remove_image_button_alt_text_shadow_tree()
 {
-    if (!m_image_button_alt_text_node)
+    if (!m_rare_input_data || !m_rare_input_data->image_button_alt_text_node)
         return;
 
     set_shadow_root(nullptr);
-    m_image_button_alt_text_node = nullptr;
+    m_rare_input_data->image_button_alt_text_node = nullptr;
 }
 
 void HTMLInputElement::update_image_button_alt_text_shadow_tree()
@@ -1160,12 +1171,12 @@ void HTMLInputElement::update_image_button_alt_text_shadow_tree()
         return;
     }
 
-    if (!m_image_button_alt_text_node) {
+    if (!m_rare_input_data || !m_rare_input_data->image_button_alt_text_node) {
         create_image_button_alt_text_shadow_tree();
         return;
     }
 
-    m_image_button_alt_text_node->set_data(alt_text);
+    m_rare_input_data->image_button_alt_text_node->set_data(alt_text);
 }
 
 void HTMLInputElement::create_text_input_shadow_tree()
@@ -1212,15 +1223,18 @@ void HTMLInputElement::create_text_input_shadow_tree()
         MUST(element->append_child(*text_container));
     }
 
-    m_date_time_fields_container = nullptr;
-    m_date_time_fields.clear();
+    if (m_rare_input_data) {
+        m_rare_input_data->date_time_fields_container = nullptr;
+        m_rare_input_data->date_time_fields.clear();
+    }
     if (has_date_picker()) {
         // NB: Date and time inputs are edited one field at a time, so they have no editable text.
         m_inner_text_element = nullptr;
         m_text_node = nullptr;
-        m_date_time_fields_container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-        m_date_time_fields_container->set_attribute_value(HTML::AttributeNames::style, "flex: 1; min-width: 0; height: 1lh; overflow: hidden; white-space: pre;"_utf16);
-        MUST(text_container->append_child(*m_date_time_fields_container));
+        auto& container = ensure_rare_input_data().date_time_fields_container;
+        container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+        container->set_attribute_value(HTML::AttributeNames::style, "flex: 1; min-width: 0; height: 1lh; overflow: hidden; white-space: pre;"_utf16);
+        MUST(text_container->append_child(*container));
         create_date_time_fields();
     }
 
@@ -1259,37 +1273,39 @@ void HTMLInputElement::create_text_input_shadow_tree()
     MUST(m_placeholder_element->append_child(*m_placeholder_text_node));
 
     if (type_state() == TypeAttributeState::Search) {
-        m_search_clear_button = MUST(DOM::create_element(document(), TagNames::button, Namespace::HTML));
-        m_search_clear_button->set_attribute_value(AttributeNames::type, "button"_utf16);
-        m_search_clear_button->set_attribute_value(ARIA::AttributeNames::aria_label, "Clear search"_utf16);
-        MUST(m_search_clear_button->set_text_content(u"\N{MULTIPLICATION SIGN}"_utf16));
-        MUST(element->append_child(*m_search_clear_button));
-        m_search_clear_button->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::WebkitSearchCancelButton);
+        auto& search_clear_button = ensure_rare_input_data().search_clear_button;
+        search_clear_button = MUST(DOM::create_element(document(), TagNames::button, Namespace::HTML));
+        search_clear_button->set_attribute_value(AttributeNames::type, "button"_utf16);
+        search_clear_button->set_attribute_value(ARIA::AttributeNames::aria_label, "Clear search"_utf16);
+        MUST(search_clear_button->set_text_content(u"\N{MULTIPLICATION SIGN}"_utf16));
+        MUST(element->append_child(*search_clear_button));
+        search_clear_button->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::WebkitSearchCancelButton);
     }
     if (type_state() == TypeAttributeState::Number) {
         // NB: The buttons start out with the style they have when shown, so that the style application that follows
         //     only rewrites their declarations when appearance hides them.
+        auto& rare_data = ensure_rare_input_data();
 
         auto stepper_container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
         stepper_container->set_attribute_value(HTML::AttributeNames::style, "display: flex; flex-direction: column; align-self: stretch;"_utf16);
         MUST(element->append_child(stepper_container));
 
         // Up button
-        m_up_button_element = MUST(DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML));
-        set_own_inline_style(*m_up_button_element, stepper_button_style_when_visible());
+        rare_data.up_button_element = MUST(DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML));
+        set_own_inline_style(*rare_data.up_button_element, stepper_button_style_when_visible());
 
         auto up_button_svg = MUST(DOM::create_element(document(), SVG::TagNames::svg, Namespace::SVG));
         up_button_svg->set_attribute_value(HTML::AttributeNames::style, "width: 0.7em; height: 0.5em;"_utf16);
         up_button_svg->set_attribute_value(SVG::AttributeNames::xmlns, Namespace::SVG.to_utf16_string());
         up_button_svg->set_attribute_value(SVG::AttributeNames::viewBox, "5 7 14 10"_utf16);
-        MUST(m_up_button_element->append_child(up_button_svg));
+        MUST(rare_data.up_button_element->append_child(up_button_svg));
 
         auto up_button_svg_path = MUST(DOM::create_element(document(), SVG::TagNames::path, Namespace::SVG));
         up_button_svg_path->set_attribute_value(SVG::AttributeNames::fill, "currentColor"_utf16);
         up_button_svg_path->set_attribute_value(SVG::AttributeNames::d, "M7.41,15.41L12,10.83L16.59,15.41L18,14L12,8L6,14L7.41,15.41Z"_utf16);
         MUST(up_button_svg->append_child(up_button_svg_path));
 
-        MUST(stepper_container->append_child(*m_up_button_element));
+        MUST(stepper_container->append_child(*rare_data.up_button_element));
 
         auto mouseup_callback_function = JS::NativeFunction::create(
             HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
@@ -1308,25 +1324,25 @@ void HTMLInputElement::create_text_input_shadow_tree()
             }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto step_up_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*up_callback_function, HTML::relevant_realm(*this));
-        m_up_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_up_callback), {});
-        m_up_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
+        rare_data.up_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_up_callback), {});
+        rare_data.up_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
 
         // Down button
-        m_down_button_element = MUST(DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML));
-        set_own_inline_style(*m_down_button_element, stepper_button_style_when_visible());
+        rare_data.down_button_element = MUST(DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML));
+        set_own_inline_style(*rare_data.down_button_element, stepper_button_style_when_visible());
 
         auto down_button_svg = MUST(DOM::create_element(document(), SVG::TagNames::svg, Namespace::SVG));
         down_button_svg->set_attribute_value(HTML::AttributeNames::style, "width: 0.7em; height: 0.5em;"_utf16);
         down_button_svg->set_attribute_value(SVG::AttributeNames::xmlns, Namespace::SVG.to_utf16_string());
         down_button_svg->set_attribute_value(SVG::AttributeNames::viewBox, "5 7 14 10"_utf16);
-        MUST(m_down_button_element->append_child(down_button_svg));
+        MUST(rare_data.down_button_element->append_child(down_button_svg));
 
         auto down_button_svg_path = MUST(DOM::create_element(document(), SVG::TagNames::path, Namespace::SVG));
         down_button_svg_path->set_attribute_value(SVG::AttributeNames::fill, "currentColor"_utf16);
         down_button_svg_path->set_attribute_value(SVG::AttributeNames::d, "M7.41,8.58L12,13.17L16.59,8.58L18,10L12,16L6,10L7.41,8.58Z"_utf16);
         MUST(down_button_svg->append_child(down_button_svg_path));
 
-        MUST(stepper_container->append_child(*m_down_button_element));
+        MUST(stepper_container->append_child(*rare_data.down_button_element));
 
         auto down_callback_function = JS::NativeFunction::create(
             HTML::relevant_realm(*this), GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
@@ -1335,8 +1351,8 @@ void HTMLInputElement::create_text_input_shadow_tree()
             }),
             0, Utf16FlyString {}, &HTML::relevant_realm(*this));
         auto step_down_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*down_callback_function, HTML::relevant_realm(*this));
-        m_down_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_down_callback), {});
-        m_down_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
+        rare_data.down_button_element->add_event_listener(UIEvents::EventNames::mousedown, DOM::IDLEventListener::create(step_down_callback), {});
+        rare_data.down_button_element->add_event_listener(UIEvents::EventNames::mouseup, DOM::IDLEventListener::create(mouseup_callback), {});
     }
 
     if (has_date_picker()) {
@@ -1386,18 +1402,19 @@ void HTMLInputElement::create_color_input_shadow_tree()
     MUST(shadow_root->append_child(swatch_wrapper));
     swatch_wrapper->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::WebkitColorSwatchWrapper);
 
-    m_color_well_element = DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
-    MUST(m_color_well_element->style()->set_property(CSS::PropertyID::BackgroundColor, color.utf16_view()));
-    MUST(swatch_wrapper->append_child(*m_color_well_element));
-    m_color_well_element->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::ColorSwatch);
+    auto& color_well = ensure_rare_input_data().color_well_element;
+    color_well = DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
+    MUST(color_well->style()->set_property(CSS::PropertyID::BackgroundColor, color.utf16_view()));
+    MUST(swatch_wrapper->append_child(*color_well));
+    color_well->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::ColorSwatch);
 }
 
 void HTMLInputElement::update_color_well_element()
 {
-    if (!m_color_well_element)
+    if (!m_rare_input_data || !m_rare_input_data->color_well_element)
         return;
 
-    MUST(m_color_well_element->style()->set_property(CSS::PropertyID::BackgroundColor, m_text_control_core.value.utf16_view()));
+    MUST(m_rare_input_data->color_well_element->style()->set_property(CSS::PropertyID::BackgroundColor, m_text_control_core.value.utf16_view()));
 }
 
 void HTMLInputElement::create_file_input_shadow_tree()
@@ -1406,12 +1423,13 @@ void HTMLInputElement::create_file_input_shadow_tree()
     shadow_root->set_user_agent_internal(true);
     set_shadow_root(shadow_root);
 
-    m_file_button = DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
-    MUST(shadow_root->append_child(*m_file_button));
-    m_file_button->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::FileSelectorButton);
+    auto& rare_data = ensure_rare_input_data();
+    rare_data.file_button = DOM::create_element(document(), HTML::TagNames::button, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
+    MUST(shadow_root->append_child(*rare_data.file_button));
+    rare_data.file_button->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::FileSelectorButton);
 
-    m_file_label = DOM::create_element(document(), HTML::TagNames::label, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
-    m_file_label->set_attribute_value(HTML::AttributeNames::style, "padding-left: 4px;"_utf16);
+    rare_data.file_label = DOM::create_element(document(), HTML::TagNames::label, Namespace::HTML).release_value_but_fixme_should_propagate_errors();
+    rare_data.file_label->set_attribute_value(HTML::AttributeNames::style, "padding-left: 4px;"_utf16);
 
     auto on_button_click = GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](auto& self, JS::VM&) {
         self.show_the_picker_if_applicable();
@@ -1421,11 +1439,11 @@ void HTMLInputElement::create_file_input_shadow_tree()
     auto& realm = HTML::relevant_realm(*this);
     auto on_button_click_function = JS::NativeFunction::create(realm, on_button_click, 0, Utf16FlyString {}, &realm);
     auto on_button_click_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(on_button_click_function, realm);
-    m_file_button->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
+    rare_data.file_button->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
 
     update_file_input_shadow_tree();
 
-    MUST(shadow_root->append_child(*m_file_label));
+    MUST(shadow_root->append_child(*rare_data.file_label));
 }
 
 // NB: A file name can hold line breaks, which would start new lines in the label that shows it on one line. The label
@@ -1452,19 +1470,20 @@ static Utf16String file_name_for_label(Utf16String const& name)
 
 void HTMLInputElement::update_file_input_shadow_tree()
 {
-    if (!m_file_button || !m_file_label)
+    auto* rare_data = rare_input_data();
+    if (!rare_data || !rare_data->file_button || !rare_data->file_label)
         return;
 
     auto files_label = has_attribute(HTML::AttributeNames::multiple) ? "files"sv : "file"sv;
-    m_file_button->string_replace_all(Utf16String::formatted("Select {}...", files_label));
+    rare_data->file_button->string_replace_all(Utf16String::formatted("Select {}...", files_label));
 
-    if (m_selected_files && m_selected_files->length() > 0) {
-        if (m_selected_files->length() == 1)
-            m_file_label->string_replace_all(file_name_for_label(m_selected_files->item(0)->name()));
+    if (rare_data->selected_files && rare_data->selected_files->length() > 0) {
+        if (rare_data->selected_files->length() == 1)
+            rare_data->file_label->string_replace_all(file_name_for_label(rare_data->selected_files->item(0)->name()));
         else
-            m_file_label->string_replace_all(Utf16String::formatted("{} files selected.", m_selected_files->length()));
+            rare_data->file_label->string_replace_all(Utf16String::formatted("{} files selected.", rare_data->selected_files->length()));
     } else {
-        m_file_label->string_replace_all(Utf16String::formatted("No {} selected.", files_label));
+        rare_data->file_label->string_replace_all(Utf16String::formatted("No {} selected.", files_label));
     }
 
     CSS::record_element_replaced_content_input(*this);
@@ -1513,25 +1532,26 @@ void HTMLInputElement::create_range_input_shadow_tree()
     MUST(slider_container->style()->set_property(CSS::PropertyID::Height, "100%"_utf16));
     MUST(shadow_root->append_child(*slider_container));
 
-    m_slider_runnable_track = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-    MUST(slider_container->append_child(*m_slider_runnable_track));
-    m_slider_runnable_track->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderTrack);
+    auto& rare_data = ensure_rare_input_data();
+    rare_data.slider_runnable_track = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+    MUST(slider_container->append_child(*rare_data.slider_runnable_track));
+    rare_data.slider_runnable_track->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderTrack);
 
-    m_slider_progress_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-    MUST(m_slider_runnable_track->append_child(*m_slider_progress_element));
-    m_slider_progress_element->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderFill);
+    rare_data.slider_progress_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+    MUST(rare_data.slider_runnable_track->append_child(*rare_data.slider_progress_element));
+    rare_data.slider_progress_element->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderFill);
 
     // Keep the thumb's positioning grid inside the track so pages can style the track's display.
-    m_slider_thumb_container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-    m_slider_thumb_container->set_attribute_value(HTML::AttributeNames::style, "display: grid; grid-template-rows: minmax(0, 1fr); inline-size: 100%; block-size: 100%; align-items: inherit;"_utf16);
-    MUST(m_slider_runnable_track->append_child(*m_slider_thumb_container));
+    rare_data.slider_thumb_container = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+    rare_data.slider_thumb_container->set_attribute_value(HTML::AttributeNames::style, "display: grid; grid-template-rows: minmax(0, 1fr); inline-size: 100%; block-size: 100%; align-items: inherit;"_utf16);
+    MUST(rare_data.slider_runnable_track->append_child(*rare_data.slider_thumb_container));
 
-    m_slider_thumb = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-    MUST(m_slider_thumb_container->append_child(*m_slider_thumb));
-    m_slider_thumb->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderThumb);
+    rare_data.slider_thumb = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+    MUST(rare_data.slider_thumb_container->append_child(*rare_data.slider_thumb));
+    rare_data.slider_thumb->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::SliderThumb);
 
-    m_slider_ticks_element = nullptr;
-    m_slider_tick_positions.clear();
+    rare_data.slider_ticks_element = nullptr;
+    rare_data.slider_tick_positions.clear();
     update_slider_shadow_tree_elements();
 }
 
@@ -1598,7 +1618,8 @@ void HTMLInputElement::start_slider_drag(CSSPixelPoint viewport_position)
             return JS::js_undefined();
         }),
         0, Utf16FlyString {}, &realm);
-    m_slider_drag_mousemove_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mousemove_callback_function, realm));
+    auto& rare_data = ensure_rare_input_data();
+    rare_data.slider_drag_mousemove_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mousemove_callback_function, realm));
 
     auto mouseup_callback_function = JS::NativeFunction::create(
         realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](HTMLInputElement& self, JS::VM& vm) {
@@ -1608,18 +1629,19 @@ void HTMLInputElement::start_slider_drag(CSSPixelPoint viewport_position)
             return JS::js_undefined();
         }),
         0, Utf16FlyString {}, &realm);
-    m_slider_drag_mouseup_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mouseup_callback_function, realm));
+    rare_data.slider_drag_mouseup_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mouseup_callback_function, realm));
 
     auto& window = relevant_window(*this);
-    window.add_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
-    window.add_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
+    window.add_event_listener(UIEvents::EventNames::mousemove, rare_data.slider_drag_mousemove_listener, {});
+    window.add_event_listener(UIEvents::EventNames::mouseup, rare_data.slider_drag_mouseup_listener, {});
 }
 
 void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_position)
 {
-    if (type_state() != TypeAttributeState::Range || !m_slider_runnable_track || !m_slider_thumb)
+    auto* rare_data = rare_input_data();
+    if (type_state() != TypeAttributeState::Range || !rare_data || !rare_data->slider_runnable_track || !rare_data->slider_thumb)
         return;
-    auto fraction = slider_fraction_at_position(*m_slider_runnable_track, *m_slider_thumb, viewport_position);
+    auto fraction = slider_fraction_at_position(*rare_data->slider_runnable_track, *rare_data->slider_thumb, viewport_position);
     if (!fraction.has_value())
         return;
     double minimum = *min();
@@ -1637,13 +1659,16 @@ void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_pos
 
 void HTMLInputElement::end_slider_drag()
 {
+    auto* rare_data = rare_input_data();
+    if (!rare_data)
+        return;
     auto& window = relevant_window(*this);
-    if (m_slider_drag_mousemove_listener)
-        window.remove_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
-    if (m_slider_drag_mouseup_listener)
-        window.remove_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
-    m_slider_drag_mousemove_listener = nullptr;
-    m_slider_drag_mouseup_listener = nullptr;
+    if (rare_data->slider_drag_mousemove_listener)
+        window.remove_event_listener(UIEvents::EventNames::mousemove, rare_data->slider_drag_mousemove_listener, {});
+    if (rare_data->slider_drag_mouseup_listener)
+        window.remove_event_listener(UIEvents::EventNames::mouseup, rare_data->slider_drag_mouseup_listener, {});
+    rare_data->slider_drag_mousemove_listener = nullptr;
+    rare_data->slider_drag_mouseup_listener = nullptr;
 }
 
 void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString const& input_type, Optional<Utf16String> const& data)
@@ -1688,29 +1713,31 @@ void HTMLInputElement::update_slider_shadow_tree_elements()
     auto style = computed_style();
     bool const is_native = !style || style->appearance() != CSS::Appearance::None;
 
-    if (m_slider_runnable_track) {
-        // The thumb occupies the middle column. The two outer columns share its travel along the inline axis.
-        auto columns = Utf16String::formatted("minmax(0, {}fr) auto minmax(0, {}fr)", position, 100 - position);
-        MUST(m_slider_thumb_container->style()->set_property(CSS::PropertyID::GridTemplateColumns, columns.utf16_view()));
-        MUST(m_slider_runnable_track->style()->set_property(CSS::PropertyID::BorderRadius, is_native ? u"2px"sv : u"0"sv));
-        // NB: A slider with `appearance: none` draws no band for its track, and its track wraps the thumb, so that a
-        //     thumb of any size sits in the middle of the slider. An author who sizes the track positions the thumb
-        //     on it themselves.
-        MUST(m_slider_runnable_track->style()->set_property(CSS::PropertyID::AlignItems, is_native ? u"center"sv : u"start"sv));
-        if (is_native) {
-            (void)MUST(m_slider_runnable_track->style()->remove_property(CSS::PropertyID::BlockSize));
-            (void)MUST(m_slider_runnable_track->style()->remove_property(CSS::PropertyID::BackgroundColor));
-        } else {
-            MUST(m_slider_runnable_track->style()->set_property(CSS::PropertyID::BlockSize, "auto"_utf16));
-            MUST(m_slider_runnable_track->style()->set_property(CSS::PropertyID::BackgroundColor, "transparent"_utf16));
+    if (auto* rare_data = rare_input_data()) {
+        if (rare_data->slider_runnable_track) {
+            // The thumb occupies the middle column. The two outer columns share its travel along the inline axis.
+            auto columns = Utf16String::formatted("minmax(0, {}fr) auto minmax(0, {}fr)", position, 100 - position);
+            MUST(rare_data->slider_thumb_container->style()->set_property(CSS::PropertyID::GridTemplateColumns, columns.utf16_view()));
+            MUST(rare_data->slider_runnable_track->style()->set_property(CSS::PropertyID::BorderRadius, is_native ? u"2px"sv : u"0"sv));
+            // NB: A slider with `appearance: none` draws no band for its track, and its track wraps the thumb, so that a
+            //     thumb of any size sits in the middle of the slider. An author who sizes the track positions the thumb
+            //     on it themselves.
+            MUST(rare_data->slider_runnable_track->style()->set_property(CSS::PropertyID::AlignItems, is_native ? u"center"sv : u"start"sv));
+            if (is_native) {
+                (void)MUST(rare_data->slider_runnable_track->style()->remove_property(CSS::PropertyID::BlockSize));
+                (void)MUST(rare_data->slider_runnable_track->style()->remove_property(CSS::PropertyID::BackgroundColor));
+            } else {
+                MUST(rare_data->slider_runnable_track->style()->set_property(CSS::PropertyID::BlockSize, "auto"_utf16));
+                MUST(rare_data->slider_runnable_track->style()->set_property(CSS::PropertyID::BackgroundColor, "transparent"_utf16));
+            }
         }
-    }
 
-    if (m_slider_progress_element) {
-        auto inline_size = Utf16String::formatted("calc({}% + {}px)", position, thumb_width / 2 - thumb_offset);
-        MUST(m_slider_progress_element->style()->set_property(CSS::PropertyID::InlineSize, inline_size.utf16_view()));
-        auto fill_color = is_native ? (enabled() ? u"AccentColor"sv : u"GrayText"sv) : u"transparent"sv;
-        MUST(m_slider_progress_element->style()->set_property(CSS::PropertyID::BackgroundColor, fill_color));
+        if (rare_data->slider_progress_element) {
+            auto inline_size = Utf16String::formatted("calc({}% + {}px)", position, thumb_width / 2 - thumb_offset);
+            MUST(rare_data->slider_progress_element->style()->set_property(CSS::PropertyID::InlineSize, inline_size.utf16_view()));
+            auto fill_color = is_native ? (enabled() ? u"AccentColor"sv : u"GrayText"sv) : u"transparent"sv;
+            MUST(rare_data->slider_progress_element->style()->set_property(CSS::PropertyID::BackgroundColor, fill_color));
+        }
     }
 
     update_slider_ticks();
@@ -1720,7 +1747,8 @@ void HTMLInputElement::update_slider_shadow_tree_elements()
 //     positions the center of its thumb takes for them.
 void HTMLInputElement::update_slider_ticks()
 {
-    if (!m_slider_runnable_track)
+    auto* rare_data = rare_input_data();
+    if (!rare_data || !rare_data->slider_runnable_track)
         return;
 
     Vector<double> positions;
@@ -1741,29 +1769,29 @@ void HTMLInputElement::update_slider_ticks()
         }
     }
 
-    if (positions == m_slider_tick_positions)
+    if (positions == rare_data->slider_tick_positions)
         return;
-    m_slider_tick_positions = move(positions);
+    rare_data->slider_tick_positions = move(positions);
 
-    if (m_slider_tick_positions.is_empty()) {
-        if (m_slider_ticks_element)
-            m_slider_ticks_element->remove();
-        m_slider_ticks_element = nullptr;
+    if (rare_data->slider_tick_positions.is_empty()) {
+        if (rare_data->slider_ticks_element)
+            rare_data->slider_ticks_element->remove();
+        rare_data->slider_ticks_element = nullptr;
         return;
     }
-    if (!m_slider_ticks_element) {
-        m_slider_ticks_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-        m_slider_ticks_element->set_attribute_value(HTML::AttributeNames::style, "position: absolute; inset-inline: 0; inset-block-start: calc(100% + 2px); block-size: 4px; pointer-events: none;"_utf16);
+    if (!rare_data->slider_ticks_element) {
+        rare_data->slider_ticks_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
+        rare_data->slider_ticks_element->set_attribute_value(HTML::AttributeNames::style, "position: absolute; inset-inline: 0; inset-block-start: calc(100% + 2px); block-size: 4px; pointer-events: none;"_utf16);
         // NB: The ticks go before the thumb in tree order, so the thumb paints over them.
-        m_slider_runnable_track->insert_before(*m_slider_ticks_element, m_slider_thumb_container);
+        rare_data->slider_runnable_track->insert_before(*rare_data->slider_ticks_element, rare_data->slider_thumb_container);
     }
 
     static constexpr double thumb_width = 16;
-    m_slider_ticks_element->replace_all(nullptr);
-    for (auto position : m_slider_tick_positions) {
+    rare_data->slider_ticks_element->replace_all(nullptr);
+    for (auto position : rare_data->slider_tick_positions) {
         auto tick = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
         tick->set_attribute_value(HTML::AttributeNames::style, Utf16String::formatted("position: absolute; inset-inline-start: calc({}% + {}px); inline-size: 1px; block-size: 100%; background-color: color-mix(in srgb, CanvasText 40%, transparent);", position, thumb_width / 2 - thumb_width * position / 100 - 0.5));
-        MUST(m_slider_ticks_element->append_child(tick));
+        MUST(rare_data->slider_ticks_element->append_child(tick));
     }
 }
 
@@ -1777,11 +1805,11 @@ void HTMLInputElement::did_receive_focus()
 {
     web_authentication_field_received_focus(document().last_focus_trigger());
 
-    if (!m_date_time_fields.is_empty()) {
+    if (auto* rare_data = rare_input_data(); rare_data && !rare_data->date_time_fields.is_empty()) {
         // NB: Focus starts at the first field, unless a click picked the field it lands on.
         if (document().last_focus_trigger() != FocusTrigger::Click)
-            m_active_date_time_field = 0;
-        m_date_time_field_typed_digits = 0;
+            rare_data->active_date_time_field = 0;
+        rare_data->date_time_field_typed_digits = 0;
         update_date_time_field_elements();
     }
 
@@ -1804,8 +1832,8 @@ void HTMLInputElement::did_lose_focus()
 {
     reveal_cursor_if_pending();
 
-    if (!m_date_time_fields.is_empty()) {
-        m_date_time_field_typed_digits = 0;
+    if (auto* rare_data = rare_input_data(); rare_data && !rare_data->date_time_fields.is_empty()) {
+        rare_data->date_time_field_typed_digits = 0;
         update_date_time_field_elements();
     }
 
@@ -1854,7 +1882,7 @@ void HTMLInputElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
         // and its value has changed since the last time the type attribute was in the Image Button state
         if (type_state() == TypeAttributeState::ImageButton) {
             if (auto src = attribute(AttributeNames::src); src.has_value()) {
-                if (*src != m_last_src_value)
+                if (m_rare_input_data ? *src != m_rare_input_data->last_src_value : !src->is_empty())
                     handle_src_attribute(*src).release_value_but_fixme_should_propagate_errors();
             }
         }
@@ -1984,7 +2012,8 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
 
     // 4. Update the element's rendering and behavior to the new state's.
     set_class_state(to_underlying(new_state));
-    m_search_clear_button = nullptr;
+    if (auto* rare_data = rare_input_data())
+        rare_data->search_clear_button = nullptr;
     // NB: Which box the element gets depends on its state.
     set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementTypeAttribute);
     // Only the Image Button state maps align, border, width, height, hspace and vspace to hints,
@@ -2003,9 +2032,11 @@ void HTMLInputElement::type_attribute_changed(TypeAttributeState old_state, Type
     clear_element_reference_pseudo_elements();
     auto should_materialize_shadow_tree = shadow_root() || has_style();
     set_shadow_root(nullptr);
-    m_image_button_alt_text_node = nullptr;
-    m_date_time_fields_container = nullptr;
-    m_date_time_fields.clear();
+    if (auto* rare_data = rare_input_data()) {
+        rare_data->image_button_alt_text_node = nullptr;
+        rare_data->date_time_fields_container = nullptr;
+        rare_data->date_time_fields.clear();
+    }
     if (should_materialize_shadow_tree)
         create_shadow_tree_if_needed();
 
@@ -2048,7 +2079,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
     if (document().is_temporary_document_for_fragment_parsing())
         return {};
 
-    m_last_src_value = Utf16String::from_utf16(value);
+    auto& rare_data = ensure_rare_input_data();
+    rare_data.last_src_value = Utf16String::from_utf16(value);
 
     // 1. Let url be the result of encoding-parsing a URL given the src attribute's value, relative to the element's
     //    node document.
@@ -2072,11 +2104,11 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
     // 4. Fetch request, with processResponseEndOfBody set to the following steps given response response:
     // NB: Fetching the image must delay the load event of the element's node document until the task that is queued by
     //     the networking task source once the resource has been fetched (defined below) has been run.
-    m_load_event_delayer.emplace(document());
+    rare_data.load_event_delayer.emplace(document());
 
-    m_resource_request = SharedResourceRequest::get_or_create(document(), *request);
+    rare_data.resource_request = SharedResourceRequest::get_or_create(document(), *request);
     CSS::record_element_replaced_content_input(*this);
-    m_resource_request->add_callbacks(
+    rare_data.resource_request->add_callbacks(
         GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
             CSS::record_element_replaced_content_input(self);
             // 1. If the download was successful and the image is available, queue an element task on the user interaction
@@ -2086,7 +2118,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
                     HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
             }));
 
-            self.m_load_event_delayer.clear();
+            if (auto* rare_data = self.rare_input_data())
+                rare_data->load_event_delayer.clear();
             self.update_image_button_alt_text_shadow_tree();
             self.set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementSrcAttribute);
         }),
@@ -2099,7 +2132,8 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
                     HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
             }));
 
-            self.m_load_event_delayer.clear();
+            if (auto* rare_data = self.rare_input_data())
+                rare_data->load_event_delayer.clear();
             CSS::record_element_replaced_content_input(self);
 
             // NB: The element may have been rendering as blank space while the load was pending;
@@ -2108,11 +2142,12 @@ WebIDL::ExceptionOr<void> HTMLInputElement::handle_src_attribute(Utf16View value
             self.set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLInputElementSrcAttribute);
         }),
         GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
-            self.m_load_event_delayer.clear();
+            if (auto* rare_data = self.rare_input_data())
+                rare_data->load_event_delayer.clear();
         }));
 
-    if (m_resource_request->needs_fetching()) {
-        m_resource_request->fetch_resource(request);
+    if (rare_data.resource_request->needs_fetching()) {
+        rare_data.resource_request->fetch_resource(request);
     }
     update_image_button_alt_text_shadow_tree();
 
@@ -2422,15 +2457,15 @@ void HTMLInputElement::legacy_cancelled_activation_behavior_was_not_called()
 
 GC::Ptr<DecodedImageData> HTMLInputElement::image_data() const
 {
-    if (m_resource_request)
-        return m_resource_request->image_data();
+    if (m_rare_input_data && m_rare_input_data->resource_request)
+        return m_rare_input_data->resource_request->image_data();
     return nullptr;
 }
 
 bool HTMLInputElement::is_image_pending() const
 {
     // NB: A freshly created request that has not started fetching yet counts as pending too.
-    return m_resource_request && (m_resource_request->needs_fetching() || m_resource_request->is_fetching());
+    return m_rare_input_data && m_rare_input_data->resource_request && (m_rare_input_data->resource_request->needs_fetching() || m_rare_input_data->resource_request->is_fetching());
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -2810,31 +2845,31 @@ bool HTMLInputElement::suffering_from_bad_input() const
     case TypeAttributeState::Date:
         // https://html.spec.whatwg.org/multipage/input.html#date-state-(type%3Ddate)%3Asuffering-from-bad-input
         // While the user interface describes input that the user agent cannot convert to a valid date string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
+        if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty())
             return date_time_fields_describe_bad_input();
         return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
     case TypeAttributeState::Month:
         // https://html.spec.whatwg.org/multipage/input.html#month-state-(type%3Dmonth)%3Asuffering-from-bad-input
         // While the user interface describes input that the user agent cannot convert to a valid month string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
+        if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty())
             return date_time_fields_describe_bad_input();
         return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
     case TypeAttributeState::Week:
         // https://html.spec.whatwg.org/multipage/input.html#week-state-(type%3Dweek)%3Asuffering-from-bad-input
         // While the user interface describes input that the user agent cannot convert to a valid week string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
+        if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty())
             return date_time_fields_describe_bad_input();
         return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
     case TypeAttributeState::Time:
         // https://html.spec.whatwg.org/multipage/#time-state-(type=time):suffering-from-bad-input
         // While the user interface describes input that the user agent cannot convert to a valid time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
+        if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty())
             return date_time_fields_describe_bad_input();
         return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
     case TypeAttributeState::LocalDateAndTime:
         // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type%3Ddatetime-local)%3Asuffering-from-bad-input
         // While the user interface describes input that the user agent cannot convert to a valid normalized local date and time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
+        if (m_rare_input_data && !m_rare_input_data->date_time_fields.is_empty())
             return date_time_fields_describe_bad_input();
         return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
     case TypeAttributeState::Number:

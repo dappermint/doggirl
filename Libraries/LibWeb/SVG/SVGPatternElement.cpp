@@ -23,6 +23,7 @@ namespace Web::SVG {
 SVGPatternElement::SVGPatternElement(DOM::RustMadePrefix prefix)
     : SVGElement(prefix)
 {
+    document().set_has_svg_paint_resource_element();
 }
 
 void SVGPatternElement::initialize_element()

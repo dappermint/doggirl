@@ -23,7 +23,11 @@ public:
     ClassNames() = default;
     ClassNames(ClassNames&&);
     ClassNames& operator=(ClassNames&&);
-    ~ClassNames();
+    ~ClassNames()
+    {
+        if (m_size != 0 || m_outline_buffer)
+            clear();
+    }
 
     ReadonlySpan<Utf16FlyString> span() const { return { m_outline_buffer ? m_outline_buffer : &m_inline_class, m_size }; }
     bool is_empty() const { return m_size == 0; }

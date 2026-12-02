@@ -335,24 +335,44 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
     //     the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any insertion steps
     //     run, since those can ask about nodes that come later in the subtree.
     let connects = node.parent().is_some_and(|parent| parent.is_connected());
+    let subtree_root_is_in_document = connects
+        && node.root().node_type() == NodeType::DOCUMENT_NODE
+        && !node.document_core().may_have_blocking_wheel_event_listener();
+    let mut saw_form_or_fieldset_in_subtree = false;
     if connects {
-        let mut all_fast = connected_facts.is_some();
+        let mut all_fast = connected_facts.is_some() && subtree_root_is_in_document;
         let mut current = Some(node);
         while let Some(descendant) = current {
             descendant.core().set_connected_by_insertion();
             id_map::element_connected(main_thread, descendant);
+            let descendant_class = descendant.class_id();
+            if descendant_class.is_a(NodeClassId::HTMLFormElement)
+                || descendant_class.is_a(NodeClassId::HTMLFieldSetElement)
+            {
+                saw_form_or_fieldset_in_subtree = true;
+            }
             if let Some(shadow_root) = descendant.shadow_root() {
                 all_fast = false;
                 for_each_shadow_including_inclusive_descendant(shadow_root, &mut |sr_descendant| {
                     sr_descendant.core().set_connected_by_insertion();
                     id_map::element_connected(main_thread, sr_descendant);
+                    let sr_class = sr_descendant.class_id();
+                    if sr_class.is_a(NodeClassId::HTMLFormElement) || sr_class.is_a(NodeClassId::HTMLFieldSetElement) {
+                        saw_form_or_fieldset_in_subtree = true;
+                    }
                 });
             } else if all_fast && let Some(facts) = connected_facts {
                 let has_post_connection_steps =
-                    descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
+                    descendant_class.steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
                 if !has_post_connection_steps
                     && descendant.core().awaits_connection_steps()
-                    && connected_insertion_steps_do_nothing(descendant, node, facts)
+                    && connected_insertion_steps_do_nothing(
+                        descendant,
+                        node,
+                        facts,
+                        true,
+                        saw_form_or_fieldset_in_subtree,
+                    )
                 {
                     descendant.core().take_awaits_connection_steps();
                 } else {
@@ -365,6 +385,7 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
             return;
         }
     }
+    let mut any_slow_step_ran = false;
     for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
         let has_post_connection_steps =
             inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
@@ -384,10 +405,19 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
         }
         // OPTIMIZATION: The cores tell which nodes the insertion steps have nothing to do for, see steps.rs.
         if insertion_steps_do_nothing(inclusive_descendant)
-            || connected_facts.is_some_and(|facts| connected_insertion_steps_do_nothing(inclusive_descendant, node, facts))
+            || connected_facts.is_some_and(|facts| {
+                connected_insertion_steps_do_nothing(
+                    inclusive_descendant,
+                    node,
+                    facts,
+                    subtree_root_is_in_document && !any_slow_step_ran,
+                    saw_form_or_fieldset_in_subtree || any_slow_step_ran,
+                )
+            })
         {
             return;
         }
+        any_slow_step_ran = true;
         hooks::run_insertion_steps::<I>(main_thread, inclusive_descendant);
         // NB: A node that is not connected has no post-connection steps to run.
         if connects && has_post_connection_steps {

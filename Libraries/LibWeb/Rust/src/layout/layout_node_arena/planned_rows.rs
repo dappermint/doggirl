@@ -361,6 +361,8 @@ impl LayoutNodeArena {
                 metadata.generation = slot.generation();
                 metadata.set_occupied(true);
                 *self.data_mut(index) = group.rows[offset].clone();
+                self.may_have_svg_resource_box |=
+                    super::super::node_facts::kind_is_svg_resource_box(group.rows[offset].kind.get());
                 // NB: A chunk the arena had is not marked for publication as a new one is.
                 self.write_shape(slot).mark_identity();
                 self.adopt_row_columns(slot, &group.columns[offset]);
@@ -468,7 +470,10 @@ impl LayoutNodeArena {
                 .checked_add(chunk.used as u32)
                 .expect("layout node arena live count overflowed");
             for index in chunk_slot..chunk_slot + chunk.used {
-                self.note_tree_build_allocation(NodeSlotId::new(index as u32, FRESH_ROW_GENERATION));
+                let slot = NodeSlotId::new(index as u32, FRESH_ROW_GENERATION);
+                self.may_have_svg_resource_box |=
+                    super::super::node_facts::kind_is_svg_resource_box(self.data(slot).kind.get());
+                self.note_tree_build_allocation(slot);
             }
             for index in (chunk_slot + chunk.used..chunk_slot + SLOTS_PER_CHUNK).rev() {
                 self.free_list.push(free_slot_entry(index as u32, 0));

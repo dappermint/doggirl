@@ -589,6 +589,52 @@ fn first_in_scope(core: &CollectionCore) -> Option<NodeRef> {
     core.root().first_child()
 }
 
+enum ClassNamesFilterCheck {
+    NotApplicable,
+    Empty,
+    RequiredMask(u64),
+}
+
+/// Bitmask of `class_names` in `Element::subtree_name_filter()` when `collection` is a non-quirks descendant
+/// `ClassNames` collection.
+#[inline(always)]
+fn class_names_required_filter_mask(collection: &CollectionCell) -> ClassNamesFilterCheck {
+    let core = collection.core();
+    if core.scope != CollectionScope::Descendants
+        || core.filter != CollectionFilter::ClassNames
+        || (core.flags & COLLECTION_IN_QUIRKS_MODE) != 0
+    {
+        return ClassNamesFilterCheck::NotApplicable;
+    }
+    let class_names = collection.names().class_names.as_slice();
+    if class_names.is_empty() {
+        return ClassNamesFilterCheck::Empty;
+    }
+    let mut mask = 0u64;
+    for class_name in class_names {
+        // SAFETY: The class name is live for as long as the collection lives.
+        mask |= unsafe { super::attributes::name_filter_bit(class_name.raw_identity()) };
+    }
+    ClassNamesFilterCheck::RequiredMask(mask)
+}
+
+/// The node after `node`'s subtree in tree order within `core`, or none after the last.
+#[inline(always)]
+fn next_skipping_descendants(core: &CollectionCore, node: NodeRef) -> Option<NodeRef> {
+    if core.scope == CollectionScope::Children {
+        return node.next_sibling();
+    }
+    let root = core.root();
+    let mut current = node;
+    while current != root {
+        if let Some(next_sibling) = current.next_sibling() {
+            return Some(next_sibling);
+        }
+        current = current.parent().expect("a descendant of the root has a parent");
+    }
+    None
+}
+
 /// The first node `collection` represents from `start` on in tree order, or none.
 #[inline(always)]
 fn find_forward(
@@ -597,8 +643,28 @@ fn find_forward(
     start: Option<NodeRef>,
 ) -> Option<NodeRef> {
     let core = collection.core();
+    let required_mask = match class_names_required_filter_mask(collection) {
+        ClassNamesFilterCheck::Empty => return None,
+        ClassNamesFilterCheck::RequiredMask(mask) => {
+            if start == first_in_scope(core)
+                && let Some(root_elem) = core.root().element_core()
+                && (root_elem.subtree_name_filter() & mask) != mask
+            {
+                return None;
+            }
+            Some(mask)
+        }
+        ClassNamesFilterCheck::NotApplicable => None,
+    };
     let mut candidate = start;
     while let Some(node) = candidate {
+        if let Some(mask) = required_mask
+            && let Some(elem_core) = node.element_core()
+            && (elem_core.subtree_name_filter() & mask) != mask
+        {
+            candidate = next_skipping_descendants(core, node);
+            continue;
+        }
         if matches(main_thread, collection, node) {
             return Some(node);
         }
@@ -722,8 +788,23 @@ fn next_matching_a_named_filter(
     index: u32,
 ) -> Option<NodeRef> {
     let core = collection.core();
+    let required_mask = match class_names_required_filter_mask(collection) {
+        ClassNamesFilterCheck::Empty => {
+            core.length.set(index);
+            return None;
+        }
+        ClassNamesFilterCheck::RequiredMask(mask) => Some(mask),
+        ClassNamesFilterCheck::NotApplicable => None,
+    };
     let mut candidate = next_in_scope(core, cursor);
     while let Some(next) = candidate {
+        if let Some(mask) = required_mask
+            && let Some(elem_core) = next.element_core()
+            && (elem_core.subtree_name_filter() & mask) != mask
+        {
+            candidate = next_skipping_descendants(core, next);
+            continue;
+        }
         if builtin_filter_matches(main_thread, collection, next) {
             core.set_cursor(next, index);
             return Some(next);

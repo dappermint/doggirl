@@ -223,6 +223,14 @@ void mark_cell_needs_finalization(Cell const* cell)
         descriptor.has_cells_needing_finalization = true;
 }
 
+void mark_cell_needs_destruction(Cell const* cell)
+{
+    static_assert(offsetof(FFI::BlockDescriptor, has_cells_needing_destruction) == 233);
+    auto& descriptor = block_descriptor_for(cell);
+    if (!descriptor.has_cells_needing_destruction)
+        descriptor.has_cells_needing_destruction = true;
+}
+
 }
 
 extern "C" {
@@ -402,6 +410,16 @@ void gc_allocator_set_movable(GCAllocator* allocator)
 {
     VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_large());
     reinterpret_cast<CAPICellAllocator*>(allocator)->set_movable();
+}
+
+void gc_allocator_set_conditional_destructor(GCAllocator* allocator)
+{
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_conditional_destructor();
+}
+
+void gc_cell_mark_needs_destruction(GCCell const* cell)
+{
+    GC::mark_cell_needs_destruction(reinterpret_cast<Cell const*>(cell));
 }
 
 void gc_allocator_set_conditional_finalize(GCAllocator* allocator)

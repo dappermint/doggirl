@@ -456,6 +456,8 @@ private:
 
 // Marks `cell`'s block as having at least one cell needing finalization for conditional-finalize allocators.
 GC_API void mark_cell_needs_finalization(Cell const*);
+// Marks `cell`'s block as having at least one cell needing destruction for conditional-destructor allocators.
+GC_API void mark_cell_needs_destruction(Cell const*);
 
 // A cell whose type is implemented outside of C++ and allocated through LibGC/CAPI.h, such as a cell of the Rust
 // LibJS runtime. Its header is laid out like a Cell's, except that the first word belongs to the foreign
