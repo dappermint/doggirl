@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 pub use crate::ast::FunctionKind;
 use crate::bytecode::executable::{Executable, TemplateObjectCache};
@@ -22,7 +22,7 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeaderTail, Gc};
 use crate::layout::environment::Environment;
@@ -273,7 +273,7 @@ unsafe impl Trace for CallEnvironmentTemplate {
                 .add(SHAPE_OFFSET)
                 .cast::<NullableMember<EnvironmentShape>>()
         };
-        visitor.visit_nullable_member(shape);
+        visitor.visit_member(shape);
     }
 }
 
@@ -819,11 +819,13 @@ impl SharedFunctionInstanceData {
         self.asm_call_metadata.get() as u32
     }
 
-    pub fn mapped_argument_names(&self) -> Rc<[Utf16FlyString]> {
-        self.storage.parameter_names.get().map_or_else(
-            || Vm::of_cell(self).no_parameter_names.clone(),
-            |names| names.mapped_argument_names.clone(),
-        )
+    /// The name each argument index of a mapped arguments object maps to, which is empty where a later parameter has
+    /// the same name.
+    pub fn mapped_argument_names(&self) -> &[Utf16FlyString] {
+        self.storage
+            .parameter_names
+            .get()
+            .map_or(&[], |names| &names.mapped_argument_names)
     }
 
     pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {

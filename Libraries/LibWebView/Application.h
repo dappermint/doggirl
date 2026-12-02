@@ -25,6 +25,7 @@
 #include <LibDatabase/Forward.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/Forward.h>
+#include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Size.h>
@@ -154,14 +155,8 @@ public:
     virtual bool platform_scrollbar_track_press_jumps() const { return false; }
     // Tells the compositor of a change to what platform_scrollbar_track_press_jumps() returns.
     void platform_scrollbar_track_press_behavior_changed();
-    virtual bool platform_scrollbars_always_shown() const
-    {
-#if defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
-        return true;
-#else
-        return false;
-#endif
-    }
+    // Returns true if the system scrollbar preference uses always-visible scrollbars.
+    virtual bool platform_scrollbars_always_shown() const { return false; }
     void platform_scrollbar_visibility_changed();
     // Returns true if the platform's settings ask for less motion, which pages see while the motion preference is Auto.
     virtual bool platform_prefers_reduced_motion() const { return false; }
@@ -192,6 +187,7 @@ public:
     void appearance_changed(Badge<ApplicationSettingsObserver>);
     void tab_settings_changed(Badge<ApplicationSettingsObserver>);
     void languages_changed(Badge<ApplicationSettingsObserver>);
+    void global_privacy_control_changed(Badge<ApplicationSettingsObserver>);
 
     // The spoofing choices in effect: what every page and worker reports from its navigator.
     String user_agent_string() const;
@@ -207,6 +203,8 @@ public:
     void permissions_changed(Badge<ApplicationPermissionManagerObserver>, PermissionManager const&);
 
     bool content_blocking_enabled() const;
+    // The canonical hosts of the sites the user turned content blocking off for.
+    HashTable<String> sites_without_content_blocking() const;
     bool has_content_blocking_rules() const;
     void apply_content_blocking_policy(WebContentPage&);
     void content_blocker_settings_changed(Badge<ApplicationSettingsObserver>);
@@ -240,6 +238,7 @@ public:
     static ProcessManager& process_manager() { return *the().m_process_manager; }
 #if defined(AK_OS_WINDOWS)
     static IPC::HandleBrokerServer& handle_broker_server() { return *the().m_handle_broker_server; }
+    static HelperOutputRelay& helper_output_relay() { return *the().m_helper_output_relay; }
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -428,10 +427,17 @@ public:
     // CPU-shared backing stores.
     void notify_compositor_gpu_presentation_unavailable();
 
-    // Runs the callback with the GPU that hardware decoders must output to for the Compositor to display their frames,
-    // if there is one, as soon as the Compositor has reported it.
-    using CompositorGpuDeviceIdentityCallback = Function<void(Optional<Gfx::GpuDeviceIdentity> const&)>;
-    void when_compositor_gpu_device_identity_is_known(CompositorGpuDeviceIdentityCallback);
+    // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
+    struct CompositorGpuDevice {
+        Optional<Gfx::GpuDeviceIdentity> identity;
+        // How other processes reach it, where the system has render nodes.
+        Optional<Gfx::DrmRenderNode> render_node;
+
+        bool operator==(CompositorGpuDevice const&) const = default;
+    };
+    // Runs the callback with that GPU as soon as the Compositor has reported it.
+    using CompositorGpuDeviceCallback = Function<void(CompositorGpuDevice const&)>;
+    void when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback);
 
     // Calls back once the features are decided from this launch's probe rather than from cached facts.
     void when_platform_features_are_current(Function<void()>);
@@ -504,7 +510,7 @@ private:
 #if defined(AK_OS_WINDOWS)
     bool is_window_of_compositor_process(u64 window_handle);
 #endif
-    void compositor_reported_gpu_device_identity(Optional<Gfx::GpuDeviceIdentity>);
+    void compositor_reported_gpu_device(CompositorGpuDevice);
     void handle_compositor_process_death();
     void recover_compositor_process();
     void relaunch_compositor_process(bool counts_as_crash);
@@ -512,6 +518,7 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
+    void install_content_blocker_rules_in_ui_process();
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -531,6 +538,8 @@ private:
     void schedule_permission_expiry();
 
     void initialize_page_options();
+
+    void update_ui_process_loader_config();
 
     WebDriverBrowserConnection* webdriver_browser_connection();
 
@@ -688,9 +697,9 @@ private:
     // IDs are never reused, so one from before a Compositor restart names no layer of the new process.
     u64 m_next_remote_layer_id { 1 };
     bool m_reported_compositor_gpu_presentation_unavailable { false };
-    // The last identity a Compositor reported, which outlives that Compositor until its replacement reports.
-    Optional<Optional<Gfx::GpuDeviceIdentity>> m_compositor_gpu_device_identity;
-    Vector<CompositorGpuDeviceIdentityCallback> m_callbacks_awaiting_compositor_gpu_device_identity;
+    // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
+    Optional<CompositorGpuDevice> m_compositor_gpu_device;
+    Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
     size_t m_compositor_restart_count { 0 };
     // Set when the Browser ends a Compositor to relaunch it with other features, which does not count as a crash.
     bool m_compositor_relaunch_is_planned { false };
@@ -729,7 +738,7 @@ private:
     HashTable<int> m_unrestricted_request_server_clients;
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
-    bool request_server_client_may_use_cookies_in(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&) const;
+    bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;
 
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
     OwnPtr<SpellChecker> m_spell_checker;
@@ -741,6 +750,8 @@ private:
     Core::EventLoop* m_event_loop { nullptr };
 #if defined(AK_OS_WINDOWS)
     OwnPtr<IPC::HandleBrokerServer> m_handle_broker_server;
+    // NB: This is declared before the processes that write to it, so it prints what they wrote once they are gone.
+    OwnPtr<HelperOutputRelay> m_helper_output_relay;
 #endif
     OwnPtr<ProcessManager> m_process_manager;
     OwnPtr<TabDiscarder> m_tab_discarder;

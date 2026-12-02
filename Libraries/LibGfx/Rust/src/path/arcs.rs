@@ -133,8 +133,11 @@ pub(super) fn append_elliptical_arc(
         .ceil()
         .max(1.0) as usize;
     let angle_per_conic = sweep_angle / conic_count as f64;
+    // NB: Each point is the one before it turned by half the angle of a conic. That takes one sine and one cosine for
+    //     the whole arc. The angles of the points themselves are often whole quarter turns, where a correctly rounded
+    //     sine or cosine is at its slowest.
     let half_angle = angle_per_conic / 2.0;
-    let (step_sin, step_cos) = if half_angle.abs() == std::f64::consts::FRAC_PI_4 {
+    let (half_angle_sine, half_angle_cosine) = if half_angle.abs() == std::f64::consts::FRAC_PI_4 {
         (
             std::f64::consts::FRAC_1_SQRT_2.copysign(half_angle),
             std::f64::consts::FRAC_1_SQRT_2,
@@ -142,22 +145,28 @@ pub(super) fn append_elliptical_arc(
     } else {
         math::sincos(half_angle)
     };
-    let weight = step_cos as f32;
-    let inverse_step_cos = 1.0 / step_cos;
-    let (mut unit_x, mut unit_y) = start_on_circle;
+    let turned_by_half_angle = |(x, y): (f64, f64)| {
+        (
+            x * half_angle_cosine - y * half_angle_sine,
+            y * half_angle_cosine + x * half_angle_sine,
+        )
+    };
+    let weight = half_angle_cosine as f32;
+    let inverse_half_angle_cosine = 1.0 / half_angle_cosine;
+    let mut from_on_circle = start_on_circle;
     for index in 0..conic_count {
-        let mid_x = unit_x * step_cos - unit_y * step_sin;
-        let mid_y = unit_x * step_sin + unit_y * step_cos;
-        let control = to_ellipse(mid_x * inverse_step_cos, mid_y * inverse_step_cos);
+        let middle_on_circle = turned_by_half_angle(from_on_circle);
+        let to_on_circle = turned_by_half_angle(middle_on_circle);
+        let control = to_ellipse(
+            middle_on_circle.0 * inverse_half_angle_cosine,
+            middle_on_circle.1 * inverse_half_angle_cosine,
+        );
         let conic_end = if index + 1 == conic_count {
             end
         } else {
-            let next_x = mid_x * step_cos - mid_y * step_sin;
-            let next_y = mid_x * step_sin + mid_y * step_cos;
-            unit_x = next_x;
-            unit_y = next_y;
-            to_ellipse(next_x, next_y)
+            to_ellipse(to_on_circle.0, to_on_circle.1)
         };
+        from_on_circle = to_on_circle;
         geometry.contour_conic_to(control, conic_end, weight);
     }
 }

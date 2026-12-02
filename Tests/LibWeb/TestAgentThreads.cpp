@@ -9,6 +9,11 @@
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibFetch/Fetch/Engine/EngineCommand.h>
+#include <LibFetch/Fetch/Engine/EngineCommandSink.h>
+#include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibJS/Runtime/Realm.h>
@@ -21,15 +26,9 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/CSS/PropertyID.h>
-#include <LibWeb/Fetch/Engine/EngineCommand.h>
-#include <LibWeb/Fetch/Engine/EngineCommandSink.h>
-#include <LibWeb/Fetch/Engine/InlineFetchExecutor.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -399,9 +398,11 @@ static Web::HTML::SerializedEnvironmentSettingsObject outside_settings(URL::URL 
 {
     return {
         .id = Web::HTML::EnvironmentId::generate(),
-        .creation_url = url,
-        .top_level_creation_url = url,
-        .top_level_origin = url.origin(),
+        .environment = {
+            .creation_url = url,
+            .top_level_creation_url = url,
+            .top_level_origin = url.origin(),
+        },
         .api_base_url = url,
         .origin = url.origin(),
         .has_cross_site_ancestor = false,
@@ -534,6 +535,7 @@ public:
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<StartRecordingEngine>(started, NonnullRefPtr { *agent.fetch_executor }));
 

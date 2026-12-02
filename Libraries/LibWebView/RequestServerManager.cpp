@@ -16,6 +16,8 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -47,6 +49,18 @@ RequestServerInstance::RequestServerInstance(NonnullRefPtr<BrowsingSession> sess
 }
 
 RequestServerInstance::~RequestServerInstance() = default;
+
+bool RequestServerInstance::navigation_client_may_use_cookies_under(int client_id, Utf16String const& top_level_site) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() && client->top_level_site == top_level_site;
+}
+
+Optional<u64> RequestServerInstance::navigation_client_performance_owner(int client_id) const
+{
+    auto client = m_navigation_clients.get(client_id);
+    return client.has_value() ? client->performance_owner : Optional<u64> {};
+}
 
 RequestServerManager& RequestServerManager::the()
 {
@@ -152,6 +166,12 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         if (auto instance = weak_instance.strong_ref())
             the().disk_cache_size_changed(*instance, size);
     };
+    control_client->on_look_up_known_hsts_host = [weak_instance](int client_id, String const& host) {
+        auto instance = weak_instance.strong_ref();
+        if (!instance || !instance->has_client(client_id))
+            return true;
+        return instance->session().hsts_store->is_known_hsts_host(host);
+    };
     control_client->on_rejected_certificate = [weak_instance](ByteString const& host, u16 port, ByteString const& fingerprint, Requests::CertificateError errors, ByteString const& details) {
         if (auto instance = weak_instance.strong_ref())
             the().did_reject_certificate(instance->session(), { .host = host, .port = port, .fingerprint = fingerprint, .errors = errors, .error_details = details });
@@ -187,13 +207,23 @@ ErrorOr<RequestServerClientConnection> RequestServerManager::connect_new_client(
             continue;
 
         Application::the().did_connect_request_server_client(client_id, session, site_binding);
-        if (site_binding == RequestServer::SiteBinding::Bound) {
+        if (site_binding != RequestServer::SiteBinding::Unrestricted) {
             instance.m_client_ids.set(client_id);
             instance.m_idle_timer = nullptr;
         }
         return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
     }
     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");
+}
+
+ErrorOr<RequestServerClientConnection> RequestServerManager::connect_navigation_client(BrowsingSession& session, Optional<NavigationRequestSites> const& sites, Optional<u64> performance_owner)
+{
+    auto instance = sites.has_value() ? TRY(instance_for_site(session, sites->top_level_site)) : TRY(browser_instance(session));
+    auto connection = TRY(connect_new_client(*instance, session, RequestServer::SiteBinding::Bound));
+    if (sites.has_value() && !send_sync_to_helper<Messages::RequestServerControl::BindClientToSite>(instance->control_client(), connection.client_id, sites->top_level_site, sites->frame_site))
+        return Error::from_string_literal("Failed to bind a navigation client to its sites");
+    instance->m_navigation_clients.set(connection.client_id, { sites.map([](auto const& sites) { return sites.top_level_site; }), performance_owner });
+    return connection;
 }
 
 void RequestServerManager::retire_without_delay_once_disconnected(int client_id)
@@ -210,6 +240,7 @@ void RequestServerManager::client_disconnected(RequestServerInstance& instance, 
 {
     Application::the().did_disconnect_request_server_client(client_id);
     instance.m_client_ids.remove(client_id);
+    instance.m_navigation_clients.remove(client_id);
     auto retires_without_delay = instance.m_client_ids_retiring_without_delay.remove(client_id);
 
     if (!instance.site().has_value() || !instance.m_client_ids.is_empty())
@@ -239,7 +270,11 @@ void RequestServerManager::did_lose_process(RequestServerInstance& instance)
     if (instance.m_ui_client)
         Application::the().did_disconnect_request_server_client(instance.m_ui_client->request_server_client_id());
 
-    if (instance.site().has_value() && lost_client_ids.is_empty()) {
+    // A navigation's client is not replaced, so its navigation fails rather than repeat its requests.
+    auto lost_navigation_clients = move(instance.m_navigation_clients);
+    auto lost_a_process_client = any_of(lost_client_ids, [&](int client_id) { return !lost_navigation_clients.contains(client_id); });
+
+    if (instance.site().has_value() && !lost_a_process_client) {
         retire(instance);
         return;
     }

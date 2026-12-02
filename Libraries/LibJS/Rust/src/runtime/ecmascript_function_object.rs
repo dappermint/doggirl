@@ -10,14 +10,14 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -119,12 +119,15 @@ define_cell!(
     methods: ECMASCRIPT_FUNCTION_OBJECT_METHODS
 );
 
+// NB: The sweep frees dead functions by their allocated bits alone, without reading them, see Object.
+const _: () = assert!(!core::mem::needs_drop::<EcmascriptFunctionObject>());
+
 // SAFETY: Visits every cell an ECMAScript function object holds, besides those of its FunctionObject.
 unsafe impl Trace for EcmascriptFunctionObject {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.base.trace(visitor);
         self.fields().environment.trace(visitor);
-        visitor.visit_nullable_member(&self.fields().shared_data);
+        visitor.visit_member(&self.fields().shared_data);
     }
 }
 
@@ -225,7 +228,6 @@ impl EcmascriptFunctionObject {
         parent_environment: Option<Gc<Environment>>,
         private_environment: Option<Gc<PrivateEnvironment>>,
         home_object: Gc<Object>,
-        prototype: Gc<Object>,
     ) -> Gc<EcmascriptFunctionObject> {
         Self::create(
             vm,
@@ -234,7 +236,7 @@ impl EcmascriptFunctionObject {
             parent_environment,
             private_environment,
             Some(home_object),
-            prototype,
+            prototype_for_function_kind(realm, shared_data.kind()),
         )
     }
 
@@ -1075,12 +1077,11 @@ impl EcmascriptFunctionObject {
     }
 
     /// Whether a copy of the function's bytes is a function of its own: it has no name of its own, no class data,
-    /// nothing outside the heap as an object, and no property storage outside its cell.
+    /// and no property storage outside its cell.
     pub fn can_be_copied(&self) -> bool {
         let object = &self.base.base;
         !self.has_flag(ecmascript_function_flags::HAS_CUSTOM_NAME)
             && !self.has_flag(ecmascript_function_flags::HAS_RARE_DATA)
-            && object.owns_nothing_outside_the_heap()
             && object.named_storage_is_inline()
             && object.indexed_storage_kind() == IndexedStorageKind::None
     }
@@ -1199,11 +1200,6 @@ impl EcmascriptFunctionObject {
 
     pub fn formal_parameter_count(&self) -> u32 {
         self.shared_data().formal_parameter_count()
-    }
-
-    /// Shares the cached parameter map with an arguments object.
-    pub fn mapped_argument_names(&self) -> Rc<[Utf16FlyString]> {
-        self.shared_data().mapped_argument_names()
     }
 
     pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {

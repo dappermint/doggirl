@@ -8,12 +8,12 @@ use core::cell::Cell;
 use core::ops::Deref;
 
 use hashbrown::HashTable;
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -554,9 +554,7 @@ define_cell!(
 
 impl ExternalMemorySize for Map {
     fn external_memory_size(&self) -> usize {
-        self.base
-            .external_memory_size()
-            .saturating_add(self.storage.borrow().external_memory_size())
+        self.storage.borrow().external_memory_size()
     }
 }
 

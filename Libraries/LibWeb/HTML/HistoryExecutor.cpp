@@ -333,34 +333,9 @@ GC::Ref<GC::Function<void(HistoryNavigationPopulation)>> HistoryExecutor::popula
             return;
         }
         auto& request = population.request;
-        auto& result = population.result;
-        auto& realm = navigable->active_window()->principal_realm();
-        TemporaryExecutionContext execution_context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-        auto params = create_navigation_params_from_descriptor(realm, *navigable, move(result.navigation_params));
-        if (params.is_error()) {
-            after_document_populated->function()(nullptr);
-            return;
-        }
-        auto output = GC::Heap::the().allocate<PopulateSessionHistoryEntryDocumentOutput>();
-        output->redirected_url = move(result.redirected_url);
-        output->redirect_replaced_fragment = result.redirect_replaced_fragment;
-        output->classic_history_api_state = move(result.classic_history_api_state);
-        output->resource_cleared = result.resource_cleared;
-        output->navigation_same_site_status = result.navigation_same_site_status;
-        output->inline_content_origin = move(result.inline_content_origin);
-        output->document_id = result.document_id;
-        if (result.replacement_document_state.has_value()) {
-            output->replacement_document_state = DocumentState::create(result.replacement_document_state->id);
-            apply_session_history_document_state_descriptor_from_ui_process(*output->replacement_document_state, *result.replacement_document_state);
-        }
-        auto fetch_client_origin = request.source_snapshot_params.fetch_client.has_value()
-            ? Optional<URL::Origin> { request.source_snapshot_params.fetch_client->origin }
-            : Optional<URL::Origin> {};
-        navigable->queue_navigation_and_traversal_task_for_session_history_entry_population(
-            request.history_entry.url, request.source_snapshot_params.allows_downloading, move(fetch_client_origin),
-            request.user_involvement, request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { request.navigation_id }, params.release_value(), request.csp_navigation_type,
-            request.history_entry.document_state.reload_pending ? Bindings::NavigationTimingType::Reload : Bindings::NavigationTimingType::BackForward,
-            output, GC::create_function(GC::Heap::the(), GC::captures(navigable, after_document_populated), [](auto& navigable, auto& after_document_populated, GC::Ptr<PopulateSessionHistoryEntryDocumentOutput> output) {
+        auto queued = navigable->queue_navigation_and_traversal_task_for_session_history_entry_population(
+            request.history_entry.url, request, move(population.result),
+            GC::create_function(GC::Heap::the(), GC::captures(navigable, after_document_populated), [](auto& navigable, auto& after_document_populated, GC::Ptr<PopulateSessionHistoryEntryDocumentOutput> output) {
                 // NB: Nothing else holds the populated document if this task is dropped.
                 auto discard_populated_document = GC::create_function(navigable->heap(), GC::captures(output), [](auto& output) {
                     if (output && output->document_to_create)
@@ -371,6 +346,8 @@ GC::Ref<GC::Function<void(HistoryNavigationPopulation)>> HistoryExecutor::popula
                 }),
                     discard_populated_document);
             }));
+        if (queued.is_error())
+            after_document_populated->function()(nullptr);
     });
 }
 
@@ -586,23 +563,6 @@ void HistoryExecutor::populate_ui_history_entry_document(CrossProcessId operatio
     changing_navigable_continuation->user_involvement = population.request.user_involvement;
 
     population_steps(*navigable, after_document_populated_steps(operation_id, *changing_navigable_continuation, on_complete))->function()(move(population));
-}
-
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
-// NB: For step 8.7 of a changing navigable's history step job, which the UI process runs, this process creates
-//     navigationParams given the request.
-bool HistoryExecutor::create_ui_history_navigation_params(CrossProcessId operation_id, NavigationPopulationRequest request, bool allow_POST)
-{
-    auto* operation = find_history_operation(operation_id);
-    auto navigable = local_navigable_with_id(request.navigable_id);
-    if (!operation || !operation->changing_navigable_jobs.contains(request.navigable_id) || !navigable || navigable->has_been_destroyed() || !navigable->active_window())
-        return false;
-
-    auto source_snapshot_params = create_source_snapshot_params_from_navigation_source_snapshot(relevant_realm(*navigable->active_window()), request.source_snapshot_params);
-    navigable->populate_session_history_entry_document(request, source_snapshot_params, allow_POST, GC::create_function(heap(), GC::captures(*this, operation_id, request.navigable_id), [](auto& self, auto& operation_id, auto& navigable_id, NavigationPopulationResult result) {
-        self.m_page->client().history_navigation_params_creation_finished(operation_id, navigable_id, move(result));
-    }));
-    return true;
 }
 
 // Step 5.2 of deactivate a document for a cross-document navigation: set navigable's ongoing navigation to null.

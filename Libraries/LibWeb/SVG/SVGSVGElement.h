@@ -26,14 +26,8 @@ namespace Web::SVG {
 class SVGSVGElement final : public SVGGraphicsElement
     , public SVGFitToViewBox {
     WEB_WRAPPABLE(SVGSVGElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGSVGElement);
 
 public:
-    virtual CSS::ElementBoxKind box_kind() const override;
-
-    virtual bool requires_svg_container() const override { return false; }
-    virtual bool is_svg_container() const override { return true; }
-
     virtual Optional<ViewBox> active_view_box() const override;
     virtual SVGFitToViewBox const* fit_to_view_box() const override { return this; }
 
@@ -108,15 +102,13 @@ public:
     static Optional<CSSPixelFraction> view_box_natural_aspect_ratio(SVGSVGElement const&);
 
 private:
-    SVGSVGElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGSVGElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void visit_edges(Visitor&) override;
     virtual void inserted() override;
     virtual void adopted_from(DOM::Document&) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    virtual bool is_svg_svg_element() const override { return true; }
 
     GC::Ptr<SVGViewElement> active_view_element() const { return m_active_view_element; }
 
@@ -126,10 +118,10 @@ private:
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual void children_changed(ChildrenChangedMetadata const&) override;
 
-    Optional<ViewBox> fallback_view_box_for_svg_as_image() const;
+    void update_fallback_view_box_for_svg_as_image();
     void create_time_container_if_outermost();
 
-    mutable Optional<Optional<ViewBox>> m_cached_fallback_view_box_for_svg_as_image;
+    Optional<ViewBox> m_fallback_view_box_for_svg_as_image;
 
     mutable Optional<Optional<CSS::Length>> m_cached_width_attribute_length;
     mutable Optional<Optional<CSS::Length>> m_cached_height_attribute_length;
@@ -141,12 +133,5 @@ private:
 
     GC::Ptr<SMILTimeContainer> m_time_container;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGSVGElement>() const { return is_svg_svg_element(); }
 
 }

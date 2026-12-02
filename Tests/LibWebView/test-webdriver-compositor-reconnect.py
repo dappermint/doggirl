@@ -127,7 +127,10 @@ def run_test(webdriver_binary):
             ("XDG_CACHE_HOME", "cache"),
         ):
             environment[variable] = str(Path(temporary) / directory)
-        webdriver, port = webdriver_helpers.launch_webdriver(webdriver_binary, "--headless", env=environment)
+        # NB: A WebGL context takes a GPU.
+        webdriver, port = webdriver_helpers.launch_webdriver(
+            webdriver_binary, "--headless", gpu_painting=True, env=environment
+        )
         try:
             session = webdriver_helpers.create_session(port)
             status, _, body = webdriver_helpers.request(port, "POST", f"/session/{session}/url", {"url": PAGE})
@@ -141,6 +144,8 @@ def run_test(webdriver_binary):
             compositors = descendants_named(webdriver.pid, "ladybird-gpu")
             assert len(compositors) == 1, f"Expected one ladybird-gpu, found {len(compositors)}"
             os.kill(compositors[0], signal.SIGKILL)
+
+            assert take_screenshot(port, session) == first
 
             deadline = time.monotonic() + webdriver_helpers.EVENT_TIMEOUT_SECONDS
             while True:

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Error.h>
 #include <AK/HashMap.h>
 #include <AK/Mutex.h>
@@ -14,6 +15,7 @@
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
+#include <LibCore/AccessBroker.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Forward.h>
 
@@ -22,6 +24,12 @@
 #endif
 
 namespace IPC {
+
+namespace FFI {
+
+struct RustBlockingChannel;
+
+}
 
 using HandleBrokerToken = u64;
 using HandleBrokerChannel = u64;
@@ -44,6 +52,18 @@ public:
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) = 0;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) = 0;
     virtual void forget_channel(HandleBrokerChannel) = 0;
+    virtual void discard(HandleBrokerToken) = 0;
+
+    enum class Pipe : u8 {
+        // The two ends of one connection, as Core::System::duplex_pipe() makes them.
+        Duplex,
+        // What a transport tells its event loop through that it has something to read: the end that is read, and then
+        // the end that is written, as Core::System::pipe2() makes them.
+        ReadNotification,
+    };
+    // A pipe has a name while it is made, and a helper in a sandbox may not make anything that has a name. So the
+    // Browser makes the pipes that a helper connects its transports with, and the helper gets the two ends.
+    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) = 0;
 };
 
 class LocalHandleBroker final : public HandleBroker {
@@ -55,9 +75,12 @@ public:
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) override;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
+    virtual void discard(HandleBrokerToken) override;
+    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) override;
 
     ErrorOr<HandleBrokerToken> park_on_behalf_of(pid_t owner, HandleBrokerChannel, Vector<Attachment>);
     void forget_channel_of(pid_t owner, HandleBrokerChannel);
+    void discard_of(pid_t owner, HandleBrokerToken);
 
 private:
     struct ParkedAttachments {
@@ -71,22 +94,33 @@ private:
 };
 
 // Asks the Browser's broker over a transport that carries nothing else. Any thread may ask; the requests take turns.
-class HandleBrokerClient final : public HandleBroker {
+// A helper in a sandbox may be kept from opening anything by name, so it also has the Browser open the files that its
+// sandbox still lets it have, and the device that it polls the sockets it is handed through.
+class HandleBrokerClient final
+    : public HandleBroker
+    , public Core::AccessBroker {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit HandleBrokerClient(NonnullOwnPtr<Transport>);
+    static ErrorOr<NonnullOwnPtr<HandleBrokerClient>> create(int channel_handle);
     virtual ~HandleBrokerClient() override;
 
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) override;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
+    virtual void discard(HandleBrokerToken) override;
+    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) override;
+
+    virtual ErrorOr<int> open_file(StringView path, Core::AccessBroker::File) override;
+    virtual ErrorOr<int> open_socket_poller() override;
 
 private:
-    ErrorOr<HandleBrokerResponse> exchange(HandleBrokerRequest const&);
+    explicit HandleBrokerClient(FFI::RustBlockingChannel*);
 
-    Mutex m_mutex;
-    NonnullOwnPtr<Transport> m_transport;
+    ErrorOr<HandleBrokerResponse> exchange(HandleBrokerRequest const&);
+    static ErrorOr<int> take_the_one_handle(HandleBrokerResponse const&);
+
+    FFI::RustBlockingChannel* m_channel { nullptr };
 };
 
 }

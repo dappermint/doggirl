@@ -7,7 +7,7 @@
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;

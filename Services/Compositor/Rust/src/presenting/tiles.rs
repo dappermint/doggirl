@@ -26,11 +26,11 @@ use libgfx_rust::{Color, FloatPoint, FloatSize, IntRect, IntSize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(3000);
-// About the tiles of two rows of a wide viewport, which a scroll lets go of and needs anew with each row it passes.
-const MAXIMUM_SPARE_SURFACE_COUNT: usize = 16;
+const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(1000);
+const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(1000);
+const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(1000);
+// Keep a small pool of spare tile surfaces for smooth scrolling without holding tens of MiB of idle GPU textures.
+const MAXIMUM_SPARE_SURFACE_COUNT: usize = 4;
 
 pub(super) struct TileShownInFrame {
     pub(super) coord: TileCoord,
@@ -1046,7 +1046,7 @@ fn batch_tiles_to_raster_by_cuts(shown: &[TileShownInFrame], tiles_to_raster: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcompositing_rust::display_list::layers::{LayerIndex, PlacementNodeIdentity};
+    use libcompositing_rust::display_list::layers::{LayerIndex, LayerPresentation, PlacementNodeIdentity};
     use libgfx_rust::AffineTransform;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
@@ -1064,7 +1064,7 @@ mod tests {
             space_to_frame: SpaceToFrame::Transform(transform),
             composite_clip: None,
             rounded_composite_clips: Vec::new(),
-            shown_by_window_server: false,
+            presentation: LayerPresentation::HeldByFrame,
         }
     }
 

@@ -9,11 +9,10 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/WeakHashSet.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementRareData.h>
@@ -24,6 +23,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/SVGAnimatedLength.h>
+#include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGDescElement.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
@@ -38,8 +38,6 @@
 #include <LibWeb/SVG/TagNames.h>
 
 namespace Web::SVG {
-
-GC_DEFINE_ALLOCATOR_WITH_BATCH_DESTRUCTOR(SVGElement);
 
 struct SVGElement::RareData final : DOM::Element::RareData {
     AK_ALLOC_WITH_KMALLOC;
@@ -76,15 +74,9 @@ void SVGElement::set_corresponding_element(Badge<SVGUseElement>, SVGElement& cor
     static_cast<RareData&>(corresponding_element.ensure_rare_data()).element_instances.set(*this);
 }
 
-SVGElement::SVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : Element(document, move(qualified_name))
+SVGElement::SVGElement(DOM::RustMadePrefix prefix)
+    : Element(prefix)
 {
-    set_wrappable_flag(WrappableFlag::IsSVGElement);
-}
-
-CSS::ElementBoxKind SVGElement::box_kind() const
-{
-    return CSS::ElementBoxKind::NoBox;
 }
 
 // https://svgwg.org/svg2-draft/render.html#TermNeverRenderedElement
@@ -95,7 +87,7 @@ static bool is_never_rendered_element(SVGElement const& element)
     // ‘radialGradient’, ‘script’, ‘style’ and ‘title’; it also includes a ‘symbol’ element that is not the instance root
     // of a use-element shadow tree.
     if (is<SVGSymbolElement>(element))
-        return element.box_kind() == CSS::ElementBoxKind::NoBox;
+        return !as<SVGSymbolElement>(element).is_direct_child_of_use_shadow_tree();
 
     // https://drafts.csswg.org/filter-effects-1/#FilterElement
     // filter elements are never rendered directly; their only usage is as something that can be referenced using the
@@ -274,15 +266,14 @@ Vector<CSS::StyleProperty> const& SVGElement::presentation_attribute_style() con
         return *m_presentation_attribute_style;
 
     Vector<CSS::StyleProperty> presentation_attribute_style;
-    auto const& tag_name = local_name();
-    for (auto const& [name, value] : attribute_list()) {
+    for_each_attribute([&](DOM::QualifiedName const& name, Utf16View const& value) {
         if (name.namespace_().has_value())
-            continue;
-        if (auto property_id = property_id_for_presentational_attribute(name.as_string(), tag_name); property_id.has_value()) {
+            return;
+        if (auto property_id = property_id_for_presentational_attribute(name.as_string(), local_name()); property_id.has_value()) {
             if (auto style_value = parse_presentation_attribute(*property_id, value))
                 presentation_attribute_style.append({ .property_id = *property_id, .value = style_value.release_nonnull() });
         }
-    }
+    });
     m_presentation_attribute_style = move(presentation_attribute_style);
     return *m_presentation_attribute_style;
 }
@@ -320,7 +311,7 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
     //     grammar and re-express the resulting matrix as a single-function transform
     //     list, the shape the CSS parser produces for the transform property.
     if (property_id == CSS::PropertyID::Transform) {
-        auto transform_list = parse_transform(value);
+        auto transform_list = parse_transform(Utf16String::from_utf16(value));
         if (!transform_list.has_value())
             return {};
         auto matrix = transform_from_transform_list(*transform_list);
@@ -337,127 +328,7 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
             CSS::StyleValueList::Separator::Space);
     }
 
-    // NB: <path>'s `d` presentational attribute holds raw SVG path data rather than a CSS path() function,
-    //     which rust_parse_css_value handles directly in SVGPresentationAttribute mode.
     return parse_css_value(parsing_context, value, property_id);
-}
-
-static Optional<double> parse_simple_svg_presentation_number(Utf16View value)
-{
-    auto const trimmed = value.trim_ascii_whitespace();
-    auto const length = trimmed.length_in_code_units();
-    if (length == 0 || length > 32)
-        return {};
-    char buffer[33];
-    bool has_digit = false;
-    bool has_dot = false;
-    for (size_t i = 0; i < length; ++i) {
-        u16 const ch = trimmed.code_unit_at(i);
-        if (ch >= '0' && ch <= '9') {
-            has_digit = true;
-        } else if (ch == '.') {
-            if (has_dot || i + 1 == length)
-                return {};
-            has_dot = true;
-        } else if (ch == '-' || ch == '+') {
-            if (i != 0)
-                return {};
-        } else {
-            return {};
-        }
-        buffer[i] = static_cast<char>(ch);
-    }
-    if (!has_digit)
-        return {};
-    auto parsed = StringView { buffer, length }.to_number<double>();
-    if (!parsed.has_value() || !isfinite(*parsed))
-        return {};
-    return parsed;
-}
-
-static RefPtr<CSS::StyleValue const> try_parse_simple_svg_translate(Utf16View value)
-{
-    auto const trimmed = value.trim_ascii_whitespace();
-    // "translate(" is 10 code units, plus at least one digit and ')'.
-    if (trimmed.length_in_code_units() < 12 || trimmed.code_unit_at(trimmed.length_in_code_units() - 1) != u')')
-        return {};
-    static constexpr StringView prefix = "translate("sv;
-    for (size_t i = 0; i < prefix.length(); ++i) {
-        if (trimmed.code_unit_at(i) != static_cast<u16>(prefix[i]))
-            return {};
-    }
-    auto const args = trimmed.substring_view(prefix.length(), trimmed.length_in_code_units() - prefix.length() - 1).trim_ascii_whitespace();
-    if (args.is_empty() || args.contains(u'(') || args.contains(u')'))
-        return {};
-
-    // Split on comma or ASCII whitespace into 1 or 2 plain numbers.
-    size_t sep = 0;
-    while (sep < args.length_in_code_units()) {
-        u16 const ch = args.code_unit_at(sep);
-        if (ch == u',' || ch == u' ' || ch == u'\t' || ch == u'\n' || ch == u'\r' || ch == u'\f')
-            break;
-        ++sep;
-    }
-    auto tx = parse_simple_svg_presentation_number(args.substring_view(0, sep));
-    if (!tx.has_value())
-        return {};
-    double ty = 0.0;
-    if (sep < args.length_in_code_units()) {
-        auto rest = args.substring_view(sep).trim_ascii_whitespace();
-        if (!rest.is_empty() && rest.code_unit_at(0) == u',')
-            rest = rest.substring_view(1).trim_ascii_whitespace();
-        if (rest.is_empty())
-            return {};
-        auto parsed_ty = parse_simple_svg_presentation_number(rest);
-        if (!parsed_ty.has_value())
-            return {};
-        ty = *parsed_ty;
-    }
-    CSS::StyleValueVector matrix_parameters {
-        CSS::NumberStyleValue::create(1.0f),
-        CSS::NumberStyleValue::create(0.0f),
-        CSS::NumberStyleValue::create(0.0f),
-        CSS::NumberStyleValue::create(1.0f),
-        CSS::NumberStyleValue::create(static_cast<float>(*tx)),
-        CSS::NumberStyleValue::create(static_cast<float>(ty)),
-    };
-    return CSS::StyleValueList::create(
-        CSS::StyleValueVector { CSS::TransformationStyleValue::create(CSS::PropertyID::Transform, CSS::TransformFunction::Matrix, move(matrix_parameters)) },
-        CSS::StyleValueList::Separator::Space);
-}
-
-static RefPtr<CSS::StyleValue const> try_parse_simple_svg_presentation_attribute(CSS::PropertyID property_id, Utf16View value)
-{
-    switch (property_id) {
-    case CSS::PropertyID::X:
-    case CSS::PropertyID::Y:
-    case CSS::PropertyID::Cx:
-    case CSS::PropertyID::Cy:
-        if (auto number = parse_simple_svg_presentation_number(value); number.has_value() && AK::fabs(*number) < 1e7) {
-            double const px = (*number == 0.0) ? 0.0 : CSSPixels::nearest_value_for(*number).to_double();
-            return CSS::LengthStyleValue::create(CSS::Length::make_px(px));
-        }
-        return {};
-    case CSS::PropertyID::Width:
-    case CSS::PropertyID::Height:
-    case CSS::PropertyID::R:
-    case CSS::PropertyID::Rx:
-    case CSS::PropertyID::Ry:
-    case CSS::PropertyID::StrokeWidth:
-        if (auto number = parse_simple_svg_presentation_number(value); number.has_value() && *number >= 0.0 && *number < 1e7) {
-            double const px = (*number == 0.0) ? 0.0 : CSSPixels::nearest_value_for(*number).to_double();
-            return CSS::LengthStyleValue::create(CSS::Length::make_px(px));
-        }
-        return {};
-    case CSS::PropertyID::StrokeMiterlimit:
-        if (auto number = parse_simple_svg_presentation_number(value); number.has_value() && *number >= 1.0)
-            return CSS::NumberStyleValue::create(*number);
-        return {};
-    case CSS::PropertyID::Transform:
-        return try_parse_simple_svg_translate(value);
-    default:
-        return {};
-    }
 }
 
 // Every copy of an icon repeats its presentation attributes, and each copy that gets a style parses them. A value
@@ -465,8 +336,10 @@ static RefPtr<CSS::StyleValue const> try_parse_simple_svg_presentation_attribute
 // mode, and a parsed value is immutable, so the copies share one.
 RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::PropertyID property_id, Utf16View value) const
 {
-    if (property_id == CSS::PropertyID::D && value.length_in_code_units() > 256)
+    // OPTIMIZATION: Avoid hashing, copying, and thrashing the shared cache for large unique values (e.g. chart paths).
+    if (value.length_in_code_units() > 256)
         return parse_presentation_attribute_uncached(document(), property_id, value);
+
     if (property_id != CSS::PropertyID::D && property_id != CSS::PropertyID::Transform && value.contains(u'('))
         return parse_presentation_attribute_uncached(document(), property_id, value);
 
@@ -478,11 +351,9 @@ RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::Prop
     if (auto it = values.find(hash, [&](auto const& entry) { return entry.key.property_id == property_id && entry.key.in_quirks_mode == in_quirks_mode && entry.key.value == value; }); it != values.end())
         return it->value;
 
-    auto parsed = try_parse_simple_svg_presentation_attribute(property_id, value);
-    if (!parsed)
-        parsed = parse_presentation_attribute_uncached(document(), property_id, value);
+    auto parsed = parse_presentation_attribute_uncached(document(), property_id, value);
     // A page that generates its attributes would grow this without bound.
-    if (values.size() >= 16384)
+    if (values.size() >= 4096)
         values.clear();
     values.set({ property_id, in_quirks_mode, value_hash, Utf16String::from_utf16(value) }, parsed);
     return parsed;
@@ -490,14 +361,8 @@ RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::Prop
 
 void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
-    if (namespace_.has_value())
+    if (!m_presentation_attribute_style.has_value() || namespace_.has_value())
         return;
-
-    if (!m_presentation_attribute_style.has_value()) {
-        if (style_node_id() == 0 || initial_style_features_pending())
-            return;
-        m_presentation_attribute_style.emplace();
-    }
 
     auto property_id = property_id_for_presentational_attribute(name, local_name());
     if (!property_id.has_value())
@@ -511,10 +376,9 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
     });
     if (style_value) {
         if (existing_index.has_value()) {
-            auto& existing = (*m_presentation_attribute_style)[*existing_index].value;
-            if (existing->equals(*style_value))
+            if (*(*m_presentation_attribute_style)[*existing_index].value == *style_value)
                 return;
-            existing = style_value.release_nonnull();
+            (*m_presentation_attribute_style)[*existing_index].value = style_value.release_nonnull();
         } else {
             m_presentation_attribute_style->append({ .property_id = *property_id, .value = style_value.release_nonnull() });
         }
@@ -524,44 +388,16 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
         return;
     }
 
-    document().flush_deferred_style_change_event();
-    if (style_node_id() != 0 && !m_presentation_attribute_style_dirty) {
-        m_presentation_attribute_style_dirty = true;
-        document().mark_svg_presentation_attributes_dirty(*this);
+    if (is_connected()) {
+        document().flush_deferred_style_change_event();
+        document().mark_svg_presentation_attribute_style_dirty(*this);
     }
-}
-
-void SVGElement::synchronize_dirty_presentation_attribute_style(Badge<DOM::Document>)
-{
-    if (!m_presentation_attribute_style_dirty)
-        return;
-    m_presentation_attribute_style_dirty = false;
-    if (!m_presentation_attribute_style.has_value() || !is_connected() || style_node_id() == 0)
-        return;
-    publish_presentation_attribute_style();
 }
 
 void SVGElement::publish_presentation_attribute_style()
 {
-    m_presentation_attribute_style_dirty = false;
     document().flush_deferred_style_change_event();
-
-    Vector<CSS::StyleProperty> properties;
-    Base::apply_presentational_hints(properties);
-    ReadonlySpan<CSS::StyleProperty> hints = *m_presentation_attribute_style;
-    if (!properties.is_empty()) {
-        properties.extend(*m_presentation_attribute_style);
-        HashTable<CSS::PropertyID> seen_properties;
-        for (size_t i = properties.size(); i > 0; --i) {
-            if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
-                properties.remove(i - 1);
-        }
-        hints = properties;
-    }
-
-    if (presentational_hint_properties_need_publication(hints)
-        && CSS::record_element_presentational_hint_properties(*this, hints))
-        did_publish_presentational_hint_properties(hints);
+    (void)CSS::StyleComputer::collect_presentational_hint_properties({ *this });
 }
 
 bool SVGElement::should_include_in_accessibility_tree() const
@@ -634,14 +470,13 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
         update_presentation_attribute_style(local_name, value, namespace_);
         invalidate_element_instances(ElementInstancesToInvalidate::All);
         update_use_elements_that_reference_this();
-        note_svg_paint_resource_description_may_have_changed();
+        if (is_connected())
+            note_svg_paint_resource_description_may_have_changed();
     }
 }
 
 bool SVGElement::describes_svg_paint_resource() const
 {
-    if (!document().has_svg_paint_resource_element())
-        return false;
     for (auto const* element = this; element; element = as_if<SVGElement>(element->parent_element().ptr())) {
         if (is<SVGGradientElement>(*element) || is<SVGPatternElement>(*element) || is<SVGFilterElement>(*element))
             return true;
@@ -683,9 +518,6 @@ void SVGElement::adopted_from(DOM::Document& old_document)
 {
     Base::adopted_from(old_document);
     m_presentation_attribute_style.clear();
-    m_presentation_attribute_style_dirty = false;
-    if (is<SVGGradientElement>(*this) || is<SVGPatternElement>(*this) || is<SVGFilterElement>(*this))
-        document().set_has_svg_paint_resource_element();
 }
 
 WebIDL::ExceptionOr<void> SVGElement::cloned(DOM::Node& copy, bool clone_children) const
@@ -715,41 +547,30 @@ void SVGElement::children_changed(ChildrenChangedMetadata const& metadata)
 
 void SVGElement::update_use_elements_that_reference_this()
 {
-    auto const& use_elements_by_id = document().svg_use_elements_by_fragment_id();
-    if (use_elements_by_id.is_empty()
-        // An unconnected node cannot have valid references.
-        // This also prevents searches for elements that are in the process of being constructed - as clones.
-        || !this->is_connected()
+    if (is<SVGUseElement>(this)
+        // If this element is in a shadow root, it already represents a clone and is not itself referenced.
+        || is<DOM::ShadowRoot>(this->root())
         // If this does not have an id it cannot be referenced, no point in notifying use elements.
         || !id().has_value()
-        || is<SVGUseElement>(this)
-        // If this element is in a shadow root, it already represents a clone and is not itself referenced.
-        || is<DOM::ShadowRoot>(this->root())) {
+        // An unconnected node cannot have valid references.
+        // This also prevents searches for elements that are in the process of being constructed - as clones.
+        || !this->is_connected()) {
 
         return;
     }
 
-    bool const is_loading = document().readiness() == HTML::DocumentReadyState::Loading;
-    for (DOM::Node* ancestor = this; ancestor; ancestor = ancestor->parent()) {
-        auto* ancestor_element = as_if<DOM::Element>(*ancestor);
-        if (!ancestor_element || !ancestor_element->id().has_value())
-            continue;
-        auto it = use_elements_by_id.find(*ancestor_element->id());
-        if (it == use_elements_by_id.end())
-            continue;
-        for (auto* use_element : it->value) {
-            if (!is_loading)
-                use_element->svg_element_changed(*this);
-            else
-                use_element->svg_element_changed_before_parsing_complete(*this);
-        }
+    for (auto& use_element : document().svg_use_elements()) {
+        if (document().readiness() != HTML::DocumentReadyState::Loading)
+            use_element.svg_element_changed(*this);
+        else
+            use_element.svg_element_changed_before_parsing_complete(*this);
     }
 }
 
 void SVGElement::invalidate_element_instances(ElementInstancesToInvalidate element_instances_to_invalidate)
 {
     auto* data = static_cast<RareData*>(rare_data());
-    if (!data || data->element_instances.is_empty())
+    if (!data)
         return;
 
     GC::RootVector<GC::Ref<SVGElement>> invalidated_element_instances;
@@ -829,6 +650,27 @@ void SVGElement::mark_resource_box_referencing_elements_for_content_change()
         weak_referencing_element->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::SVGResourceContentChange);
 }
 
+void SVGElement::update_boxes_clipped_by_enclosing_clip_path_after_style_change(Layout::BegunRead const& read, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style)
+{
+    auto const* old_groups = old_style.groups();
+    auto const* new_groups = new_style.groups();
+    if (!old_groups || !new_groups)
+        return;
+    auto visibility = [](auto const* groups) { return CSS::visibility_from_inherited_bits(CSS::style_record_inherited_values(groups).bits); };
+    auto clip_rule = [](auto const* groups) { return CSS::style_record_group<CSS::ComputedValues::InheritedSVGValues>(groups).clip_rule; };
+    if (visibility(old_groups) == visibility(new_groups) && clip_rule(old_groups) == clip_rule(new_groups))
+        return;
+    for (DOM::Node* node = this; node && node->is_svg_element(); node = node->parent()) {
+        auto* clip_path = as_if<SVGClipPathElement>(*node);
+        if (!clip_path)
+            continue;
+        for (auto& weak_referencing_element : clip_path->m_resource_box_referencing_elements) {
+            if (auto referencing_element = weak_referencing_element.ptr())
+                document().schedule_accumulated_visual_context_update(read, *referencing_element, DOM::Document::AccumulatedVisualContextUpdateScope::Structure);
+        }
+    }
+}
+
 void SVGElement::mark_resource_box_referencing_elements_for_layout_update()
 {
     m_resource_box_referencing_elements.remove_all_matching([](auto& weak_element) { return !weak_element; });
@@ -838,27 +680,18 @@ void SVGElement::mark_resource_box_referencing_elements_for_layout_update()
 
 void SVGElement::remove_from_use_element_that_reference_this()
 {
-    auto const& use_elements_by_id = document().svg_use_elements_by_fragment_id();
-    if (use_elements_by_id.is_empty() || is<SVGUseElement>(this) || !id().has_value()) {
+    if (is<SVGUseElement>(this) || !id().has_value()) {
         return;
     }
 
-    auto it = use_elements_by_id.find(*id());
-    if (it == use_elements_by_id.end())
-        return;
-
-    GC::RootVector<GC::Ref<SVGUseElement>> matching_use_elements;
-    for (auto* use_element : it->value) {
+    for (auto& use_element : document().svg_use_elements()) {
         // Use elements that are part of the same subtree removal may still be registered, since removal hooks run
         // after the subtree has been detached. They are no longer reachable from the document and should not be
-        // notified. NB: This must check the tree structure, not Node::is_connected(), because the connected flag of
-        // nodes later in tree order has not been updated yet when we get here.
-        if (!use_element->root().is_document())
+        // notified.
+        if (!use_element.root().is_document())
             continue;
-        matching_use_elements.append(*use_element);
+        use_element.svg_element_removed(*this);
     }
-    for (auto& use_element : matching_use_elements)
-        use_element->svg_element_removed(*this);
 }
 
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__classNames
@@ -869,44 +702,6 @@ GC::Ref<SVGAnimatedString> SVGElement::class_name()
         m_class_name_animated_string = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::class_, OptionalNone {}, OptionalNone {} });
 
     return *m_class_name_animated_string;
-}
-
-bool SVGElement::attribute_affects_svg_attribute_facts(Utf16FlyString const& attribute_name) const
-{
-    auto const& tag = local_name();
-    if (tag == TagNames::g)
-        return false;
-    if (tag.is_one_of(TagNames::path, TagNames::rect, TagNames::circle, TagNames::ellipse))
-        return attribute_name == AttributeNames::pathLength;
-    if (tag == TagNames::line)
-        return attribute_name.is_one_of(AttributeNames::x1, AttributeNames::y1, AttributeNames::x2, AttributeNames::y2, AttributeNames::pathLength);
-    if (tag.is_one_of(TagNames::polygon, TagNames::polyline))
-        return attribute_name.is_one_of(AttributeNames::points, AttributeNames::pathLength);
-
-    if (attribute_name.is_one_of(
-            AttributeNames::viewBox,
-            AttributeNames::preserveAspectRatio,
-            AttributeNames::patternUnits,
-            AttributeNames::patternContentUnits,
-            AttributeNames::maskUnits,
-            AttributeNames::maskContentUnits,
-            AttributeNames::clipPathUnits,
-            AttributeNames::x,
-            AttributeNames::y,
-            AttributeNames::width,
-            AttributeNames::height,
-            AttributeNames::dx,
-            AttributeNames::dy,
-            AttributeNames::textLength,
-            AttributeNames::lengthAdjust,
-            AttributeNames::href,
-            AttributeNames::xlink_href,
-            AttributeNames::startOffset))
-        return true;
-
-    return is_svg_svg_element()
-        && (attribute_name.equals_ignoring_ascii_case(AttributeNames::width)
-            || attribute_name.equals_ignoring_ascii_case(AttributeNames::height));
 }
 
 void SVGElement::publish_svg_attribute_facts()

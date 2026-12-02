@@ -613,7 +613,7 @@ impl Regex {
             return Self::literal_alt_search_ascii_ignore_case(input, start, matcher, out);
         }
 
-        if matcher.min_len == 0 || start + matcher.min_len > input.len() {
+        if matcher.min_len == 0 || start > input.len() || matcher.min_len > input.len() - start {
             return false;
         }
         let end = input.len() - matcher.min_len + 1;
@@ -726,7 +726,7 @@ impl Regex {
         matcher: &LiteralAltMatcher,
         out: &mut [i32],
     ) -> bool {
-        if matcher.min_len == 0 || start + matcher.min_len > input.len() {
+        if matcher.min_len == 0 || start > input.len() || matcher.min_len > input.len() - start {
             return false;
         }
 
@@ -1176,5 +1176,33 @@ mod tests {
             exec_both("alpha|beta|gamma", flags, &format!("{pad_wide}gamma")),
             (VmResult::Match, [70, 75])
         );
+    }
+
+    fn search_literal_alt(ignore_case: bool, input: &str, start: usize) -> Option<[i32; 2]> {
+        let alts: Vec<Vec<u16>> = ["cat", "dog"].iter().map(|alt| alt.encode_utf16().collect()).collect();
+        let flags = Flags {
+            ignore_case,
+            ..Flags::default()
+        };
+        let matcher = super::LiteralAltMatcher::new(alts, ignore_case);
+        let input: Vec<u16> = input.encode_utf16().collect();
+        let mut out = [-1i32; 2];
+        Regex::literal_alt_search(input.as_slice(), start, &matcher, &flags, &mut out).then_some(out)
+    }
+
+    #[test]
+    fn literal_alternation_rejects_out_of_range_start() {
+        for ignore_case in [false, true] {
+            assert_eq!(search_literal_alt(ignore_case, "a dog", usize::MAX), None);
+            assert_eq!(search_literal_alt(ignore_case, "a dog", 6), None);
+        }
+    }
+
+    #[test]
+    fn literal_alternation_matches_at_last_valid_position() {
+        for ignore_case in [false, true] {
+            assert_eq!(search_literal_alt(ignore_case, "a dog", 2), Some([2, 5]));
+            assert_eq!(search_literal_alt(ignore_case, "a dog", 3), None);
+        }
     }
 }

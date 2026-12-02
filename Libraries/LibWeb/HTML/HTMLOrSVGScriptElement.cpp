@@ -17,8 +17,8 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLOrSVGScriptElement.h>
@@ -521,7 +521,7 @@ void HTMLOrSVGScriptElement::prepare_script()
             auto filename = element.document().url().to_byte_string();
             GC::Ptr<ClassicScript> script;
             if (Fetch::Fetching::http_memory_cache_enabled()) {
-                if (auto partition_key = Fetch::Infrastructure::determine_the_network_partition_key(settings_object); partition_key.has_value()) {
+                if (auto partition_key = Fetch::Fetching::determine_the_network_partition_key(settings_object); partition_key.has_value()) {
                     if (auto partition = partition_key->disk_cache_partition(); partition.has_value()) {
                         CompiledScriptCacheKey cache_key {
                             .partition = partition.release_value(),

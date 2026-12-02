@@ -21,6 +21,7 @@
 #include <LibJS/Runtime/Value.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
+#include <LibWeb/DOM/NodeClassId.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -118,42 +119,14 @@ public:
     // Whether an object of an interface implemented in Rust owns this object, so that its wrappers are the Rust
     // object's (Libraries/LibWeb/Bindings/Rust/src/bindings/event_target.rs).
     [[nodiscard]] virtual bool is_owned_by_rust_interface_object() const { return false; }
-    [[nodiscard]] virtual bool is_gc_allocated_wrappable() const { return false; }
-
-    enum WrappableFlag : u8 {
-        MainWorldWrapperIsPreserved = 1 << 0,
-        HasNonMainWorldPreservedWrappers = 1 << 1,
-        IsEventTarget = 1 << 2,
-        IsNode = 1 << 3,
-        IsElement = 1 << 4,
-        IsHTMLElement = 1 << 5,
-        IsSVGElement = 1 << 6,
-        IsDocument = 1 << 7,
-    };
-
-    [[nodiscard]] bool is_event_target_wrappable() const { return (m_flags & IsEventTarget) != 0; }
-    [[nodiscard]] bool is_node_wrappable() const { return (m_flags & IsNode) != 0; }
-    [[nodiscard]] bool is_element_wrappable() const { return (m_flags & IsElement) != 0; }
-    [[nodiscard]] bool is_html_element_wrappable() const { return (m_flags & IsHTMLElement) != 0; }
-    [[nodiscard]] bool is_svg_element_wrappable() const { return (m_flags & IsSVGElement) != 0; }
-    [[nodiscard]] bool is_document_wrappable() const { return (m_flags & IsDocument) != 0; }
 
     template<typename T>
     requires(IsBaseOf<Wrappable, T> && requires { T::s_interface_name; })
     bool fast_is() const
     {
-        if constexpr (T::s_interface_name == Bindings::InterfaceName::EventTarget)
-            return is_event_target_wrappable();
-        else if constexpr (T::s_interface_name == Bindings::InterfaceName::Node)
-            return is_node_wrappable();
-        else if constexpr (T::s_interface_name == Bindings::InterfaceName::Element)
-            return is_element_wrappable();
-        else if constexpr (T::s_interface_name == Bindings::InterfaceName::HTMLElement)
-            return is_html_element_wrappable();
-        else if constexpr (T::s_interface_name == Bindings::InterfaceName::SVGElement)
-            return is_svg_element_wrappable();
-        else if constexpr (T::s_interface_name == Bindings::InterfaceName::Document)
-            return is_document_wrappable();
+        // NB: The class id of a node tells its class without a virtual call. See DOM/NodeClassId.h.
+        if constexpr (DOM::HasNodeClassId<T>)
+            return DOM::node_class_id_is_a<T>(node_class_id());
         else
             return implements_interface(T::s_interface_name);
     }
@@ -188,10 +161,13 @@ public:
 
     static constexpr size_t main_world_wrapper_offset() { return offsetof(Wrappable, m_main_world_wrapper); }
 
+    // The class of the node this is, or DOM::NodeClassId::NotANode if it is no node. See DOM/NodeClassId.h. It is the
+    // embedder type id of the cell, where libweb_rust reads it.
+    DOM::NodeClassId node_class_id() const { return static_cast<DOM::NodeClassId>(embedder_type_id()); }
+
 protected:
     Wrappable();
-
-    void set_wrappable_flag(WrappableFlag flag) { m_flags |= flag; }
+    explicit Wrappable(EmbedderTypeIdIsWritten);
 
     [[nodiscard]] GC::Ptr<JS::HostObject> cached_main_world_wrapper() const;
     [[nodiscard]] GC::Ptr<JS::HostObject> cached_main_world_wrapper(WrapperWorld const&) const;
@@ -212,15 +188,18 @@ private:
     void set_cached_main_world_wrapper(JS::HostObject&);
     void clear_cached_main_world_wrapper(JS::HostObject const&);
 
+    // NB: libweb_rust writes the id of a node's class before C++ constructs the node, see DOM::RustMadePrefix. Only
+    //     GC::CellConstructionHook in DOM/Node.h writes it, into the probes of element classes.
+    void set_node_class_id(DOM::NodeClassId id) { set_embedder_type_id(to_underlying(id)); }
+
     // Main-world preservation intentionally survives document navigation: an
     // adopted node may still be observed through its original wrapper realm,
     // and clearing this edge would make wrapper state depend on bfcache-like
     // resurrection timing. Non-main-world entries are removed by detach().
     GC::Weak<JS::HostObject> m_main_world_wrapper;
-    u8 m_flags { 0 };
 };
 
-static_assert(sizeof(Wrappable) == 32);
+static_assert(sizeof(Wrappable) == 24);
 
 // Current LibWeb implementation objects are GC-owned. Keeping that ownership
 // and its preservation flags in a separate base lets classes migrate to other
@@ -229,43 +208,42 @@ class WEB_API GCAllocatedWrappable : public Wrappable {
     WEB_NON_IDL_WRAPPABLE(GCAllocatedWrappable, Wrappable);
 
 public:
-    virtual ~GCAllocatedWrappable() override;
-    [[nodiscard]] virtual bool is_gc_allocated_wrappable() const override { return true; }
+    virtual ~GCAllocatedWrappable() override = default;
 
 protected:
     GCAllocatedWrappable() = default;
+    explicit GCAllocatedWrappable(EmbedderTypeIdIsWritten tag)
+        : Wrappable(tag)
+    {
+    }
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
+    virtual void finalize() override;
+
+    // Visits the wrappers the object preserves.
+    void visit_preserved_wrapper_edges(GC::Cell::Visitor&);
 
 private:
     friend class WrapperWorld;
     friend WEB_API void preserve_wrapper(Wrappable&, JS::HostObject&);
     friend WEB_API bool wrapper_is_preserved(JS::HostObject const&);
 
-    bool main_world_wrapper_is_preserved() const { return (m_flags & MainWorldWrapperIsPreserved) != 0; }
-    void set_main_world_wrapper_is_preserved(bool value)
-    {
-        if (value)
-            m_flags |= MainWorldWrapperIsPreserved;
-        else
-            m_flags &= ~MainWorldWrapperIsPreserved;
-    }
-    bool has_non_main_world_preserved_wrappers() const { return (m_flags & HasNonMainWorldPreservedWrappers) != 0; }
-    void set_has_non_main_world_preserved_wrappers(bool value)
-    {
-        if (value) {
-            m_flags |= HasNonMainWorldPreservedWrappers;
-            mark_needs_destruction();
-        } else {
-            m_flags &= ~HasNonMainWorldPreservedWrappers;
-        }
-    }
+    // NB: The preservation flags are the embedder flags of the cell, where libweb_rust reads them. DOM::EventTarget
+    //     keeps one more flag there, RustFFI::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE.
+    enum PreservationFlag : u8 {
+        MainWorldWrapperIsPreserved = 1 << 0,
+        HasNonMainWorldPreservedWrappers = 1 << 1,
+    };
+
+    bool main_world_wrapper_is_preserved() const { return embedder_flags() & MainWorldWrapperIsPreserved; }
+    void set_main_world_wrapper_is_preserved(bool value) { set_preservation_flag(MainWorldWrapperIsPreserved, value); }
+    bool has_non_main_world_preserved_wrappers() const { return embedder_flags() & HasNonMainWorldPreservedWrappers; }
+    void set_has_non_main_world_preserved_wrappers(bool value) { set_preservation_flag(HasNonMainWorldPreservedWrappers, value); }
+    void set_preservation_flag(PreservationFlag flag, bool value) { set_embedder_flags(static_cast<u8>(value ? (embedder_flags() | flag) : (embedder_flags() & ~flag))); }
     void clear_preserved_wrappers(WrapperWorld const&);
 };
 
-static_assert(sizeof(GCAllocatedWrappable) == 32);
-// GCAllocatedWrappable's dsize is 25 bytes, allowing derived classes to reuse
-// the remaining tail padding where supported by the ABI.
+static_assert(sizeof(GCAllocatedWrappable) == sizeof(Wrappable));
 
 static_assert(!IsConstructible<JS::Value, Wrappable*>);
 static_assert(!IsConstructible<JS::Value, Wrappable const*>);

@@ -423,7 +423,7 @@ fn apply_vc_outcome(
     svg_paint_resources_changed: bool,
 ) {
     if let Some(started) = started {
-        eprintln!(
+        ak::warnln!(
             "AVC_UPDATE rust={} µs {}",
             started.elapsed().as_micros(),
             if outcome.performed_full_build {

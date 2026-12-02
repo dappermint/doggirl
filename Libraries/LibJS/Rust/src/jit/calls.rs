@@ -40,7 +40,7 @@ use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::function_object::{
     DirectGetterFunction, EcmascriptFunctionObject, FunctionObject, NativeFunction, RawNativeFunction,
 };
-use crate::layout::member::COMPRESSED_POINTER_SHIFT;
+use libgc_api::member::COMPRESSED_POINTER_SHIFT;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::heap_region_base;
@@ -1594,7 +1594,16 @@ pub fn float64_function_address(function: Float64Function) -> u64 {
         Float64Function::Cos => jit_function_address!(libjs_jit_math_cos),
         Float64Function::Tan => jit_function_address!(libjs_jit_math_tan),
         Float64Function::Pow => jit_function_address!(libjs_jit_math_pow),
+        Float64Function::Random => jit_function_address!(libjs_jit_math_random),
     }
+}
+
+/// JIT code calls this with the Math.random function it calls, where the generator of the function's realm is not
+/// seeded yet: seeds it and draws its first number. JIT code draws the next ones itself.
+#[jit_abi]
+extern "C" fn libjs_jit_math_random(function: &Object) -> f64 {
+    let realm = function.function_realm().expect("a native function has a realm");
+    realm.random_number()
 }
 
 #[jit_abi]

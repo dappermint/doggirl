@@ -8,6 +8,7 @@
  */
 
 #include <AK/AllOf.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/Bindings/SVGGraphicsElement.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -18,7 +19,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -32,8 +32,8 @@
 
 namespace Web::SVG {
 
-SVGGraphicsElement::SVGGraphicsElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGGraphicsElement::SVGGraphicsElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -121,7 +121,7 @@ static bool system_language_evaluates_to_true(Utf16View value)
 
 bool SVGGraphicsElement::conditional_processing_attributes_evaluate_to_true() const
 {
-    if (has_no_raw_attributes())
+    if (!has_attributes())
         return true;
     // If the attribute is not present, then it implicitly evaluates to "true".
     if (auto required_extensions = get_attribute_ns({}, AttributeNames::requiredExtensions); required_extensions.has_value() && !required_extensions_evaluate_to_true(*required_extensions))

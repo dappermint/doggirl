@@ -50,26 +50,40 @@ class Internals;
 
 namespace Web::HTML {
 
-enum class MediaSeekMode : u8 {
-    Accurate,
-    ApproximateForSpeed,
-};
-
-class SourceElementSelector;
-
 using MediaProvider = Variant<Empty, GC::Ref<MediaCapture::MediaStream>, GC::Ref<MediaSourceExtensions::MediaSource>, GC::Ref<FileAPI::Blob>>;
 
 class HTMLMediaElement : public HTMLElement {
     WEB_WRAPPABLE(HTMLMediaElement, HTMLElement);
 
+    // NB: This is the first member, so that it starts right after the HTMLElement base, where libweb_rust finds it, see
+    //     Rust/src/html/media.rs. The getter of currentTime sets the official playback position, so it is mutable.
+    mutable DOM::RustFFI::MediaCore m_media_core {
+        .current_src = {},
+        .official_playback_position = 0,
+        .official_playback_position_task_generation = 0,
+        .default_playback_start_position = 0,
+        .duration = NAN,
+        .default_playback_rate = 1.0,
+        .playback_rate = 1.0,
+        .volume = 1.0,
+        .flags = DOM::RustFFI::MEDIA_INITIAL_FLAGS,
+        .source_selection_wait_count = 0,
+        .source_candidate = {},
+        .node_before_pointer = {},
+        .source_selection = 0,
+        .network_state = DOM::RustFFI::NETWORK_EMPTY,
+        .ready_state = DOM::RustFFI::HAVE_NOTHING,
+        .error_code = DOM::RustFFI::MEDIA_ERROR_NONE,
+    };
+
 public:
+    static bool rust_media_step(DOM::Node*, DOM::RustFFI::MediaStep, double argument);
+    static double rust_media_position(DOM::Node*, DOM::RustFFI::MediaPosition);
+    static void rust_queue_media_element_task(DOM::Node*, DOM::RustFFI::MediaTask, u64 argument);
+
     // NB: A move runs no children changed steps, so the move algorithm reports these instead.
     void child_moved_out(DOM::Node const& child, GC::Ptr<DOM::Node> old_previous_sibling);
     void child_moved_in();
-
-    static constexpr size_t audio_tracks_offset() { return offsetof(HTMLMediaElement, m_audio_tracks); }
-    static constexpr size_t video_tracks_offset() { return offsetof(HTMLMediaElement, m_video_tracks); }
-    static constexpr size_t text_tracks_offset() { return offsetof(HTMLMediaElement, m_text_tracks); }
 
     virtual ~HTMLMediaElement() override;
 
@@ -88,8 +102,7 @@ public:
     static constexpr size_t error_offset() { return offsetof(HTMLMediaElement, m_error); }
     void set_decoder_error(Utf16String error_message);
 
-    Utf16String const& current_src() const { return m_current_src; }
-    void select_resource();
+    Utf16String const& current_src() const { return m_media_core.current_src; }
 
     MediaProvider src_object() const;
     WebIDL::ExceptionOr<void> set_src_object(MediaProvider);
@@ -100,7 +113,7 @@ public:
         Loading,
         NoSource,
     };
-    NetworkState network_state() const { return m_network_state; }
+    NetworkState network_state() const { return static_cast<NetworkState>(m_media_core.network_state); }
 
     [[nodiscard]] GC::Ref<TimeRanges> buffered() const;
     [[nodiscard]] GC::Ref<TimeRanges> played() const;
@@ -115,12 +128,12 @@ public:
         HaveFutureData,
         HaveEnoughData,
     };
-    ReadyState ready_state() const { return m_ready_state; }
-    bool blocked() const;
+    ReadyState ready_state() const { return static_cast<ReadyState>(m_media_core.ready_state); }
+    // https://html.spec.whatwg.org/multipage/media.html#blocked-media-element
+    bool blocked() const { return ready_state() <= ReadyState::HaveCurrentData; }
     bool stalled() const;
 
-    bool seeking() const { return m_seeking; }
-    void set_seeking(bool);
+    bool seeking() const { return has_media_flag(DOM::RustFFI::MEDIA_SEEKING); }
 
     WebIDL::ExceptionOr<void> load();
 
@@ -133,32 +146,36 @@ public:
     void set_official_playback_position(double);
     double earliest_possible_position() const;
 
-    double duration() const;
+    // FIXME: Handle unbounded media resources.
+    double duration() const { return m_media_core.duration; }
     JS::Object* get_start_date(JS::Object& relevant_global_object) const;
-    bool show_poster() const { return m_show_poster; }
-    bool paused() const { return m_paused; }
-    bool ended() const;
-    bool potentially_playing() const;
+    bool show_poster() const { return has_media_flag(DOM::RustFFI::MEDIA_SHOW_POSTER); }
+    bool paused() const { return has_media_flag(DOM::RustFFI::MEDIA_PAUSED); }
+    bool ended() const { return has_media_flag(DOM::RustFFI::MEDIA_ENDED); }
+    // https://html.spec.whatwg.org/multipage/media.html#potentially-playing
+    bool potentially_playing() const { return !paused() && !ended() && !error() && !blocked(); }
     void play(GC::Ref<WebIDL::Promise>);
     void play_from_user_interaction();
     void pause();
 
-    double volume() const { return m_volume; }
+    double volume() const { return m_media_core.volume; }
     WebIDL::ExceptionOr<void> set_volume(double);
 
-    double default_playback_rate() const { return m_default_playback_rate; }
+    // NB: A MediaStream is not seekable, so both rates are 1.0 while one plays.
+    //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+    double default_playback_rate() const { return has_media_stream_provider() ? 1.0 : m_media_core.default_playback_rate; }
     void set_default_playback_rate(double);
 
-    double playback_rate() const { return m_playback_rate; }
+    double playback_rate() const { return has_media_stream_provider() ? 1.0 : m_media_core.playback_rate; }
     WebIDL::ExceptionOr<void> set_playback_rate(double);
 
-    bool muted() const { return m_muted; }
+    bool muted() const { return has_media_flag(DOM::RustFFI::MEDIA_MUTED); }
     void set_muted(bool);
 
     void toggle_fullscreen();
 
     double effective_media_volume() const;
-    bool is_playing_audio() const { return m_is_playing_audio; }
+    bool is_playing_audio() const { return has_media_flag(DOM::RustFFI::MEDIA_IS_PLAYING_AUDIO); }
 
     GC::Ref<AudioTrackList> audio_tracks() const { return *m_audio_tracks; }
     GC::Ref<VideoTrackList> video_tracks() const { return *m_video_tracks; }
@@ -170,14 +187,19 @@ public:
         Other,
     };
     void time_marches_on(TimeMarchesOnReason = TimeMarchesOnReason::NormalPlayback);
+    void queue_time_update_event_if_due();
 
-    void add_newly_introduced_cues(ReadonlySpan<GC::Ref<TextTrackCue>>);
     void text_track_cue_or_text_track_removed();
-    void text_track_mode_changed();
 
-    void set_audio_track_enabled(Badge<AudioTrack>, GC::Ptr<HTML::AudioTrack> audio_track, bool);
+    void set_audio_track_enabled(AudioTrack&, bool);
 
-    void set_selected_video_track(Badge<VideoTrack>, GC::Ptr<HTML::VideoTrack> video_track);
+    void set_selected_video_track(GC::Ptr<HTML::VideoTrack> video_track);
+
+    // Playback follows the state of the tracks in the element's lists. Callers fire the lists' events.
+    void add_audio_track(AudioTrack&);
+    void remove_audio_track(AudioTrack&);
+    void add_video_track(VideoTrack&);
+    void remove_video_track(VideoTrack&);
 
     void add_current_video_sink();
     enum class DocumentWasLaidOut {
@@ -188,7 +210,7 @@ public:
     void video_sink_ticking_inputs_changed();
     void detach_video_sink_edge();
 
-    GC::Ref<TextTrack> add_text_track(Bindings::TextTrackKind kind, Utf16View label, Utf16View language);
+    GC::Ref<TextTrack> add_text_track(Bindings::TextTrackKind kind, Utf16String const& label, Utf16String const& language);
 
     void update_ready_state();
 
@@ -203,6 +225,7 @@ public:
 
     bool should_expose_user_interface() const;
     void update_controls();
+    void update_screen_wake_lock();
     void media_element_for_controls_changed();
     void set_picture_in_picture_window_controls_in_use(bool);
 
@@ -237,7 +260,7 @@ public:
     virtual void update_representation() { }
 
 protected:
-    HTMLMediaElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLMediaElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void finalize() override;
@@ -250,12 +273,20 @@ protected:
     virtual void children_changed(ChildrenChangedMetadata const& metadata) override;
 
 private:
-    friend SourceElementSelector;
+    bool has_media_flag(u32 flag) const { return m_media_core.flags & flag; }
+    void set_media_flag(u32 flag, bool value) const
+    {
+        if (value)
+            m_media_core.flags |= flag;
+        else
+            m_media_core.flags &= ~flag;
+    }
+    void set_error(GC::Ptr<MediaError>);
+
     friend class Web::Internals::Internals;
 
     class ActiveVideoSink;
     struct RemoteFetchData;
-    virtual bool is_html_media_element() const final { return true; }
 
     struct EntireResource { };
     struct UntilEnd {
@@ -264,7 +295,10 @@ private:
     using ByteRange = Variant<EntireResource, UntilEnd>;
 
     WebIDL::ExceptionOr<void> load_element();
-    void select_resource_for_current_load();
+    void load_assigned_media_provider_object();
+    void load_src_attribute();
+    bool fetch_source_candidate();
+    void end_source_selection();
     void promote_current_resource_selection_to_explicit();
 
     void load_url_resource(URL::URL const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
@@ -286,7 +320,6 @@ private:
 
     Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, ByteRange const&);
     bool should_hold_screen_wake_lock() const;
-    void update_screen_wake_lock();
 
     void handle_data_request(Optional<u64> offset);
 
@@ -315,6 +348,9 @@ private:
 
     void on_audio_track_added(Media::Track const&);
     void on_video_track_added(Media::Track const&);
+    void on_media_stream_track_added(Media::Track const&, Utf16String const& media_stream_track_id);
+    void on_media_stream_track_removed(u64 track_identifier);
+    void on_media_stream_active_change(bool active);
     void on_metadata_parsed(SourceType);
     void on_playback_manager_state_change();
     void on_playback_manager_seek_decided(Media::SeekDecision);
@@ -322,19 +358,19 @@ private:
     void start_or_stop_playback_position_update_timer();
     void play_element();
     void pause_element();
-    void seek_element(double playback_position, MediaSeekMode = MediaSeekMode::Accurate);
+    void seek_element(double playback_position);
     void finish_seeking_element();
-    void notify_about_playing();
     void update_audio_play_state();
     void set_show_poster(bool);
     void set_paused(bool);
+    void set_seeking(bool);
     void set_duration(double, Optional<double> playback_position_before_the_change = {});
-    void set_ended(bool);
     void update_ended_attribute();
 
-    void volume_or_muted_attribute_changed();
     void update_volume();
     void attach_selected_video_track_sink(Media::Track const&);
+    void update_playback_of_audio_track(AudioTrack const&, bool enabled);
+    void select_video_track(GC::Ptr<VideoTrack>);
 
     bool video_sink_should_tick(DocumentWasLaidOut) const;
     virtual bool is_shown_elsewhere() const { return false; }
@@ -349,22 +385,10 @@ private:
     bool is_allowed_to_play() const;
 
     void set_network_state(NetworkState);
-    void set_can_autoplay(bool);
     void set_delaying_the_load_event(bool);
     bool should_be_kept_alive() const;
     void update_pending_activity();
 
-    enum class PlaybackDirection : u8 {
-        Forwards,
-        Backwards,
-    };
-    PlaybackDirection direction_of_playback() const;
-
-    enum class IgnoreLoopAttribute : u8 {
-        No,
-        Yes,
-    };
-    bool has_ended_playback(IgnoreLoopAttribute) const;
     void upon_has_ended_playback_possibly_changed();
     void reached_end_of_media_playback();
 
@@ -407,70 +431,24 @@ private:
 
     // https://html.spec.whatwg.org/multipage/media.html#assigned-media-provider-object
     MediaProvider m_assigned_media_provider_object;
+    // NB: What the element's attributes do while a MediaStream is its provider applies from when it is assigned, before
+    //     the resource selection algorithm gets to it. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+    bool has_media_stream_provider() const { return has_media_flag(DOM::RustFFI::MEDIA_HAS_MEDIA_STREAM_PROVIDER); }
 
     // https://w3c.github.io/media-source/#mediasource-attach
     // NB: Unlike the assigned media provider object, this is also set when a MediaSource is attached through a blob
     //     URL — so that the media element load algorithm can detach it.
     GC::Ptr<MediaSourceExtensions::MediaSource> m_attached_media_source;
 
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-currentsrc
-    Utf16String m_current_src;
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
-    NetworkState m_network_state { NetworkState::Empty };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
-    ReadyState m_ready_state { ReadyState::HaveNothing };
-    bool m_has_fired_loadeddata { false };
-    bool m_media_data_is_cors_cross_origin { false };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-seeking
-    bool m_seeking { false };
-    bool m_prevent_next_loop_while_paused { false };
-
     // The current playback position as of the last possible-change check; empty until the first check
     // for each media resource.
     Optional<double> m_last_known_current_playback_position;
-
-    // https://html.spec.whatwg.org/multipage/media.html#official-playback-position
-    mutable double m_official_playback_position { 0 };
-    mutable u64 m_official_playback_position_task_generation { 0 };
-
-    // https://html.spec.whatwg.org/multipage/media.html#default-playback-start-position
-    double m_default_playback_start_position { 0 };
-
-    // https://html.spec.whatwg.org/multipage/media.html#show-poster-flag
-    bool m_show_poster { true };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
-    double m_duration { NAN };
 
     // https://html.spec.whatwg.org/multipage/media.html#timeline-offset
     Optional<AK::UnixDateTime> m_timeline_offset;
 
     // https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
     Vector<GC::Ref<WebIDL::Promise>> m_pending_play_promises;
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-paused
-    bool m_paused { true };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
-    bool m_ended { false };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
-    double m_default_playback_rate { 1.0 };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
-    double m_playback_rate { 1.0 };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
-    double m_volume { 1.0 };
-
-    // https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
-    bool m_muted { false };
-
-    bool m_has_started_playback { false };
-    bool m_is_playing_audio { false };
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-media-audiotracks
     GC::Ptr<AudioTrackList> m_audio_tracks;
@@ -481,33 +459,18 @@ private:
     // https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
     GC::Ptr<TextTrackList> m_text_tracks;
 
-    // https://html.spec.whatwg.org/multipage/media.html#list-of-newly-introduced-cues
-    Vector<GC::Ref<TextTrackCue>> m_list_of_newly_introduced_cues;
-
-    Optional<double> m_time_marches_on_last_time;
-
-    // https://html.spec.whatwg.org/multipage/media.html#pending-text-track-change-notification-flag
-    bool m_pending_text_track_change_notification_flag { false };
-
-    // https://html.spec.whatwg.org/multipage/media.html#can-autoplay-flag
-    bool m_can_autoplay { true };
-
     // https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
     Optional<DOM::DocumentLoadEventDelayer> m_delaying_the_load_event;
 
-    bool m_running_time_update_event_handler { false };
     Optional<MonotonicTime> m_last_time_update_event_time;
 
     Optional<MonotonicTime> m_last_progress_event_time;
 
     GC::Ptr<DOM::DocumentObserver> m_document_observer;
 
-    GC::Ptr<SourceElementSelector> m_source_element_selector;
-
     OwnPtr<RemoteFetchData> m_remote_fetch_data;
     u32 m_current_fetch_generation { 0 };
-    bool m_waiting_for_an_implementation_defined_event_to_fetch_the_resource { false };
-    bool m_current_resource_selection_is_explicit { false };
+    mutable bool m_video_frame_was_recently_captured { false };
 
     OwnPtr<MediaClient::RemotePlaybackManager> m_playback_manager;
     OwnPtr<MediaStreamPlayback> m_media_stream_playback;
@@ -518,14 +481,10 @@ private:
     OwnPtr<ActiveVideoSink> m_active_video_sink;
     VideoFrameCounts m_frame_counts_of_released_video_sinks;
     VideoFrameCounts m_video_frame_counts_at_last_load;
-    mutable bool m_video_frame_was_recently_captured { false };
     mutable RefPtr<Core::Timer> m_video_frame_capture_keepalive_timer;
     Optional<ScreenWakeLockHandle> m_screen_wake_lock;
 
     Optional<MediaControls> m_controls;
-
-    bool m_has_enabled_preferred_audio_track { false };
-    bool m_has_selected_preferred_video_track { false };
 };
 
 }
@@ -533,10 +492,3 @@ private:
 GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::EntireResource);
 
 GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::UntilEnd);
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<HTML::HTMLMediaElement>() const { return is_html_media_element(); }
-
-}

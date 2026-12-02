@@ -47,6 +47,9 @@ pub(crate) struct PermissionDescriptor {
 
 impl PermissionName {
     pub(crate) fn from_name(name: &Utf16String) -> Option<Self> {
+        if *name == "camera" {
+            return Some(Self::Camera);
+        }
         if *name == "geolocation" {
             return Some(Self::Geolocation);
         }
@@ -161,7 +164,6 @@ pub(crate) fn request_permission_to_use<C: Trace + Clone + 'static>(
 
 // https://w3c.github.io/permissions/#permissions-interface
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct Permissions;
 
 impl Wrappable for Permissions {}

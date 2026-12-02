@@ -11,6 +11,7 @@
 
 use super::BranchCondition;
 use super::ElementsKind;
+use super::Float64Function;
 use super::Locations;
 use super::Op;
 use super::OpKind;
@@ -496,8 +497,8 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         | OpKind::LoadPropertyIteratorKey
         | OpKind::SlowPathOutput => OpMeta::PURE,
         OpKind::BoxFloat64 => OpMeta::PURE.never_empty(),
-        OpKind::CallFloat64Function => OpMeta::PURE.with_properties(P::CALL),
         OpKind::CheckFloat64Int32 => OpMeta::PURE.exiting(ExitKind::NotInt32),
+        OpKind::CheckUint32IsInt32 => OpMeta::check(ExitKind::NotInt32),
         OpKind::ConcatenateStrings => OpMeta::PURE.with_properties(P {
             allocates: true,
             ..P::PURE
@@ -548,7 +549,8 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         | OpKind::LoadNamed
         | OpKind::StoreNamed
         | OpKind::Exit
-        | OpKind::CallSlowPath => OpMeta::DYNAMIC,
+        | OpKind::CallSlowPath
+        | OpKind::CallFloat64Function => OpMeta::DYNAMIC,
     }
 }
 
@@ -606,6 +608,17 @@ impl Op<'_> {
                 OpMeta::check(ExitKind::BadElements).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
             Op::CheckValue { kind, .. } => OpMeta::check(*kind),
+            Op::CallFloat64Function { function } => {
+                let properties = match function {
+                    Float64Function::Random => P {
+                        reads: Locations::RANDOM_GENERATOR,
+                        writes: Locations::RANDOM_GENERATOR,
+                        ..P::CALL
+                    },
+                    _ => P::CALL,
+                };
+                OpMeta::PURE.with_properties(properties)
+            }
             Op::LoadNamed { holds_data, .. } => {
                 let meta = OpMeta::PURE.with_properties(P::reading(Locations::NAMED_SLOTS));
                 if *holds_data {
@@ -742,6 +755,7 @@ impl Op<'_> {
             },
             Op::BoxInt32
             | Op::CheckNonNegativeInt32
+            | Op::CheckUint32IsInt32
             | Op::BranchOnPc { .. }
             | Op::Int32Abs
             | Op::Int32ToFloat64
@@ -763,9 +777,10 @@ impl Op<'_> {
             | Op::Float64ToUint8Clamped
             | Op::CheckFloat64Int32 => I::FLOAT64,
             Op::Float64Binary { .. } | Op::Float64Min | Op::Float64Max | Op::Float64Compare { .. } => I::FLOAT64_2,
-            Op::CallFloat64Function { function } => match function.argument_count() {
-                1 => I::FLOAT64,
-                _ => I::FLOAT64_2,
+            Op::CallFloat64Function { function } => match function {
+                Float64Function::Random => I::POINTER,
+                Float64Function::Pow => I::FLOAT64_2,
+                _ => I::FLOAT64,
             },
             Op::StoreElementAt { kind } => match kind.stored_repr() {
                 Repr::Float64 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64]),

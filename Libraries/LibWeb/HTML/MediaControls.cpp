@@ -169,7 +169,7 @@ void MediaControls::remove_event_listeners()
             continue;
         if (!listener)
             continue;
-        target->remove_event_listener_without_options(event_name, *listener);
+        target->remove_event_listener(event_name, listener.ptr(), {});
     }
     m_registered_event_listeners.clear();
 
@@ -185,7 +185,7 @@ void MediaControls::remove_event_listeners()
 void MediaControls::remove_scrubbing_mousemove_listener()
 {
     if (auto mousemove_listener = m_scrubbing_mousemove_listener.ptr())
-        relevant_window(*m_host).remove_event_listener_without_options(UIEvents::EventNames::mousemove, *mousemove_listener);
+        relevant_window(*m_host).remove_event_listener(UIEvents::EventNames::mousemove, mousemove_listener, {});
     m_scrubbing_mousemove_listener = nullptr;
 }
 
@@ -244,11 +244,11 @@ void MediaControls::set_up_event_listeners()
         self.update_volume_and_mute_indicator();
         return true;
     });
-    add_event_listener(media_realm, *media_element.audio_tracks(), HTML::EventNames::addtrack, [](MediaControls& self) {
+    add_event_listener(media_realm, *media_element.audio_tracks()->event_target(), HTML::EventNames::addtrack, [](MediaControls& self) {
         self.update_volume_and_mute_indicator();
         return true;
     });
-    add_event_listener(media_realm, *media_element.audio_tracks(), HTML::EventNames::removetrack, [](MediaControls& self) {
+    add_event_listener(media_realm, *media_element.audio_tracks()->event_target(), HTML::EventNames::removetrack, [](MediaControls& self) {
         self.update_volume_and_mute_indicator();
         return true;
     });
@@ -609,7 +609,8 @@ Optional<MediaControls::TimelineRange> MediaControls::timeline_range() const
         return {};
 
     auto index = seekable->length() - 1;
-    TimelineRange range { MUST(seekable->start(index)), MUST(seekable->end(index)) };
+    auto seekable_range = seekable->range(index);
+    TimelineRange range { seekable_range.start, seekable_range.end };
 
     if (!isfinite(range.start) || !isfinite(range.end) || range.span() <= 0.0)
         return {};
@@ -654,8 +655,8 @@ void MediaControls::update_timeline()
 
     for (size_t i = 0; i < range_count; i++) {
         auto& buffered_range = m_buffered_ranges[i];
-        auto range_start = MUST(buffered->start(i));
-        auto range_duration = MUST(buffered->end(i)) - range_start;
+        auto [range_start, range_end] = buffered->range(i);
+        auto range_duration = range_end - range_start;
         auto left = range->progress_at(range_start);
         auto width = range_duration / range->span();
         if (left == buffered_range.left && width == buffered_range.width)

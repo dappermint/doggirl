@@ -6,17 +6,27 @@
 
 #include <AK/Enumerate.h>
 #include <AK/HashMap.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <AudioServer/SandboxPolicy.h>
+#include <CameraServer/SandboxPolicy.h>
+#include <Compositor/SandboxPolicy.h>
+#include <ImageDecoder/SandboxPolicy.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/File.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
+#include <LibHTTP/Cache/DiskCache.h>
 #include <LibSandbox/ConnectBroker.h>
+#include <LibSandbox/Sandbox.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/AudioServerControlClient.h>
+#include <LibWebView/CameraDaemonSocket.h>
+#include <LibWebView/CameraServerControlClient.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
@@ -26,6 +36,11 @@
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/VideoDecoderServerControlClient.h>
+#include <MediaServer/SandboxPolicy.h>
+#include <RequestServer/SandboxPolicy.h>
+#include <Services/RendererSandboxPolicy.h>
+#include <VideoDecoderServer/SandboxPolicy.h>
+#include <WebRTCClient/SandboxPolicy.h>
 
 #if defined(AK_OS_MACOS)
 #    include <notify.h>
@@ -33,6 +48,7 @@
 #    include <sys/wait.h>
 #elif defined(AK_OS_LINUX)
 #    include <AudioServer/BrokeredAudioDaemon.h>
+#    include <CameraServer/BrokeredCameraDaemon.h>
 #    include <LibWebView/AudioDaemonSocket.h>
 #    include <signal.h>
 #    include <sys/socket.h>
@@ -186,12 +202,16 @@ static Optional<PlatformFeatures::FeatureProcess> feature_process_for(ProcessTyp
 #endif
 
 // Spawns the helper with the given function, which returns the Process to keep track of, and returns the helper's
-// identity.
+// identity. The policy is the one the helper enters once it runs, read here for the systems that confine a process from
+// outside.
 template<typename SpawnFunction>
-static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vector<ByteString> arguments, IsPrivate is_private, SpawnFunction&& spawn)
+static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, IsPrivate is_private, SpawnFunction&& spawn)
 {
     auto process_type = WebView::process_type_from_name(server_name).value();
     auto const& browser_options = WebView::Application::browser_options();
+
+    // A policy handed to the wrong helper would confine it as the other one.
+    VERIFY(server_name == ByteString::formatted("ladybird-{}", sandbox_policy.name));
 
     auto candidate_server_paths = TRY(get_paths_for_helper_process(server_name));
 
@@ -206,9 +226,23 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
     if (browser_options.debug_helper_processes.contains_slow(process_type))
         arguments.append("--wait-for-debugger"sv);
 
+    // Every helper is told whether to do without its sandbox, and where to find the Browser on a system that has it
+    // look the Browser up by name.
+    // NB: The helper is told to do without its half of the sandbox exactly when it is launched without the other half.
+    RefPtr<Core::ProcessLaunchSandbox> launch_sandbox;
+    if (browser_options.disable_sandbox == DisableSandbox::Yes)
+        arguments.append("--disable-sandbox"sv);
+    else
+        launch_sandbox = TRY(Sandbox::prepare_launch(sandbox_policy));
+    if (auto server = mach_server_name(); server.has_value()) {
+        arguments.append("--mach-server-name"sv);
+        arguments.append(server.value());
+    }
+
     for (auto [i, path] : enumerate(candidate_server_paths)) {
         auto process_arguments = arguments;
         Core::ProcessSpawnOptions options { .name = server_name };
+        options.sandbox = launch_sandbox;
 
         if (browser_options.profile_helper_process == process_type && browser_options.profile_tool == ProfileTool::Callgrind) {
             options.executable = "valgrind"sv;
@@ -246,10 +280,11 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
         // The AudioServer cannot create a socket of its own. It connects to a name nothing listens on, and the
         // broker connects that socket to the audio daemon wherever it is at the time, so the daemon is found
         // without anyone knowing its address in advance, and found again should it move.
-        if (process_type == ProcessType::AudioServer) {
-            auto broker = Sandbox::ConnectBroker::create(ByteString { AudioServer::brokered_audio_daemon_path }, [] {
-                return audio_daemon_socket_path();
-            });
+        // The CameraServer reaches the daemon that has the cameras the same way.
+        if (process_type == ProcessType::AudioServer || process_type == ProcessType::CameraServer) {
+            auto broker = process_type == ProcessType::AudioServer
+                ? Sandbox::ConnectBroker::create(ByteString { AudioServer::brokered_audio_daemon_path }, [] { return audio_daemon_socket_path(); })
+                : Sandbox::ConnectBroker::create(ByteString { CameraServer::brokered_camera_daemon_path }, [] { return camera_daemon_socket_path(); });
             if (broker.is_error()) {
                 warnln("Could not start the {} connection broker: {}", server_name, broker.error());
             } else {
@@ -277,6 +312,8 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
             if (connect_broker)
                 process.set_connect_broker(connect_broker.release_nonnull());
 #endif
+            if (launch_sandbox)
+                process.set_launch_sandbox(launch_sandbox.release_nonnull());
 
             if (WebView::Application::the().claim_cpu_profiler(process_type)) {
                 auto profiler = TRY(launch_cpu_profiler(server_name, process.pid(), browser_options.profile_output));
@@ -308,11 +345,12 @@ template<typename ClientType, typename... ClientArguments>
 static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process(
     StringView server_name,
     Vector<ByteString> arguments,
+    Sandbox::Policy const& sandbox_policy,
     IsPrivate is_private,
     ClientArguments&&... client_arguments)
 {
     RefPtr<ClientType> client;
-    auto identity = TRY(launch_helper_process(server_name, move(arguments), is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
+    auto identity = TRY(launch_helper_process(server_name, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
         auto [process, new_client] = TRY(WebView::Process::spawn<ClientType>(WebView::process_type_from_name(server_name).value(), options, capture_output, forward<ClientArguments>(client_arguments)...));
         client = move(new_client);
         return move(process);
@@ -325,10 +363,10 @@ static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process(
 
 // Launches a server that works for the given process, so that the server is listed with it, or with the site if it has one.
 template<typename ClientType>
-static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process_for(u64 owner_child_id, IsPrivate is_private, StringView server_name, Vector<ByteString> arguments, Optional<Utf16String> const& site = {})
+static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process_for(u64 owner_child_id, IsPrivate is_private, StringView server_name, Vector<ByteString> arguments, Sandbox::Policy const& sandbox_policy, Optional<Utf16String> const& site = {})
 {
     RefPtr<ClientType> client;
-    auto identity = TRY(launch_helper_process(server_name, move(arguments), is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
+    auto identity = TRY(launch_helper_process(server_name, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
         auto [process, new_client] = TRY(WebView::Process::spawn<ClientType>(WebView::process_type_from_name(server_name).value(), options, capture_output));
         process.set_owner_child_id(owner_child_id);
         if (site.has_value())
@@ -378,8 +416,6 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
         arguments.append("--disable-scrollbar-painting"sv);
     if (web_content_options.file_scheme_urls_have_tuple_origins == FileSchemeUrlsHaveTupleOrigins::Yes)
         arguments.append("--tuple-file-origins"sv);
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
 
     if (auto const maybe_echo_server_port = web_content_options.echo_server_port; maybe_echo_server_port.has_value()) {
         arguments.append("--echo-server-port"sv);
@@ -398,12 +434,8 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
 
     if (web_content_options.proxy_autoconfig_url.has_value())
         arguments.append(ByteString::formatted("--proxy-autoconfig-url={}", *web_content_options.proxy_autoconfig_url));
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
 
-    auto client = TRY(launch_server_process<WebView::WebContentClient>("ladybird-render"sv, move(arguments), session.is_private(), session, initial_page_id, root_navigable_id));
+    auto client = TRY(launch_server_process<WebView::WebContentClient>("ladybird-render"sv, move(arguments), RendererSandbox::sandbox_policy(s_ladybird_resource_root), session.is_private(), session, initial_page_id, root_navigable_id));
     TRY(connect_to_font_service(*client));
 
     // The test-only messages live on their own endpoint pair, over a transport that only exists in test mode.
@@ -420,17 +452,7 @@ ErrorOr<NonnullRefPtr<WebView::WebContentClient>> launch_web_content_process(Bro
 
 ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u64 owner_child_id, IsPrivate is_private, Optional<Utf16String> const& site)
 {
-    auto const& browser_options = WebView::Application::browser_options();
-
-    Vector<ByteString> arguments;
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
-
-    return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, move(arguments), site);
+    return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, {}, ImageDecoder::sandbox_policy(), site);
 }
 
 ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& client)
@@ -446,21 +468,18 @@ ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& cli
         (void)Application::process_manager().terminate_child(child_id, Core::Process::TerminationMode::Forceful);
 
     Vector<ByteString> arguments;
-    if (WebView::Application::browser_options().disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
     // None of WebRTC's traffic could go through a proxy, so with one configured the helper gets no network access at
     // all rather than reveal the user's address.
-    if (!Application::request_server_options().proxy_configuration.is_empty() || Application::web_content_options().proxy_autoconfig_url.has_value())
+    auto network_access = WebRTCClient::NetworkAccess::Allowed;
+    if (!Application::request_server_options().proxy_configuration.is_empty() || Application::web_content_options().proxy_autoconfig_url.has_value()) {
         arguments.append("--disable-network"sv);
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
+        network_access = WebRTCClient::NetworkAccess::Denied;
     }
 
     // NB: The renderer's sandbox does not let it spawn processes, so the Browser launches the helper and hands its end
     //     of the transport over.
     OwnPtr<IPC::Transport> transport;
-    TRY(launch_helper_process("ladybird-webrtc"sv, move(arguments), client.is_private(), [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
+    TRY(launch_helper_process("ladybird-webrtc"sv, move(arguments), WebRTCClient::sandbox_policy(network_access), client.is_private(), [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<WebView::Process> {
         auto [process, new_transport] = TRY(WebView::Process::spawn_with_transport(ProcessType::WebRTCClient, options, capture_output));
         process.set_owner_child_id(client.child_id());
         transport = move(new_transport);
@@ -477,29 +496,24 @@ ErrorOr<NonnullRefPtr<AudioServerControlClient>> launch_audio_server_process(u64
     Vector<ByteString> arguments;
     if (browser_options.headless_mode.has_value())
         arguments.append("--headless"sv);
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
 
-    return launch_server_process_for<AudioServerControlClient>(owner_child_id, is_private, "ladybird-audio"sv, arguments);
+    return launch_server_process_for<AudioServerControlClient>(owner_child_id, is_private, "ladybird-audio"sv, arguments, AudioServer::sandbox_policy());
 }
 
-ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
+static ErrorOr<NonnullRefPtr<CameraServerControlClient>> launch_camera_server_process(u64 owner_child_id, IsPrivate is_private)
 {
     auto const& browser_options = WebView::Application::browser_options();
 
     Vector<ByteString> arguments;
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
+    if (browser_options.headless_mode.has_value())
+        arguments.append("--headless"sv);
 
-    return launch_server_process_for<MediaClient::Client>(owner_child_id, is_private, "ladybird-media"sv, arguments);
+    return launch_server_process_for<CameraServerControlClient>(owner_child_id, is_private, "ladybird-camera"sv, arguments, CameraServer::sandbox_policy());
+}
+
+ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
+{
+    return launch_server_process_for<MediaClient::Client>(owner_child_id, is_private, "ladybird-media"sv, {}, MediaServer::sandbox_policy());
 }
 
 static NeverDestroyed<Vector<WeakPtr<VideoDecoderServerControlClient>>> s_video_decoder_servers;
@@ -524,7 +538,7 @@ void video_decoder_server_exited(u64 child_id, bool was_lost)
     s_launch_epochs_of_video_decoder_servers->remove(child_id);
 }
 
-ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate is_private, Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity)
+ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_server_process(u64 owner_child_id, IsPrivate is_private, Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity, Optional<Gfx::DrmRenderNode> gpu_render_node)
 {
     // The MediaServers decode in software instead until enough time has passed without losses.
     if (s_recent_video_decoder_server_losses->is_at_maximum(MonotonicTime::now_coarse()))
@@ -533,21 +547,19 @@ ErrorOr<NonnullRefPtr<VideoDecoderServerControlClient>> launch_video_decoder_ser
     auto const& browser_options = WebView::Application::browser_options();
 
     Vector<ByteString> arguments;
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
     if (browser_options.force_video_decoder_server == ForceVideoDecoderServer::Yes)
         arguments.append("--host-software-decoders"sv);
     if (gpu_device_identity.has_value()) {
         arguments.append("--gpu-device"sv);
         arguments.append(gpu_device_identity->to_byte_string());
     }
-    arguments.append(ByteString::formatted("--platform-features={}", WebView::Application::the().platform_features_for(PlatformFeatures::FeatureProcess::VideoDecoderServer).to_byte_string()));
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
+    if (gpu_render_node.has_value()) {
+        arguments.append("--gpu-render-node"sv);
+        arguments.append(gpu_render_node->to_byte_string());
     }
+    arguments.append(ByteString::formatted("--platform-features={}", WebView::Application::the().platform_features_for(PlatformFeatures::FeatureProcess::VideoDecoderServer).to_byte_string()));
 
-    auto server = TRY(launch_server_process_for<VideoDecoderServerControlClient>(owner_child_id, is_private, "ladybird-video"sv, arguments));
+    auto server = TRY(launch_server_process_for<VideoDecoderServerControlClient>(owner_child_id, is_private, "ladybird-video"sv, arguments, VideoDecoderServer::sandbox_policy()));
     s_launch_epochs_of_video_decoder_servers->set(server->child_id(), s_recent_video_decoder_server_losses->current_epoch());
     s_video_decoder_servers->remove_all_matching([](auto const& weak_server) { return !weak_server; });
     s_video_decoder_servers->append(server->make_weak_ptr<VideoDecoderServerControlClient>());
@@ -565,7 +577,6 @@ void shut_down_video_decoder_servers()
 
 ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(ByteString const& platform_features)
 {
-    auto const& browser_options = WebView::Application::browser_options();
     auto const& web_content_options = WebView::Application::web_content_options();
 
     Vector<ByteString> arguments;
@@ -576,8 +587,6 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
     }
     arguments.append("--resource-root"sv);
     arguments.append(s_ladybird_resource_root);
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
     if (web_content_options.is_test_mode == WebView::IsTestMode::Yes)
         arguments.append("--test-mode"sv);
     arguments.append(ByteString::formatted("--platform-features={}", platform_features));
@@ -597,12 +606,8 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
         arguments.append("--drm-format-modifiers"sv);
         arguments.append(builder.to_byte_string());
     }
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
 
-    auto client = TRY(launch_server_process<WebView::CompositorClient>("ladybird-gpu"sv, move(arguments), IsPrivate::No));
+    auto client = TRY(launch_server_process<WebView::CompositorClient>("ladybird-gpu"sv, move(arguments), Compositor::sandbox_policy(s_ladybird_resource_root), IsPrivate::No));
     TRY(connect_to_font_service(*client));
     return client;
 }
@@ -623,9 +628,36 @@ void apply_dns_settings(Requests::RequestControlClient& client)
         });
 }
 
+// The files that a resource map has a RequestServer answer requests from, which its sandbox has to let it read. The
+// RequestServer reports what is wrong with a map it cannot read, so one that names no files here is not an error.
+static Vector<ByteString> files_that_requests_are_answered_from(StringView resource_map_path)
+{
+    Vector<ByteString> files;
+
+    auto file = Core::File::open(resource_map_path, Core::File::OpenMode::Read);
+    if (file.is_error())
+        return files;
+    auto content = file.value()->read_until_eof();
+    if (content.is_error())
+        return files;
+    auto json = JsonValue::from_string(content.value());
+    if (json.is_error() || !json.value().is_object())
+        return files;
+
+    auto substitutions = json.value().as_object().get_array("substitutions"sv);
+    if (!substitutions.has_value())
+        return files;
+    for (auto const& entry : substitutions->values()) {
+        if (!entry.is_object())
+            continue;
+        if (auto substituted_file = entry.as_object().get_string("file"sv); substituted_file.has_value())
+            files.append(substituted_file->to_byte_string());
+    }
+    return files;
+}
+
 ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_process(ByteString const& cache_path, Optional<Utf16String> const& site, IsPrivate is_private, HTTPDiskCacheMode http_disk_cache_mode)
 {
-    auto const& browser_options = Application::browser_options();
     auto const& request_server_options = Application::request_server_options();
 
     Vector<ByteString> arguments;
@@ -633,38 +665,40 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
     arguments.append("--cache-path"sv);
     arguments.append(cache_path);
 
-    if (browser_options.disable_sandbox == DisableSandbox::Yes)
-        arguments.append("--disable-sandbox"sv);
     for (auto const& certificate : request_server_options.certificates)
         arguments.append(ByteString::formatted("--certificate={}", certificate));
 
     arguments.append("--http-disk-cache-mode"sv);
 
+    // The directory that the RequestServer keeps its disk cache in, which is the one place it writes to.
+    Optional<ByteString> disk_cache_directory;
     switch (http_disk_cache_mode) {
     case HTTPDiskCacheMode::Disabled:
         arguments.append("disabled"sv);
         break;
     case HTTPDiskCacheMode::Enabled:
         arguments.append("enabled"sv);
+        disk_cache_directory = HTTP::DiskCache::directory_for(HTTP::DiskCache::Mode::Normal, LexicalPath { cache_path }).string();
         break;
     case HTTPDiskCacheMode::Testing:
         arguments.append("testing"sv);
+        disk_cache_directory = HTTP::DiskCache::directory_for(HTTP::DiskCache::Mode::Testing, LexicalPath { cache_path }).string();
         break;
     }
 
-    if (auto server = mach_server_name(); server.has_value()) {
-        arguments.append("--mach-server-name"sv);
-        arguments.append(server.value());
-    }
-
-    if (request_server_options.resource_substitution_map_path.has_value())
+    Vector<ByteString> substituted_files;
+    if (request_server_options.resource_substitution_map_path.has_value()) {
         arguments.append(ByteString::formatted("--resource-map={}", *request_server_options.resource_substitution_map_path));
+        substituted_files = files_that_requests_are_answered_from(*request_server_options.resource_substitution_map_path);
+    }
 
     if (Application::web_content_options().is_test_mode == IsTestMode::Yes)
         arguments.append("--test-mode"sv);
 
+    auto sandbox_policy = RequestServer::sandbox_policy(request_server_options.certificates, substituted_files, disk_cache_directory.map([](auto const& directory) -> StringView { return directory; }));
+
     RefPtr<Requests::RequestControlClient> client;
-    TRY(launch_helper_process("ladybird-net"sv, move(arguments), is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
+    TRY(launch_helper_process("ladybird-net"sv, move(arguments), sandbox_policy, is_private, [&](Core::ProcessSpawnOptions const& options, bool capture_output) -> ErrorOr<Process> {
         auto [process, new_client] = TRY(Process::spawn<Requests::RequestControlClient>(ProcessType::RequestServer, options, capture_output));
         if (site.has_value())
             process.set_site_url(URL::Parser::basic_parse(*site));
@@ -739,6 +773,24 @@ ErrorOr<IPC::TransportHandle> connect_new_audio_server_client(AudioServerControl
     return response->take_handle().release_value();
 }
 
+ErrorOr<void> ensure_camera_server_is_running(RefPtr<CameraServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private)
+{
+    if (!controller || !controller->is_open())
+        controller = TRY(launch_camera_server_process(owner_child_id, is_private));
+    return {};
+}
+
+ErrorOr<IPC::TransportHandle> connect_new_camera_server_client(CameraServerControlClient& controller, u64 tab_id)
+{
+    if (!controller.is_open())
+        return Error::from_string_literal("The CameraServer is gone");
+
+    auto response = send_sync_to_helper<Messages::CameraServerControl::ConnectNewClient>(controller, tab_id);
+    if (!response || !response->handle().has_value())
+        return Error::from_string_literal("Failed to connect to CameraServer");
+    return response->take_handle().release_value();
+}
+
 namespace {
 
 struct VideoDecoderServerHolder : public RefCounted<VideoDecoderServerHolder> {
@@ -758,16 +810,16 @@ static void end_unresponsive_video_decoder_server(RefPtr<VideoDecoderServerContr
     controller = nullptr;
 }
 
-static ErrorOr<IPC::TransportHandle> connect_new_video_decoder_server_client(RefPtr<VideoDecoderServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private, Optional<Gfx::GpuDeviceIdentity> const& gpu_device_identity)
+static ErrorOr<IPC::TransportHandle> connect_new_video_decoder_server_client(RefPtr<VideoDecoderServerControlClient>& controller, u64 owner_child_id, IsPrivate is_private, Application::CompositorGpuDevice const& gpu_device)
 {
     if (!controller || !controller->is_open())
-        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device_identity));
+        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device.identity, gpu_device.render_node));
 
     auto response = send_sync_to_helper<Messages::VideoDecoderServerControl::ConnectNewClient>(*controller);
     // A server exits once its one client has gone, which this process only notices later, so a server that is exiting
     // or still holds its old client can get the request. One that does not hand out a client is replaced by a new one.
     if (!response || !response->handle().has_value()) {
-        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device_identity));
+        controller = TRY(launch_video_decoder_server_process(owner_child_id, is_private, gpu_device.identity, gpu_device.render_node));
         response = send_sync_to_helper<Messages::VideoDecoderServerControl::ConnectNewClient>(*controller);
     }
     if (!response || !response->handle().has_value())
@@ -802,9 +854,9 @@ ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<Medi
             end_unresponsive_video_decoder_server(video_decoder_server->controller);
         };
         controller->on_request_video_decoder_server_connection = [video_decoder_server, owner_child_id, is_private](auto answer) {
-            Application::the().when_compositor_gpu_device_identity_is_known([video_decoder_server, owner_child_id, is_private, answer = move(answer)](auto const& gpu_device_identity) mutable {
-                Application::the().when_platform_features_are_current([video_decoder_server, owner_child_id, is_private, gpu_device_identity, answer = move(answer)] {
-                    answer(connect_new_video_decoder_server_client(video_decoder_server->controller, owner_child_id, is_private, gpu_device_identity));
+            Application::the().when_compositor_gpu_device_is_known([video_decoder_server, owner_child_id, is_private, answer = move(answer)](auto const& gpu_device) mutable {
+                Application::the().when_platform_features_are_current([video_decoder_server, owner_child_id, is_private, gpu_device, answer = move(answer)] {
+                    answer(connect_new_video_decoder_server_client(video_decoder_server->controller, owner_child_id, is_private, gpu_device));
                 });
             });
         };

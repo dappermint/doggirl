@@ -7,16 +7,15 @@
 
 #pragma once
 
-#include <AK/Utf16FlyString.h>
-#include <AK/Vector.h>
+#include <AK/HashMap.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/Weak.h>
 #include <LibGC/WeakContainer.h>
-#include <LibGC/WeakVector.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/DOM/HTMLCollectionCacheRegistration.h>
+#include <LibWeb/DOM/ClassNames.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Internals {
@@ -33,39 +32,54 @@ namespace Web::DOM {
 // When constructing an HTMLCollection, you provide a root node + a filter.
 // The filter is a simple Function object that answers the question
 // "is this Element part of the collection?"
+// NB: libweb_rust walks the subtree and keeps the collection's state, see Rust/src/dom/collection.rs. It matches the
+//     filters that need no C++ state itself, see BuiltinFilter.
 
 class HTMLCollection
     : public Bindings::GCAllocatedWrappable
-    , public GC::WeakContainer
-    , public HTMLCollectionCacheRegistration {
+    , public GC::WeakContainer {
     WEB_WRAPPABLE(HTMLCollection, Bindings::GCAllocatedWrappable);
     GC_DECLARE_ALLOCATOR(HTMLCollection);
 
 public:
-    enum class Scope {
-        Children,
-        Descendants,
+    enum class Scope : u8 {
+        Children = to_underlying(RustFFI::CollectionScope::Children),
+        Descendants = to_underlying(RustFFI::CollectionScope::Descendants),
     };
 
-    enum class Kind {
+    enum class Kind : u8 {
         Generic,
         FormControls,
         SelectedOptions,
     };
 
-    using AttributeInvalidationType = HTMLCollectionCacheRegistration::AttributeInvalidationType;
-    using AttributeInvalidationTypes = HTMLCollectionCacheRegistration::AttributeInvalidationTypes;
+    // The attributes whose changes can change which elements a filter matches.
+    enum class AttributeInvalidationType : u8 {
+        None,
+        Class,
+        Name,
+        IdOrName,
+        Href,
+        FormControls,
+    };
 
     using Filter = GC::Ref<GC::Function<bool(Element const&)>>;
-    using Sort = GC::Ptr<GC::Function<bool(Element const&, Element const&)>>;
 
-    [[nodiscard]] static GC::Ref<HTMLCollection> create(ParentNode& root, Scope, Filter, AttributeInvalidationType, Sort = nullptr, Kind = Kind::Generic);
-    [[nodiscard]] static GC::Ref<HTMLCollection> create_all(ParentNode& root, Scope);
-    [[nodiscard]] static GC::Ref<HTMLCollection> create_by_tag_name_html(ParentNode& root, Utf16FlyString qualified_name, Utf16FlyString lowercase_qualified_name);
-    [[nodiscard]] static GC::Ref<HTMLCollection> create_by_tag_name_exact(ParentNode& root, Utf16FlyString qualified_name);
-    [[nodiscard]] static GC::Ref<HTMLCollection> create_by_class_names(ParentNode& root, Vector<Utf16FlyString> class_names, bool case_insensitive);
+    // A filter that libweb_rust matches, see RustFFI::CollectionFilter for what each compares with its names.
+    struct BuiltinFilter {
+        RustFFI::CollectionFilter filter { RustFFI::CollectionFilter::All };
+        Optional<Utf16FlyString> name {};
+        Optional<Utf16FlyString> other_name {};
+        ClassNames class_names {};
+        bool in_quirks_mode { false };
+    };
 
-    virtual ~HTMLCollection() override;
+    [[nodiscard]] static GC::Ref<HTMLCollection> create(ParentNode& root, Scope, Filter, AttributeInvalidationType, Kind = Kind::Generic);
+    [[nodiscard]] static GC::Ref<HTMLCollection> create(ParentNode& root, Scope, BuiltinFilter, AttributeInvalidationType = AttributeInvalidationType::None);
+
+    // NB: The core forgets the nodes the collection found when the collection is swept, not when it is finalized, as
+    //     the C++ members that held them did, so that the finalizer of another dead cell can still read them.
+    GC_ALLOW_CELL_DESTRUCTOR virtual ~HTMLCollection() override;
 
     size_t length() const;
     Element* item(size_t index) const;
@@ -76,70 +90,78 @@ public:
     virtual Vector<Utf16FlyString> supported_property_names() const override;
     virtual bool is_supported_property_name(Utf16FlyString const&) const override;
 
+    // Whether the filter matches element, for libweb_rust.
+    bool element_matches_filter(Element const& element) const { return (*m_filter)(element); }
+
 protected:
-    enum class MatcherKind : u8 {
-        Custom,
-        All,
-        Empty,
-        TagNameHTML,
-        TagNameExact,
-        SingleClass,
-        ClassList,
-    };
+    HTMLCollection(ParentNode& root, Scope, Filter, AttributeInvalidationType, Kind = Kind::Generic);
+    HTMLCollection(ParentNode& root, Scope, BuiltinFilter, AttributeInvalidationType);
 
-    HTMLCollection(ParentNode& root, Scope, GC::Ptr<GC::Function<bool(Element const&)>>, AttributeInvalidationType, Sort = nullptr, Kind = Kind::Generic, MatcherKind = MatcherKind::Custom);
+    GC::Ref<ParentNode> root();
+    GC::Ref<ParentNode const> root() const;
 
-    GC::Ref<ParentNode> root() { return *m_root; }
-    GC::Ref<ParentNode const> root() const { return *m_root; }
-    bool element_matches_filter(Element const& element) const;
-
-    virtual void collect_elements_into(GC::RootVector<GC::Ref<Element>>&) const;
-    virtual void collect_elements_into_weak_vector(GC::WeakVector<Element>&) const;
+    // Collections whose elements are in an order of their own, rather than in tree order, put them in that order in C++.
+    void keep_elements_in_own_order() { m_core.cpp_state |= keeps_elements_in_own_order_bit; }
+    virtual void collect_elements_into(GC::RootVector<GC::Ref<Node>>&) const;
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
-    virtual size_t external_memory_size() const override;
 
 private:
-    virtual void finalize() override;
-    virtual void remove_dead_cells(Badge<GC::Heap>) override;
+    // ^GC::WeakContainer
     virtual GC::Cell const& owner_cell(Badge<GC::Heap>) const override;
+    virtual void remove_dead_cells(Badge<GC::Heap>) override;
 
-    template<typename AppendFn>
-    void collect_elements_with(AppendFn&&) const;
+    // NB: The core's byte for C++ holds the kind of the collection and whether it keeps its elements in an order of
+    //     its own. It is zero for a collection with no C++ state.
+    static constexpr u8 kind_mask = 0x3;
+    static constexpr u8 keeps_elements_in_own_order_bit = 1 << 2;
+    Kind kind() const { return static_cast<Kind>(m_core.cpp_state & kind_mask); }
+    bool keeps_elements_in_own_order() const { return m_core.cpp_state & keeps_elements_in_own_order_bit; }
+    bool has_cpp_state() const { return m_core.cpp_state != 0; }
 
-    void update_cache_if_needed() const;
-    void update_name_to_element_mappings_if_needed() const;
+    size_t length_with_cpp_state() const;
+    Element* item_with_cpp_state(size_t index) const;
     u64 invalidation_version(Document const&) const;
-    void invalidate_cache() const;
-    void invalidate_name_to_element_mappings() const;
-    void invalidate_cache_for_tree_mutation(Node const& mutation_parent) const;
-    void invalidate_cache_for_attribute_change(Element const&, AttributeInvalidationTypes) const;
+    void forget_elements_if_kind_changed() const
+    {
+        if (kind() != Kind::Generic) [[unlikely]]
+            forget_elements_if_document_state_changed();
+    }
+    void forget_elements_if_document_state_changed() const;
+    void update_elements_in_own_order_if_needed() const;
+    void update_name_to_element_mappings_if_needed() const;
 
-    friend class Node;
     friend class Web::Internals::Internals;
 
     bool cache_is_valid() const;
 
-    mutable GC::Weak<Document const> m_cached_document;
-    mutable u64 m_cached_invalidation_version { 0 };
-    mutable u32 m_last_cached_size { 0 };
-    mutable GC::WeakVector<Element> m_cached_elements;
-    mutable OwnPtr<OrderedHashMap<Utf16FlyString, GC::Weak<Element>>> m_cached_name_to_element_mappings;
+    // https://dom.spec.whatwg.org/#concept-collection
+    // NB: libweb_rust reads and writes this in place, see Rust/src/dom/collection.rs. A collection that keeps its
+    //     elements in an order of its own keeps them in the core's list.
+    mutable RustFFI::CollectionCore m_core;
+    // NB: libweb_rust reads these where the filter is a named one.
+    RustFFI::CollectionNames m_names;
 
-    GC::Ref<ParentNode> m_root;
     GC::Ptr<GC::Function<bool(Element const&)>> m_filter;
-    Sort m_sort;
 
-    Utf16FlyString m_primary_name;
-    Utf16FlyString m_secondary_name;
-    Vector<Utf16FlyString> m_class_names;
-    u64 m_name_filter_mask { 0 };
+    struct NameToElementMappings {
+        // NB: The collection holds the elements weakly, see remove_dead_cells().
+        OrderedHashMap<Utf16FlyString, GC::Weak<Element>> map;
+        // The versions the mappings were found at.
+        u64 tree_version { 0 };
+        u64 attribute_version { 0 };
+        u64 id_or_name_version { 0 };
+    };
+    // The state only some collections need.
+    struct RareData {
+        AK_ALLOC_WITH_KMALLOC;
 
-    Scope m_scope { Scope::Descendants };
-    Kind m_kind { Kind::Generic };
-    AttributeInvalidationType m_attribute_invalidation_type { AttributeInvalidationType::None };
-    MatcherKind m_matcher_kind { MatcherKind::Custom };
-    bool m_case_insensitive_classes { false };
+        // The version of the state of the document a collection of another kind than Generic reads.
+        u64 cached_kind_version { 0 };
+        Optional<NameToElementMappings> name_to_element_mappings;
+    };
+    RareData& ensure_rare_data() const;
+    mutable OwnPtr<RareData> m_rare_data;
 };
 
 }

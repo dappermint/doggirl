@@ -584,7 +584,7 @@ void CanonicalTraversable::remove(CanonicalNavigable& navigable)
     // Whether a process may capture audio depends on the documents it hosts.
     for (auto const& page : { host, reporting_page }) {
         if (page && page->is_open())
-            page->client().update_audio_capture_permission();
+            page->client().update_capture_permissions();
     }
 }
 
@@ -779,14 +779,14 @@ bool CanonicalTraversable::is_origin_held_by_a_document(URL::Origin const& origi
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-top-level-traversable
-CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id)
+CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(Web::HTML::CrossProcessId id, Optional<CanonicalNavigable&> opener, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> environment_id)
 {
     // 1. Let document be null.
     RefPtr<CanonicalDocument> document;
 
     // 2. If opener is null, then set document to the second return value of creating a new top-level browsing context and document.
     if (!opener.has_value()) {
-        document = CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(document_id, initial_history_entry.document_state.origin).document;
+        document = CanonicalBrowsingContext::create_a_new_top_level_browsing_context_and_document(document_id, initial_history_entry.document_state.origin, move(environment_id)).document;
     }
     // 3. Otherwise, set document to the second return value of creating a new auxiliary browsing context and document given opener.
     else {
@@ -1050,6 +1050,8 @@ struct HistoryOperation {
     RefPtr<CanonicalSessionHistoryEntry> target_entry;
     // Jobs resolve their endpoints at dispatch. The requesting page owns the process-local operation state.
     RefPtr<WebContentPage> requesting_page;
+    // The document the initiator's source snapshot named when the operation was accepted.
+    Optional<WebContentPage::SourceOfNavigation> source;
     Vector<NonnullRefPtr<WebContentPage>> completion_endpoints;
     u64 sequence_number;
     Optional<Web::HTML::CrossProcessId> beforeunload_check_id;
@@ -1372,17 +1374,32 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     }
     auto& navigable = changing_navigable->navigable();
 
-    // FIXME: 1. Let navTimingType be "back_forward" if targetEntry's document is null; otherwise "reload".
+    // 1. Let navTimingType be "back_forward" if targetEntry's document is null; otherwise "reload".
+    auto navigation_timing_type = changing_navigable->target_entry->document_state->document ? Web::Bindings::NavigationTimingType::Reload : Web::Bindings::NavigationTimingType::BackForward;
 
     // 2. Let targetSnapshotParams be the result of snapshotting target snapshot params given navigable.
     auto target_snapshot_params = navigable.snapshot_target_snapshot_params();
 
     // 3. Let potentiallyTargetSpecificSourceSnapshotParams be sourceSnapshotParams.
     auto potentially_target_specific_source_snapshot_params = operation->algorithm->source_snapshot_params();
+    auto source = potentially_target_specific_source_snapshot_params.has_value() ? operation->source : Optional<WebContentPage::SourceOfNavigation> {};
 
     // 4. If potentiallyTargetSpecificSourceSnapshotParams is null, then set it to the result of snapshotting source snapshot params given navigable's active document.
-    if (!potentially_target_specific_source_snapshot_params.has_value())
-        potentially_target_specific_source_snapshot_params = move(active_document_source_snapshot_params);
+    // NB: A page standing in for another page's document, or for one a crashed process lost, has no source document.
+    if (!potentially_target_specific_source_snapshot_params.has_value()) {
+        if (source_page.hosts_active_document_of(navigable)) {
+            if (auto const& fetch_client = active_document_source_snapshot_params.fetch_client; fetch_client.has_value())
+                source = WebContentPage::source_of_navigation(navigable, source_page, *fetch_client);
+            potentially_target_specific_source_snapshot_params = move(active_document_source_snapshot_params);
+        } else {
+            potentially_target_specific_source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document();
+        }
+    }
+    // NB: The Hub's record of the source document says whether it allows downloading, which its process does not.
+    if (operation->algorithm->source_snapshot_params().has_value())
+        potentially_target_specific_source_snapshot_params->allows_downloading = source.has_value() && source->allows_downloading;
+    else
+        potentially_target_specific_source_snapshot_params->allows_downloading = navigable.active_document().allows_downloading();
 
     // 5. Set targetEntry's document state's reload pending to false.
     changing_navigable->target_entry->document_state->reload_pending = false;
@@ -1398,7 +1415,6 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     //    targetSnapshotParams, userInvolvement, with allowPOST set to allowPOST and completionSteps set to
     //    queue a global task on the navigation and traversal task source given navigable's active window to
     //    run afterDocumentPopulated.
-    // NB: The process running the job creates navigationParams.
     Web::HTML::NavigationPopulationRequest request {
         .navigable_id = navigable_id,
         .history_entry = Web::HTML::create_pending_session_history_entry_descriptor(changing_navigable->target_entry_descriptor()),
@@ -1408,42 +1424,62 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
         .history_handling = Web::Bindings::NavigationHistoryBehavior::Replace,
         .user_involvement = operation->algorithm->user_involvement(),
         .navigation_id = finalized_navigation_id(*operation, navigable_id).value_or(Utf16String {}),
+        .navigation_timing_type = navigation_timing_type,
     };
     // NB: The UI process reads an entry's file if its document state held local file content, or if the process running
     //     the job may read local files.
     auto may_read_local_file = changing_navigable->target_entry->document_state->held_local_file_content || source_page.client().may_read_local_files()
-        ? NavigationLoader::MayReadLocalFile::Yes
-        : NavigationLoader::MayReadLocalFile::No;
-    auto loader = NavigationLoader::create(move(request), may_read_local_file);
+        ? MayReadLocalFile::Yes
+        : MayReadLocalFile::No;
+    auto loader = NavigationLoader::create(move(request));
     changing_navigable->population = ChangingNavigable::CreatingNavigationParams { loader };
-    source_page.owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
-    source_page.async_create_history_navigation_params(operation_id, loader->request(), allow_POST);
+
+    auto creation = source_page.start_creating_navigation_params(navigable, loader->request(), source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, [this, operation_id, navigable_id](Web::HTML::NavigationPopulationResult result) {
+        did_create_history_navigation_params(operation_id, navigable_id, move(result));
+    });
+
+    // A population that fetches with a source document the UI process cannot find ends without its navigation params.
+    if (!creation) {
+        did_fail_history_navigation_population(*operation, *changing_navigable);
+        return;
+    }
+    changing_navigable->population.get<ChangingNavigable::CreatingNavigationParams>().creation = move(creation);
 }
 
-void CanonicalTraversable::did_finish_history_navigation_params_creation(WebContentPage& source_page, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
+void CanonicalTraversable::did_create_history_navigation_params(Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::NavigationPopulationResult result)
 {
     auto* operation = find_history_operation(operation_id);
     auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
     auto* creating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::CreatingNavigationParams>() : nullptr;
-    if (!creating || !source_page.take_owed_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id })) {
-        NavigationLoader::discard(source_page.client(), result);
+    if (!creating || !creating->creation)
         return;
-    }
+    auto response_body_client = creating->creation->response_body_client();
+    auto response_body_request = creating->creation->response_body_request();
+    auto same_site_context = creating->creation->same_site_context();
     auto loader = creating->loader;
     changing_navigable->population = ChangingNavigable::AcquiringResponseBody { loader };
-    loader->refuse_made_up_local_file_urls(source_page.client(), result);
-    loader->did_finish_navigation_params_creation(move(result));
-    loader->acquire_response_body(source_page.client(), [this, operation_id, navigable_id](bool succeeded) {
-        auto* operation = find_history_operation(operation_id);
-        auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
-        if (!changing_navigable)
-            return;
-        if (!succeeded) {
-            did_fail_history_navigation_population(*operation, *changing_navigable);
-            return;
-        }
-        continue_history_navigation_population(*operation, *changing_navigable);
-    });
+    loader->did_finish_navigation_params_creation(move(result), WebDriverBiDi::navigable_id(changing_navigable->navigable()));
+    if (!loader->acquire_response_body_fetched_through(move(response_body_client), move(response_body_request), same_site_context)) {
+        did_fail_history_navigation_population(*operation, *changing_navigable);
+        return;
+    }
+    continue_history_navigation_population(*operation, *changing_navigable);
+}
+
+void CanonicalTraversable::ongoing_navigation_changed(CanonicalNavigable const& navigable)
+{
+    for (auto const& [operation_id, operation] : m_history_operations) {
+        auto* changing_navigable = operation->pending_changing_job(navigable.id());
+        auto* creating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::CreatingNavigationParams>() : nullptr;
+        if (!creating || !creating->creation)
+            continue;
+
+        // NB: The creation's completion steps run the history step job, which waits until the change is done.
+        Core::deferred_invoke([creation = creating->creation->make_weak_ptr()] {
+            if (creation)
+                creation->ongoing_navigation_changed();
+        });
+    }
 }
 
 void CanonicalTraversable::did_fail_history_navigation_population(HistoryOperation& operation, ChangingNavigable& changing_navigable)
@@ -1465,8 +1501,20 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
     auto operation_id = operation.operation_id;
     auto navigable_id = changing_navigable.id;
     auto navigable = changing_navigable.navigable().make_weak_ptr();
-    loader->obtain_the_response_policies(*navigable);
-    loader->check_the_responses_adherence_to_its_embedder_policy(*navigable);
+    loader->create_the_permissions_policy(*navigable);
+    loader->check_whether_the_response_creates_its_document(*navigable, navigation_response_violation_reporter(*navigable));
+    if (endpoint->handle_navigation_response_as_a_download(*loader)) {
+        if (!endpoint->is_open()) {
+            did_fail_history_navigation_population(operation, changing_navigable);
+            return;
+        }
+        // The download took the response's body, so the job's population creates no document.
+        auto result = loader->result();
+        result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response.body = Empty {};
+        endpoint->owe_reply({ OwedReply::Kind::ChangingJob, operation_id, navigable_id });
+        endpoint->async_continue_history_navigation_population(operation_id, { loader->request(), move(result) });
+        return;
+    }
     auto host_or_error = navigable->obtain_page_to_populate_document(target_entry, *loader, *endpoint);
 
     // Obtaining the page can replace the tab's process, whose change callbacks can end the job, and with its operation
@@ -1496,13 +1544,13 @@ void CanonicalTraversable::continue_history_navigation_population(HistoryOperati
             did_fail_history_navigation_population(*operation, *changing_navigable);
             return;
         }
-        populating->loader->let_host_adopt_response_body(*endpoint, [this, operation_id, navigable_id, weak_loader, endpoint, job_page] {
+        populating->loader->let_host_adopt_response_body(*endpoint, [this, operation_id, navigable_id, weak_loader, endpoint, job_page](bool designated) {
             auto* operation = find_history_operation(operation_id);
             auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr;
             auto* populating = changing_navigable ? changing_navigable->population.get_pointer<ChangingNavigable::Populating>() : nullptr;
             if (!populating || !weak_loader || populating->loader.ptr() != weak_loader.ptr())
                 return;
-            if (!endpoint->is_open()) {
+            if (!designated || !endpoint->is_open()) {
                 did_fail_history_navigation_population(*operation, *changing_navigable);
                 return;
             }
@@ -1895,23 +1943,6 @@ bool CanonicalTraversable::is_handing_navigable_to_another_page(CanonicalNavigab
     return false;
 }
 
-bool CanonicalTraversable::client_populates_a_history_entry_for_site(WebContentClient const& client, Utf16String const& site) const
-{
-    for (auto const& [operation_id, operation] : m_history_operations) {
-        if (!operation->algorithm)
-            continue;
-        for (auto const& changing_navigable : operation->algorithm->changing_navigables()) {
-            if (!changing_navigable->has_pending_job() || !changing_navigable->navigable().is_top_level_traversable())
-                continue;
-            auto endpoint = changing_job_endpoint(*changing_navigable);
-            if (&endpoint->client() == &client
-                && URL::Site::serialize_for_partitioning(changing_navigable->target_entry->url.origin()) == site)
-                return true;
-        }
-    }
-    return false;
-}
-
 RefPtr<WebContentPage> CanonicalTraversable::changing_job_endpoint(CanonicalNavigable const& navigable, CanonicalDocumentState const& target_document_state) const
 {
     if (auto const& populated_document = target_document_state.populated_document; populated_document.has_value() && populated_document->document->host())
@@ -1949,6 +1980,14 @@ void CanonicalTraversable::did_receive_child_navigable_unload_request(WebContent
     unload_a_document_and_its_descendants(*navigable, source_page, Web::HTML::ChildNavigableDestruction::Yes, [source_page = NonnullRefPtr<WebContentPage>(source_page), navigable_id] {
         source_page->async_continue_child_navigable_destruction(navigable_id);
     });
+}
+
+void CanonicalTraversable::replace_populated_document_of_history_jobs(CanonicalNavigable const& navigable, CanonicalDocument const& populated_document, NonnullRefPtr<CanonicalDocument> replacement)
+{
+    for (auto& entry : m_history_operations) {
+        if (auto* changing_navigable = entry.value->pending_changing_job(navigable.id()); changing_navigable && changing_navigable->populated_document == &populated_document)
+            changing_navigable->populated_document = replacement;
+    }
 }
 
 void CanonicalTraversable::end_history_jobs(CanonicalNavigable const& navigable, CanonicalDocument const* populated_document)
@@ -2015,7 +2054,7 @@ bool CanonicalTraversable::update_nonchanging_navigable_history_step_state(Apply
     return true;
 }
 
-void CanonicalTraversable::run_history_operation_at_queue_position(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters request, RefPtr<WebContentPage> requesting_page, u64 sequence_number, RefPtr<CanonicalSessionHistoryEntry> target_entry, NonnullRefPtr<Core::Promise<Empty>> promise)
+void CanonicalTraversable::run_history_operation_at_queue_position(Web::HTML::CrossProcessId operation_id, Web::HistoryOperationParameters request, RefPtr<WebContentPage> requesting_page, Optional<WebContentPage::SourceOfNavigation> source, u64 sequence_number, RefPtr<CanonicalSessionHistoryEntry> target_entry, NonnullRefPtr<Core::Promise<Empty>> promise)
 {
     // The traversal queue can outlive an embedded page which appended work to it. Such a page cannot receive
     // completion, so discard its queued operation instead of waiting forever.
@@ -2037,6 +2076,7 @@ void CanonicalTraversable::run_history_operation_at_queue_position(Web::HTML::Cr
     }
     auto owned_operation = make<HistoryOperation>(operation_id, move(request), move(requesting_page), sequence_number, move(target_entry));
     auto* operation = owned_operation.ptr();
+    operation->source = move(source);
     m_history_operations.set(operation_id, move(owned_operation));
     operation->queue_promise = promise;
     run_history_operation(*operation);
@@ -2212,13 +2252,26 @@ void CanonicalTraversable::enqueue_history_operation(Web::HTML::CrossProcessId o
         }
     }
 
+    // A traversal's source document is in the process that requested it, which need not host the navigables whose
+    // entries the traversal populates.
+    Optional<WebContentPage::SourceOfNavigation> source;
+    auto const* source_snapshot_params = request.visit(
+        [](Web::TraverseByDeltaHistoryOperationParameters const& parameters) { return parameters.source_snapshot_params.ptr(); },
+        [](Web::NavigationAPITraverseHistoryOperationParameters const& parameters) { return &parameters.source_snapshot_params; },
+        [](auto const&) -> Web::HTML::NavigationSourceSnapshot const* { return nullptr; });
+    if (source_snapshot_params && source_snapshot_params->fetch_client.has_value() && requesting_page) {
+        source = WebContentPage::find_source_of_navigation(requesting_page->client(), *source_snapshot_params->fetch_client);
+        if (source.has_value() && &source->page->traversable() != this)
+            source.clear();
+    }
+
     // A page that aborts an intercepted traverse before its resumption runs revokes the resumption.
     Optional<SessionHistoryTraversalQueue::RevocableOperation> revocable_operation;
     if (request.has<Web::ResumeTraverseHistoryOperationParameters>())
         revocable_operation = SessionHistoryTraversalQueue::RevocableOperation { requesting_page->id(), operation_id };
 
-    auto steps = [this, operation_id, request = move(request), requesting_page = move(requesting_page), sequence_number, target_entry](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
-        run_history_operation_at_queue_position(operation_id, move(request), move(requesting_page), sequence_number, move(target_entry), move(promise));
+    auto steps = [this, operation_id, request = move(request), requesting_page = move(requesting_page), source = move(source), sequence_number, target_entry](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
+        run_history_operation_at_queue_position(operation_id, move(request), move(requesting_page), move(source), sequence_number, move(target_entry), move(promise));
     };
 
     if (synchronous_navigation_target.has_value())

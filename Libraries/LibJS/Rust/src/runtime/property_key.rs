@@ -48,6 +48,11 @@ impl PropertyKey {
     pub const NUMBER_FLAG: usize = 3;
     const FLAG_MASK: usize = 3;
 
+    #[inline(always)]
+    pub fn raw_bits(&self) -> usize {
+        self.0.get()
+    }
+
     pub fn from_value(vm: &Vm, value: Value) -> ThrowCompletionOr<PropertyKey> {
         assert!(!value.is_empty());
         if value.is_symbol() {
@@ -125,11 +130,6 @@ impl PropertyKey {
 
     fn flag(&self) -> usize {
         self.0.get() & Self::FLAG_MASK
-    }
-
-    #[inline(always)]
-    pub(crate) fn raw_bits(&self) -> usize {
-        self.0.get()
     }
 
     pub fn as_number(&self) -> u32 {

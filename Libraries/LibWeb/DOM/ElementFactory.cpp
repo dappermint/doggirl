@@ -88,7 +88,6 @@
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
-#include <LibWeb/HTMLTokenizerRustFFI.h>
 #include <LibWeb/MathML/MathMLAnchorElement.h>
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/MathML/MathMLMiElement.h>
@@ -164,8 +163,11 @@ namespace Web::DOM {
 template<typename ElementType>
 static GC::Ref<ElementType> create_element_on_heap(Document& document, QualifiedName qualified_name)
 {
-    auto element = GC::Heap::the().allocate<ElementType>(document, move(qualified_name));
-    static_cast<Element&>(*element).initialize_element();
+    auto element = allocate_element<ElementType>(document, qualified_name);
+    // NB: A class whose objects libweb_rust makes whole keeps the initialize_element() of DOM::Element, which does
+    //     nothing, see GC::CellConstructionHook::adds_nothing_to().
+    if constexpr (element_class_has_payload<ElementType>)
+        static_cast<Element&>(*element).initialize_element();
     return element;
 }
 
@@ -344,34 +346,22 @@ bool is_unknown_html_element(Utf16FlyString const& tag_name)
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom%3Aelement-interface
 using HTMLElementFactory = GC::Ref<Element> (*)(Document&, QualifiedName);
 
-struct HTMLElementFactoryEntry {
-    HTMLElementFactory factory;
-    QualifiedName qualified_name;
-};
-
 template<typename ElementType>
 static GC::Ref<Element> create_html_element_on_heap(Document& document, QualifiedName qualified_name)
 {
     return create_element_on_heap<ElementType>(document, move(qualified_name));
 }
 
-static GC::Ref<Element> create_plain_html_element_on_heap(Document& document, QualifiedName qualified_name)
+static HashMap<FlatPtr, HTMLElementFactory> const& html_element_factories()
 {
-    auto element = create_element_on_heap<HTML::HTMLElement>(document, move(qualified_name));
-    element->set_tree_mutation_fast_path(Element::TreeMutationFastPath::PlainHTML);
-    return element;
-}
+    static NeverDestroyed<HashMap<FlatPtr, HTMLElementFactory>> factories = [] {
+        HashMap<FlatPtr, HTMLElementFactory> factories;
 
-static HashMap<FlatPtr, HTMLElementFactoryEntry> const& html_element_factories()
-{
-    static NeverDestroyed<HashMap<FlatPtr, HTMLElementFactoryEntry>> factories = [] {
-        HashMap<FlatPtr, HTMLElementFactoryEntry> factories;
-
-#define __ENUMERATE_HTML_TAG(name, tag) factories.set(HTML::TagNames::name.raw_identity(), { &create_html_element_on_heap<HTML::HTMLUnknownElement>, QualifiedName::make_immortal(HTML::TagNames::name, {}, Namespace::HTML) });
+#define __ENUMERATE_HTML_TAG(name, tag) factories.set(HTML::TagNames::name.raw_identity(), &create_html_element_on_heap<HTML::HTMLUnknownElement>);
         ENUMERATE_HTML_TAGS
 #undef __ENUMERATE_HTML_TAG
 
-#define REGISTER_HTML_ELEMENT(tag_name, element_type) factories.set(HTML::TagNames::tag_name.raw_identity(), { &create_html_element_on_heap<HTML::element_type>, QualifiedName::make_immortal(HTML::TagNames::tag_name, {}, Namespace::HTML) })
+#define REGISTER_HTML_ELEMENT(tag_name, element_type) factories.set(HTML::TagNames::tag_name.raw_identity(), &create_html_element_on_heap<HTML::element_type>)
         REGISTER_HTML_ELEMENT(a, HTMLAnchorElement);
         REGISTER_HTML_ELEMENT(area, HTMLAreaElement);
         REGISTER_HTML_ELEMENT(audio, HTMLAudioElement);
@@ -456,7 +446,7 @@ static HashMap<FlatPtr, HTMLElementFactoryEntry> const& html_element_factories()
         REGISTER_HTML_ELEMENT(ul, HTMLUListElement);
         REGISTER_HTML_ELEMENT(video, HTMLVideoElement);
 
-#define REGISTER_GENERIC_HTML_ELEMENT(tag_name) factories.set(HTML::TagNames::tag_name.raw_identity(), { &create_plain_html_element_on_heap, QualifiedName::make_immortal(HTML::TagNames::tag_name, {}, Namespace::HTML) })
+#define REGISTER_GENERIC_HTML_ELEMENT(tag_name) REGISTER_HTML_ELEMENT(tag_name, HTMLElement)
         REGISTER_GENERIC_HTML_ELEMENT(article);
         REGISTER_GENERIC_HTML_ELEMENT(search);
         REGISTER_GENERIC_HTML_ELEMENT(section);
@@ -520,8 +510,8 @@ static GC::Ref<Element> create_html_element(Document& document, QualifiedName qu
 {
     auto const& tag_name = qualified_name.local_name();
 
-    if (auto entry = html_element_factories().get(tag_name.raw_identity()); entry.has_value())
-        return entry->factory(document, move(qualified_name));
+    if (auto factory = html_element_factories().get(tag_name.raw_identity()); factory.has_value())
+        return factory.value()(document, move(qualified_name));
 
     if (HTML::is_valid_custom_element_name(qualified_name.local_name()))
         return create_element_on_heap<HTML::HTMLElement>(document, move(qualified_name));
@@ -529,105 +519,133 @@ static GC::Ref<Element> create_html_element(Document& document, QualifiedName qu
     return create_element_on_heap<HTML::HTMLUnknownElement>(document, move(qualified_name));
 }
 
-using SVGElementFactory = GC::Ref<SVG::SVGElement> (*)(Document&, QualifiedName);
-
-struct SVGElementFactoryEntry {
-    SVGElementFactory factory;
-    QualifiedName qualified_name;
-};
-
-template<typename ElementType>
-static GC::Ref<SVG::SVGElement> create_svg_element_on_heap(Document& document, QualifiedName qualified_name)
-{
-    return create_element_on_heap<ElementType>(document, move(qualified_name));
-}
-
-static HashMap<FlatPtr, SVGElementFactoryEntry> const& svg_element_factories()
-{
-    static NeverDestroyed<HashMap<FlatPtr, SVGElementFactoryEntry>> factories = [] {
-        HashMap<FlatPtr, SVGElementFactoryEntry> factories;
-#define REGISTER_SVG_ELEMENT(tag_name, element_type) factories.set(SVG::TagNames::tag_name.raw_identity(), { &create_svg_element_on_heap<SVG::element_type>, QualifiedName::make_immortal(SVG::TagNames::tag_name, {}, Namespace::SVG) })
-        REGISTER_SVG_ELEMENT(svg, SVGSVGElement);
-        REGISTER_SVG_ELEMENT(animate, SVGAnimateElement);
-        REGISTER_SVG_ELEMENT(animateMotion, SVGAnimateMotionElement);
-        REGISTER_SVG_ELEMENT(clipPath, SVGClipPathElement);
-        REGISTER_SVG_ELEMENT(circle, SVGCircleElement);
-        REGISTER_SVG_ELEMENT(defs, SVGDefsElement);
-        REGISTER_SVG_ELEMENT(desc, SVGDescElement);
-        REGISTER_SVG_ELEMENT(ellipse, SVGEllipseElement);
-        REGISTER_SVG_ELEMENT(feBlend, SVGFEBlendElement);
-        REGISTER_SVG_ELEMENT(feColorMatrix, SVGFEColorMatrixElement);
-        REGISTER_SVG_ELEMENT(feComponentTransfer, SVGFEComponentTransferElement);
-        REGISTER_SVG_ELEMENT(feComposite, SVGFECompositeElement);
-        REGISTER_SVG_ELEMENT(feConvolveMatrix, SVGFEConvolveMatrixElement);
-        REGISTER_SVG_ELEMENT(feDiffuseLighting, SVGFEDiffuseLightingElement);
-        REGISTER_SVG_ELEMENT(feDisplacementMap, SVGFEDisplacementMapElement);
-        REGISTER_SVG_ELEMENT(feDistantLight, SVGFEDistantLightElement);
-        REGISTER_SVG_ELEMENT(feDropShadow, SVGFEDropShadowElement);
-        REGISTER_SVG_ELEMENT(feFlood, SVGFEFloodElement);
-        REGISTER_SVG_ELEMENT(feFuncA, SVGFEFuncAElement);
-        REGISTER_SVG_ELEMENT(feFuncB, SVGFEFuncBElement);
-        REGISTER_SVG_ELEMENT(feFuncG, SVGFEFuncGElement);
-        REGISTER_SVG_ELEMENT(feFuncR, SVGFEFuncRElement);
-        REGISTER_SVG_ELEMENT(feGaussianBlur, SVGFEGaussianBlurElement);
-        REGISTER_SVG_ELEMENT(feImage, SVGFEImageElement);
-        REGISTER_SVG_ELEMENT(feMerge, SVGFEMergeElement);
-        REGISTER_SVG_ELEMENT(feMergeNode, SVGFEMergeNodeElement);
-        REGISTER_SVG_ELEMENT(feMorphology, SVGFEMorphologyElement);
-        REGISTER_SVG_ELEMENT(feOffset, SVGFEOffsetElement);
-        REGISTER_SVG_ELEMENT(fePointLight, SVGFEPointLightElement);
-        REGISTER_SVG_ELEMENT(feSpecularLighting, SVGFESpecularLightingElement);
-        REGISTER_SVG_ELEMENT(feSpotLight, SVGFESpotLightElement);
-        REGISTER_SVG_ELEMENT(feTurbulence, SVGFETurbulenceElement);
-        REGISTER_SVG_ELEMENT(filter, SVGFilterElement);
-        REGISTER_SVG_ELEMENT(foreignObject, SVGForeignObjectElement);
-        REGISTER_SVG_ELEMENT(line, SVGLineElement);
-        REGISTER_SVG_ELEMENT(linearGradient, SVGLinearGradientElement);
-        REGISTER_SVG_ELEMENT(marker, SVGMarkerElement);
-        REGISTER_SVG_ELEMENT(mask, SVGMaskElement);
-        REGISTER_SVG_ELEMENT(metadata, SVGMetadataElement);
-        REGISTER_SVG_ELEMENT(mpath, SVGMPathElement);
-        REGISTER_SVG_ELEMENT(path, SVGPathElement);
-        REGISTER_SVG_ELEMENT(pattern, SVGPatternElement);
-        REGISTER_SVG_ELEMENT(polygon, SVGPolygonElement);
-        REGISTER_SVG_ELEMENT(polyline, SVGPolylineElement);
-        REGISTER_SVG_ELEMENT(radialGradient, SVGRadialGradientElement);
-        REGISTER_SVG_ELEMENT(rect, SVGRectElement);
-        REGISTER_SVG_ELEMENT(g, SVGGElement);
-        REGISTER_SVG_ELEMENT(set, SVGSetElement);
-        REGISTER_SVG_ELEMENT(stop, SVGStopElement);
-        REGISTER_SVG_ELEMENT(style, SVGStyleElement);
-        REGISTER_SVG_ELEMENT(switch_, SVGSwitchElement);
-        REGISTER_SVG_ELEMENT(symbol, SVGSymbolElement);
-        REGISTER_SVG_ELEMENT(text, SVGTextElement);
-        REGISTER_SVG_ELEMENT(textPath, SVGTextPathElement);
-        REGISTER_SVG_ELEMENT(title, SVGTitleElement);
-        REGISTER_SVG_ELEMENT(tspan, SVGTSpanElement);
-        REGISTER_SVG_ELEMENT(use, SVGUseElement);
-        REGISTER_SVG_ELEMENT(script, SVGScriptElement);
-        REGISTER_SVG_ELEMENT(view, SVGViewElement);
-        REGISTER_SVG_ELEMENT(a, SVGAElement);
-        REGISTER_SVG_ELEMENT(image, SVGImageElement);
-#undef REGISTER_SVG_ELEMENT
-        return factories;
-    }();
-    return *factories;
-}
-
 static GC::Ref<SVG::SVGElement> create_svg_element(Document& document, QualifiedName qualified_name)
 {
     auto const& local_name = qualified_name.local_name();
 
-    if (auto entry = svg_element_factories().get(local_name.raw_identity()); entry.has_value())
-        return entry->factory(document, move(qualified_name));
-
+    if (local_name == SVG::TagNames::svg)
+        return create_element_on_heap<SVG::SVGSVGElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::animate)
+        return create_element_on_heap<SVG::SVGAnimateElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::animateMotion)
+        return create_element_on_heap<SVG::SVGAnimateMotionElement>(document, move(qualified_name));
     // FIXME: Support SVG's mixedCase tag names properly.
     if (local_name.equals_ignoring_ascii_case(SVG::TagNames::clipPath))
         return create_element_on_heap<SVG::SVGClipPathElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::circle)
+        return create_element_on_heap<SVG::SVGCircleElement>(document, move(qualified_name));
     if (local_name.equals_ignoring_ascii_case(SVG::TagNames::defs))
         return create_element_on_heap<SVG::SVGDefsElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::desc)
+        return create_element_on_heap<SVG::SVGDescElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::ellipse)
+        return create_element_on_heap<SVG::SVGEllipseElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feBlend)
+        return create_element_on_heap<SVG::SVGFEBlendElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feColorMatrix)
+        return create_element_on_heap<SVG::SVGFEColorMatrixElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feComponentTransfer)
+        return create_element_on_heap<SVG::SVGFEComponentTransferElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feComposite)
+        return create_element_on_heap<SVG::SVGFECompositeElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feConvolveMatrix)
+        return create_element_on_heap<SVG::SVGFEConvolveMatrixElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feDiffuseLighting)
+        return create_element_on_heap<SVG::SVGFEDiffuseLightingElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feDisplacementMap)
+        return create_element_on_heap<SVG::SVGFEDisplacementMapElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feDistantLight)
+        return create_element_on_heap<SVG::SVGFEDistantLightElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feDropShadow)
+        return create_element_on_heap<SVG::SVGFEDropShadowElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feFlood)
+        return create_element_on_heap<SVG::SVGFEFloodElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feFuncA)
+        return create_element_on_heap<SVG::SVGFEFuncAElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feFuncB)
+        return create_element_on_heap<SVG::SVGFEFuncBElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feFuncG)
+        return create_element_on_heap<SVG::SVGFEFuncGElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feFuncR)
+        return create_element_on_heap<SVG::SVGFEFuncRElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feGaussianBlur)
+        return create_element_on_heap<SVG::SVGFEGaussianBlurElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feImage)
+        return create_element_on_heap<SVG::SVGFEImageElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feMerge)
+        return create_element_on_heap<SVG::SVGFEMergeElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feMergeNode)
+        return create_element_on_heap<SVG::SVGFEMergeNodeElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feMorphology)
+        return create_element_on_heap<SVG::SVGFEMorphologyElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feOffset)
+        return create_element_on_heap<SVG::SVGFEOffsetElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::fePointLight)
+        return create_element_on_heap<SVG::SVGFEPointLightElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feSpecularLighting)
+        return create_element_on_heap<SVG::SVGFESpecularLightingElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feSpotLight)
+        return create_element_on_heap<SVG::SVGFESpotLightElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::feTurbulence)
+        return create_element_on_heap<SVG::SVGFETurbulenceElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::filter)
+        return create_element_on_heap<SVG::SVGFilterElement>(document, move(qualified_name));
     if (local_name.equals_ignoring_ascii_case(SVG::TagNames::foreignObject))
         return create_element_on_heap<SVG::SVGForeignObjectElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::line)
+        return create_element_on_heap<SVG::SVGLineElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::linearGradient)
+        return create_element_on_heap<SVG::SVGLinearGradientElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::marker)
+        return create_element_on_heap<SVG::SVGMarkerElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::mask)
+        return create_element_on_heap<SVG::SVGMaskElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::metadata)
+        return create_element_on_heap<SVG::SVGMetadataElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::mpath)
+        return create_element_on_heap<SVG::SVGMPathElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::path)
+        return create_element_on_heap<SVG::SVGPathElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::pattern)
+        return create_element_on_heap<SVG::SVGPatternElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::polygon)
+        return create_element_on_heap<SVG::SVGPolygonElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::polyline)
+        return create_element_on_heap<SVG::SVGPolylineElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::radialGradient)
+        return create_element_on_heap<SVG::SVGRadialGradientElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::rect)
+        return create_element_on_heap<SVG::SVGRectElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::g)
+        return create_element_on_heap<SVG::SVGGElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::set)
+        return create_element_on_heap<SVG::SVGSetElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::stop)
+        return create_element_on_heap<SVG::SVGStopElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::style)
+        return create_element_on_heap<SVG::SVGStyleElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::switch_)
+        return create_element_on_heap<SVG::SVGSwitchElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::symbol)
+        return create_element_on_heap<SVG::SVGSymbolElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::text)
+        return create_element_on_heap<SVG::SVGTextElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::textPath)
+        return create_element_on_heap<SVG::SVGTextPathElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::title)
+        return create_element_on_heap<SVG::SVGTitleElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::tspan)
+        return create_element_on_heap<SVG::SVGTSpanElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::use)
+        return create_element_on_heap<SVG::SVGUseElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::script)
+        return create_element_on_heap<SVG::SVGScriptElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::view)
+        return create_element_on_heap<SVG::SVGViewElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::a)
+        return create_element_on_heap<SVG::SVGAElement>(document, move(qualified_name));
+    if (local_name == SVG::TagNames::image)
+        return create_element_on_heap<SVG::SVGImageElement>(document, move(qualified_name));
 
     // https://svgwg.org/svg2-draft/types.html#ElementsInTheSVGDOM
     // Elements in the SVG namespace whose local name does not match an element defined in any
@@ -668,7 +686,7 @@ GC::Ref<Element> create_element_internal(Document& document, Interface interface
     //    to prefix, local name set to localName, custom element registry set to registry, custom element state set to
     //    state, custom element definition set to null, is value set to is, and node document set to document.
     auto qualified_name = QualifiedName { local_name, prefix, namespace_ };
-    auto element = interface(document, move(qualified_name));
+    auto element = interface(document, qualified_name);
     element->set_custom_element_registry(registry);
     element->set_custom_element_state(custom_element_state);
     element->set_is_value(move(is_value));
@@ -679,133 +697,6 @@ GC::Ref<Element> create_element_internal(Document& document, Interface interface
 
     // 3. Return element.
     return element;
-}
-
-GC::Ref<Element> create_builtin_html_element_by_raw_local_name(Document& document, FlatPtr raw_local_name, GC::Ptr<HTML::CustomElementRegistry> registry)
-{
-    auto entry = html_element_factories().get(raw_local_name);
-    VERIFY(entry.has_value());
-    auto element = entry->factory(document, entry->qualified_name);
-    element->set_custom_element_registry(registry);
-    element->set_custom_element_state_for_new_element(CustomElementState::Uncustomized);
-    VERIFY(!element->has_attributes());
-    return element;
-}
-
-GC::Ref<Element> create_builtin_html_element_for_fragment(Document& document, GC::Heap& heap, u8 tag_kind, bool uses_document_global_registry, GC::Ptr<HTML::CustomElementRegistry> registry)
-{
-    struct FragmentQualifiedNames {
-        QualifiedName a { QualifiedName::make_immortal(HTML::TagNames::a, {}, Namespace::HTML) };
-        QualifiedName article { QualifiedName::make_immortal(HTML::TagNames::article, {}, Namespace::HTML) };
-        QualifiedName aside { QualifiedName::make_immortal(HTML::TagNames::aside, {}, Namespace::HTML) };
-        QualifiedName b { QualifiedName::make_immortal(HTML::TagNames::b, {}, Namespace::HTML) };
-        QualifiedName big { QualifiedName::make_immortal(HTML::TagNames::big, {}, Namespace::HTML) };
-        QualifiedName br { QualifiedName::make_immortal(HTML::TagNames::br, {}, Namespace::HTML) };
-        QualifiedName button { QualifiedName::make_immortal(HTML::TagNames::button, {}, Namespace::HTML) };
-        QualifiedName code { QualifiedName::make_immortal(HTML::TagNames::code, {}, Namespace::HTML) };
-        QualifiedName div { QualifiedName::make_immortal(HTML::TagNames::div, {}, Namespace::HTML) };
-        QualifiedName em { QualifiedName::make_immortal(HTML::TagNames::em, {}, Namespace::HTML) };
-        QualifiedName footer { QualifiedName::make_immortal(HTML::TagNames::footer, {}, Namespace::HTML) };
-        QualifiedName header { QualifiedName::make_immortal(HTML::TagNames::header, {}, Namespace::HTML) };
-        QualifiedName i { QualifiedName::make_immortal(HTML::TagNames::i, {}, Namespace::HTML) };
-        QualifiedName input { QualifiedName::make_immortal(HTML::TagNames::input, {}, Namespace::HTML) };
-        QualifiedName label { QualifiedName::make_immortal(HTML::TagNames::label, {}, Namespace::HTML) };
-        QualifiedName li { QualifiedName::make_immortal(HTML::TagNames::li, {}, Namespace::HTML) };
-        QualifiedName main { QualifiedName::make_immortal(HTML::TagNames::main, {}, Namespace::HTML) };
-        QualifiedName nav { QualifiedName::make_immortal(HTML::TagNames::nav, {}, Namespace::HTML) };
-        QualifiedName ol { QualifiedName::make_immortal(HTML::TagNames::ol, {}, Namespace::HTML) };
-        QualifiedName s { QualifiedName::make_immortal(HTML::TagNames::s, {}, Namespace::HTML) };
-        QualifiedName section { QualifiedName::make_immortal(HTML::TagNames::section, {}, Namespace::HTML) };
-        QualifiedName small { QualifiedName::make_immortal(HTML::TagNames::small, {}, Namespace::HTML) };
-        QualifiedName span { QualifiedName::make_immortal(HTML::TagNames::span, {}, Namespace::HTML) };
-        QualifiedName strike { QualifiedName::make_immortal(HTML::TagNames::strike, {}, Namespace::HTML) };
-        QualifiedName strong { QualifiedName::make_immortal(HTML::TagNames::strong, {}, Namespace::HTML) };
-        QualifiedName tt { QualifiedName::make_immortal(HTML::TagNames::tt, {}, Namespace::HTML) };
-        QualifiedName u { QualifiedName::make_immortal(HTML::TagNames::u, {}, Namespace::HTML) };
-        QualifiedName ul { QualifiedName::make_immortal(HTML::TagNames::ul, {}, Namespace::HTML) };
-    };
-    static NeverDestroyed<FragmentQualifiedNames> s_names;
-    auto const& names = *s_names;
-
-    // NB: None of the built-in tags handled by the fragment scanner override `Element::initialize_element()`,
-    //     so allocating directly skips an indirect no-op virtual call on every node.
-    auto make_element = [&]<typename ElementType>(QualifiedName const& qualified_name) -> GC::Ref<Element> {
-        auto element = heap.allocate<ElementType>(document, qualified_name);
-        if (uses_document_global_registry)
-            element->set_uses_document_global_custom_element_registry_for_new_element();
-        else
-            element->set_custom_element_registry(registry);
-        element->set_custom_element_state_for_new_element(CustomElementState::Uncustomized);
-        return element;
-    };
-
-    auto make_plain_html_element = [&](QualifiedName const& qualified_name) -> GC::Ref<Element> {
-        auto element = make_element.template operator()<HTML::HTMLElement>(qualified_name);
-        element->set_tree_mutation_fast_path(Element::TreeMutationFastPath::PlainHTML);
-        return element;
-    };
-
-    switch (static_cast<RustFfiHtmlFragmentTag>(tag_kind)) {
-    case RustFfiHtmlFragmentTag::Div:
-        return make_element.template operator()<HTML::HTMLDivElement>(names.div);
-    case RustFfiHtmlFragmentTag::Li:
-        return make_element.template operator()<HTML::HTMLLIElement>(names.li);
-    case RustFfiHtmlFragmentTag::Input:
-        return make_element.template operator()<HTML::HTMLInputElement>(names.input);
-    case RustFfiHtmlFragmentTag::Label:
-        return make_element.template operator()<HTML::HTMLLabelElement>(names.label);
-    case RustFfiHtmlFragmentTag::Button:
-        return make_element.template operator()<HTML::HTMLButtonElement>(names.button);
-    case RustFfiHtmlFragmentTag::Span:
-        return make_element.template operator()<HTML::HTMLSpanElement>(names.span);
-    case RustFfiHtmlFragmentTag::A:
-        return make_element.template operator()<HTML::HTMLAnchorElement>(names.a);
-    case RustFfiHtmlFragmentTag::Ul:
-        return make_element.template operator()<HTML::HTMLUListElement>(names.ul);
-    case RustFfiHtmlFragmentTag::Ol:
-        return make_element.template operator()<HTML::HTMLOListElement>(names.ol);
-    case RustFfiHtmlFragmentTag::Br:
-        return make_element.template operator()<HTML::HTMLBRElement>(names.br);
-    case RustFfiHtmlFragmentTag::Article:
-        return make_plain_html_element(names.article);
-    case RustFfiHtmlFragmentTag::Aside:
-        return make_plain_html_element(names.aside);
-    case RustFfiHtmlFragmentTag::B:
-        return make_plain_html_element(names.b);
-    case RustFfiHtmlFragmentTag::Big:
-        return make_plain_html_element(names.big);
-    case RustFfiHtmlFragmentTag::Code:
-        return make_plain_html_element(names.code);
-    case RustFfiHtmlFragmentTag::Em:
-        return make_plain_html_element(names.em);
-    case RustFfiHtmlFragmentTag::Footer:
-        return make_plain_html_element(names.footer);
-    case RustFfiHtmlFragmentTag::Header:
-        return make_plain_html_element(names.header);
-    case RustFfiHtmlFragmentTag::I:
-        return make_plain_html_element(names.i);
-    case RustFfiHtmlFragmentTag::Main:
-        return make_plain_html_element(names.main);
-    case RustFfiHtmlFragmentTag::Nav:
-        return make_plain_html_element(names.nav);
-    case RustFfiHtmlFragmentTag::S:
-        return make_plain_html_element(names.s);
-    case RustFfiHtmlFragmentTag::Section:
-        return make_plain_html_element(names.section);
-    case RustFfiHtmlFragmentTag::Small:
-        return make_plain_html_element(names.small);
-    case RustFfiHtmlFragmentTag::Strike:
-        return make_plain_html_element(names.strike);
-    case RustFfiHtmlFragmentTag::Strong:
-        return make_plain_html_element(names.strong);
-    case RustFfiHtmlFragmentTag::Tt:
-        return make_plain_html_element(names.tt);
-    case RustFfiHtmlFragmentTag::U:
-        return make_plain_html_element(names.u);
-    case RustFfiHtmlFragmentTag::None:
-        break;
-    }
-    VERIFY_NOT_REACHED();
 }
 
 // https://dom.spec.whatwg.org/#concept-create-element
@@ -824,37 +715,13 @@ WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16Fl
             return pointer;
         });
 
-    // OPTIMIZATION: Built-in HTML and SVG tag names never match custom element definitions (custom elements are
-    //               always in the HTML namespace and require a hyphenated name without `is`).
-    if (!is_value.has_value()) {
-        if (namespace_ == Namespace::HTML) {
-            if (auto entry = html_element_factories().get(local_name.raw_identity()); entry.has_value()) {
-                if (!prefix.has_value()) {
-                    auto element = entry->factory(document, entry->qualified_name);
-                    element->set_custom_element_registry(registry);
-                    element->set_custom_element_state_for_new_element(CustomElementState::Uncustomized);
-                    VERIFY(!element->has_attributes());
-                    return element;
-                }
-                return create_element_internal(document, entry->factory, move(local_name), move(namespace_), move(prefix), CustomElementState::Uncustomized, {}, registry);
-            }
-        } else if (namespace_ == Namespace::SVG) {
-            if (auto entry = svg_element_factories().get(local_name.raw_identity()); entry.has_value()) {
-                if (!prefix.has_value()) {
-                    auto element = entry->factory(document, entry->qualified_name);
-                    element->set_custom_element_registry(registry);
-                    element->set_custom_element_state_for_new_element(CustomElementState::Uncustomized);
-                    VERIFY(!element->has_attributes());
-                    return element;
-                }
-                return create_element_internal(document, entry->factory, move(local_name), move(namespace_), move(prefix), CustomElementState::Uncustomized, {}, registry);
-            }
-        }
-    }
-
     // 3. Let definition be the result of looking up a custom element definition given registry, namespace, localName,
     //    and is.
-    auto definition = HTML::look_up_a_custom_element_definition(registry, namespace_, local_name, is_value);
+    // OPTIMIZATION: Autonomous custom element names must contain a hyphen, and customized built-in elements require `is`.
+    bool const may_be_custom_element = is_value.has_value() || local_name.view().contains('-');
+    GC::Ptr<HTML::CustomElementDefinition> definition;
+    if (may_be_custom_element)
+        definition = HTML::look_up_a_custom_element_definition(registry, namespace_, local_name, is_value);
 
     // 4. If definition is non-null, and definition’s name is not equal to its local name (i.e., definition represents
     //    a customized built-in element):
@@ -935,7 +802,7 @@ WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16Fl
 
             // 3. If namespace is the HTML namespace, and either localName is a valid custom element name or is is
             //    non-null, then set result’s custom element state to "undefined".
-            if (HTML::is_valid_custom_element_name(local_name) || is_value.has_value())
+            if (may_be_custom_element && (is_value.has_value() || HTML::is_valid_custom_element_name(local_name)))
                 result->set_custom_element_state(CustomElementState::Undefined);
         }
 

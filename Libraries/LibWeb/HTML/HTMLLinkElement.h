@@ -11,23 +11,21 @@
 
 #include <AK/Function.h>
 #include <AK/Utf16View.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibHTTP/Forward.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/PreloadEntry.h>
-#include <LibWeb/HTML/SourceSet.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 
 namespace Web::HTML {
 
 class WEB_API HTMLLinkElement final : public HTMLElement {
     WEB_WRAPPABLE(HTMLLinkElement, HTMLElement);
-    GC_DECLARE_ALLOCATOR(HTMLLinkElement);
 
 public:
     virtual ~HTMLLinkElement() override;
@@ -71,8 +69,6 @@ public:
     RefPtr<CSS::StyleSheetState> sheet() const;
     CSS::CSSStyleSheet* cssom_sheet() const;
 
-    void set_source_set(SourceSet source_set) { m_source_set = move(source_set); }
-
     enum class AnyFailed : u8 {
         No,
         Yes,
@@ -88,7 +84,6 @@ private:
         LinkProcessingOptions(
             CORSSettingAttribute crossorigin,
             ReferrerPolicy::ReferrerPolicy referrer_policy,
-            Optional<SourceSet> source_set,
             URL::URL base_url,
             URL::Origin origin,
             GC::Ref<HTML::EnvironmentSettingsObject> environment,
@@ -129,7 +124,9 @@ private:
 
         // source set (default null)
         //     Null or a source set
-        Optional<SourceSet> source_set;
+        // NB: A source set lives only for as long as it takes to select an image source from it, so this holds the URL
+        //     that selecting an image source from it gives, or nothing where the source set is null or empty.
+        Optional<Utf16String> image_source_from_source_set;
 
         // base URL
         //     A URL
@@ -160,14 +157,13 @@ private:
         Fetch::Infrastructure::Request::Priority fetch_priority { Fetch::Infrastructure::Request::Priority::Auto };
     };
 
-    HTMLLinkElement(DOM::Document&, DOM::QualifiedName);
+    explicit HTMLLinkElement(DOM::RustMadePrefix);
 
     GC::Ptr<DOM::DOMTokenList> m_blocking;
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
     // ^DOM::Node
-    virtual bool is_html_link_element() const override { return true; }
 
     // ^HTMLElement
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
@@ -244,8 +240,6 @@ private:
     bool m_explicitly_enabled { false };
 
     bool m_was_enabled_when_created_by_parser { false };
-
-    SourceSet m_source_set;
 
     GC::Weak<DOM::Document> m_parser_document;
 };

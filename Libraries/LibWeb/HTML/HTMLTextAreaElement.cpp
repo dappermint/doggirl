@@ -11,7 +11,6 @@
 #include <AK/Utf16View.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
@@ -35,11 +34,21 @@
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLTextAreaElement);
+// NB: Keep the element from growing; its state moves to Rust over time.
+static_assert(sizeof(HTMLTextAreaElement) <= 416);
 
-HTMLTextAreaElement::HTMLTextAreaElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
+    // NB: libweb_rust finds the TextControlCore of the element right after its HTMLElement base and the pointer to the
+    //     table of virtual functions of its FormAssociatedTextControlElement base, see Rust/src/html/text_control.rs.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+    static_assert(offsetof(HTMLTextAreaElement, m_text_control_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + sizeof(void*));
+    static_assert(offsetof(HTMLTextAreaElement, m_text_node) == sizeof(DOM::RustFFI::HTMLElementPrefix) + sizeof(void*) + sizeof(DOM::RustFFI::TextControlCore));
+    static_assert(sizeof(FormAssociatedTextControlElement) == DOM::RustFFI::FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE);
+    static_assert(offsetof(HTMLTextAreaElement, m_text_area_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + DOM::RustFFI::FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE + DOM::RustFFI::SELECT_AUTOCOMPLETE_ELEMENT_SIZE);
+#pragma GCC diagnostic pop
 }
 
 HTMLTextAreaElement::~HTMLTextAreaElement() = default;
@@ -49,9 +58,9 @@ HTMLTextAreaElement::~HTMLTextAreaElement() = default;
 // holds rather than asking.
 void HTMLTextAreaElement::set_user_validity(bool flag)
 {
-    if (m_user_validity == flag)
+    if (has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY) == flag)
         return;
-    m_user_validity = flag;
+    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY, flag);
     CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
@@ -61,11 +70,13 @@ void HTMLTextAreaElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_placeholder_element);
     visitor.visit(m_placeholder_text_node);
     visitor.visit(m_inner_text_element);
-    visitor.visit(m_text_node);
+    FormAssociatedTextControlElement::visit_edges(visitor);
 }
 
 void HTMLTextAreaElement::did_receive_focus()
 {
+    web_authentication_field_received_focus(document().last_focus_trigger());
+
     if (!m_text_node)
         return;
     m_text_node->set_needs_repaint(InvalidateDisplayList::PaintCommands);
@@ -109,31 +120,11 @@ i32 HTMLTextAreaElement::default_tab_index_value() const
     return 0;
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-form-reset-control
-void HTMLTextAreaElement::reset_algorithm()
-{
-    // The reset algorithm for textarea elements is to set the user validity to false, the dirty value flag back to false,
-    m_user_validity = false;
-    m_dirty_value = false;
-    set_value_was_last_changed_by_user_edit(false);
-    m_value_before_first_user_edit.clear();
-    // and the raw value to its child text content.
-    set_raw_value(child_text_content());
-
-    // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
-    CSS::Invalidation::invalidate_style_after_validity_change(*this);
-
-    if (m_text_node) {
-        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_raw_value));
-        update_placeholder_visibility();
-    }
-}
-
 // https://w3c.github.io/webdriver/#dfn-clear-algorithm
 void HTMLTextAreaElement::clear_algorithm()
 {
     // The clear algorithm for textarea elements is to set the dirty value flag back to false,
-    m_dirty_value = false;
+    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE, false);
 
     // and set the raw value of element to an empty string.
     if (!m_value_before_first_user_edit.has_value())
@@ -143,7 +134,7 @@ void HTMLTextAreaElement::clear_algorithm()
         m_value_before_first_user_edit.clear();
 
     if (m_text_node) {
-        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_raw_value));
+        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
         update_placeholder_visibility();
     }
 
@@ -156,101 +147,53 @@ void HTMLTextAreaElement::clear_algorithm()
     dispatch_event(input_event);
 }
 
-// https://html.spec.whatwg.org/multipage/forms.html#the-textarea-element:concept-node-clone-ext
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::cloned(DOM::Node& copy, bool subtree) const
+void HTMLTextAreaElement::inserted()
 {
-    TRY(Base::cloned(copy, subtree));
-
-    // The cloning steps for textarea elements given node, copy, and subtree are to propagate the raw value and dirty value flag from node to copy.
-    auto& textarea_copy = as<HTMLTextAreaElement>(copy);
-    textarea_copy.m_raw_value = m_raw_value;
-    textarea_copy.m_dirty_value = m_dirty_value;
-    textarea_copy.set_value_was_last_changed_by_user_edit(value_was_last_changed_by_user_edit());
-
-    return {};
-}
-
-void HTMLTextAreaElement::form_associated_element_was_inserted()
-{
+    Base::inserted();
     create_shadow_tree_if_needed();
-}
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
-Utf16String HTMLTextAreaElement::default_value() const
-{
-    // The defaultValue attribute's getter must return the element's child text content.
-    return child_text_content();
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-defaultvalue
-void HTMLTextAreaElement::set_default_value(Utf16View default_value)
-{
-    // The defaultValue attribute's setter must string replace all with the given value within this element.
-    string_replace_all(default_value);
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
-Utf16String HTMLTextAreaElement::value() const
-{
-    // The value IDL attribute must, on getting, return the element's API value.
-    return api_value();
-}
-
-void HTMLTextAreaElement::set_value_binding(Utf16View value)
-{
-    // INTEROP: Browsers forget the undo history of a text control when a script sets its value.
-    if (auto history = document().editing_history_if_exists())
-        history->forget_steps_for(*this);
-    set_value(value);
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
-void HTMLTextAreaElement::set_value(Utf16View value)
-{
-    // 1. Let oldAPIValue be this element's API value.
-    // 2. Set this element's raw value to the new value.
-    // 3. Set this element's dirty value flag to true.
-    set_value_was_last_changed_by_user_edit(false);
-    if (!replace_value(value))
-        return;
-
-    // 4. If the new API value is different from oldAPIValue, then move the text entry cursor position to the end of
-    //    the text control, unselecting any selected text and resetting the selection direction to "none".
-    // NB: A textarea without a text node still has a selection, so this also applies to it.
-    auto end_of_text_control = m_text_node ? m_text_node->length() : api_value().length_in_code_units();
-    set_the_selection_range(end_of_text_control, end_of_text_control, SelectionDirection::None, SelectionSource::ValueChange);
-}
-
-// The value setter's steps but the last: set the raw value and the dirty value flag, and update the text node. Returns
-// whether the API value changed.
-bool HTMLTextAreaElement::replace_value(Utf16View value)
-{
-    auto old_api_value = api_value();
-    set_raw_value(Utf16String::from_utf16(value));
-    m_dirty_value = true;
-    if (api_value() == old_api_value)
-        return false;
-
-    // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    CSS::Invalidation::invalidate_style_after_validity_change(*this);
-
-    if (m_text_node) {
-        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_raw_value));
-        update_placeholder_visibility();
-    }
-
+    // Whether the placeholder shows is decided by the control's value, which the element keeps in the shadow tree
+    // that was just built. The state published as the element connected was read before that existed.
     CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
-    return true;
 }
 
 void HTMLTextAreaElement::set_raw_value(Utf16String value)
 {
-    auto old_raw_value = move(m_raw_value);
-    m_raw_value = move(value);
-    m_api_value.clear();
+    DOM::RustFFI::rust_html_text_area_set_raw_value(this, move(value).into_raw());
+}
 
-    if (m_raw_value != old_raw_value)
-        relevant_value_was_changed();
+void HTMLTextAreaElement::run_text_area_step(DOM::RustFFI::TextAreaStep step)
+{
+    switch (step) {
+    case DOM::RustFFI::TextAreaStep::ShowValue:
+        // AD-HOC: Changing the value may change which validity pseudo-classes match.
+        CSS::Invalidation::invalidate_style_after_validity_change(*this);
+
+        if (m_text_node) {
+            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
+            update_placeholder_visibility();
+        }
+
+        CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
+        return;
+    case DOM::RustFFI::TextAreaStep::ShowResetValue:
+        // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
+        CSS::Invalidation::invalidate_style_after_validity_change(*this);
+
+        if (m_text_node) {
+            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
+            update_placeholder_visibility();
+        }
+        return;
+    case DOM::RustFFI::TextAreaStep::ForgetUserEdit:
+        m_value_before_first_user_edit.clear();
+        return;
+    case DOM::RustFFI::TextAreaStep::ForgetUndoHistory:
+        if (auto history = document().editing_history_if_exists())
+            history->forget_steps_for(*this);
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-value
@@ -311,26 +254,10 @@ Utf16String HTMLTextAreaElement::form_value() const
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-api-value-3
+// NB: libweb_rust keeps the API value, see Rust/src/html/text_area.rs.
 Utf16String HTMLTextAreaElement::api_value() const
 {
-    // The algorithm for obtaining the element's API value is to return the element's raw value, with newlines normalized.
-    return m_api_value.ensure([&] { return Infra::normalize_newlines(m_raw_value); });
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_relevant_value(Utf16View value)
-{
-    // NB: Whoever sets the relevant value (setRangeText(), an edit) sets the selection afterward, so this doesn't move
-    //     the cursor to the end, as the value setter does.
-    replace_value(value);
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-textlength
-u32 HTMLTextAreaElement::text_length() const
-{
-    // The textLength IDL attribute must return the length of the element's API value.
-    return api_value().length_in_code_units();
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_html_text_area_api_value(this));
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-maxlength
@@ -344,59 +271,8 @@ WebIDL::Long HTMLTextAreaElement::max_length() const
     return -1;
 }
 
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_max_length(WebIDL::Long value)
-{
-    // The maxLength IDL attribute must reflect the maxlength content attribute, limited to only non-negative numbers.
-    set_attribute_value(HTML::AttributeNames::maxlength, Utf16String::from_utf8(TRY(convert_non_negative_integer_to_string(value))));
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
-bool HTMLTextAreaElement::suffering_from_being_too_short() const
-{
-    // Constraint validation: If an element has a minimum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), its value is not the empty string, and
-    // the length of the element's API value is less than the element's minimum allowed value length, then the element
-    // is suffering from being too short.
-    auto minimum_length = min_length();
-    if (minimum_length < 0 || !m_dirty_value || !value_was_last_changed_by_user_edit())
-        return false;
-    auto value = api_value();
-    return !value.is_empty() && value.length_in_code_units() < static_cast<size_t>(minimum_length);
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#limiting-user-input-length:-the-maxlength-attribute
-bool HTMLTextAreaElement::suffering_from_being_too_long() const
-{
-    // Constraint validation: If an element has a maximum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), and the length of the element's API
-    // value is greater than the element's maximum allowed value length, then the element is suffering from being too
-    // long.
-    auto maximum_length = max_length();
-    return maximum_length >= 0 && m_dirty_value && value_was_last_changed_by_user_edit()
-        && api_value().length_in_code_units() > static_cast<size_t>(maximum_length);
-}
-
-// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-minlength
-WebIDL::Long HTMLTextAreaElement::min_length() const
-{
-    // The minLength IDL attribute must reflect the minlength content attribute, limited to only non-negative numbers.
-    if (auto minlength_string = get_attribute(HTML::AttributeNames::minlength); minlength_string.has_value()) {
-        if (auto minlength = parse_non_negative_integer(*minlength_string); minlength.has_value() && *minlength <= 2147483647)
-            return *minlength;
-    }
-    return -1;
-}
-
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_min_length(WebIDL::Long value)
-{
-    // The minLength IDL attribute must reflect the minlength content attribute, limited to only non-negative numbers.
-    set_attribute_value(HTML::AttributeNames::minlength, Utf16String::from_utf8(TRY(convert_non_negative_integer_to_string(value))));
-    return {};
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-cols
-unsigned HTMLTextAreaElement::cols() const
+WebIDL::UnsignedLong HTMLTextAreaElement::cols() const
 {
     // The cols and rows attributes are limited to only positive numbers with fallback. The cols IDL attribute's default value is 20.
     if (auto cols_string = get_attribute(HTML::AttributeNames::cols); cols_string.has_value()) {
@@ -404,14 +280,6 @@ unsigned HTMLTextAreaElement::cols() const
             return *cols;
     }
     return 20;
-}
-
-void HTMLTextAreaElement::set_cols(WebIDL::UnsignedLong cols)
-{
-    if (cols == 0 || cols > 2147483647)
-        cols = 20;
-
-    set_attribute_value(HTML::AttributeNames::cols, Utf16String::number(cols));
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-rows
@@ -423,45 +291,6 @@ WebIDL::UnsignedLong HTMLTextAreaElement::rows() const
             return *rows;
     }
     return 2;
-}
-
-void HTMLTextAreaElement::set_rows(WebIDL::UnsignedLong rows)
-{
-    if (rows == 0 || rows > 2147483647)
-        rows = 2;
-
-    set_attribute_value(HTML::AttributeNames::rows, Utf16String::number(rows));
-}
-
-WebIDL::UnsignedLong HTMLTextAreaElement::selection_start_binding() const
-{
-    return FormAssociatedTextControlElement::selection_start_binding().value();
-}
-
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_selection_start_binding(WebIDL::UnsignedLong const& value)
-{
-    return FormAssociatedTextControlElement::set_selection_start_binding(value);
-}
-
-WebIDL::UnsignedLong HTMLTextAreaElement::selection_end_binding() const
-{
-    return FormAssociatedTextControlElement::selection_end_binding().value();
-}
-
-WebIDL::ExceptionOr<void> HTMLTextAreaElement::set_selection_end_binding(WebIDL::UnsignedLong const& value)
-{
-    return FormAssociatedTextControlElement::set_selection_end_binding(value);
-}
-
-Utf16FlyString HTMLTextAreaElement::selection_direction_binding() const
-{
-    return selection_direction().value();
-}
-
-void HTMLTextAreaElement::set_selection_direction_binding(Utf16View direction)
-{
-    // NOTE: The selectionDirection setter never returns an error for textarea elements.
-    MUST(static_cast<FormAssociatedTextControlElement&>(*this).set_selection_direction_binding(direction));
 }
 
 void HTMLTextAreaElement::create_shadow_tree_if_needed()
@@ -495,9 +324,9 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
     }
     MUST(element->append_child(*m_inner_text_element));
 
-    // NOTE: If `children_changed()` was called before now, `m_raw_value` will hold the text content.
+    // NOTE: If `children_changed()` was called before now, the raw value will hold the text content.
     //       Otherwise, it will get filled in whenever that does get called.
-    m_text_node = DOM::Text::create(document(), m_raw_value);
+    m_text_node = DOM::Text::create(document(), m_text_control_core.value);
     handle_maxlength_attribute();
     MUST(m_inner_text_element->append_child(*m_text_node));
 
@@ -571,17 +400,21 @@ void HTMLTextAreaElement::children_changed(ChildrenChangedMetadata const& metada
 
     // The children changed steps for textarea elements must, if the element's dirty value flag is false,
     // set the element's raw value to its child text content.
-    if (!m_dirty_value) {
+    if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
         set_raw_value(child_text_content());
         if (m_text_node)
-            m_text_node->set_data(m_raw_value);
+            m_text_node->set_data(m_text_control_core.value);
         update_placeholder_visibility();
         CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
     }
 }
 
-void HTMLTextAreaElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const&)
+void HTMLTextAreaElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
     if (name == HTML::AttributeNames::placeholder) {
         if (m_placeholder_text_node)
             m_placeholder_text_node->set_data(value.has_value() ? value->utf16_view() : u""sv);
@@ -617,7 +450,7 @@ void HTMLTextAreaElement::did_edit_text_node(Utf16FlyString const& input_type, O
     record_user_edit(previous_value);
 
     // A textarea element's dirty value flag must be set to true whenever the user interacts with the control in a way that changes the raw value.
-    m_dirty_value = true;
+    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE, true);
     if (api_value() != previous_value)
         set_value_was_last_changed_by_user_edit(true);
 
@@ -651,14 +484,6 @@ bool HTMLTextAreaElement::is_focusable() const
     return enabled() && meets_focusable_area_rendering_requirements();
 }
 
-// https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element%3Asuffering-from-being-missing
-bool HTMLTextAreaElement::suffering_from_being_missing() const
-{
-    // If the element has its required attribute specified, and the element is mutable, and the element's value is the empty string, then the element is suffering from
-    // being missing.
-    return has_attribute(HTML::AttributeNames::required) && is_mutable() && value().is_empty();
-}
-
 // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
 bool HTMLTextAreaElement::is_mutable() const
 {
@@ -674,11 +499,6 @@ Optional<Utf16String> HTMLTextAreaElement::placeholder_value() const
     if (!has_attribute(HTML::AttributeNames::placeholder))
         return {};
     return get_attribute_value(HTML::AttributeNames::placeholder);
-}
-
-CSS::ElementBoxKind HTMLTextAreaElement::box_kind() const
-{
-    return CSS::ElementBoxKind::TextArea;
 }
 
 }

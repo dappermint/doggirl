@@ -15,7 +15,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibGC/Forward.h>
+#include <LibGC/HoldsNoCellEdges.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/Forward.h>
@@ -62,6 +62,9 @@ struct NavigationRequestDescriptor {
     HTTP::CacheMode cache_mode { HTTP::CacheMode::Default };
 };
 
+// The DevTools ids of the requests the UI process fetches start here, above those of RequestServer clients' requests.
+constexpr u64 first_ui_process_network_request_id = 1ull << 62;
+
 struct NavigationResponseBodyHandle {
     // This pair identifies a RequestServer transfer lease. It remains stable as the
     // response moves from the fetch worker through the UI process to the document host.
@@ -70,6 +73,8 @@ struct NavigationResponseBodyHandle {
     // Selects the document host's client for adoption; empty selects the RequestServer with no site.
     // The UI process sets this when moving the response to the host's RequestServer.
     Optional<Utf16String> request_server_top_level_site;
+    // The id DevTools knows the response's request by, under which the document host reports the rest of the body.
+    Optional<u64> devtools_request_id;
 };
 
 using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer>;
@@ -79,7 +84,6 @@ struct NavigationResponseDescriptor {
     u16 status { 200 };
     ByteString status_message;
     Vector<HTTP::Header> headers;
-    Optional<String> network_error_message;
     bool timing_allow_passed { false };
 
     // https://fetch.spec.whatwg.org/#concept-response-cache-state
@@ -94,6 +98,11 @@ struct NavigationResponseDescriptor {
     Fetch::Infrastructure::RedirectTaint redirect_taint { Fetch::Infrastructure::RedirectTaint::SameOrigin };
 
     NavigationResponseBody body;
+
+    // https://fetch.spec.whatwg.org/#concept-response-body-info
+    // The sizes of a body held here, which the process creating the document cannot count itself.
+    u64 encoded_body_size { 0 };
+    u64 decoded_body_size { 0 };
 
     JsonValue webdriver_bidi_network_response;
 };
@@ -129,6 +138,8 @@ struct NavigationParamsDescriptor {
     Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
     OpenerPolicyEnforcementResult coop_enforcement_result;
     Optional<NavigationEnvironmentDescriptor> reserved_environment;
+    // The id of the new Document's window, if there is no reserved environment.
+    Optional<EnvironmentId> environment_id {};
     URL::Origin origin;
     SerializedPolicyContainer policy_container;
     SandboxingFlagSet final_sandboxing_flag_set {};

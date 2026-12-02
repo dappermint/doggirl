@@ -494,7 +494,7 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -752,6 +752,10 @@ define_ops! {
         /// The `Repr::Int32` input 0, checked to be nonnegative. Exits with
         /// `ExitKind::Overflow` for unsigned counts above i32::MAX.
         CheckNonNegativeInt32,
+        /// The `Repr::Int32` input 0, the bits of a uint32, checked to be an
+        /// int32 too. Exits with `ExitKind::NotInt32`: this is what a
+        /// `CheckFloat64Int32` of the double of the uint32 checks.
+        CheckUint32IsInt32,
         /// The length of the typed array at the `Repr::Pointer` input 0, as a
         /// `Repr::Int32`, or 0 if its data is not cached (because its buffer is
         /// detached or resizable) or its length does not fit in 32 bits: how
@@ -1401,6 +1405,10 @@ pub enum Float64Function {
     Cos,
     Tan,
     Pow,
+    /// `Math.random`, which takes no number and draws a new one each time,
+    /// from the generator of the realm of the `Math.random` function whose
+    /// address is in input 0.
+    Random,
 }
 
 impl Float64Function {
@@ -1412,6 +1420,7 @@ impl Float64Function {
             Float64Function::Cos => "Cos",
             Float64Function::Tan => "Tan",
             Float64Function::Pow => "Pow",
+            Float64Function::Random => "Random",
         }
     }
 
@@ -1419,6 +1428,7 @@ impl Float64Function {
     pub fn argument_count(self) -> usize {
         match self {
             Float64Function::Pow => 2,
+            Float64Function::Random => 0,
             _ => 1,
         }
     }

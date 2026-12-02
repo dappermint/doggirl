@@ -11,14 +11,14 @@
 #include <AK/Noncopyable.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/Ids.h>
+#include <LibFetch/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/Ids.h>
-#include <LibWeb/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Fetch::Infrastructure {
@@ -37,9 +37,6 @@ public:
     [[nodiscard]] GC::Ptr<FetchController> find(FetchControllerToken) const;
 
     [[nodiscard]] Vector<GC::Root<FetchController>> controllers() const;
-
-    // A fetch id above every one given before.
-    [[nodiscard]] static Engine::FetchId next_fetch_id();
 
     // Keeps the controller of a fetch that has started alive until the fetch is released.
     void root_fetch(Engine::FetchId, GC::Ref<FetchController>);

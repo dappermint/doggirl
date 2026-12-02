@@ -8,20 +8,14 @@
 
 #include <AK/Function.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
+#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/PseudoClass.h>
-#include <LibWeb/CSS/StyleProperty.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
-namespace Web::Layout {
-
-class NodeArena;
-
-namespace RustFFI {
+namespace Web::Layout::RustFFI {
 
 struct DocumentHost;
-
-}
 
 }
 
@@ -61,10 +55,6 @@ void move_style_hover(DOM::Document&, GC::Ptr<DOM::Node> node);
 // elements, text nodes and shadow roots in it that have no style node identity yet take one, and
 // the elements record their arrival, only once something observes the style engine.
 WEB_API void record_subtree_connecting(DOM::Node& root);
-// Batch-friendly variant for inserting multiple children under the same `parent`: marks `parent`'s ancestors once.
-WEB_API void record_subtree_connecting_under_parent(DOM::Node& parent, DOM::Node& root, bool& parent_ancestors_marked);
-// Whether `parent` or an ancestor with a style node identity is holding waiting children in a display:none subtree.
-WEB_API bool node_has_waiting_style_arrival_holder(DOM::Node& parent);
 
 // Called once a node has been linked into a connected tree. Marks the element as waiting to arrive
 // if it has no style node identity yet and no subtree waiting to arrive covers it.
@@ -100,18 +90,11 @@ WEB_API void record_element_associated_with_animation(DOM::Element&);
 // Called once the classes of a connected element without a style node identity change.
 WEB_API void record_waiting_element_classes_changed(DOM::Element&);
 
-// Called whenever a text node's data is replaced. The mirror carries the characters, which the layout tree build
-// renders, and whether they are nothing but ASCII whitespace.
-WEB_API void record_text_data_changed(DOM::Text&);
 WEB_API void publish_pending_element_features(StyleEngine&, StyleComputer&, Layout::BegunRead const&);
 WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Layout::BegunRead const&);
 
 // Called while the subtree is still linked, so its old relations are still readable.
 WEB_API void record_subtree_disconnecting(DOM::Node&);
-
-// Batch variant for Node::remove_all_children() when `parent` is neither a shadow host nor in a shadow tree.
-// Collects any layout style nodes before retiring StyleNodeIDs and detaches them from `layout_arena` if present.
-WEB_API void record_all_children_disconnecting(DOM::Node& parent, Layout::NodeArena* layout_arena = nullptr);
 
 // Report that an element moved without leaving the tree. `moveBefore()` keeps the element's state
 // and its identity, so nothing disconnects and nothing connects, and only its relations move.
@@ -171,7 +154,7 @@ WEB_API void record_element_construction_facts(DOM::Element&);
 WEB_API void record_element_box_kind(DOM::Element&);
 // Called where what an element gives the natural size of its replaced content moves.
 WEB_API void record_element_replaced_content_input(DOM::Element&);
-WEB_API bool record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<StyleProperty>);
+WEB_API bool record_element_presentational_hint_properties(DOM::Element&, ReadonlySpan<PresentationalHint>);
 // Publish the element's hints again, after something they are mapped from beside its own attributes moved.
 WEB_API void republish_presentational_hints(DOM::Element&);
 // Called where an effect takes keyframes or a target: ahead of the read that samples it, as an attr() in the keyframes
@@ -230,7 +213,6 @@ WEB_API void record_stylesheet_rule_conditions(StyleSheetState&);
 WEB_API void record_stylesheet_rule_conditions(StyleSheetState&, DOM::Document&);
 
 WEB_API void record_element_id_changed(DOM::Element&, Optional<Utf16FlyString> const& new_value);
-WEB_API void record_element_class_list_changed(DOM::Element&, ReadonlySpan<Utf16FlyString> old_classes, ReadonlySpan<Utf16FlyString> new_classes);
 WEB_API void record_element_attribute_changed(DOM::Element&, Utf16FlyString const& name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value);
 
 // Called when a declaration block the element itself sources has changed: its inline style, its

@@ -818,6 +818,29 @@ pub struct PropertyCacheSnapshot {
     pub kind: PropertyCacheKind,
     /// The non-empty entries.
     pub entries: List<PropertyCacheEntrySnapshot>,
+    /// The method the cache only ever found for strings or for numbers, if it did (see `PrimitiveMethodSnapshot`).
+    pub primitive_method: Option<PrimitiveMethodSnapshot>,
+}
+
+/// The primitives whose methods compiled code takes as constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimitiveReceiver {
+    String,
+    Number,
+}
+
+/// The object (such as a method) that the prototype of the primitives of `receiver` (`%String.prototype%` or
+/// `%Number.prototype%`) holds in the property a cache only ever looked up for such primitives, which have no own
+/// properties that `GetById` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimitiveMethodSnapshot {
+    pub receiver: PrimitiveReceiver,
+    pub method: CellId,
+    /// Which intrinsic `method` is, if it is one the compiler knows.
+    pub intrinsic: Option<Intrinsic>,
+    /// The `WatchpointSet` cell that stays valid while the prototype keeps `method` in the property and its shape
+    /// (see `Shape::watch_slot_for_replacements()` in the runtime).
+    pub watchpoint: CellId,
 }
 
 /// `PropertyLookupCache::Entry::Type`.
@@ -2381,6 +2404,7 @@ pub struct RuntimeLayout {
     /// `Builtin` values.
     pub builtin_string_prototype_char_code_at: u8,
     pub builtin_string_prototype_char_at: u8,
+    pub builtin_string_prototype_code_point_at: u8,
     /// `JS::Builtin::MathAbs`, `MathFloor`, `MathCeil`, `MathRound`,
     /// `MathSqrt`, `MathExp`, `MathLog`, `MathSin`, `MathCos`, `MathTan` and
     /// `MathPow`.
@@ -2395,6 +2419,7 @@ pub struct RuntimeLayout {
     pub builtin_math_cos: u8,
     pub builtin_math_tan: u8,
     pub builtin_math_pow: u8,
+    pub builtin_math_random: u8,
     /// The strings `typeof` results in, as values, or all 0 for code
     /// without them.
     pub typeof_strings: TypeofStrings,
@@ -2438,6 +2463,10 @@ pub struct RuntimeLayout {
     pub large_numeric_string_cache_string: u32,
     /// `Environment::outer` (cell pointer).
     pub environment_outer: u32,
+    /// `NativeFunction::realm`, a compressed cell pointer.
+    pub native_function_realm: u32,
+    /// `Realm::random_number_generator_state`: the two words of the state of the generator of `Math.random`.
+    pub realm_random_number_generator_state: u32,
     /// `Environment::declarative` (bool): whether the environment is a
     /// `DeclarativeEnvironment` or extends it.
     pub environment_declarative: u32,

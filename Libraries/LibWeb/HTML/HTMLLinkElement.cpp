@@ -11,6 +11,9 @@
 #include <AK/Debug.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/ImmutableBytes.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/ReferrerPolicy/AbstractOperations.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
@@ -32,8 +35,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -48,21 +49,28 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
-#include <LibWeb/ReferrerPolicy/AbstractOperations.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
-#include <LibWebCommon/Infra/CharacterTypes.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLLinkElement);
+#if defined(AK_OS_LINUX)
+static_assert(sizeof(HTMLLinkElement) == 472);
+#endif
+
+static double device_pixel_ratio_of(EnvironmentSettingsObject& environment)
+{
+    if (auto const* window = window_from_global_object(environment.global_object()))
+        return window->device_pixel_ratio();
+    return 1.0;
+}
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
     return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
 }
 
-HTMLLinkElement::HTMLLinkElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLLinkElement::HTMLLinkElement(DOM::RustMadePrefix prefix)
+    : HTMLElement(prefix)
 {
 }
 
@@ -250,38 +258,7 @@ void HTMLLinkElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
     // 4.6.7 Link types - https://html.spec.whatwg.org/multipage/links.html#linkTypes
     auto old_relationship = m_relationship;
     if (name == HTML::AttributeNames::rel) {
-        // To determine which link types apply to a link, a, area, or form element,
-        // the element's rel attribute must be split on ASCII whitespace.
-        // The resulting tokens are the keywords for the link types that apply to that element.
-        m_relationship = 0;
-        auto link_types = value.has_value() ? value->utf16_view() : u""sv;
-        size_t start = 0;
-        for (size_t i = 0; i <= link_types.length_in_code_units(); ++i) {
-            if (i != link_types.length_in_code_units() && !Infra::is_ascii_whitespace(link_types.code_unit_at(i)))
-                continue;
-
-            if (i > start) {
-                auto token = link_types.substring_view(start, i - start);
-                if (token.equals_ignoring_ascii_case(u"stylesheet"sv))
-                    m_relationship |= Relationship::Stylesheet;
-                else if (token.equals_ignoring_ascii_case(u"alternate"sv))
-                    m_relationship |= Relationship::Alternate;
-                else if (token.equals_ignoring_ascii_case(u"preload"sv))
-                    m_relationship |= Relationship::Preload;
-                else if (token.equals_ignoring_ascii_case(u"modulepreload"sv))
-                    m_relationship |= Relationship::ModulePreload;
-                else if (token.equals_ignoring_ascii_case(u"dns-prefetch"sv))
-                    m_relationship |= Relationship::DNSPrefetch;
-                else if (token.equals_ignoring_ascii_case(u"preconnect"sv))
-                    m_relationship |= Relationship::Preconnect;
-                else if (token.equals_ignoring_ascii_case(u"icon"sv))
-                    m_relationship |= Relationship::Icon;
-                else if (token.equals_ignoring_ascii_case(u"prefetch"sv))
-                    m_relationship |= Relationship::Prefetch;
-            }
-
-            start = i + 1;
-        }
+        m_relationship = DOM::RustFFI::rust_html_link_types(value.has_value() ? value->raw_identity() : 0);
 
         if (!namespace_.has_value() && m_rel_list)
             m_rel_list->associated_attribute_changed(value);
@@ -320,52 +297,22 @@ void HTMLLinkElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
     }
 
     if (should_fetch_and_process_resource_type() && is_browsing_context_connected()) {
-        // The appropriate times to fetch and process this type of link are:
-        // - When the href attribute of the link element of an external resource link that is already browsing-context connected is changed.
-        auto fetch = name == AttributeNames::href;
-
-        if (!fetch && (m_relationship & (Relationship::Preconnect | Relationship::Prefetch | Relationship::Stylesheet))) {
-            // - When the crossorigin attribute of the link element of an external resource link that is already browsing-context connected is set, changed, or removed.
-            fetch = name == AttributeNames::crossorigin;
-        }
-
-        if (!fetch && (m_relationship & Relationship::Preload)) {
-            fetch =
-                // - When the as attribute of the link element of an external resource link that is already browsing-context connected is changed.
-                name == AttributeNames::as
-
-                // FIXME: - When the type attribute of the link element of an external resource link that is already browsing-context connected, but was previously not obtained due to the type attribute specifying an unsupported type for the request destination, is set, removed, or changed.
-                // FIXME: - When the media attribute of the link element of an external resource link that is already browsing-context connected, but was previously not obtained due to the media attribute not matching the environment, is changed or removed.
-                ;
-        }
-
-        if (!fetch && (m_relationship & Relationship::ModulePreload)) {
-            // - When the external resource link is created on a link element that is already browsing-context connected.
-            fetch = name == AttributeNames::rel && !(old_relationship & Relationship::ModulePreload);
-        }
-
-        if (!fetch && (m_relationship & Relationship::Prefetch)) {
-            // - When the external resource link is created on a link element that is already browsing-context connected.
-            fetch = name == AttributeNames::rel && !(old_relationship & Relationship::Prefetch);
-        }
-
-        if (!fetch && (m_relationship & Relationship::Stylesheet)) {
-            fetch =
-                // - When the disabled attribute of the link element of an external resource link that is already browsing-context connected is set, changed, or removed.
-                name == AttributeNames::disabled
-
-                // - When the type attribute of the link element of an external resource link that is already browsing-context connected is set or changed to a value that does not or no longer matches the Content-Type metadata of the previous obtained external resource, if any.
-                // - When the type attribute of the link element of an external resource link that is already browsing-context connected, but was previously not obtained due to the type attribute specifying an unsupported type, is removed or changed.
-                // NB: Only the Content-Type metadata decides whether the resource applies, so a change between two
-                //     supported types needs no new fetch.
-                || (!namespace_.has_value() && name == AttributeNames::type && old_value != value
-                    && !(is_supported_style_sheet_type_attribute(old_value) && is_supported_style_sheet_type_attribute(value)))
-
-                // AD-HOC: When the link element's type becomes a stylesheet
-                || !(old_relationship & Relationship::Stylesheet);
-        }
-
-        if (fetch)
+        using enum DOM::RustFFI::LinkAttribute;
+        auto attribute = Other;
+        if (name == AttributeNames::href)
+            attribute = Href;
+        else if (name == AttributeNames::crossorigin)
+            attribute = Crossorigin;
+        else if (name == AttributeNames::as)
+            attribute = As;
+        else if (name == AttributeNames::rel)
+            attribute = Rel;
+        else if (name == AttributeNames::disabled)
+            attribute = Disabled;
+        else if (!namespace_.has_value() && name == AttributeNames::type && old_value != value
+            && !(is_supported_style_sheet_type_attribute(old_value) && is_supported_style_sheet_type_attribute(value)))
+            attribute = TypeOfOtherStyleSheet;
+        if (DOM::RustFFI::rust_html_link_attribute_change_fetches(attribute, m_relationship, old_relationship))
             fetch_and_process_linked_resource();
     }
 
@@ -433,7 +380,7 @@ GC::Ref<HTMLLinkElement::LinkProcessingOptions> HTMLLinkElement::create_link_opt
 
         // source set
         //     el's source set
-        m_source_set,
+        // NB: The preload steps, which alone use it, select an image source from el's source set.
 
         // base URL
         //     document's document base URL
@@ -683,10 +630,12 @@ void HTMLLinkElement::fetch_and_process_linked_preconnect_resource()
 void HTMLLinkElement::fetch_and_process_linked_preload_resource()
 {
     // 1. Update the source set for el.
-    update_the_source_set(*this);
-
     // 2. Let options be the result of creating link options from el.
     auto options = create_link_options();
+    size_t image_source = 0;
+    double pixel_density = 0;
+    if (DOM::RustFFI::rust_html_select_an_image_source(this, device_pixel_ratio_of(options->environment), &image_source, &pixel_density))
+        options->image_source_from_source_set = Utf16String::adopt_raw(image_source);
 
     // 3. Let destination be the result of translating the keyword representing the state of el's as attribute.
     auto destination = translate_a_preload_destination(attribute(HTML::AttributeNames::as).value_or({}));
@@ -721,39 +670,13 @@ static bool media_attribute_matches_environment(DOM::Document const& document, U
     return CSS::RustMediaList::parse(media).evaluate(document);
 }
 
-static Optional<Fetch::Infrastructure::Request::Destination> module_preload_destination_from_as_attribute(Utf16View as_attribute)
+static Optional<Fetch::Infrastructure::Request::Destination> module_preload_destination_from_as_attribute(Optional<Utf16String> const& as_attribute)
 {
-    using Destination = Fetch::Infrastructure::Request::Destination;
-
-    // A module preload destination is "json", "style", "text", or a script-like destination.
-    if (as_attribute.equals_ignoring_ascii_case(u"audioworklet"sv))
-        return Destination::AudioWorklet;
-    if (as_attribute.equals_ignoring_ascii_case(u"paintworklet"sv))
-        return Destination::PaintWorklet;
-    if (as_attribute.equals_ignoring_ascii_case(u"script"sv))
-        return Destination::Script;
-    if (as_attribute.equals_ignoring_ascii_case(u"serviceworker"sv))
-        return Destination::ServiceWorker;
-    if (as_attribute.equals_ignoring_ascii_case(u"sharedworker"sv))
-        return Destination::SharedWorker;
-    if (as_attribute.equals_ignoring_ascii_case(u"worker"sv))
-        return Destination::Worker;
-    if (as_attribute.equals_ignoring_ascii_case(u"style"sv))
-        return Destination::Style;
-    if (as_attribute.equals_ignoring_ascii_case(u"json"sv))
-        return Destination::JSON;
-    if (as_attribute.equals_ignoring_ascii_case(u"text"sv))
-        return Destination::Text;
-
-    // NB: The as attribute is enumerated. Invalid and missing values are in no state, so step 2 uses "script".
-    if (as_attribute.is_empty()
-        || !as_attribute.is_one_of_ignoring_ascii_case(
-            u"audio"sv, u"document"sv, u"embed"sv, u"fetch"sv, u"font"sv, u"frame"sv,
-            u"iframe"sv, u"image"sv, u"manifest"sv, u"object"sv, u"report"sv,
-            u"track"sv, u"video"sv, u"webidentity"sv, u"xslt"sv))
-        return Destination::Script;
-
-    return {};
+    auto destination = DOM::RustFFI::rust_html_link_module_preload_destination(as_attribute.has_value() ? as_attribute->raw_identity() : 0);
+    static_assert(to_underlying(DOM::RustFFI::RequestDestination::Xslt) == to_underlying(Fetch::Infrastructure::Request::Destination::XSLT));
+    if (destination == DOM::RustFFI::RequestDestination::None)
+        return {};
+    return static_cast<Fetch::Infrastructure::Request::Destination>(destination);
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload:fetch-and-process-the-linked-resource
@@ -771,7 +694,7 @@ void HTMLLinkElement::fetch_and_process_linked_modulepreload_resource()
         return;
 
     // 2. Let destination be the current state of el's as attribute, or "script" if it is in no state.
-    auto destination = module_preload_destination_from_as_attribute(attribute(AttributeNames::as).value_or({}));
+    auto destination = module_preload_destination_from_as_attribute(attribute(AttributeNames::as));
 
     // 3. If destination is not a module preload destination, then queue an element task on the networking task source
     //    given el to fire an event named error at el, and return.
@@ -1054,12 +977,8 @@ void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Functi
     // 2. If options's destination is "image" and options's source set is not null, then set options's href to the
     //    result of selecting an image source from options's source set.
     // NB: A link with neither an href nor an imagesrcset has an empty source set, with no image source to select.
-    if (options.destination == Fetch::Infrastructure::Request::Destination::Image && options.source_set.has_value() && !options.source_set->is_empty()) {
-        auto device_pixel_ratio = 1.0;
-        if (auto const* window = window_from_global_object(options.environment->global_object()))
-            device_pixel_ratio = window->device_pixel_ratio();
-        options.href = options.source_set->select_an_image_source(device_pixel_ratio).source.url;
-    }
+    if (options.destination == Fetch::Infrastructure::Request::Destination::Image && options.image_source_from_source_set.has_value())
+        options.href = *options.image_source_from_source_set;
     if (options.href.is_empty())
         return;
 
@@ -1275,7 +1194,6 @@ void HTMLLinkElement::process_link_headers(DOM::Document& document, HTTP::Header
         auto options = GC::Heap::the().allocate<LinkProcessingOptions>(
             CORSSettingAttribute::NoCORS,
             ReferrerPolicy::ReferrerPolicy::EmptyString,
-            Optional<SourceSet> {},
 
             // base URL
             //     doc's document base URL
@@ -1323,7 +1241,10 @@ void HTMLLinkElement::process_link_headers(DOM::Document& document, HTTP::Header
             auto srcset = Utf16String::from_utf8(*image_srcset);
             auto image_sizes = link_object.target_attribute("imagesizes"sv);
             auto sizes = image_sizes.has_value() ? Utf16String::from_utf8(*image_sizes) : Utf16String {};
-            options->source_set = SourceSet::create(document, default_source, srcset, sizes);
+            size_t image_source = 0;
+            double pixel_density = 0;
+            if (DOM::RustFFI::rust_html_select_an_image_source_from_new_source_set(&document, default_source.raw_identity(), srcset.raw_identity(), sizes.raw_identity(), device_pixel_ratio_of(options->environment), &image_source, &pixel_density))
+                options->image_source_from_source_set = Utf16String::adopt_raw(image_source);
         }
 
         // 9. Run the process a link header steps for rel given options.
@@ -1364,8 +1285,7 @@ bool HTMLLinkElement::apply_link_options_from_parsed_header_attributes(LinkProce
     // AD-HOC: Set options's destination for modulepreload as well, from attribs["as"] as the element does.
     else if (link_object.relation_type == "modulepreload"sv) {
         auto as = link_object.target_attribute("as"sv);
-        auto as_value = as.has_value() ? Utf16String::from_utf8(*as) : Utf16String {};
-        auto destination = module_preload_destination_from_as_attribute(as_value);
+        auto destination = module_preload_destination_from_as_attribute(as.map([](auto const& as) { return Utf16String::from_utf8(as); }));
         if (!destination.has_value())
             return false;
         options.destination = destination;
@@ -1809,7 +1729,6 @@ bool HTMLLinkElement::should_fetch_and_process_resource_type() const
 HTMLLinkElement::LinkProcessingOptions::LinkProcessingOptions(
     CORSSettingAttribute crossorigin,
     ReferrerPolicy::ReferrerPolicy referrer_policy,
-    Optional<SourceSet> source_set,
     URL::URL base_url,
     URL::Origin origin,
     GC::Ref<HTML::EnvironmentSettingsObject> environment,
@@ -1820,7 +1739,6 @@ HTMLLinkElement::LinkProcessingOptions::LinkProcessingOptions(
     : cryptographic_nonce_metadata(move(cryptographic_nonce_metadata))
     , crossorigin(crossorigin)
     , referrer_policy(referrer_policy)
-    , source_set(move(source_set))
     , base_url(move(base_url))
     , origin(move(origin))
     , environment(environment)

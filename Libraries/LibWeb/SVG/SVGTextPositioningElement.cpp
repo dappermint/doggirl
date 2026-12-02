@@ -19,8 +19,8 @@
 
 namespace Web::SVG {
 
-SVGTextPositioningElement::SVGTextPositioningElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGTextContentElement(document, move(qualified_name))
+SVGTextPositioningElement::SVGTextPositioningElement(DOM::RustMadePrefix prefix)
+    : SVGTextContentElement(prefix)
 {
 }
 
@@ -60,7 +60,7 @@ SVGTextPositioningElement::ParsedTextPositioning SVGTextPositioningElement::pars
     // https://svgwg.org/svg2-draft/text.html#TSpanAttributes
     // FIXME: Implement support for the rotate attribute.
     ParsedTextPositioning result;
-    if (has_no_raw_attributes())
+    if (!has_attributes())
         return result;
     if (auto x = get_attribute_ns({}, AttributeNames::x); x.has_value() && !x->is_empty())
         result.x = SVGLengthList::parse(*x);

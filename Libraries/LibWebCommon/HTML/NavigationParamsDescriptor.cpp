@@ -96,6 +96,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationResponseBodyHandle c
     TRY(encoder.encode(handle.request_server_client_id));
     TRY(encoder.encode(handle.request_server_request_id));
     TRY(encoder.encode(handle.request_server_top_level_site));
+    TRY(encoder.encode(handle.devtools_request_id));
     return {};
 }
 
@@ -106,6 +107,7 @@ ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder& decoder)
         .request_server_client_id = TRY(decoder.decode<int>()),
         .request_server_request_id = TRY(decoder.decode<u64>()),
         .request_server_top_level_site = TRY(decoder.decode<Optional<Utf16String>>()),
+        .devtools_request_id = TRY(decoder.decode<Optional<u64>>()),
     };
 }
 
@@ -231,6 +233,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationParamsDescriptor con
     TRY(encoder.encode(params.fetch_timing_info));
     TRY(encoder.encode(params.coop_enforcement_result));
     TRY(encoder.encode(params.reserved_environment));
+    TRY(encoder.encode(params.environment_id));
     TRY(encoder.encode(params.origin));
     TRY(encoder.encode(params.policy_container));
     TRY(encoder.encode(params.final_sandboxing_flag_set));
@@ -258,6 +261,7 @@ ErrorOr<Web::HTML::NavigationParamsDescriptor> decode(Decoder& decoder)
         .fetch_timing_info = TRY(decoder.decode<Optional<Web::HTML::NavigationFetchTimingInfoDescriptor>>()),
         .coop_enforcement_result = TRY(decoder.decode<Web::HTML::OpenerPolicyEnforcementResult>()),
         .reserved_environment = TRY(decoder.decode<Optional<Web::HTML::NavigationEnvironmentDescriptor>>()),
+        .environment_id = TRY(decoder.decode<Optional<Web::HTML::EnvironmentId>>()),
         .origin = TRY(decoder.decode<URL::Origin>()),
         .policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>()),
         .final_sandboxing_flag_set = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),

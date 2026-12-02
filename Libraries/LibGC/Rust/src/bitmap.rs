@@ -30,7 +30,6 @@ pub fn clear(bits: &mut CellBits, index: usize) {
     bits[index / 64] &= !bit(index);
 }
 
-#[cfg(test)]
 pub fn count(bits: &CellBits) -> usize {
     bits.iter().map(|word| word.count_ones() as usize).sum()
 }
@@ -81,12 +80,6 @@ pub fn clear_range(bits: &mut CellBits, begin: usize, end: usize) {
         *value = 0;
     }
     bits[last_word] &= !end_mask;
-}
-
-/// The first clear bit within `begin..end`.
-#[inline]
-pub fn first_clear(bits: &CellBits, begin: usize, end: usize) -> Option<usize> {
-    first_with::<false>(bits, begin, end)
 }
 
 /// The first run of clear bits within `begin..end`, as the range of their indices.

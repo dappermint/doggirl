@@ -28,8 +28,10 @@
 #endif
 
 #if defined(AK_OS_WINDOWS)
+#    include <AK/Utf16View.h>
 #    include <AK/Windows.h>
 #    include <LibIPC/HandleBrokerServer.h>
+#    include <LibWebView/HelperOutputRelay.h>
 #endif
 
 namespace WebView {
@@ -132,6 +134,12 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
         "PULSE_RUNTIME_PATH"sv,
         "PULSE_SERVER"sv,
     };
+    // PipeWire's library reads these to find its daemon, and the Browser uses them to decide which daemon the camera
+    // clients may connect to.
+    static constexpr Array camera_names {
+        "PIPEWIRE_REMOTE"sv,
+        "PIPEWIRE_RUNTIME_DIR"sv,
+    };
     // Mesa, its drivers, libva, NVIDIA's driver and the Vulkan loader read these to select and configure the GPU driver.
     static constexpr Array gpu_prefixes {
         "ACO_"sv,
@@ -152,20 +160,87 @@ Vector<ByteString> Process::helper_process_environment(ProcessType type)
         "__VK_"sv,
     };
 
+#if defined(AK_OS_WINDOWS)
+    // The system's own libraries read these to find the system, the directories of the user and what the machine is.
+    // Winsock, for one, does not start without SystemRoot.
+    static constexpr Array system_names {
+        "ALLUSERSPROFILE"sv,
+        "APPDATA"sv,
+        "CommonProgramFiles"sv,
+        "CommonProgramFiles(x86)"sv,
+        "CommonProgramW6432"sv,
+        "LOCALAPPDATA"sv,
+        "NUMBER_OF_PROCESSORS"sv,
+        "OS"sv,
+        "PROCESSOR_ARCHITECTURE"sv,
+        "ProgramData"sv,
+        "ProgramFiles"sv,
+        "ProgramFiles(x86)"sv,
+        "ProgramW6432"sv,
+        "SystemDrive"sv,
+        "SystemRoot"sv,
+        "TEMP"sv,
+        "TMP"sv,
+        "USERNAME"sv,
+        "USERPROFILE"sv,
+        "windir"sv,
+    };
+
+    // A name is the same name in any case there.
+    auto is_one_of = [](StringView name, auto const& names) {
+        return any_of(names, [&](auto candidate) { return name.equals_ignoring_ascii_case(candidate); });
+    };
+    auto starts_with_one_of = [](StringView name, auto const& prefixes) {
+        return any_of(prefixes, [&](auto prefix) { return name.starts_with(prefix, CaseSensitivity::CaseInsensitive); });
+    };
+#else
+    auto is_one_of = [](StringView name, auto const& names) {
+        return names.contains_slow(name);
+    };
+    auto starts_with_one_of = [](StringView name, auto const& prefixes) {
+        return any_of(prefixes, [&](auto prefix) { return name.starts_with(prefix); });
+    };
+#endif
+
     Vector<ByteString> environment;
-    for (auto** variable = Core::Environment::raw_environ(); *variable; ++variable) {
-        auto entry = Core::Environment::Entry::from_chars(*variable);
-        auto is_allowed = allowed_names.contains_slow(entry.name) || any_of(allowed_prefixes, [&](auto prefix) { return entry.name.starts_with(prefix); });
-        if (type == ProcessType::RequestServer) {
-            is_allowed |= certificate_names.contains_slow(entry.name);
-        }
+    auto keep_if_allowed = [&](Core::Environment::Entry const& entry) {
+        auto is_allowed = is_one_of(entry.name, allowed_names) || starts_with_one_of(entry.name, allowed_prefixes);
+#if defined(AK_OS_WINDOWS)
+        is_allowed |= is_one_of(entry.name, system_names);
+#endif
+        if (type == ProcessType::RequestServer)
+            is_allowed |= is_one_of(entry.name, certificate_names);
         if (type == ProcessType::AudioServer)
-            is_allowed |= audio_names.contains_slow(entry.name);
+            is_allowed |= is_one_of(entry.name, audio_names);
+        if (type == ProcessType::CameraServer)
+            is_allowed |= is_one_of(entry.name, camera_names);
         if (type == ProcessType::Compositor || type == ProcessType::VideoDecoderServer)
-            is_allowed |= any_of(gpu_prefixes, [&](auto prefix) { return entry.name.starts_with(prefix); });
+            is_allowed |= starts_with_one_of(entry.name, gpu_prefixes);
         if (is_allowed)
             environment.append(entry.full_entry);
+    };
+
+#if defined(AK_OS_WINDOWS)
+    // NB: The C runtime keeps its copy of the environment in the code page of the system, which cannot hold every name
+    //     that a user or a directory may have. The system's own copy can.
+    auto* block = GetEnvironmentStringsW();
+    if (!block)
+        return environment;
+    ScopeGuard free_block = [&] { FreeEnvironmentStringsW(block); };
+    for (auto const* variable = block; *variable; variable += wcslen(variable) + 1) {
+        // The command interpreter keeps the current directory of each drive under a name that begins with an equals
+        // sign, which no helper has a use for.
+        if (*variable == L'=')
+            continue;
+        auto utf8_variable = Utf16View { reinterpret_cast<char16_t const*>(variable), wcslen(variable) }.to_utf8();
+        if (utf8_variable.is_error())
+            continue;
+        keep_if_allowed(Core::Environment::Entry::from_string(utf8_variable.value()));
     }
+#else
+    for (auto** variable = Core::Environment::raw_environ(); *variable; ++variable)
+        keep_if_allowed(Core::Environment::Entry::from_chars(*variable));
+#endif
     return environment;
 }
 
@@ -217,20 +292,64 @@ static void apply_helper_spawn_options([[maybe_unused]] ProcessType type, Core::
     // Ctrl+C in the terminal that the Browser was started from must reach only the Browser, which ends its helpers once
     // it has quit. A helper that died of it first would look like a crash to a Browser that is still running.
     spawn_options.new_process_group = true;
-#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX)
+#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX) || defined(AK_OS_WINDOWS)
     spawn_options.environment = Process::helper_process_environment(type);
 #endif
 
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+    // A helper on the console of the Browser could read what is typed into that console, and type into it, whatever
+    // its sandbox keeps it from. The shell that started the Browser reads its commands from there.
+    spawn_options.without_console = true;
+#else
     // Helpers must not read the terminal or pipe that the Browser was started from.
     spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = "/dev/null", .mode = Core::File::OpenMode::Read, .fd = STDIN_FILENO });
 #endif
 }
 
+#if defined(AK_OS_WINDOWS)
+// Gives a helper the standard streams that its launcher has not given it already. A helper has no console, so it can
+// only print to a console of the Browser through the Browser.
+// NB: Where the Browser has no standard streams of its own, a spawn tells them apart by the order they are given in:
+//     output, error, input. So this goes after whatever else redirects them, gives them in that order, and gives
+//     every one of them: a stream that was left out would have the next one take its place.
+static void give_helper_its_other_standard_streams(Core::ProcessSpawnOptions& spawn_options)
+{
+    auto is_given = [&](int fd) {
+        return any_of(spawn_options.file_actions, [&](auto const& file_action) {
+            return file_action.visit(
+                [&](Core::FileAction::DupFd const& action) { return action.fd == fd; },
+                [](auto const&) { return false; });
+        });
+    };
+
+    auto output_is_given = is_given(STDOUT_FILENO);
+    auto error_is_given = is_given(STDERR_FILENO);
+    // What a helper prints goes nowhere if the Browser has nowhere for it to go.
+    if (!output_is_given) {
+        if (auto stream = Application::helper_output_relay().stream_for_helpers(HelperOutputRelay::Stream::Output); stream.has_value())
+            spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = *stream, .fd = STDOUT_FILENO });
+        else
+            spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = "NUL", .mode = Core::File::OpenMode::Write, .fd = STDOUT_FILENO });
+    }
+    if (!error_is_given) {
+        if (auto stream = Application::helper_output_relay().stream_for_helpers(HelperOutputRelay::Stream::Error); stream.has_value())
+            spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = *stream, .fd = STDERR_FILENO });
+        else
+            spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = "NUL", .mode = Core::File::OpenMode::Write, .fd = STDERR_FILENO });
+    }
+
+    // Helpers must not read the pipe that the Browser was started from.
+    spawn_options.file_actions.append(Core::FileAction::OpenFile { .path = "NUL", .mode = Core::File::OpenMode::Read, .fd = STDIN_FILENO });
+}
+#endif
+
 ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::ProcessSpawnOptions const& options)
 {
     auto spawn_options = options;
     apply_helper_spawn_options(type, spawn_options);
+#if defined(AK_OS_WINDOWS)
+    give_helper_its_other_standard_streams(spawn_options);
+#endif
     auto process = TRY(Core::Process::spawn(spawn_options));
 #if defined(AK_OS_MACOS)
     watch_with_process_reaper(process.pid());
@@ -263,6 +382,9 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
         spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stdout_pipe[1], .fd = STDOUT_FILENO });
         spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = stderr_pipe[1], .fd = STDERR_FILENO });
     }
+#if defined(AK_OS_WINDOWS)
+    give_helper_its_other_standard_streams(spawn_options);
+#endif
 
     // NB: A helper that we fail to connect to is ended rather than left running untracked.
     Optional<Core::Process> process;
@@ -303,15 +425,21 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
     // Only the helper's ends reach the helper, and only this helper.
     spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = channel[1], .fd = channel[1] });
     spawn_options.file_actions.append(Core::FileAction::DupFd { .write_fd = broker_channel[1], .fd = broker_channel[1] });
-    TRY(Core::Environment::set("SOCKET_TAKEOVER"sv, ByteString::formatted("ipc:{};handle-broker:{}", channel[1], broker_channel[1]), Core::Environment::Overwrite::Yes));
+    // NB: Only the helper gets to see this, as it has an environment of its own.
+    spawn_options.environment->append(ByteString::formatted("SOCKET_TAKEOVER=ipc:{};handle-broker:{}", channel[1], broker_channel[1]));
 
     process = TRY(Core::Process::spawn(spawn_options));
 
     auto transport = TRY(IPC::Transport::adopt_fd(channel[0]));
     guard_channel_0.disarm();
 
+    // A helper in a sandbox may be kept from opening anything by name, and then the broker opens what its sandbox
+    // lets it read.
+    RefPtr<Core::ProcessFileAccess const> files_of_helper;
+    if (spawn_options.sandbox)
+        files_of_helper = spawn_options.sandbox->file_access();
     guard_broker_channel_0.disarm();
-    Application::handle_broker_server().add_child(process->pid(), broker_channel[0]);
+    Application::handle_broker_server().add_child(process->pid(), broker_channel[0], move(files_of_helper));
 #else
     int socket_fds[2] {};
     TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, socket_fds));

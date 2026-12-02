@@ -6,6 +6,7 @@
 
 #include <AK/MemoryStream.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
@@ -26,11 +27,12 @@ class HandleBrokerChildConnection {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    HandleBrokerChildConnection(HandleBrokerServer& server, pid_t pid, NonnullOwnPtr<Transport> transport, HANDLE process_handle)
+    HandleBrokerChildConnection(HandleBrokerServer& server, pid_t pid, NonnullOwnPtr<Transport> transport, HANDLE process_handle, RefPtr<Core::ProcessFileAccess const> files)
         : m_server(server)
         , m_pid(pid)
         , m_transport(move(transport))
         , m_process_handle(process_handle)
+        , m_files(move(files))
     {
     }
 
@@ -104,6 +106,28 @@ private:
             case HandleBrokerOperation::ForgetChannel:
                 m_server.m_broker.forget_channel_of(m_pid, request.channel);
                 return {};
+            case HandleBrokerOperation::Discard:
+                m_server.m_broker.discard_of(m_pid, request.token);
+                return {};
+            case HandleBrokerOperation::MakePipe: {
+                auto ends = TRY(m_server.m_broker.make_pipe(request.pipe));
+                response.handle_values = TRY(move_handles_into_child(ends.span()));
+                return {};
+            }
+            case HandleBrokerOperation::OpenFile: {
+                // NB: A child that was launched without a sandbox opens its own files.
+                if (!m_files)
+                    return Error::from_errno(EACCES);
+                auto file = TRY(m_files->open(request.path, request.file));
+                response.handle_values = TRY(move_handles_into_child({ &file, 1 }));
+                return {};
+            }
+            case HandleBrokerOperation::OpenSocketPoller: {
+                // NB: The handle polls sockets and does nothing else, so every child may have one.
+                auto poller = TRY(Core::System::open_socket_poller());
+                response.handle_values = TRY(move_handles_into_child({ &poller, 1 }));
+                return {};
+            }
             }
             VERIFY_NOT_REACHED();
         }();
@@ -123,6 +147,10 @@ private:
         Vector<Attachment> attachments;
         TRY(attachments.try_ensure_capacity(handle_values.size()));
         for (auto value : handle_values) {
+            // A value that is not a handle may still name something: the system reads the highest values as the
+            // process or the thread that is asking, and a copy of the first is a handle to the whole child.
+            if (value == 0 || value > static_cast<u64>(NumericLimits<i32>::max()))
+                return Error::from_errno(EBADF);
             HANDLE copied_handle = nullptr;
             if (!DuplicateHandle(m_process_handle, to_handle(static_cast<int>(value)), GetCurrentProcess(), &copied_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
                 return Error::from_errno(EBADF);
@@ -144,6 +172,31 @@ private:
         return handle_values;
     }
 
+    // Gives the child what this process made for it. Nothing of it stays here, whether or not the child got it.
+    ErrorOr<Vector<u64>> move_handles_into_child(ReadonlySpan<int> handles)
+    {
+        Vector<u64> handle_values;
+        Optional<Error> error;
+        for (auto handle : handles) {
+            HANDLE moved_handle = nullptr;
+            // NB: The source is closed even when the copy cannot be made.
+            if (!DuplicateHandle(GetCurrentProcess(), to_handle(handle), m_process_handle, &moved_handle, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
+                if (!error.has_value())
+                    error = Error::from_windows_error();
+                continue;
+            }
+            if (auto result = handle_values.try_append(static_cast<u64>(to_fd(moved_handle))); result.is_error() && !error.has_value())
+                error = result.release_error();
+        }
+        if (error.has_value()) {
+            // The child is left without the ones it did get, as it has no use for part of what it asked for.
+            for (auto value : handle_values)
+                DuplicateHandle(m_process_handle, to_handle(static_cast<int>(value)), nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            return error.release_value();
+        }
+        return handle_values;
+    }
+
     ErrorOr<void> respond(HandleBrokerResponse const& response)
     {
         MessageBuffer buffer;
@@ -156,6 +209,7 @@ private:
     pid_t m_pid { -1 };
     NonnullOwnPtr<Transport> m_transport;
     HANDLE m_process_handle { nullptr };
+    RefPtr<Core::ProcessFileAccess const> m_files;
     bool m_is_closing { false };
 };
 
@@ -209,7 +263,7 @@ void HandleBrokerServer::remove_child(HandleBrokerChildConnection& child)
     m_children.remove_first_matching([&](auto const& entry) { return entry.ptr() == &child; });
 }
 
-void HandleBrokerServer::add_child(pid_t pid, int channel_handle)
+void HandleBrokerServer::add_child(pid_t pid, int channel_handle, RefPtr<Core::ProcessFileAccess const> files)
 {
     HANDLE process_handle = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
     if (!process_handle) {
@@ -222,7 +276,7 @@ void HandleBrokerServer::add_child(pid_t pid, int channel_handle)
     VERIFY(event_loop);
 
     // A transport is read on the thread that constructs it, so the broker thread constructs this one.
-    event_loop->deferred_invoke([=, this] {
+    event_loop->deferred_invoke([=, this, files = move(files)]() mutable {
         auto transport_or_error = Transport::adopt_fd(channel_handle);
         if (transport_or_error.is_error()) {
             dbgln("HandleBrokerServer: Could not adopt the handle broker channel of process {}: {}", pid, transport_or_error.error());
@@ -234,7 +288,7 @@ void HandleBrokerServer::add_child(pid_t pid, int channel_handle)
         auto transport = transport_or_error.release_value();
         // Every other process waits on this thread, so one that stops reading its answers is dropped, not waited for.
         transport->set_disconnects_when_peer_stops_reading(true);
-        auto child = make<HandleBrokerChildConnection>(*this, pid, move(transport), process_handle);
+        auto child = make<HandleBrokerChildConnection>(*this, pid, move(transport), process_handle, move(files));
         child->start();
         m_children.append(move(child));
     });

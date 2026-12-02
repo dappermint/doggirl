@@ -4,111 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
-#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
-#include <LibWeb/FileAPI/Blob.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigationParamsDescriptor.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
-
-static SerializedPolicyContainer serialize_request_policy_container(Fetch::Infrastructure::Request const& request)
-{
-    return request.policy_container().visit(
-        [&request](Fetch::Infrastructure::Request::PolicyContainer) {
-            auto client = Fetch::Fetching::resolve_fetch_client(request);
-            VERIFY(client.has_value());
-            return client->visit(
-                [](GC::Ref<EnvironmentSettingsObject> const& settings_object) { return settings_object->policy_container()->serialize(); },
-                [](NonnullRefPtr<RemoteEnvironmentSettings const> const& settings) { return settings->settings.policy_container; });
-        },
-        [](NonnullRefPtr<PolicyContainer const> const& policy_container) {
-            return policy_container->serialize();
-        });
-}
-
-static NavigationRequestDescriptor create_navigation_request_descriptor(Fetch::Infrastructure::Request const& request)
-{
-    return {
-        .url_list = request.url_list(),
-        .method = request.method(),
-        .client_is_null = !request.client().has_value(),
-        .referrer = request.referrer(),
-        .referrer_policy = request.referrer_policy(),
-        .policy_container = serialize_request_policy_container(request),
-        .redirect_count = request.redirect_count(),
-        .text_directive_user_activation = request.text_directive_user_activation(),
-        .browsing_context_group_has_multiple_contexts = request.browsing_context_group_has_multiple_contexts(),
-        .cache_mode = request.cache_mode(),
-    };
-}
-
-static NavigationResponseDescriptor create_navigation_response_descriptor(Fetch::Infrastructure::ResponseView const& response, Fetch::Infrastructure::Request const* request, Fetch::Infrastructure::FetchTimingInfo const* timing_info)
-{
-    Vector<HTTP::Header> headers;
-    headers.ensure_capacity(response.header_list()->headers().size());
-    for (auto const& header : *response.header_list())
-        headers.unchecked_append(header);
-
-    NavigationResponseBody body;
-    if (auto const& network_transport = response.network_transport(); network_transport.has_value()) {
-        auto const& lease = network_transport->handle->transfer_lease();
-        VERIFY(lease.has_value());
-        body = NavigationResponseBodyHandle {
-            .request_server_client_id = lease->source_client_id,
-            .request_server_request_id = lease->source_request_id,
-            .request_server_top_level_site = {},
-        };
-    }
-
-    if (body.has<Empty>()) {
-        if (auto source = response.body_source(); source.has_value())
-            body = MUST(source->copy_to_byte_buffer());
-    }
-
-    auto network_response = request && timing_info && response.network_transport().has_value() ? WebDriver::BiDi::network_response_for_navigation(*request, *timing_info, *response.record()) : Optional<JsonObject> {};
-    return {
-        .url_list = response.url_list(),
-        .status = response.status(),
-        .status_message = response.status_message(),
-        .headers = move(headers),
-        .network_error_message = response.network_error_message(),
-        .timing_allow_passed = response.timing_allow_passed(),
-        .cache_state = response.cache_state(),
-        .navigation_timing_allow_values_list = response.navigation_timing_allow_values_list(),
-        .redirect_taint = response.redirect_taint(),
-        .body = move(body),
-        .webdriver_bidi_network_response = network_response.has_value() ? JsonValue(network_response.release_value()) : JsonValue {},
-    };
-}
-
-static NavigationFetchTimingInfoDescriptor create_navigation_fetch_timing_info_descriptor(Fetch::Infrastructure::FetchTimingInfo const& timing_info)
-{
-    return {
-        .start_time = timing_info.start_time(),
-        .redirect_start_time = timing_info.redirect_start_time(),
-        .redirect_end_time = timing_info.redirect_end_time(),
-        .post_redirect_start_time = timing_info.post_redirect_start_time(),
-        .final_service_worker_start_time = timing_info.final_service_worker_start_time(),
-        .final_network_request_start_time = timing_info.final_network_request_start_time(),
-        .first_interim_network_response_start_time = timing_info.first_interim_network_response_start_time(),
-        .final_network_response_start_time = timing_info.final_network_response_start_time(),
-        .end_time = timing_info.end_time(),
-        .final_connection_timing_info = timing_info.final_connection_timing_info(),
-        .server_timing_headers = timing_info.server_timing_headers(),
-        .render_blocking = timing_info.render_blocking(),
-    };
-}
 
 static NonnullRefPtr<Fetch::Infrastructure::FetchTimingInfo> create_navigation_fetch_timing_info_from_descriptor(NavigationFetchTimingInfoDescriptor const& descriptor)
 {
@@ -127,107 +36,6 @@ static NonnullRefPtr<Fetch::Infrastructure::FetchTimingInfo> create_navigation_f
     timing_info->set_server_timing_headers(descriptor.server_timing_headers);
     timing_info->set_render_blocking(descriptor.render_blocking);
     return timing_info;
-}
-
-static NavigationParamsDescriptor create_navigation_params_descriptor(NavigationParams const& params)
-{
-    Optional<NavigationRequestDescriptor> request;
-    if (params.request)
-        request = create_navigation_request_descriptor(*params.request);
-
-    Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
-    if (params.fetch_controller && params.fetch_controller->full_timing_info())
-        fetch_timing_info = create_navigation_fetch_timing_info_descriptor(*params.fetch_controller->full_timing_info());
-    else if (params.fetch_timing_info)
-        fetch_timing_info = create_navigation_fetch_timing_info_descriptor(*params.fetch_timing_info);
-
-    Optional<NavigationEnvironmentDescriptor> reserved_environment;
-    if (params.reserved_environment) {
-        reserved_environment = NavigationEnvironmentDescriptor {
-            .id = params.reserved_environment->id,
-            .creation_url = params.reserved_environment->creation_url,
-            .top_level_creation_url = params.reserved_environment->top_level_creation_url,
-            .top_level_origin = params.reserved_environment->top_level_origin,
-        };
-    }
-
-    VERIFY(params.navigable);
-    VERIFY(params.response);
-    VERIFY(params.policy_container);
-    return {
-        .id = params.id,
-        .navigable_id = params.navigable->id(),
-        .request = move(request),
-        .response = create_navigation_response_descriptor(*params.response, params.request.ptr(), params.fetch_controller ? params.fetch_controller->full_timing_info().ptr() : params.fetch_timing_info.ptr()),
-        .fetch_timing_info = move(fetch_timing_info),
-        .coop_enforcement_result = params.coop_enforcement_result,
-        .reserved_environment = move(reserved_environment),
-        .origin = params.origin,
-        .policy_container = params.policy_container->serialize(),
-        .final_sandboxing_flag_set = params.final_sandboxing_flag_set,
-        .iframe_element_referrer_policy = params.iframe_element_referrer_policy,
-        .opener_policy = params.opener_policy,
-        .navigation_timing_type = params.navigation_timing_type,
-        .about_base_url = params.about_base_url,
-        .user_involvement = params.user_involvement,
-        .agent_cluster_id = params.agent_cluster_id,
-        .agent_cluster_is_origin_keyed = params.agent_cluster_is_origin_keyed,
-        .agent_cluster_cross_origin_isolation_mode = params.agent_cluster_cross_origin_isolation_mode,
-        .new_browsing_context_group_id = params.new_browsing_context_group_id,
-        .permissions_policy = params.permissions_policy,
-    };
-}
-
-void create_navigation_params_descriptor(JS::Realm& realm, NavigationParamsVariant params, GC::Ref<NavigationParamsDescriptorCompletion> completion_steps)
-{
-    if (params.has<NavigationParamsNullOrError>()) {
-        completion_steps->function()(params.get<NavigationParamsNullOrError>());
-        return;
-    }
-
-    if (params.has<GC::Ref<NonFetchSchemeNavigationParams>>()) {
-        auto const& non_fetch_params = params.get<GC::Ref<NonFetchSchemeNavigationParams>>();
-        VERIFY(non_fetch_params->navigable);
-        completion_steps->function()(NonFetchSchemeNavigationParamsDescriptor {
-            .id = non_fetch_params->id,
-            .navigable_id = non_fetch_params->navigable->id(),
-            .url = non_fetch_params->url,
-            .target_snapshot_sandboxing_flags = non_fetch_params->target_snapshot_sandboxing_flags,
-            .source_snapshot_has_transient_activation = non_fetch_params->source_snapshot_has_transient_activation,
-            .initiator_origin = non_fetch_params->initiator_origin,
-            .navigation_timing_type = non_fetch_params->navigation_timing_type,
-            .user_involvement = non_fetch_params->user_involvement,
-        });
-        return;
-    }
-
-    auto navigation_params = params.get<GC::Ref<NavigationParams>>();
-
-    // A request that another client adopted has no lease to hand over.
-    auto const& network_transport = navigation_params->response->network_transport();
-    if (network_transport.has_value() && !network_transport->handle->transfer_lease().has_value()) {
-        stop_body_delivery(navigation_params->body_delivery());
-        completion_steps->function()(NavigationParamsNullOrError { "Unable to transfer response body"_utf16 });
-        return;
-    }
-
-    auto descriptor = create_navigation_params_descriptor(navigation_params);
-    auto body = navigation_params->response->body();
-    if (!body || !descriptor.response.body.has<Empty>()) {
-        completion_steps->function()(move(descriptor));
-        return;
-    }
-
-    body->fully_read(
-        realm,
-        GC::create_function(realm.heap(), GC::captures(move(descriptor), completion_steps), [](auto& descriptor, auto& completion_steps, ByteBuffer bytes) {
-            descriptor.response.body = move(bytes);
-            completion_steps->function()(move(descriptor));
-        }),
-        GC::create_function(realm.heap(), GC::captures(completion_steps), [](auto& completion_steps, JS::Value) {
-            completion_steps->function()(NavigationParamsNullOrError { "Unable to transfer response body"_utf16 });
-        }),
-        GC::Ref { realm.global_object() });
 }
 
 static RefPtr<Fetch::Infrastructure::Request> create_navigation_request_from_descriptor(LocalNavigable& navigable, Optional<NavigationRequestDescriptor> const& descriptor)
@@ -264,11 +72,22 @@ static GC::Ref<GC::Function<void(Optional<StringView>)>> network_navigation_resp
     });
 }
 
+static GC::Ptr<GC::Function<void(Fetch::Engine::Event::TransportActivity::Activity)>> devtools_navigation_response_reporter(LocalNavigable& navigable, Optional<u64> devtools_request_id)
+{
+    if (!devtools_request_id.has_value())
+        return {};
+
+    // NB: The page reports the response's end even once its navigable is destroyed.
+    return GC::create_function(GC::Heap::the(), GC::captures(GC::Weak<Page> { navigable.page() }, *devtools_request_id), [](auto& page, auto& devtools_request_id, Fetch::Engine::Event::TransportActivity::Activity activity) {
+        if (!page)
+            return;
+        page->did_receive_network_activity({ .request_id = Fetch::Engine::RequestId { devtools_request_id }, .activity = move(activity) });
+    });
+}
+
 static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_response_from_descriptor(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseDescriptor descriptor, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, RefPtr<NavigationResponseNetworkEventState> network_response_state)
 {
-    auto response = descriptor.network_error_message.has_value()
-        ? Fetch::Infrastructure::Response::network_error(move(*descriptor.network_error_message))
-        : Fetch::Infrastructure::Response::create();
+    auto response = Fetch::Infrastructure::Response::create();
     response->set_url_list(move(descriptor.url_list));
     response->set_status(descriptor.status);
     response->set_status_message(move(descriptor.status_message));
@@ -283,15 +102,21 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
         Requests::RequestTransferLeaseKey transfer_lease { handle.request_server_client_id, handle.request_server_request_id };
         auto network_response = descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {};
         auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response), move(network_response_state));
-        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled);
-        if (!body_view)
+        auto report_network_activity = devtools_navigation_response_reporter(navigable, handle.devtools_request_id);
+        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, report_network_activity);
+        if (!body_view) {
+            on_network_settled->function()("Unable to adopt transferred navigation response body"sv);
+            if (report_network_activity)
+                report_network_activity->function()(Fetch::Engine::Event::TransportActivity::RequestFinished { .total_size = 0, .timing_info = {}, .network_error = Requests::NetworkError::Unknown });
             return Error::from_string_literal("Unable to adopt transferred navigation response body");
+        }
         return Fetch::Infrastructure::ResponseView::create(response, body_view);
     }
 
     if (descriptor.body.has<ByteBuffer>()) {
         auto bytes = Core::ImmutableBytes::adopt(move(descriptor.body.get<ByteBuffer>()));
         response->set_body(Fetch::Infrastructure::ResponseBody::from_bytes(move(bytes)));
+        response->set_body_sizes(descriptor.encoded_body_size, descriptor.decoded_body_size);
     }
     return Fetch::Infrastructure::ResponseView::create(realm, response);
 }
@@ -342,7 +167,6 @@ ErrorOr<NavigationParamsVariant> create_navigation_params_from_descriptor(JS::Re
         request,
         response,
         nullptr,
-        nullptr,
         move(params.coop_enforcement_result),
         reserved_environment,
         move(params.origin),
@@ -354,6 +178,7 @@ ErrorOr<NavigationParamsVariant> create_navigation_params_from_descriptor(JS::Re
         move(params.about_base_url),
         params.user_involvement);
     navigation_params->fetch_timing_info = fetch_timing_info;
+    navigation_params->environment_id = move(params.environment_id);
     navigation_params->webdriver_bidi_network_response = move(network_response);
     navigation_params->webdriver_bidi_network_response_state = move(network_response_state);
     navigation_params->agent_cluster_id = params.agent_cluster_id;

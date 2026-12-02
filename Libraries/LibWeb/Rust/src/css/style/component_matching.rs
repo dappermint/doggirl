@@ -1137,7 +1137,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         let atoms = crate::css::style::process_atoms();
         let row = self.subject.row(node)?;
-        self.subject.read_attributes(row);
+        self.subject.read_attributes(row)?;
         let features = self.subject.features(row);
         let html_element = !context.html_namespace.is_none() && features.namespace_is(context.html_namespace);
         let written = attribute.qualified_name.name;
@@ -1156,10 +1156,10 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                     .test_for(NamespaceType::Named, Some(attribute.qualified_name.namespace))
                 {
                     Ok(Some(namespace)) if !namespace.is_none() => {
-                        let Some(qualified) = atoms.lookup_qualified(namespace, name) else {
+                        let Some(atom) = atoms.lookup_qualified(namespace, name) else {
                             return Ok(false);
                         };
-                        qualified
+                        atom
                     }
                     Ok(_) => name,
                     Err(_) => return Ok(false),
@@ -1167,10 +1167,10 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             }
             // `[*|x]` tests the any-namespace name every attribute publishes, qualified by no namespace.
             NamespaceType::Any => {
-                let Some(qualified) = atoms.lookup_qualified(StyleAtomID::NONE, name) else {
+                let Some(atom) = atoms.lookup_qualified(StyleAtomID::NONE, name) else {
                     return Ok(false);
                 };
-                qualified
+                atom
             }
             _ => name,
         };

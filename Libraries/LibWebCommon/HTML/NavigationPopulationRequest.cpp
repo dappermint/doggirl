@@ -87,11 +87,6 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
     // 5. If url matches about:blank or is about:srcdoc, then:
     // FIXME: Is calling url_matches_about_srcdoc() correct? https://github.com/whatwg/html/issues/10900
     if (url_matches_about_blank(url) || url_matches_about_srcdoc(url)) {
-        // AD-HOC: documentResource cannot be null if url is about:srcdoc since create navigation params from a
-        //         srcdoc resource expects it to contain a string.
-        if (url_matches_about_srcdoc(url) && document_state.resource.has<Empty>())
-            document_state.resource = Utf16String {};
-
         // 1. Set documentState's origin to initiatorOriginSnapshot.
         document_state.origin = document_state.initiator_origin;
 
@@ -122,6 +117,7 @@ NavigationPopulationRequest create_navigation_population_request(NavigationStart
         .history_handling = start_request.history_handling,
         .user_involvement = start_request.user_involvement,
         .navigation_id = move(start_request.navigation_id),
+        .navigation_timing_type = Bindings::NavigationTimingType::Navigate,
     };
 }
 
@@ -217,6 +213,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPopulationRequest co
     TRY(encoder.encode(request.history_handling));
     TRY(encoder.encode(request.user_involvement));
     TRY(encoder.encode(request.navigation_id));
+    TRY(encoder.encode(request.navigation_timing_type));
     return {};
 }
 
@@ -235,6 +232,7 @@ ErrorOr<Web::HTML::NavigationPopulationRequest> decode(Decoder& decoder)
         .history_handling = TRY(decoder.decode<Web::Bindings::NavigationHistoryBehavior>()),
         .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
         .navigation_id = TRY(decoder.decode<Utf16String>()),
+        .navigation_timing_type = TRY(decoder.decode<Web::Bindings::NavigationTimingType>()),
     };
 }
 
@@ -249,6 +247,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationPopulationResult con
     TRY(encoder.encode(result.resource_cleared));
     TRY(encoder.encode(result.navigation_same_site_status));
     TRY(encoder.encode(result.inline_content_origin));
+    TRY(encoder.encode(result.pdf_viewer_origin));
     TRY(encoder.encode(result.document_id));
     return {};
 }
@@ -265,6 +264,7 @@ ErrorOr<Web::HTML::NavigationPopulationResult> decode(Decoder& decoder)
         .resource_cleared = TRY(decoder.decode<bool>()),
         .navigation_same_site_status = TRY(decoder.decode<Optional<HTTP::Cookie::SameSiteStatus>>()),
         .inline_content_origin = TRY(decoder.decode<Optional<URL::Origin>>()),
+        .pdf_viewer_origin = TRY(decoder.decode<Optional<URL::Origin>>()),
         .document_id = TRY(decoder.decode<Optional<Web::HTML::CrossProcessId>>()),
     };
 }

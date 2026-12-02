@@ -1057,7 +1057,7 @@ pub(crate) struct StaleWalkFacts {
 }
 
 /// How many interned names one SVG element's attribute publication can name.
-const PUBLISHED_REFERENCE_ATOM_COUNT: usize = 5;
+const PUBLISHED_REFERENCE_ATOM_COUNT: usize = 7;
 
 /// The counters sets and the generated content of the elements, while a resolution of counters or generated content
 /// holds them apart from the arena.
@@ -3759,11 +3759,11 @@ impl LayoutNodeArena {
 
     pub(crate) fn svg_attribute_facts(&self, id: NodeSlotId) -> &super::svg_formatting_context::FfiSvgAttributeFacts {
         if self.style_node_tables.svg_attribute_facts_count == 0 {
-            return &super::svg_formatting_context::FfiSvgAttributeFacts::DEFAULT;
+            return &super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS;
         }
         match self.node_style_node(id) {
             Some(style_node) => self.style_node_svg_attribute_facts(style_node),
-            None => &super::svg_formatting_context::FfiSvgAttributeFacts::DEFAULT,
+            None => &super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS,
         }
     }
 
@@ -3775,13 +3775,13 @@ impl LayoutNodeArena {
         style_node: StyleNodeID,
     ) -> &super::svg_formatting_context::FfiSvgAttributeFacts {
         if self.style_node_tables.svg_attribute_facts_count == 0 {
-            return &super::svg_formatting_context::FfiSvgAttributeFacts::DEFAULT;
+            return &super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS;
         }
         self.style_node_tables
             .svg_attribute_facts
             .get(style_node.element_slot())
             .and_then(Option::as_deref)
-            .unwrap_or(&super::svg_formatting_context::FfiSvgAttributeFacts::DEFAULT)
+            .unwrap_or(&super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS)
     }
 
     /// The parsed MathML attributes of the element a row is built for. A row built for no MathML element answers
@@ -3930,53 +3930,94 @@ impl LayoutNodeArena {
         }
     }
 
-    /// Replace only the four names a graphics element's style carries. An element that has not
-    /// published its attributes yet has no place to put them, and will carry them itself when it
-    /// does: the publication is made when the style tree names the element.
-    pub(crate) fn set_style_node_svg_style_references(&mut self, style_node: StyleNodeID, references: [u32; 4]) {
-        if self.style_node_tables.svg_attribute_facts_count == 0 {
-            return;
-        }
+    fn update_svg_reference_atoms(
+        &mut self,
+        style_node: StyleNodeID,
+        is_zero: bool,
+        matches_existing: impl FnOnce(&super::svg_formatting_context::FfiSvgAttributeFacts) -> bool,
+        apply: impl FnOnce(&mut super::svg_formatting_context::FfiSvgAttributeFacts),
+    ) {
         let Some(element_index) = style_node.element_index() else {
             return;
         };
         let slot = element_index as usize;
-        let Some(existing) = self
-            .style_node_tables
-            .svg_attribute_facts
-            .get(slot)
-            .and_then(Option::as_ref)
-        else {
-            return;
-        };
-        if [
-            existing.mask_reference_atom,
-            existing.clip_path_reference_atom,
-            existing.fill_reference_atom,
-            existing.stroke_reference_atom,
-        ] == references
-        {
+        let tables = &mut self.style_node_tables;
+        if let Some(existing) = tables.svg_attribute_facts.get(slot).and_then(Option::as_ref) {
+            if matches_existing(existing) {
+                return;
+            }
+            let replaced = Self::published_reference_atoms(existing);
+            let retained = {
+                let mut row = tables.svg_attribute_facts.row_mut(slot).expect("slot exists");
+                let facts = Arc::make_mut(row.as_mut().expect("entry exists"));
+                apply(facts);
+                Self::published_reference_atoms(facts)
+            };
+            if retained != replaced {
+                self.retain_published_reference_atoms(retained, replaced);
+            }
             return;
         }
-        let replaced = Self::published_reference_atoms(existing);
-        let retained = {
-            let mut row = self
-                .style_node_tables
-                .svg_attribute_facts
-                .row_mut(slot)
-                .expect("slot exists");
-            let facts = Arc::make_mut(row.as_mut().expect("entry exists"));
-            [
-                facts.mask_reference_atom,
-                facts.clip_path_reference_atom,
-                facts.fill_reference_atom,
-                facts.stroke_reference_atom,
-            ] = references;
-            Self::published_reference_atoms(facts)
-        };
-        if retained != replaced {
-            self.retain_published_reference_atoms(retained, replaced);
+        if is_zero {
+            return;
         }
+        if tables.svg_attribute_facts.len() <= slot {
+            tables.svg_attribute_facts.grow_to(slot + 1);
+        }
+        let mut facts = super::svg_formatting_context::DEFAULT_SVG_ATTRIBUTE_FACTS;
+        apply(&mut facts);
+        let retained = Self::published_reference_atoms(&facts);
+        tables.svg_attribute_facts.set(slot, Some(Arc::new(facts)));
+        tables.svg_attribute_facts_count += 1;
+        self.retain_published_reference_atoms(retained, [0; PUBLISHED_REFERENCE_ATOM_COUNT]);
+    }
+
+    /// Replace only the four names a graphics element's style carries.
+    pub(crate) fn set_style_node_svg_style_references(&mut self, style_node: StyleNodeID, references: [u32; 4]) {
+        self.update_svg_reference_atoms(
+            style_node,
+            references == [0; 4],
+            |existing| {
+                [
+                    existing.mask_reference_atom,
+                    existing.clip_path_reference_atom,
+                    existing.fill_reference_atom,
+                    existing.stroke_reference_atom,
+                ] == references
+            },
+            |facts| {
+                [
+                    facts.mask_reference_atom,
+                    facts.clip_path_reference_atom,
+                    facts.fill_reference_atom,
+                    facts.stroke_reference_atom,
+                ] = references;
+            },
+        );
+    }
+
+    /// Replace only the clip paths the styles of an element's `::before` and `::after` name.
+    pub(crate) fn set_style_node_pseudo_element_clip_path_references(
+        &mut self,
+        style_node: StyleNodeID,
+        references: [u32; 2],
+    ) {
+        self.update_svg_reference_atoms(
+            style_node,
+            references == [0; 2],
+            |existing| {
+                [
+                    existing.before_clip_path_reference_atom,
+                    existing.after_clip_path_reference_atom,
+                ] == references
+            },
+            |facts| {
+                [
+                    facts.before_clip_path_reference_atom,
+                    facts.after_clip_path_reference_atom,
+                ] = references;
+            },
+        );
     }
 
     /// The element the document's id index holds for the atom `name`, which is what
@@ -3996,8 +4037,8 @@ impl LayoutNodeArena {
             && self.with_style_store(|engine| engine.first_element_child(style_node).is_some())
     }
 
-    /// The names a publication holds a sweep retention on: the one an `href` names, and the four
-    /// a graphics element's style names.
+    /// The names a publication holds a sweep retention on: the one an `href` names, the four
+    /// a graphics element's style names, and the two the styles of its `::before` and `::after` name.
     fn published_reference_atoms(
         facts: &super::svg_formatting_context::FfiSvgAttributeFacts,
     ) -> [u32; PUBLISHED_REFERENCE_ATOM_COUNT] {
@@ -4007,6 +4048,8 @@ impl LayoutNodeArena {
             facts.clip_path_reference_atom,
             facts.fill_reference_atom,
             facts.stroke_reference_atom,
+            facts.before_clip_path_reference_atom,
+            facts.after_clip_path_reference_atom,
         ]
     }
 
@@ -6033,6 +6076,21 @@ impl LayoutNodeArena {
         self.with_style_store(|engine| LineBreakLanguage::from_tag(engine.text_line_break_language_tag(node)))
     }
 
+    /// The language whose case mapping the small capitals of the text follow: the one its text-transform maps case in.
+    pub(crate) fn text_case_language(&self, id: NodeSlotId) -> libgfx_rust::font::CaseLanguage {
+        use libgfx_rust::font::CaseLanguage;
+        if self.data(id).kind.get() == NodeKind::GeneratedTextNode {
+            return self
+                .generated_text_language_tag(id)
+                .as_deref()
+                .map_or(CaseLanguage::Default, CaseLanguage::from_tag);
+        }
+        let Some(node) = self.node_style_node(id).filter(|node| node.text_index().is_some()) else {
+            return CaseLanguage::Default;
+        };
+        self.with_style_store(|engine| CaseLanguage::from_tag(engine.text_language_tag(node)))
+    }
+
     pub(crate) fn set_text_content(&mut self, id: NodeSlotId, content: TextContent) {
         let mut state = self.text_node_state_mut(id);
         if let Some(previous) = state.content.as_mut()
@@ -6429,7 +6487,7 @@ impl LayoutNodeArena {
     }
 
     /// The row of the node `id` names, or `None` once the node is gone.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn live_row(&self, id: NodeSlotId) -> Option<LiveRow<'_>> {
         let generation = id.generation();
         if generation == 0 || id.is_invalid() {
@@ -7211,14 +7269,33 @@ pub extern "C" fn render_state_layout_is_up_to_date(host: &DocumentHost) -> bool
     host.ask(here, |state| state.arena_mut().layout_is_up_to_date(false))
 }
 
-/// Whether the host knows, without asking, that the layout of `host`'s document is not up to date: a frame brings
-/// layout it waits for, or what it knows of the render state says so.
+/// What the host knows, without asking, keeps the layout of a document from being up to date.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FfiKnownLayoutStaleness {
+    /// Nothing the host knows of: only the render state can tell whether layout is up to date.
+    NoneKnown,
+    /// A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
+    FrameInFlight,
+    /// The render state's layout is out of date.
+    LayoutOutOfDate,
+    /// The layout tree's update marks ask for a build.
+    TreeNeedsBuild,
+}
+
+/// What the host knows, without asking, keeps the layout of `host`'s document from being up to date, if anything.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_is_known_stale(host: &DocumentHost) -> bool {
+pub extern "C" fn render_state_known_layout_staleness(host: &DocumentHost) -> FfiKnownLayoutStaleness {
     let Some(here) = host.layout_waits_for_no_frame() else {
-        return true;
+        return FfiKnownLayoutStaleness::FrameInFlight;
     };
-    known_layout_is_up_to_date(host, &here) == Some(false)
+    match known_layout_is_up_to_date(host, &here) {
+        Some(false) if host.known_layout_up_to_date_unless_built() == Some(true) => {
+            FfiKnownLayoutStaleness::TreeNeedsBuild
+        }
+        Some(false) => FfiKnownLayoutStaleness::LayoutOutOfDate,
+        _ => FfiKnownLayoutStaleness::NoneKnown,
+    }
 }
 
 /// Refreshes the text content and replaced-content facts of every node enrolled since the last
@@ -7322,6 +7399,9 @@ pub(crate) fn flex_or_grid_item_flag(
 ) -> Option<Option<NodeFlag>> {
     if !super::node_facts::kind_is_box(data.kind.get()) {
         return None;
+    }
+    if super::node_facts::kind_is_svg_resource_box(data.kind.get()) {
+        return Some(None);
     }
     Some(flex_or_grid_item_flag_of_child(
         item_flag_of_children(parent_data, parent_style, parent_writing_mode),

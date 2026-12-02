@@ -33,6 +33,7 @@
 #endif
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/Motion.h>
+#include <UI/Qt/PasskeyPopover.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/SiteSettingsPopover.h>
@@ -47,6 +48,7 @@
 #include <QClipboard>
 #include <QColorDialog>
 #include <QCursor>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QDynamicPropertyChangeEvent>
 #include <QFileDialog>
@@ -54,6 +56,7 @@
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QLabel>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
@@ -103,6 +106,8 @@ static QIcon calendar_month_chevron_icon(QWidget const& widget, ChevronDirection
 }
 
 static constexpr int PRIVATE_SESSION_POPOVER_WIDTH = 320;
+// How long a tab that was not loaded keeps its favicon shrunk while it waits for its first load to start.
+static constexpr int LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS = 1000;
 
 // The page's zoom, with buttons to change it and a way back to the default.
 class ZoomPopover final : public Popover {
@@ -528,6 +533,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
         if (m_external_url_confirmation_dialog)
             m_external_url_confirmation_dialog->close();
         m_permission_prompts.ignore_all();
+        if (m_passkey_popover)
+            m_passkey_popover->abandon();
     };
 
     view().on_request_external_url_confirmation = [this](auto const& url, auto const& initiator_origin, String const& handler_name, auto on_complete) {
@@ -579,6 +586,9 @@ void Tab::initialize(Optional<u64> hub_view_id)
             position();
             view().did_show_permission_prompt(request);
         };
+        popover->on_device_chosen = [this, request](ByteString const& device_id) {
+            view().did_choose_permission_prompt_device(request, device_id);
+        };
         popover->on_open_settings = [] {
             if (auto* authorizer = Application::the().microphone_authorizer())
                 authorizer->open_system_settings();
@@ -592,11 +602,39 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_permission_prompts.enqueue(request, AK::move(on_outcome));
     };
 
+    view().on_request_passkey_choice = [this](WebView::PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options, WebView::PasskeyChoiceCallback on_choice) {
+        passkey_popover().show_choice(kind, qstring_from_ak_string(rp_id), options, AK::move(on_choice));
+    };
+
+    view().on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
+        passkey_popover().show_security_key_prompt(kind, qstring_from_ak_string(rp_id), qr_code, AK::move(on_cancel));
+    };
+
+    view().on_update_phone_prompt = [this](WebView::PhonePromptState state) {
+        if (m_passkey_popover)
+            m_passkey_popover->show_phone_state(state);
+    };
+
+    view().on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+        passkey_popover().show_pin_prompt(reason, qstring_from_ak_string(rp_id), AK::move(on_pin));
+    };
+
+    view().on_show_passkey_message = [this](WebView::PasskeyMessage message, String const& rp_id) {
+        passkey_popover().show_message(message, qstring_from_ak_string(rp_id));
+    };
+
+    view().on_dismiss_passkey_prompt = [this] {
+        if (m_passkey_popover)
+            m_passkey_popover->dismiss();
+    };
+
     view().on_cancel_permission_prompt = [this](WebView::PermissionPromptRequest const& request) {
         m_permission_prompts.cancel(request);
     };
 
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
+        if (previous_state.url != view().url())
+            emit url_changed();
         if (previous_state.page_mute_state != view().page_mute_state())
             emit audio_state_changed(tab_index());
     };
@@ -613,8 +651,14 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_location_edit->set_microphone_in_use(visible);
             emit microphone_in_use_changed();
             break;
+        case WebView::TabIndicator::UsingCamera:
+            // FIXME: Show the camera on the tab as well, as the microphone is.
+            m_location_edit->set_camera_in_use(visible);
+            break;
         }
     };
+    // The view may be capturing already, which is only told of again when that changes.
+    m_location_edit->set_camera_in_use(view().tab_indicator_visible(WebView::TabIndicator::UsingCamera));
 
     view().on_request_accept_dialog = [this]() {
         m_javascript_dialog->accept();
@@ -911,6 +955,11 @@ void Tab::create_tab_context_menu()
             view().toggle_page_mute_state();
     });
 
+    auto* unload_tab_action = new QAction("&Unload Tab", this);
+    QObject::connect(unload_tab_action, &QAction::triggered, this, [this]() {
+        m_window->unload_tab(*this);
+    });
+
     auto* move_to_new_window_action = new QAction("Move to New &Window", this);
     QObject::connect(move_to_new_window_action, &QAction::triggered, this, [this]() {
         m_window->detach_tab_to_new_window(tab_index(), m_window->mapToGlobal(QPoint(m_window->width() / 4, m_window->height() / 4)));
@@ -962,6 +1011,7 @@ void Tab::create_tab_context_menu()
     m_context_menu->addAction(duplicate_tab_action);
     m_context_menu->addAction(m_pin_tab_action);
     m_context_menu->addAction(mute_tab_action);
+    m_context_menu->addAction(unload_tab_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(move_to_new_window_action);
     m_context_menu->addAction(copy_link_action);
@@ -972,7 +1022,7 @@ void Tab::create_tab_context_menu()
     m_context_menu->addSeparator();
     m_context_menu->addAction(Application::the().reopen_recently_closed_tab_action());
 
-    QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, new_tab_action, close_following_tabs_action, mute_tab_action, move_to_new_window_action]() {
+    QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, new_tab_action, close_following_tabs_action, mute_tab_action, unload_tab_action, move_to_new_window_action]() {
         auto is_horizontal = m_window->tab_widget().tab_bar()->tab_layout() == TabLayout::Horizontal;
         new_tab_action->setText(is_horizontal ? "New Tab to the &Right" : "New Tab &Below");
         close_following_tabs_action->setText(is_horizontal ? "Close Tabs to the R&ight" : "Close Tabs B&elow");
@@ -981,6 +1031,18 @@ void Tab::create_tab_context_menu()
         mute_tab_action->setEnabled(is_loaded());
         mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? "Un&mute Tab" : "&Mute Tab");
         move_to_new_window_action->setEnabled(m_window->tab_count() > 1);
+
+        // The process hosting the tab exits only once every tab it hosts is unloaded, so those tabs go together. A
+        // tab that the user sees, or one that can't be unloaded, keeps the process, so then unloading frees nothing.
+        auto other_view_ids = m_window->other_tabs_to_unload_with(*this);
+        unload_tab_action->setEnabled(other_view_ids.has_value());
+        auto other_tab_count = other_view_ids.has_value() ? other_view_ids->size() : 0;
+        if (other_tab_count == 0)
+            unload_tab_action->setText("&Unload Tab");
+        else if (other_tab_count == 1)
+            unload_tab_action->setText("&Unload This and 1 Other Tab from the Same Site");
+        else
+            unload_tab_action->setText(QString("&Unload This and %1 Other Tabs from the Same Site").arg(other_tab_count));
     });
 }
 
@@ -1011,6 +1073,14 @@ void Tab::ensure_loaded()
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     initialize({});
     m_deferred_tab.clear();
+    m_favicon_shrunk_until_loaded = true;
+    // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
+    QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
+        if (m_is_loading || !m_favicon_shrunk_until_loaded)
+            return;
+        m_favicon_shrunk_until_loaded = false;
+        emit loading_changed();
+    });
 
     if (discarded_tab_state_id.has_value())
         view().restore_state_of_discarded_tab(*discarded_tab_state_id);
@@ -1225,6 +1295,8 @@ qreal Tab::loading_ring_opacity() const
 
 qreal Tab::loading_favicon_shrink() const
 {
+    if (!is_loaded() || m_favicon_shrunk_until_loaded)
+        return 1;
     if (!m_is_loading)
         return loading_ring_opacity();
     auto elapsed = static_cast<qreal>(m_load_started_clock.elapsed());
@@ -1238,10 +1310,12 @@ void Tab::set_loading(bool is_loading)
 
     m_is_loading = is_loading;
     m_is_waiting_for_response = is_loading;
-    if (is_loading)
+    if (is_loading) {
         m_load_started_clock.start();
-    else
+    } else {
+        m_favicon_shrunk_until_loaded = false;
         m_load_finished_clock.start();
+    }
     emit loading_changed();
 }
 
@@ -1275,8 +1349,7 @@ void Tab::set_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
     case Web::ScreenWakeLockState::Acquired:
         if (m_screen_display_sleep_inhibitor.has_value())
             break;
-        if (auto inhibitor = WakeLock::DisplaySleepInhibitor::create("Doggirl Content"sv); !inhibitor.is_error())
-            m_screen_display_sleep_inhibitor = inhibitor.release_value();
+        m_screen_display_sleep_inhibitor = WakeLock::DisplaySleepInhibitor::create(WebView::sleep_inhibition_reason("Playing video"sv, url(), view().is_private()));
         break;
     }
 }
@@ -1313,10 +1386,34 @@ void Tab::showEvent(QShowEvent* event)
 // comes up over an inactive window is closed by the next click or activation anywhere else.
 void Tab::update_permission_prompts()
 {
-    if (isVisible() && isActiveWindow())
+    bool is_shown_to_user = isVisible() && isActiveWindow();
+    if (is_shown_to_user)
         m_permission_prompts.resume();
     else
         m_permission_prompts.suspend();
+
+    if (!m_passkey_popover)
+        return;
+    if (is_shown_to_user)
+        m_passkey_popover->resume();
+    else
+        m_passkey_popover->suspend();
+}
+
+// The steps of a passkey ceremony share one popover, which hangs from the site settings button as a permission prompt
+// does.
+PasskeyPopover& Tab::passkey_popover()
+{
+    if (!m_passkey_popover) {
+        m_passkey_popover = new PasskeyPopover(this);
+        m_passkey_popover->update_chrome_style(palette());
+        m_passkey_popover->on_layout_change = [this] {
+            move_popover_below(*m_passkey_popover, site_settings_anchor(), PopoverAlignment::Leading);
+        };
+        if (!isVisible() || !isActiveWindow())
+            m_passkey_popover->suspend();
+    }
+    return *m_passkey_popover;
 }
 
 void Tab::update_hover_label()
@@ -1452,6 +1549,8 @@ void Tab::update_chrome_style()
     if (m_is_updating_chrome_style)
         return;
     m_is_updating_chrome_style = true;
+    if (m_passkey_popover)
+        m_passkey_popover->update_chrome_style(palette());
     auto hover_surface = ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this)));
     auto hover_border = ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)));
     auto hover_text = ChromeStyle::style_sheet_color(ChromeStyle::chrome_text(Theme::chrome_palette(*this)));

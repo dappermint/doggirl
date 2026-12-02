@@ -49,9 +49,10 @@ ALLOWED_REALM_MENTIONS = {
     "Clipboard": (4, 6, "the C++ facades create the Rust objects in a given realm"),
     "ContentSecurityPolicy": (
         6,
-        15,
+        17,
         "CSP violation/report objects and callbacks still materialize JS-facing values; "
-        "the C++ glue of the Rust SecurityPolicyViolationEvent creates it in a given realm",
+        "the C++ glue of the Rust SecurityPolicyViolationEvent creates it in a given realm, "
+        "and a navigation response's violation that the Hub found is reported in its navigable's active document's realm",
     ),
     "CookieStore": (2, 3, "the C++ facade creates the Rust CookieStore in a given realm"),
     "DOM": (
@@ -71,8 +72,8 @@ ALLOWED_REALM_MENTIONS = {
     ),
     "FileAPI": (2, 9, "Blob glue still creates streams and buffers in selected realms"),
     "HTML": (
-        86,
-        211,
+        85,
+        208,
         "HTML algorithms still contain structured serialization, including canvas, navigation transfer/reconstruction, worker/worklet, and event realm use, and cross-origin Window/Location property functions are created in the current realm; window postMessage glue supplies principal realms and routes remote messages; "
         "the C++ glue of the Rust structured serialization creates platform objects and SharedArrayBuffers in a given realm; "
         "the C++ glue of the Rust Storage and of the Rust events creates them in a given realm, "
@@ -135,14 +136,14 @@ ALLOWED_REALM_MENTIONS = {
     "WebGL": (4, 8, "WebGL contexts are created in the realm of their canvas, and their events in it"),
     "WebLocks": (2, 4, "the C++ glue creates a Rust LockManager and schedules Rust steps in selected realms"),
     "WebRTC": (
-        13,
-        22,
+        15,
+        26,
         "peer connections, data channels and senders resolve promises and fire events in their relevant realm, encoded "
         "frames are constructed and deserialized in the worker's realm, and the stats report's maplike glue",
     ),
     "XHR": (
-        3,
-        7,
+        2,
+        6,
         "XHR/FormData/FileReader-style paths still materialize JS values and events; the Rust XMLHttpRequest creates "
         "its request, its body and its fetch in its relevant realm",
     ),

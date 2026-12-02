@@ -22,6 +22,7 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/PasskeyPopover.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
@@ -135,7 +136,7 @@ public:
     // How strongly the tab's loading ring shows: fully while the tab loads, then fading out once it has loaded.
     qreal loading_ring_opacity() const;
     // How far the favicon has shrunk to sit inside the loading ring: it shrinks as the tab starts loading, and grows back
-    // as the ring fades out.
+    // as the ring fades out. The favicon of a tab that isn't loaded sits shrunk inside its dashed ring.
     qreal loading_favicon_shrink() const;
     // A tab in the background whose title changes after it has loaded has news, until it is selected.
     bool needs_attention() const { return m_needs_attention; }
@@ -154,6 +155,9 @@ public:
 
     void enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> title = {});
     bool is_in_report_review() const { return m_report_review_navigation_listener.has_value(); }
+    // Whether the UI lets the tab be discarded, as a tab that reviews a report would lose the report, which only its page
+    // holds, and one with an unfinished edit of its address would lose the edit.
+    bool may_be_discarded() const { return is_loaded() && !m_is_pinned && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value(); }
     // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
@@ -180,6 +184,7 @@ public slots:
     LocationEdit* location_edit_with_parked_editing() const { return is_loaded() && m_location_edit->has_parked_editing_session() ? m_location_edit : nullptr; }
 
 signals:
+    void url_changed();
     void title_changed(int id, QString const&);
     void favicon_changed(int id, QIcon const&);
     void audio_state_changed(int id);
@@ -216,6 +221,7 @@ private:
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
     void update_permission_prompts();
+    PasskeyPopover& passkey_popover();
     void hide_hover_label();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
@@ -253,6 +259,9 @@ private:
     bool m_is_loading { false };
     bool m_needs_attention { false };
     bool m_is_waiting_for_response { false };
+    // A tab that was not loaded keeps its favicon shrunk until its first load ends, as the loading ring takes the place
+    // of the dashed ring.
+    bool m_favicon_shrunk_until_loaded { false };
     QElapsedTimer m_load_started_clock;
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };
@@ -272,6 +281,7 @@ private:
     QPointer<QFileDialog> m_file_picker_dialog;
     QPointer<QMessageBox> m_external_url_confirmation_dialog;
     PermissionPromptQueue m_permission_prompts;
+    QPointer<PasskeyPopover> m_passkey_popover;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
     // The dialogs the current document has shown, and whether the user stopped it from showing more.

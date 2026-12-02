@@ -81,30 +81,26 @@ fn has_any_will_change(style: ComputedValuesView<'_>) -> bool {
         || matches!(handle_value(&misc.will_change), Some(StyleValueData::ValueList { .. }))
 }
 
-#[inline]
+#[inline(always)]
 fn will_change_has_any_property(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
     let misc = style.misc_interaction();
-    if misc.implicit_will_change.as_slice().is_empty()
-        && !matches!(handle_value(&misc.will_change), Some(StyleValueData::ValueList { .. }))
-    {
+    let hints = misc.implicit_will_change.as_slice();
+    let will_change = handle_value(&misc.will_change);
+    if hints.is_empty() && !matches!(will_change, Some(StyleValueData::ValueList { .. })) {
         return false;
     }
-    will_change_has_any_property_slow(style, names)
+    will_change_has_any_property_slow(hints, will_change, names)
 }
 
 #[cold]
-#[inline(never)]
-fn will_change_has_any_property_slow(style: ComputedValuesView<'_>, names: &[&[u8]]) -> bool {
-    let misc = style.misc_interaction();
-    if misc
-        .implicit_will_change
-        .as_slice()
+fn will_change_has_any_property_slow(hints: &[u16], will_change: Option<&StyleValueData>, names: &[&[u8]]) -> bool {
+    if hints
         .iter()
         .any(|&property| names.contains(&property_name(property).as_bytes()))
     {
         return true;
     }
-    let Some(StyleValueData::ValueList { values, .. }) = handle_value(&misc.will_change) else {
+    let Some(StyleValueData::ValueList { values, .. }) = will_change else {
         return false;
     };
     // NB: will-change names a property by any of its names, legacy aliases included.
@@ -199,6 +195,10 @@ pub(crate) fn clip_path_has_value(mask: &MaskValues) -> bool {
         StyleValueData::Keyword { keyword } => *keyword != crate::css::css_enums::keyword::NONE,
         _ => false,
     })
+}
+
+pub(crate) fn clip_path_is_url(mask: &MaskValues) -> bool {
+    matches!(handle_value(&mask.clip_path), Some(StyleValueData::Url { .. }))
 }
 
 fn view_transition_name_has_value(style: ComputedValuesView<'_>) -> bool {

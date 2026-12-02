@@ -31,11 +31,12 @@ PreparedNavigationDescriptor create_prepared_navigation_descriptor(PreparedNavig
         .source_snapshot_params = create_navigation_source_snapshot(navigation.source_snapshot_params),
         .initiator_origin_snapshot = navigation.initiator_origin_snapshot,
         .initiator_base_url_snapshot = navigation.initiator_base_url_snapshot,
+        .source_page_id = {},
     };
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-NavigationSourceSnapshots snapshot_navigation_source(GC::Ptr<DOM::Document> source_document)
+NavigationSourceSnapshots snapshot_navigation_source(GC::Ptr<DOM::Document> source_document, Optional<Utf16String> navigation_id)
 {
     // 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given sourceDocument.
     auto source_snapshot_params = snapshot_source_snapshot_params(source_document);
@@ -56,14 +57,18 @@ NavigationSourceSnapshots snapshot_navigation_source(GC::Ptr<DOM::Document> sour
     }
 
     // 7. Let navigationId be the result of generating a random UUID.
-    auto uuid = Crypto::generate_random_uuid();
-
     return {
         .source_snapshot_params = source_snapshot_params,
         .initiator_origin_snapshot = move(initiator_origin_snapshot),
         .initiator_base_url_snapshot = move(initiator_base_url_snapshot),
-        .navigation_id = Utf16String::from_ascii_without_validation(uuid.bytes()),
+        .navigation_id = navigation_id.has_value() ? navigation_id.release_value() : generate_a_navigation_id(),
     };
+}
+
+Utf16String generate_a_navigation_id()
+{
+    auto uuid = Crypto::generate_random_uuid();
+    return Utf16String::from_ascii_without_validation(uuid.bytes());
 }
 
 // Steps 1 to 7 of navigate, for a navigation from sourceDocument that the UI process starts once it has the navigable:
@@ -103,6 +108,7 @@ PreparedNavigationDescriptor prepare_navigation_from_document(DOM::Document& sou
         .source_snapshot_params = create_navigation_source_snapshot(snapshots.source_snapshot_params),
         .initiator_origin_snapshot = move(snapshots.initiator_origin_snapshot),
         .initiator_base_url_snapshot = move(snapshots.initiator_base_url_snapshot),
+        .source_page_id = {},
     };
 }
 

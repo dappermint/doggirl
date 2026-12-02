@@ -21,6 +21,7 @@
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/NavigationLoader.h>
+#include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace WebView {
@@ -31,7 +32,8 @@ class CanonicalNavigation final : public RefCounted<CanonicalNavigation> {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
-    // The worker is the page with the source document; the host is the page to host the new one.
+    // The worker is the page hosting the navigable's active document, or standing in for it; the host is the page to
+    // host the new one.
     enum class RunsIn : u8 {
         Worker,
         Host,
@@ -45,13 +47,16 @@ public:
     struct CheckingIfUnloadingIsCanceled {
         static constexpr auto runs_in = RunsIn::Worker;
         Web::HTML::NavigationStartRequest start_request;
+        // The source document that the start request's fetch client names, if it names one.
+        Optional<WebContentPage::SourceOfNavigation> source;
     };
     // Attempt to populate the history entry's document, steps 1 to 4.
     struct CreatingNavigationParams {
         static constexpr auto runs_in = RunsIn::Worker;
         NonnullRefPtr<NavigationLoader> loader;
+        // The creation of the navigation params, once it has started.
+        RefPtr<NavigationParamsCreation> creation {};
     };
-    // NB: The worker hands the response body over to the host.
     struct AcquiringResponseBody {
         static constexpr auto runs_in = RunsIn::Worker;
         NonnullRefPtr<NavigationLoader> loader;
@@ -76,7 +81,6 @@ public:
         State state;
         RefPtr<WebContentPage> page {};
         RefPtr<CanonicalSessionHistoryEntry> history_entry {};
-        RefPtr<WebContentPage> source_page {};
     };
     static NonnullRefPtr<CanonicalNavigation> create(Start start)
     {
@@ -96,14 +100,13 @@ public:
     RefPtr<CanonicalSessionHistoryEntry> history_entry {};
     // Held so that revoking the blob URL the navigation is to cannot take the entry away from it.
     BlobURLHandle blob_url;
-    // The page hosting the source document, as checked when another page requested the navigation.
-    RefPtr<WebContentPage> source_page {};
 
     RefPtr<WebContentPage> worker() const;
     RefPtr<WebContentPage> host() const;
     RefPtr<NavigationLoader> loader() const;
     bool is_finalizing() const { return state.has<Finalizing>(); }
-    // AD-HOC: A later navigation doesn't end a javascript: URL's evaluation, only stopping does (whatwg/html#12120).
+    // AD-HOC: A later navigation doesn't end a javascript: URL's evaluation, only stopping or a form submission does
+    //         (whatwg/html#12120).
     bool ends_when_superseded() const { return !is_finalizing() && !state.has<EvaluatingJavaScriptURL>(); }
 
 private:
@@ -115,7 +118,6 @@ private:
         , state(move(start.state))
         , page(move(start.page))
         , history_entry(move(start.history_entry))
-        , source_page(move(start.source_page))
     {
     }
 };

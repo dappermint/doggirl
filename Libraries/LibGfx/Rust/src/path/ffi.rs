@@ -10,7 +10,7 @@
 //! own paths with `Path`.
 
 use super::encoding;
-use super::geometry::PathGeometry;
+use super::geometry::{PathGeometry, PathVerb};
 use crate::geometry::FloatPoint;
 
 /// The contours of a path, valid until the path changes or is destroyed. A path without geometry has
@@ -159,6 +159,21 @@ impl PathGeometryData {
             conic_weights: conic_weights.as_ptr(),
             conic_weight_count: conic_weights.len(),
             fill_rule: geometry.fill_rule() as u8,
+        }
+    }
+
+    /// Borrows the contours of a live path, as `of()` gives them.
+    ///
+    /// # Safety
+    /// The data must be that of a live path, as of() gives it.
+    pub(super) unsafe fn as_slices(&self) -> (&[PathVerb], &[FloatPoint], &[f32]) {
+        // SAFETY: The caller keeps the arrays of the path live, and each of its verbs is a PathVerb.
+        unsafe {
+            (
+                ak::slice_from_raw_parts(self.verbs.cast::<PathVerb>(), self.verb_count),
+                ak::slice_from_raw_parts(self.points, self.point_count),
+                ak::slice_from_raw_parts(self.conic_weights, self.conic_weight_count),
+            )
         }
     }
 }

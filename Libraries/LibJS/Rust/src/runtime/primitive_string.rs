@@ -8,10 +8,10 @@ use core::cell::{Cell, UnsafeCell};
 use core::hash::BuildHasher;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
 
 use crate::gc::class::{Class, ExternalMemorySize, GcCell, define_cell};
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::{CHARACTERS_TO_ATOM_CACHE_SIZE, StringToAtomCacheEntry, Vm};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::member::NullableMember;
@@ -453,12 +453,7 @@ impl PrimitiveString {
     }
 
     pub(crate) fn allocate_resolved(heap: &crate::gc::heap::Heap, string: Utf16String) -> Gc<PrimitiveString> {
-        let needs_destruction = !has_short_ascii_storage(&string);
-        let cell = heap.allocate(|_| Self::new(string));
-        if needs_destruction {
-            crate::gc::heap::mark_cell_needs_destruction(&*cell);
-        }
-        cell
+        heap.allocate(|_| Self::new(string))
     }
 
     fn new(string: Utf16String) -> Self {
@@ -622,12 +617,8 @@ impl PrimitiveString {
 
     fn set_resolved_utf16_string(&self, string: Utf16String) {
         assert!(!self.has_utf16_string());
-        let needs_destruction = !has_short_ascii_storage(&string);
         // SAFETY: The slot is empty, so nothing borrows the string it holds.
         unsafe { *self.utf16_string.0.get() = Some(string) };
-        if needs_destruction {
-            crate::gc::heap::mark_cell_needs_destruction(self);
-        }
     }
 
     #[inline]
@@ -1102,6 +1093,13 @@ impl RopeString {
         })
     }
 
+    #[cfg_attr(
+        ladybird_gc_lints,
+        expect(
+            gc_container_on_stack,
+            reason = "nothing here allocates a cell, and this rope keeps its pieces alive"
+        )
+    )]
     fn concatenate_many_pieces(&self) -> Utf16String {
         // Resolving rope pieces only allocates AK UTF-16 buffers and cannot trigger GC, so plain
         // vectors avoid GC root-list registration and capacity-2 growth churn.

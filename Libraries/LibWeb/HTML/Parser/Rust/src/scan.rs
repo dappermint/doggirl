@@ -68,12 +68,6 @@ pub trait CodeUnit: Copy + Default + Eq + Into<u16> + From<u8> {
     }
 
     fn view(code_units: &[Self]) -> Utf16View<'_>;
-
-    /// Returns the underlying byte slice when this code unit is stored as `u8`.
-    #[inline(always)]
-    fn as_byte_slice(_code_units: &[Self]) -> Option<&[u8]> {
-        None
-    }
 }
 
 impl CodeUnit for u8 {
@@ -113,11 +107,6 @@ impl CodeUnit for u8 {
     #[inline(always)]
     fn view(code_units: &[u8]) -> Utf16View<'_> {
         Utf16View::Latin1(code_units)
-    }
-
-    #[inline(always)]
-    fn as_byte_slice(code_units: &[u8]) -> Option<&[u8]> {
-        Some(code_units)
     }
 }
 

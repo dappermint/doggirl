@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/HashTable.h>
 #include <AK/Mutex.h>
 #include <AK/Singleton.h>
@@ -56,7 +57,7 @@ namespace Detail {
 
 void did_destroy_utf16_fly_string_data(Badge<Detail::Utf16StringData>, Detail::Utf16StringData const& data)
 {
-    auto hash = data.hash();
+    auto const hash = data.hash();
     auto& shard = utf16_fly_string_table().shard_for(hash);
     MutexLocker locker { shard.mutex };
 
@@ -82,7 +83,7 @@ Optional<Utf16FlyString> Utf16FlyString::create_fly_string_from_cache(ViewType c
             return Utf16String::from_utf16(string);
     }
 
-    auto hash = string.hash();
+    auto const hash = string.hash();
     auto& shard = utf16_fly_string_table().shard_for(hash);
     MutexLocker locker { shard.mutex };
 
@@ -135,7 +136,7 @@ Utf16FlyString::Utf16FlyString(Utf16String const& string)
         return;
     }
 
-    auto hash = data->hash();
+    auto const hash = data->hash();
     auto& shard = utf16_fly_string_table().shard_for(hash);
     MutexLocker locker { shard.mutex };
 

@@ -9,10 +9,13 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/RustEventTarget.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
@@ -238,17 +241,17 @@ void web_bindings_add_event_listener(void* realm, DOM::EventTarget* target, Read
 {
     auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), js_realm);
-    target->add_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(callback_type));
+    target->add_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(callback_type), {});
 }
 
 void web_bindings_add_event_listener_without_options(DOM::EventTarget* target, ReadonlyBytes type, WebIDL::CallbackType* callback)
 {
-    target->add_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback));
+    target->add_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback), {});
 }
 
 void web_bindings_remove_event_listener_without_options(DOM::EventTarget* target, ReadonlyBytes type, WebIDL::CallbackType* callback)
 {
-    target->remove_event_listener_without_options(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback));
+    target->remove_event_listener(Utf16FlyString::from_utf8_without_validation(type), DOM::IDLEventListener::create(*callback), {});
 }
 
 DOM::Event* web_bindings_create_event(void* realm, ReadonlyBytes type, bool bubbles, bool cancelable, bool composed)
@@ -332,4 +335,36 @@ void web_bindings_initialize_event(RustEvent* event, FlatPtr type, bool bubbles,
 DOM::EventTarget* web_bindings_event_retarget_against_current_target(DOM::Event* event, DOM::EventTarget* object)
 {
     return DOM::retarget(object, event->current_target().ptr());
+}
+
+// Declared on the Rust side in Libraries/LibWeb/Bindings/Rust/src/bindings/dom_event_target.rs.
+extern "C" {
+
+DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object);
+void web_bindings_append_event_listener(DOM::EventTarget*, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal);
+}
+
+DOM::EventTarget* web_bindings_window_of_window_proxy(JSObject* object)
+{
+    auto* window_proxy = HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(object));
+    if (!window_proxy)
+        return nullptr;
+    return window_proxy->window().ptr();
+}
+
+void web_bindings_append_event_listener(DOM::EventTarget* target, size_t type, JSObject* callback, bool capture, bool passive, bool once, DOM::AbortSignal* signal)
+{
+    // NB: This makes the IDL callback interface type value of the callback that the bindings converted the callback
+    //     argument to, with the incumbent realm as its callback context, which is the realm that was incumbent then.
+    //     https://webidl.spec.whatwg.org/#js-callback-interface
+    auto callback_type = GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callback), HTML::incumbent_realm());
+
+    auto listener = GC::Heap::the().allocate<DOM::DOMEventListener>();
+    listener->type = Utf16FlyString::from_raw(static_cast<FlatPtr>(type));
+    listener->callback = DOM::IDLEventListener::create(callback_type);
+    listener->signal = signal;
+    listener->set_capture(capture);
+    listener->set_passive(passive);
+    listener->set_once(once);
+    target->append_event_listener(*listener);
 }

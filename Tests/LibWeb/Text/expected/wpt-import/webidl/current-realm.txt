@@ -2,8 +2,8 @@ Harness status: OK
 
 Found 33 tests
 
-32 Pass
-1 Fail
+31 Pass
+2 Fail
 Pass	querySelectorAll
 Pass	createElement
 Pass	createElementNS
@@ -21,7 +21,7 @@ Pass	Request
 Pass	Response
 Pass	getElementsByTagName
 Fail	getElementsByTagNameNS
-Pass	getElementsByClassName
+Fail	getElementsByClassName
 Pass	createDocumentType
 Pass	createDocument
 Pass	createHTMLDocument

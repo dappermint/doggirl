@@ -9,103 +9,115 @@
 #pragma once
 
 #include <AK/Optional.h>
-#include <AK/RefCounted.h>
+#include <AK/StdLibExtras.h>
 #include <AK/Utf16FlyString.h>
 #include <LibWeb/Export.h>
 
 namespace Web::DOM {
 
+struct VtableProbe;
+
 class WEB_API QualifiedName {
 public:
     QualifiedName(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& prefix, Optional<Utf16FlyString> const& namespace_);
-    static QualifiedName make_immortal(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& prefix, Optional<Utf16FlyString> const& namespace_);
 
-    ALWAYS_INLINE QualifiedName(QualifiedName const& other)
-        : m_raw(other.m_raw)
+    QualifiedName(QualifiedName const& other)
+        : m_impl(other.m_impl)
     {
-        if ((m_raw & IMMORTAL_BIT) == 0 && m_raw != 0)
-            impl()->ref();
+        ++m_impl->reference_count;
     }
 
-    ALWAYS_INLINE QualifiedName(QualifiedName&& other) noexcept
-        : m_raw(other.m_raw)
+    QualifiedName(QualifiedName&& other)
+        : m_impl(exchange(other.m_impl, nullptr))
     {
-        if ((other.m_raw & IMMORTAL_BIT) == 0)
-            other.m_raw = 0;
     }
 
-    ALWAYS_INLINE ~QualifiedName()
-    {
-        if ((m_raw & IMMORTAL_BIT) == 0 && m_raw != 0)
-            impl()->unref();
-    }
-
-    ALWAYS_INLINE QualifiedName& operator=(QualifiedName const& other)
+    QualifiedName& operator=(QualifiedName const& other)
     {
         if (this != &other) {
-            if ((other.m_raw & IMMORTAL_BIT) == 0 && other.m_raw != 0)
-                other.impl()->ref();
-            auto old_raw = m_raw;
-            m_raw = other.m_raw;
-            if ((old_raw & IMMORTAL_BIT) == 0 && old_raw != 0)
-                reinterpret_cast<Impl*>(old_raw)->unref();
+            ++other.m_impl->reference_count;
+            release(exchange(m_impl, other.m_impl));
         }
         return *this;
     }
 
-    ALWAYS_INLINE QualifiedName& operator=(QualifiedName&& other) noexcept
+    QualifiedName& operator=(QualifiedName&& other)
     {
-        if (this != &other) {
-            auto old_raw = m_raw;
-            m_raw = other.m_raw;
-            if ((other.m_raw & IMMORTAL_BIT) == 0)
-                other.m_raw = 0;
-            if ((old_raw & IMMORTAL_BIT) == 0 && old_raw != 0)
-                reinterpret_cast<Impl*>(old_raw)->unref();
-        }
+        if (this != &other)
+            release(exchange(m_impl, exchange(other.m_impl, nullptr)));
         return *this;
     }
 
-    Utf16FlyString const& local_name() const { return impl()->local_name; }
-    Optional<Utf16FlyString> const& prefix() const { return impl()->prefix; }
-    Optional<Utf16FlyString> const& namespace_() const { return impl()->namespace_; }
+    ~QualifiedName() { release(m_impl); }
 
-    Utf16FlyString const& lowercased_local_name() const { return impl()->lowercased_local_name; }
+    Utf16FlyString const& local_name() const { return m_impl->local_name; }
+    Optional<Utf16FlyString> const& prefix() const { return m_impl->prefix; }
+    Optional<Utf16FlyString> const& namespace_() const { return m_impl->namespace_; }
 
-    Utf16FlyString const& as_string() const { return impl()->as_string; }
+    Utf16FlyString const& lowercased_local_name() const { return m_impl->lowercased_local_name; }
+
+    Utf16FlyString const& as_string() const { return m_impl->as_string; }
     Utf16FlyString const& ascii_uppercased_as_string() const;
 
-    struct WEB_API Impl : public RefCounted<Impl> {
-        Impl(Utf16FlyString const& local_name, Optional<Utf16FlyString> const& prefix, Optional<Utf16FlyString> const& namespace_);
-        ~Impl();
+    // The interned parts of a name, which libweb_rust allocates, interns and frees, and whose layout it defines (see
+    // Rust/src/dom/qualified_name.rs). C++ never constructs or destroys one: it only counts its references, and frees
+    // it through Rust as it drops the last of them.
+    struct Impl {
+        Impl() = delete;
+        ~Impl() = delete;
 
-        void make_internal_string();
+        u32 reference_count;
         Utf16FlyString local_name;
         Utf16FlyString lowercased_local_name;
         Optional<Utf16FlyString> prefix;
         Optional<Utf16FlyString> namespace_;
         Utf16FlyString as_string;
         mutable Optional<Utf16FlyString> ascii_uppercased_as_string;
-        bool is_immortal { false };
     };
 
     // Names that are equal in every part share their Impl, so this tells them apart in one comparison.
-    Impl const* identity() const { return impl(); }
+    // A name whose parts are these, which libweb_rust holds a reference to (see Rust/src/dom/qualified_name.rs).
+    explicit QualifiedName(Impl& impl)
+        : m_impl(&impl)
+    {
+        ++impl.reference_count;
+    }
+
+    // A name whose parts are these, which takes over the reference to them that the caller holds.
+    struct AdoptReferenceTag { };
+    static constexpr AdoptReferenceTag AdoptReference {};
+    QualifiedName(Impl& impl, AdoptReferenceTag)
+        : m_impl(&impl)
+    {
+    }
+
+    Impl const* identity() const { return m_impl; }
+
+    // A name with no parts, which only the probes of the classes of nodes whose objects libweb_rust defines hold (see
+    // VtableProbe in DOM/Node.h), and which they never read.
+    explicit QualifiedName(VtableProbe const&) { }
 
     void set_prefix(Optional<Utf16FlyString> value);
 
 private:
-    static constexpr uintptr_t IMMORTAL_BIT = 1;
-    static_assert(alignof(Impl) >= 2);
+    static void release(Impl*);
 
-    explicit constexpr QualifiedName(uintptr_t raw)
-        : m_raw(raw)
-    {
-    }
-
-    ALWAYS_INLINE Impl* impl() const { return reinterpret_cast<Impl*>(m_raw & ~IMMORTAL_BIT); }
-
-    uintptr_t m_raw { 0 };
+    Impl* m_impl { nullptr };
 };
+
+// The interning of qualified names, which libweb_rust does (see Rust/src/dom/qualified_name.rs).
+extern "C" {
+// The parts of the name whose local name, prefix and namespace are the strings whose raw words are local_name, prefix
+// and namespace_ (0 for null), with a reference of the caller's own to them.
+QualifiedName::Impl* rust_dom_qualified_name_ensure(size_t local_name, size_t prefix, size_t namespace_);
+// Frees the parts of a name, which no one holds a reference to any longer.
+void rust_dom_qualified_name_free(QualifiedName::Impl*);
+}
+
+inline void QualifiedName::release(Impl* impl)
+{
+    if (impl && --impl->reference_count == 0)
+        rust_dom_qualified_name_free(impl);
+}
 
 }

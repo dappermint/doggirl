@@ -42,8 +42,8 @@ public:
     Utf16String next_track_id();
 
     // https://w3c.github.io/media-source/#active-source-buffer-changes
-    void selected_video_track_changed(Badge<HTML::VideoTrack>, GC::Ptr<SourceBuffer> previously_selected_track_source_buffer, GC::Ptr<SourceBuffer> newly_selected_track_source_buffer);
-    void audio_track_enabled_changed(Badge<HTML::AudioTrack>, SourceBuffer&, bool enabled);
+    void selected_video_track_changed(GC::Ptr<SourceBuffer> previously_selected_track_source_buffer, GC::Ptr<SourceBuffer> newly_selected_track_source_buffer);
+    void audio_track_enabled_changed(SourceBuffer&, bool enabled);
 
     // https://w3c.github.io/media-source/#dom-mediasource-canconstructindedicatedworker
     static bool can_construct_in_dedicated_worker() { return false; }
@@ -65,6 +65,7 @@ public:
     GC::Ptr<WebIDL::CallbackType> onsourceclose();
 
     WebIDL::ExceptionOr<GC::Ref<SourceBuffer>> add_source_buffer(Utf16String const& type);
+    WebIDL::ExceptionOr<void> remove_source_buffer(GC::Ref<SourceBuffer>);
 
     WebIDL::ExceptionOr<void> end_of_stream(Optional<EndOfStreamError> const& error = {});
 

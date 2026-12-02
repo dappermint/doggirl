@@ -29,6 +29,7 @@ static_assert(offsetof(GCCellTypeInfo, finalize) == offsetof(CellTypeInfo, final
 static_assert(offsetof(GCCellTypeInfo, destroy) == offsetof(CellTypeInfo, destroy));
 static_assert(offsetof(GCCellTypeInfo, external_memory_size) == offsetof(CellTypeInfo, external_memory_size));
 static_assert(offsetof(GCCellTypeInfo, class_name) == offsetof(CellTypeInfo, class_name));
+static_assert(offsetof(GCCellTypeInfo, traced_on_owner_thread) == offsetof(CellTypeInfo, traced_on_owner_thread));
 static_assert(sizeof(CellKind) == sizeof(uint8_t));
 
 static_assert(GC_CELL_KIND_OTHER == to_underlying(CellKind::Other));
@@ -132,6 +133,12 @@ struct CAPI {
         auto* cell = heap.allocate_cell(descriptor, Heap::TriggersCollection::No);
         heap.mark_if_allocated_during_incremental_sweep(*cell);
         return cell;
+    }
+
+    // NB: A large cell has blocks of its own, which the incremental sweep never has pending, so it needs no marking.
+    static Cell* allocate_large_storage_cell(Heap& heap, CellAllocatorDescriptorBase& descriptor, size_t size)
+    {
+        return heap.allocate_large_cell(descriptor, size, Heap::TriggersCollection::No);
     }
 
     static_assert(sizeof(Heap::m_allocated_bytes_since_last_gc) == sizeof(size_t));
@@ -286,11 +293,6 @@ bool gc_heap_is_returning_memory_to_system(GCHeap const* heap)
     return as_heap(heap).is_returning_memory_to_system();
 }
 
-void gc_heap_finish_pending_incremental_sweep(GCHeap* heap)
-{
-    as_heap(heap).finish_pending_incremental_sweep();
-}
-
 void gc_heap_defer_gc(GCHeap* heap)
 {
     CAPI::defer_gc(as_heap(heap));
@@ -381,36 +383,20 @@ void gc_allocator_set_traced_on_owner_thread_only(GCAllocator* allocator)
 
 void gc_allocator_set_movable(GCAllocator* allocator)
 {
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_large());
     reinterpret_cast<CAPICellAllocator*>(allocator)->set_movable();
 }
 
-void gc_allocator_set_conditional_destructor(GCAllocator* allocator)
+void gc_allocator_set_large(GCAllocator* allocator)
 {
-    reinterpret_cast<CAPICellAllocator*>(allocator)->set_conditional_destructor();
+    VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_movable());
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_large();
 }
 
-void gc_allocator_set_conditional_finalize(GCAllocator* allocator)
+size_t gc_large_cell_capacity(size_t size)
 {
-    reinterpret_cast<CAPICellAllocator*>(allocator)->set_conditional_finalize();
-}
-
-void gc_allocator_set_destroy_dead_cells(GCAllocator* allocator, GCDestroyDeadCells destroy_dead_cells)
-{
-    reinterpret_cast<CAPICellAllocator*>(allocator)->set_destroy_dead_cells(destroy_dead_cells);
-}
-
-void gc_cell_mark_needs_destruction(GCCell const* cell)
-{
-    auto& descriptor = block_descriptor_for(cell);
-    if (!descriptor.has_cells_needing_destruction)
-        descriptor.has_cells_needing_destruction = true;
-}
-
-void gc_cell_mark_needs_finalization(GCCell const* cell)
-{
-    auto& descriptor = block_descriptor_for(cell);
-    if (!descriptor.has_cells_needing_finalization)
-        descriptor.has_cells_needing_finalization = true;
+    VERIFY(size <= NumericLimits<size_t>::max() - HeapBlock::cells_offset() - HeapBlock::BLOCK_SIZE);
+    return round_up_to_power_of_two(HeapBlock::cells_offset() + size, HeapBlock::BLOCK_SIZE) - HeapBlock::cells_offset();
 }
 
 GCCell* gc_heap_allocate_cell(GCHeap* heap, GCAllocator* allocator)
@@ -425,6 +411,12 @@ GCCell* gc_heap_allocate_storage_cell(GCHeap* heap, GCAllocator* allocator)
     return as_gc_cell(CAPI::allocate_storage_cell(as_heap(heap), descriptor));
 }
 
+GCCell* gc_heap_allocate_large_storage_cell(GCHeap* heap, GCAllocator* allocator, size_t size)
+{
+    auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    return as_gc_cell(CAPI::allocate_large_storage_cell(as_heap(heap), descriptor, size));
+}
+
 GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
 {
 #ifdef HAS_ADDRESS_SANITIZER
@@ -433,8 +425,16 @@ GCCell** gc_heap_allocator_local_free_list(GCHeap* heap, GCAllocator* allocator)
     return nullptr;
 #else
     auto& descriptor = *reinterpret_cast<CAPICellAllocator*>(allocator);
+    // NB: Large cells only come from gc_heap_allocate_large_storage_cell().
+    if (descriptor.is_large())
+        return nullptr;
     return reinterpret_cast<GCCell**>(CAPI::local_free_cells(as_heap(heap), descriptor));
 #endif
+}
+
+GCHeap* gc_cell_heap(GCCell const* cell)
+{
+    return reinterpret_cast<GCHeap*>(&HeapBlockBase::from_cell(reinterpret_cast<Cell const*>(cell))->heap());
 }
 
 void* gc_cell_heap_context(GCCell const* cell)
@@ -450,18 +450,6 @@ GCCellTypeInfo const* gc_cell_type_info(GCCell const* cell)
 bool gc_cell_is_marked(GCCell const* cell)
 {
     return GC::is_marked(cell);
-}
-
-void const* gc_block_descriptors()
-{
-    static_assert(sizeof(FFI::BlockDescriptor) == 256);
-    static_assert(FFI::BLOCK_SIZE == 16 * 1024);
-    static_assert(FFI::CELL_BITMAP_WORDS == 11);
-    static_assert(offsetof(FFI::BlockDescriptor, cell_index_magic) == 20);
-    static_assert(offsetof(FFI::BlockDescriptor, marked) == 40);
-    static_assert(offsetof(FFI::BlockDescriptor, has_cells_needing_destruction) == 223);
-    static_assert(offsetof(FFI::BlockDescriptor, has_cells_needing_finalization) == 224);
-    return GC::g_block_descriptors;
 }
 
 bool gc_cell_will_move(GCCell const* cell)
@@ -506,6 +494,11 @@ GCWeakImpl* gc_heap_create_weak_impl(GCHeap* heap, GCCell* cell)
     // NB: A weak impl without references is reclaimed by the next weak block sweep.
     impl->ref();
     return as_gc_weak_impl(impl);
+}
+
+GCWeakImpl* gc_cell_create_weak_impl(GCCell* cell)
+{
+    return gc_heap_create_weak_impl(gc_cell_heap(cell), cell);
 }
 
 GCWeakImpl* gc_weak_impl_null(void)

@@ -6,7 +6,8 @@
 
 use core::ffi::{c_char, c_void};
 
-use super::capi::GCVisitor;
+use libgc_api::cell::{destroy, trace, visit_edges};
+
 use super::class_id::ClassId;
 use super::visitor::{Trace, Visitor};
 use crate::layout::cell::{CellHeader, CellHeaderTail, CellKind, CellState};
@@ -17,19 +18,8 @@ unsafe extern "C" {
     fn __lsan_ignore_object(pointer: *const c_void);
 }
 
-/// Mirrors GCCellTypeInfo from Libraries/LibGC/CAPI.h, which LibGC dispatches every per-cell operation through.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct CellTypeInfo {
-    pub cell_size: u32,
-    pub alignment: u32,
-    pub kind: u8,
-    pub visit_edges: unsafe extern "C" fn(cell: *mut c_void, visitor: *mut GCVisitor),
-    pub finalize: Option<unsafe extern "C" fn(cell: *mut c_void)>,
-    pub destroy: Option<unsafe extern "C" fn(cell: *mut c_void)>,
-    pub external_memory_size: Option<unsafe extern "C" fn(cell: *const c_void) -> usize>,
-    pub class_name: Option<unsafe extern "C" fn(cell: *const c_void, length: *mut usize) -> *const c_char>,
-}
+/// The type info LibGC dispatches every operation on a cell through, which every class starts with.
+pub use libgc_api::capi::CellTypeInfo;
 
 /// The class of a cell, which the block the cell lives in holds (see `class_of`). It starts with the type info LibGC
 /// dispatches through.
@@ -47,8 +37,6 @@ pub struct Class {
     /// Whether LibGC may only trace the cells of this class on the thread that owns their heap, see
     /// traced_on_owner_thread_only().
     owner_thread_only: bool,
-    /// Non-reentrant batch destructor for one 64-cell bitmap word, used when `has_non_reentrant_destructor()` is true.
-    pub destroy_dead_cells: Option<unsafe extern "C" fn(usize, usize, usize, u64)>,
     /// Whether the cells of this class come from the allocator that the classes like it share, see
     /// shares_allocator().
     shares_allocator: bool,
@@ -116,6 +104,7 @@ impl Class {
                 },
                 external_memory_size: None,
                 class_name: Some(class_name),
+                traced_on_owner_thread: None,
             },
             name,
             id,
@@ -123,11 +112,6 @@ impl Class {
             object_methods,
             kind,
             owner_thread_only: false,
-            destroy_dead_cells: if core::mem::needs_drop::<T>() {
-                Some(destroy_dead_cells::<T>)
-            } else {
-                None
-            },
             shares_allocator,
             trace: trace::<T>,
         }
@@ -249,54 +233,6 @@ impl Class {
         )
     }
 
-    /// Whether cells of this class only require per-cell destruction when their block has been marked via
-    /// `mark_cell_needs_destruction()`. Only valid for classes whose `Drop` is a no-op unless explicitly flagged.
-    pub fn has_conditional_destructor(&self) -> bool {
-        matches!(
-            self.id,
-            ClassId::Object
-                | ClassId::Array
-                | ClassId::EcmascriptFunctionObject
-                | ClassId::HostObject
-                | ClassId::PrimitiveString
-                | ClassId::RopeString
-                | ClassId::Substring
-                | ClassId::InlineString
-        )
-    }
-
-    /// Whether cells of this class only require post-mark finalization when their block has been marked via
-    /// `mark_cell_needs_finalization()`.
-    pub fn has_conditional_finalize(&self) -> bool {
-        if self.is_derived_at_run_time() {
-            return false;
-        }
-        matches!(self.id, ClassId::DeclarativeEnvironment | ClassId::FunctionEnvironment)
-    }
-
-    /// Whether this class's `Drop` never allocates GC cells or re-enters the allocator, allowing LibGC to sweep dead
-    /// cells in a 64-cell bitmap word with a single batch call.
-    pub fn has_non_reentrant_destructor(&self) -> bool {
-        matches!(
-            self.id,
-            ClassId::Object
-                | ClassId::Array
-                | ClassId::EcmascriptFunctionObject
-                | ClassId::HostObject
-                | ClassId::PrimitiveString
-                | ClassId::RopeString
-                | ClassId::Substring
-                | ClassId::InlineString
-                | ClassId::Shape
-                | ClassId::RawNativeFunction
-                | ClassId::DirectGetterFunction
-                | ClassId::DictionaryPropertyTable
-                | ClassId::BoundFunction
-                | ClassId::RegExpObject
-                | ClassId::ArrayBuffer
-        )
-    }
-
     /// What Cell::class_name() returns for the cells of this class, which printing and messages show. It is the name
     /// of the class unless the Rust type is spelled differently.
     pub fn class_name(&self) -> &'static str {
@@ -310,19 +246,6 @@ impl Class {
             _ => self.name,
         }
     }
-}
-
-unsafe extern "C" fn visit_edges<T: Trace + 'static>(cell: *mut c_void, visitor: *mut GCVisitor) {
-    // SAFETY: LibGC passes a live cell of this class and a visitor that outlives the call.
-    unsafe { trace::<T>(cell, &mut Visitor::from_raw(visitor)) };
-}
-
-/// # Safety
-///
-/// `cell` must be a live cell of the class of `T`, which stays where it is while the visitor visits it.
-unsafe fn trace<T: Trace + 'static>(cell: *const c_void, visitor: &mut Visitor<'_>) {
-    // SAFETY: The caller vouches for the cell.
-    unsafe { &*cell.cast::<T>() }.trace(visitor);
 }
 
 /// Cells that need to act before they are destroyed. Finalizers run during a collection, while every cell that dies
@@ -418,7 +341,6 @@ impl Class {
             object_methods,
             kind: parent.kind,
             owner_thread_only: parent.owner_thread_only,
-            destroy_dead_cells: parent.destroy_dead_cells,
             // NB: Heap::allocate_in() chooses the allocator of a class derived at run time.
             shares_allocator: false,
             trace: parent.trace,
@@ -452,22 +374,6 @@ impl Class {
             class = current.parent;
         }
         false
-    }
-}
-
-unsafe extern "C" fn destroy<T>(cell: *mut c_void) {
-    // SAFETY: LibGC destroys each dead cell of this class exactly once.
-    unsafe { core::ptr::drop_in_place(cell.cast::<T>()) };
-}
-
-unsafe extern "C" fn destroy_dead_cells<T>(cell_base: usize, cell_size: usize, word_index: usize, mut dead: u64) {
-    let word_base = cell_base + word_index * 64 * cell_size;
-    while dead != 0 {
-        let bit = dead.trailing_zeros() as usize;
-        dead &= dead - 1;
-        let cell = core::ptr::with_exposed_provenance_mut::<T>(word_base + bit * cell_size);
-        // SAFETY: LibGC destroys each dead cell of this class exactly once, and `T::drop` is non-reentrant.
-        unsafe { core::ptr::drop_in_place(cell) };
     }
 }
 

@@ -70,13 +70,24 @@ public:                                            \
         return #class_##sv;                        \
     }                                              \
     friend class GC::Heap;                         \
-    friend struct GC::CellTypeThunks;
+    friend struct GC::CellTypeThunks;              \
+    template<typename>                             \
+    friend struct GC::CellConstructionHook;
 
 #define GC_CELL_WITH_CUSTOM_CLASS_NAME(class_, base_class) \
 public:                                                    \
     using Base = base_class;                               \
     friend class GC::Heap;                                 \
-    friend struct GC::CellTypeThunks;
+    friend struct GC::CellTypeThunks;                      \
+    template<typename>                                     \
+    friend struct GC::CellConstructionHook;
+
+// Lets the embedder finish constructing a cell with what only the class it is constructed as knows, such as which
+// virtual functions that class overrides. A specialization for a class T can have a static did_construct(T&), which
+// the heap calls right after T's constructor. Every cell class befriends it, so it can name the members its class keeps
+// private.
+template<typename T>
+struct CellConstructionHook { };
 
 // A coarse class tag stored in every cell header. It lets a holder of a cell pointer confirm what
 // the cell really is with a single byte compare, without reading a vtable. Only the classes a
@@ -114,10 +125,6 @@ public:
 
     State state() const { return m_state; }
     void set_state(State state) { m_state = state; }
-
-    // Marks this cell's block as holding at least one cell whose destructor must run during sweep.
-    // Only needed for allocators configured with `ConditionalDestructor::Yes`.
-    void mark_needs_destruction() const { gc_cell_mark_needs_destruction(reinterpret_cast<GCCell const*>(this)); }
 
     virtual StringView class_name() const = 0;
 
@@ -408,7 +415,29 @@ public:
     ALWAYS_INLINE CellTypeInfo const& type_info() const { return HeapBlockBase::from_cell(this)->type_info(); }
 
 protected:
-    Cell() = default;
+    Cell()
+        : m_embedder_type_id(0)
+    {
+    }
+
+    // For a cell whose embedder type id was written into its memory before it is constructed, which this constructor
+    // leaves as it is, so that the id is valid throughout the construction of the cell. GCC takes the memory of an
+    // object to hold nothing until its constructor runs, and may write over the id, so code that constructs cells this
+    // way must be built with -fno-lifetime-dse.
+    struct EmbedderTypeIdIsWritten { };
+    explicit Cell(EmbedderTypeIdIsWritten) { }
+
+    // The last bytes of the header belong to the embedder, which can keep flags of a cell and an id of its type there,
+    // where every C++ ABI lays them out alike. LibGC never reads them. Both are 0 in a new cell, unless the embedder
+    // wrote the type id before constructing it.
+    u8 embedder_flags() const { return m_embedder_flags; }
+    void set_embedder_flags(u8 flags) { m_embedder_flags = flags; }
+    u16 embedder_type_id() const { return m_embedder_type_id; }
+    void set_embedder_type_id(u16 type_id) { m_embedder_type_id = type_id; }
+
+public:
+    static constexpr size_t embedder_flags_offset() { return offsetof(Cell, m_embedder_flags); }
+    static constexpr size_t embedder_type_id_offset() { return offsetof(Cell, m_embedder_type_id); }
 
 private:
     friend class CellAllocator;
@@ -421,6 +450,8 @@ private:
     [[maybe_unused]] u8 m_identity_hash_state { 0 };
     State m_state { State::Live };
     CellKind m_cell_kind { CellKind::Other };
+    u8 m_embedder_flags { 0 };
+    u16 m_embedder_type_id;
 };
 
 // A cell whose type is implemented outside of C++ and allocated through LibGC/CAPI.h, such as a cell of the Rust
@@ -452,8 +483,9 @@ private:
     [[maybe_unused]] u8 m_identity_hash_state;
     Cell::State m_state;
     CellKind m_cell_kind;
-    // The foreign implementation lays its fields out right after the header. Naming these bytes keeps GCC from
-    // placing a field of a derived type in the tail padding, where it would overlap them without changing the size.
+    // The foreign implementation lays its fields out right after the header, in the bytes that a Cell keeps for the
+    // embedder and after them. Naming these bytes keeps GCC from placing a field of a derived type in the tail padding,
+    // where it would overlap them without changing the size.
     [[maybe_unused]] u8 m_tail_owned_by_the_foreign_implementation[sizeof(void*) - sizeof(u8) - sizeof(Cell::State) - sizeof(CellKind)];
 };
 

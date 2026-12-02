@@ -13,6 +13,21 @@
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/EngineCommand.h>
+#include <LibFetch/Fetch/Engine/EngineEvent.h>
+#include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
+#include <LibFetch/Fetch/Engine/FetchByteChannel.h>
+#include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
+#include <LibFetch/Fetch/Fetching/FetchEngine.h>
+#include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
+#include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
+#include <LibFetch/Fetch/Fetching/PendingResponse.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGC/Function.h>
 #include <LibGC/HeapAccess.h>
@@ -26,26 +41,12 @@
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Fetch/Engine/EngineCommand.h>
-#include <LibWeb/Fetch/Engine/EngineEvent.h>
-#include <LibWeb/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibWeb/Fetch/Engine/FetchByteChannel.h>
-#include <LibWeb/Fetch/Engine/InlineFetchExecutor.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/FetchEventSink.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Fetching/NetworkBodyPump.h>
-#include <LibWeb/Fetch/Fetching/NetworkObserverHooks.h>
-#include <LibWeb/Fetch/Fetching/PendingResponse.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/NavigationParams.h>
@@ -54,7 +55,6 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Streams/ReadableStream.h>
@@ -216,7 +216,7 @@ static NonnullRefPtr<AlgorithmCalls> deliver_to_a_fetch(FetchHarness const& harn
         .response = move(response),
         .body = move(body),
         .timing_seed = {},
-        .redirect_continuation_id = {},
+        .manual_redirect = {},
     };
     engine_record->main_fetch_hands_over(move(delivery));
     harness.run_tasks_until(GC::create_function(heap, GC::captures(record), [](auto& record) { return record->calls.size() == 3; }));
@@ -356,7 +356,7 @@ static FetchWithBody fetch_with_a_body(FetchHarness const& harness)
     auto fetch_params = started->fetch_params.take_first();
 
     // The case's fetch has run to its end, so another engine's fetch starts the body's load.
-    auto body_pump = NetworkBodyPump::create(fetch_params, FetchBodyDeliveryGate::NavigationHold::None, nullptr);
+    auto body_pump = NetworkBodyPump::create(fetch_params, FetchBodyDeliveryGate::NavigationHold::None);
     auto transport = Web::Fetch::Fetching::create_whole_body_transport(*body_pump->delivery_gate(), *body_pump->channel(), start_a_load_of_another_engine());
     fetch_params->set_body_transport(*transport);
     return { move(controller), move(fetch_params), move(body_pump), move(transport) };
@@ -380,6 +380,7 @@ TEST_CASE(each_stop_of_a_started_fetch_reaches_the_engine_for_its_fetch_id)
     Web::Fetch::Engine::FetchExecutorServices services {
         .event_loop = Core::EventLoop::current_weak(),
         .known_hsts_host_provider = Web::HTML::surrounding_agent().fetch_executor->known_hsts_host_provider(),
+        .preflight_cache = Web::HTML::surrounding_agent().fetch_executor->preflight_cache(),
     };
     auto fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<CommandRecordingEngine>(reached));
 
@@ -609,7 +610,7 @@ TEST_CASE(an_event_after_the_end_of_its_fetch_is_dropped)
     event_sink.handle_event(RequestBodyEndOfBody {});
 
     // A task queued after the request body's tasks runs after them.
-    Web::Fetch::Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(heap, GC::captures(record), [](auto& record) { record->later_task_ran = true; }));
+    controller->queue_fetch_task(GC::create_function(heap, GC::captures(record), [](auto& record) { record->later_task_ran = true; }));
     harness.run_tasks_until(GC::create_function(heap, GC::captures(record), [](auto& record) { return record->later_task_ran; }));
 
     EXPECT_EQ(record->calls, (Vector<ByteString> { "chunk 3" }));
@@ -653,7 +654,7 @@ TEST_CASE(a_canceled_fetch_runs_no_algorithm_of_a_non_null_request_body)
     controller->terminate();
 
     // A task queued after the request body's tasks runs after them.
-    Web::Fetch::Infrastructure::queue_fetch_task(controller, controller->task_destination(), GC::create_function(heap, GC::captures(record), [](auto& record) { record->later_task_ran = true; }));
+    controller->queue_fetch_task(GC::create_function(heap, GC::captures(record), [](auto& record) { record->later_task_ran = true; }));
     harness.run_tasks_until(GC::create_function(heap, GC::captures(record), [](auto& record) { return record->later_task_ran; }));
 
     EXPECT(record->later_task_ran);
@@ -910,6 +911,7 @@ public:
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         auto recording_engine = make<CommandRecordingEngine>(commands, m_posted_commands);
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(recording_engine));
@@ -919,13 +921,12 @@ public:
             settled->steps.append(error.has_value() ? ByteString { *error } : ByteString { "completed"sv });
         });
         Requests::RequestTransferLeaseKey transfer_lease { .source_client_id = 2, .source_request_id = 3 };
-        auto body = Web::Fetch::Fetching::adopt_navigation_response_body(*harness.realm, *response, {}, transfer_lease, nullptr, on_network_settled);
+        auto body = Web::Fetch::Fetching::adopt_navigation_response_body(*harness.realm, *response, {}, transfer_lease, nullptr, on_network_settled, nullptr);
         VERIFY(body);
         m_body = GC::make_root(*body);
     }
 
     NetworkTransportHandle& handle() const { return *response->network_transport()->handle; }
-    Web::Fetch::Engine::FetchExecutor& agent_executor() const { return *Web::HTML::surrounding_agent().fetch_executor; }
     FetchByteChannel::TakeResult peek_body(u64 limit) const { return response->network_transport()->body_channel->peek_up_to(limit); }
 
     // Sends the message as RequestServer, and runs the agent's tasks until the body's request has received it.
@@ -962,7 +963,7 @@ public:
 
     ByteString describe(TransportControl::Operation const& operation) const
     {
-        return describe_transport_control(operation, handle().request_id(), handle().transport_epoch());
+        return describe_transport_control(operation, handle().id());
     }
 
     NonnullRefPtr<ReachedSteps> commands { make_ref_counted<ReachedSteps>() };
@@ -1000,7 +1001,7 @@ TEST_CASE(a_stop_of_an_adopted_navigation_body_is_reported_as_it_is_requested_an
     FetchHarness harness;
     AdoptedNavigationBody adopted { harness };
 
-    adopted.handle().post_stop(adopted.agent_executor());
+    adopted.handle().post_stop();
     EXPECT_EQ(adopted.settled->steps, (Vector<ByteString> { "Transferred navigation response was stopped" }));
 
     // The stop reaches the request, whose teardown ends the body.
@@ -1018,7 +1019,7 @@ TEST_CASE(an_adopted_navigation_body_whose_request_finishes_before_a_requested_s
     FetchHarness harness;
     AdoptedNavigationBody adopted { harness };
 
-    adopted.handle().post_stop(adopted.agent_executor());
+    adopted.handle().post_stop();
     adopted.finish_request();
     EXPECT(adopted.peek_body(0).state.has<FetchByteChannel::ConsumerCancelled>());
 
@@ -1036,7 +1037,7 @@ TEST_CASE(a_stop_requested_after_an_adopted_navigation_body_ended_reports_nothin
     AdoptedNavigationBody adopted { harness };
 
     adopted.finish_request();
-    adopted.handle().post_stop(adopted.agent_executor());
+    adopted.handle().post_stop();
     adopted.apply_posted_commands();
     EXPECT_EQ(adopted.settled->steps, (Vector<ByteString> { "completed" }));
     EXPECT(adopted.peek_body(0).state.has<FetchByteChannel::Closed>());
@@ -1060,7 +1061,7 @@ TEST_CASE(an_adopted_navigation_body_takes_none_of_its_data_once_its_stop_is_req
 
     // The body flows, as once its document is created.
     adopted.response->network_transport()->body_delivery_gate->release_hold();
-    adopted.handle().post_stop(adopted.agent_executor());
+    adopted.handle().post_stop();
 
     auto request_id = adopted.handle().request_id().value();
     auto file = IPC::File::adopt_file(MUST(Core::File::open(path, Core::File::OpenMode::Read)));
@@ -1074,19 +1075,22 @@ TEST_CASE(an_adopted_navigation_body_takes_none_of_its_data_once_its_stop_is_req
     EXPECT(adopted.peek_body(0).state.has<FetchByteChannel::ConsumerCancelled>());
 }
 
-TEST_CASE(the_holders_of_an_adopted_navigation_body_post_its_controls_to_the_agents_fetch_executor)
+TEST_CASE(an_adopted_navigation_body_posts_its_controls_to_the_executor_that_adopted_it)
 {
     Core::EventLoop event_loop;
     install_font_plugin();
     FetchHarness harness;
     AdoptedNavigationBody adopted { harness };
 
-    adopted.response->resume_body_delivery(adopted.agent_executor());
-    adopted.response->release_navigation_hold_up_to(adopted.agent_executor(), 512);
+    // Change the agent's current executor after adoption, before the queued adoption command runs.
+    auto replacement_commands = harness.record_commands();
+    adopted.response->resume_body_delivery();
+    adopted.response->release_navigation_hold_up_to(512);
     EXPECT(Web::HTML::stop_body_delivery(NonnullRefPtr { adopted.handle() }));
     EXPECT_EQ(adopted.settled->steps, (Vector<ByteString> { "Transferred navigation response was stopped" }));
 
     harness.run_queued_invocations();
+    EXPECT(replacement_commands->steps.is_empty());
     auto release = adopted.describe(TransportControl::ReleaseNavigationHold {});
     auto release_up_to = adopted.describe(TransportControl::ReleaseNavigationHoldUpTo { .byte_count = 512 });
     auto stop = adopted.describe(TransportControl::StopTransport {});
@@ -1208,6 +1212,59 @@ TEST_CASE(a_body_that_ends_after_its_response_is_handed_over_reports_the_end_tim
     VERIFY(agent_timing_info);
     EXPECT_EQ(agent_timing_info->end_time(), 1);
     EXPECT_EQ(delivered.controller->control_block().end_time(), 1);
+}
+
+TEST_CASE(a_fetch_stopped_while_it_looks_up_a_known_hsts_host_is_stopped_once_it_starts)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto commands = harness.record_commands();
+    StandInRequestServer request_server { harness };
+    request_server.hold_known_hsts_host_lookups();
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_request_for("http://localhost:8000/looked-up"sv);
+    auto controller = GC::make_root(harness.fetch(request, recording_responses(harness.realm->heap(), record)));
+    request_server.wait_for_known_hsts_host_lookup();
+    EXPECT(commands->steps.is_empty());
+
+    controller->stop_fetch();
+    request_server.answer_known_hsts_host_lookups(false);
+    harness.run_until_step(commands, "end of fetch 1"sv);
+    harness.settle();
+
+    EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "stop 1", "end of fetch 1" }));
+    EXPECT(record->responses.is_empty());
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /looked-up", "stop 0" }));
+}
+
+TEST_CASE(a_redirect_whose_fetch_stops_while_it_looks_up_a_known_hsts_host_is_not_fetched)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto commands = harness.record_commands();
+    StandInRequestServer request_server { harness };
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_request_for("http://127.0.0.1:8000/redirects-to-a-looked-up-host"sv);
+    auto controller = GC::make_root(harness.fetch(request, recording_responses(harness.realm->heap(), record)));
+    auto request_id = request_server.wait_for_request("GET"sv);
+    request_server.hold_known_hsts_host_lookups();
+    request_server.send_headers(request_id, 302, { { "Location"sv, "http://localhost:8000/looked-up"sv } });
+    request_server.send_finished(request_id);
+    request_server.wait_for_known_hsts_host_lookup();
+
+    controller->stop_fetch();
+    harness.run_until_step(commands, "stop 1"sv);
+    request_server.answer_known_hsts_host_lookups(false);
+    harness.run_until_step(commands, "end of fetch 1"sv);
+    harness.settle();
+
+    EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "stop 1", "end of fetch 1" }));
+    EXPECT(record->responses.is_empty());
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /redirects-to-a-looked-up-host" }));
 }
 
 TEST_CASE(a_stopped_fetch_no_longer_awaits_the_end_of_its_body)
@@ -1367,6 +1424,81 @@ TEST_CASE(a_cors_preflight_runs_under_the_controller_of_the_fetch_it_is_for)
     harness.run_until_step(commands, "end of fetch 1"sv);
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 OPTIONS /preflighted", "stop 0", "start 1 GET /preflighted" }));
     EXPECT(!is_rooted(controller->token()));
+}
+
+TEST_CASE(cors_preflight_cache_entries_are_used_and_cleared_only_in_their_session)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8001/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto& agent = Web::HTML::surrounding_agent();
+    auto executor_for_session = [&](NonnullRefPtr<Web::Fetch::Infrastructure::PreflightCache> cache) {
+        Web::Fetch::Engine::FetchExecutorServices services {
+            .event_loop = Core::EventLoop::current_weak(),
+            .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = move(cache),
+        };
+        return Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<Web::Fetch::Fetching::FetchEngine>(agent.network_activity_observers, make<Web::Fetch::Engine::FetchEngineRecords::Agent>()));
+    };
+
+    auto normal_cache = make_ref_counted<Web::Fetch::Infrastructure::PreflightCache>();
+    auto normal = executor_for_session(normal_cache);
+    auto another_normal_agent = executor_for_session(normal_cache);
+    auto private_session = executor_for_session(make_ref_counted<Web::Fetch::Infrastructure::PreflightCache>());
+
+    auto start_fetch = [&](Web::Fetch::Engine::FetchExecutor& executor) {
+        agent.fetch_executor = executor;
+        auto request = harness.create_request_for("http://127.0.0.1:8000/session-preflight"sv);
+        request->set_mode(Request::Mode::CORS);
+        request->set_method("PUT");
+        request->set_unsafe_request(true);
+        request->header_list()->set({ "X-Test"sv, "1"sv });
+        auto calls = make_ref_counted<AlgorithmCalls>();
+        (void)harness.fetch(request, recording_responses(harness.realm->heap(), calls));
+        return calls;
+    };
+    auto allow_preflight = [&] {
+        auto id = request_server.wait_for_request("OPTIONS"sv);
+        Vector<HTTP::Header> headers {
+            { "Access-Control-Allow-Origin"sv, "*"sv },
+            { "Access-Control-Allow-Methods"sv, "PUT"sv },
+            { "Access-Control-Allow-Headers"sv, "X-Test"sv },
+            { "Access-Control-Max-Age"sv, "600"sv },
+        };
+        request_server.send_headers(id, 200, move(headers));
+    };
+    auto finish_put = [&](AlgorithmCalls& calls, StringView allowed_origin) {
+        auto id = request_server.wait_for_request("PUT"sv);
+        request_server.send_headers(id, 200, { { "Access-Control-Allow-Origin"sv, allowed_origin } });
+        request_server.send_finished(id);
+        harness.run_until_responses(calls, 1);
+        return !calls.responses[0]->is_network_error();
+    };
+
+    auto first = start_fetch(normal);
+    allow_preflight();
+    EXPECT(finish_put(first, "*"sv));
+
+    auto second = start_fetch(private_session);
+    allow_preflight();
+    EXPECT(finish_put(second, "*"sv));
+
+    // A CORS error on the actual request clears the private session's cached method and header.
+    auto failing = start_fetch(private_session);
+    EXPECT(!finish_put(failing, "https://other.example"sv));
+
+    auto shared = start_fetch(another_normal_agent);
+    EXPECT(finish_put(shared, "*"sv));
+
+    auto retried = start_fetch(private_session);
+    allow_preflight();
+    EXPECT(finish_put(retried, "*"sv));
 }
 
 // A request torn down before its response arrives leaves main fetch nothing to hand over.
@@ -2323,6 +2455,130 @@ TEST_CASE(a_webdriver_bidi_answer_with_credentials_fetches_the_request_again_wit
     harness.settle();
 }
 
+TEST_CASE(a_request_with_an_http_cache_keeps_no_memory_cache_while_the_memory_cache_is_disabled)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = harness.realm->heap();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(false);
+    ScopeGuard restore_memory_cache = [&] { Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled); };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    // The harness's document has an origin of the network, so its requests have an HTTP cache.
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_request_for("http://127.0.0.1:8000/disabled-cache"sv);
+    (void)harness.fetch(request, recording_responses(heap, record));
+    auto request_id = request_server.wait_for_request("GET"sv);
+    EXPECT(request_server.request_cache_mode(request_id) == HTTP::CacheMode::Default);
+    request_server.send_headers(request_id, 200, { { "Cache-Control"sv, "max-age=3600"sv } });
+    request_server.send_finished(request_id);
+    harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+    harness.settle();
+
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 0u);
+}
+
+TEST_CASE(a_request_s_http_cache_keeps_a_memory_cache_only_once_it_stores_a_response)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = harness.realm->heap();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] { Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled); };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    // The harness's document has an origin of the network, so its requests have an HTTP cache.
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto fetch = [&](StringView url, StringView cache_control) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for(url);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_headers(request_id, 200, { { "Cache-Control"sv, cache_control } });
+        request_server.send_finished(request_id);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    };
+
+    fetch("http://127.0.0.1:8000/not-stored"sv, "no-store"sv);
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 0u);
+
+    fetch("http://127.0.0.1:8000/stored"sv, "max-age=3600"sv);
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 1u);
+}
+
+TEST_CASE(a_stored_response_keeps_the_body_bytes_that_arrived_before_its_headers)
+{
+    auto const body = "the whole body"sv;
+    auto const path = ByteString::formatted("{}/TestFetchAlgorithms-{:016x}", Core::StandardPaths::tempfile_directory(), get_random<u64>());
+    {
+        auto file = MUST(Core::File::open(path, Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew));
+        MUST(file->write_until_depleted(body.bytes()));
+    }
+    // A file that is still mapped cannot be removed on Windows, so this runs last, once the cache has unmapped it.
+    ScopeGuard remove_file = [&path] { MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed)); };
+
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = harness.realm->heap();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] {
+        Web::Fetch::Fetching::clear_http_memory_cache_entries();
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled);
+    };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    // The harness's document has an origin of the network, so its requests have an HTTP cache.
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto url = "http://127.0.0.1:8000/body-before-headers"sv;
+    {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for(url);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_body_file(request_id, path, body.length());
+        request_server.deliver_sent_messages();
+        request_server.send_headers(request_id, 200, { { "Cache-Control"sv, "max-age=3600"sv } });
+        request_server.send_finished(request_id);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    }
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    FetchAlgorithms::Input input { Web::Fetch::Engine::BodyIntent::ConsumeForCallback };
+    input.process_response_consume_body = GC::create_function(heap, GC::captures(record), [](auto& record, GC::Ref<ResponseView>, FetchAlgorithms::BodyBytes body) {
+        record->consumed_body = true;
+        if (auto const* bytes = body.get_pointer<Core::ImmutableBytes>())
+            record->consumed_bytes = MUST(ByteBuffer::copy(bytes->bytes()));
+    });
+    (void)harness.fetch(harness.create_request_for(url), move(input));
+    harness.run_tasks_until(GC::create_function(heap, GC::captures(record), [](auto& record) { return record->consumed_body; }));
+    harness.settle();
+
+    EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /body-before-headers" }));
+    VERIFY(record->consumed_bytes.has_value());
+    EXPECT_EQ(*record->consumed_bytes, MUST(ByteBuffer::copy(body.bytes())));
+}
+
 TEST_CASE(a_header_webdriver_bidi_changes_before_a_request_is_sent_selects_the_stored_response)
 {
     Core::EventLoop event_loop;
@@ -2603,7 +2859,6 @@ TEST_CASE(a_network_interception_is_offered_and_answered_on_a_thread_that_forbid
     auto& registry = Web::HTML::surrounding_agent().fetch_controller_registry;
     auto controller = GC::make_root(FetchController::create(registry));
     IGNORE_USE_IN_ESCAPING_LAMBDA auto token = controller->token();
-    IGNORE_USE_IN_ESCAPING_LAMBDA auto weak_registry = registry.make_weak_ptr();
     IGNORE_USE_IN_ESCAPING_LAMBDA Vector<ByteString> continued;
 
     auto thread = Threading::Thread::construct("FetchEngine"sv, [&]() -> intptr_t {
@@ -2616,7 +2871,7 @@ TEST_CASE(a_network_interception_is_offered_and_answered_on_a_thread_that_forbid
 
         auto request = Request::create();
         request->set_url(URL::Parser::basic_parse("https://example.com/"sv).release_value());
-        auto fetch_params = FetchParams::create(token, weak_registry, Web::Fetch::Infrastructure::FetchControlBlock::create(), request, Web::Fetch::Infrastructure::FetchTimingInfo::create(), Web::current_loader_config());
+        auto fetch_params = FetchParams::create(token, Web::Fetch::Infrastructure::FetchControlBlock::create(), request, Web::Fetch::Infrastructure::FetchTimingInfo::create(), Web::current_loader_config());
         fetch_params->set_engine_record(record);
 
         VERIFY(Web::Fetch::Fetching::can_wait_at_network_phase(fetch_params, Web::Fetch::Engine::NetworkPhase::BeforeRequestSent));
@@ -2780,12 +3035,8 @@ TEST_CASE(a_sync_xhr_whose_body_is_whole_at_its_handover_posts_the_stop_of_its_r
     if (result.is_string())
         EXPECT_EQ(result.as_string().utf16_string(), "200 the whole body"_utf16);
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /whole-body-sync-xhr", "stop 0" }));
-    EXPECT_EQ(commands->steps.size(), 3u);
-    if (commands->steps.size() != 3)
-        return;
-    EXPECT_EQ(commands->steps[0], "start fetch 1"sv);
-    EXPECT(commands->steps[1].starts_with("stop transport of request 0 of epoch "sv));
-    EXPECT_EQ(commands->steps[2], "end of fetch 1"sv);
+    // The transport posts its stop directly to its engine, which the stand-in RequestServer observed above.
+    EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "end of fetch 1" }));
 }
 
 namespace {
@@ -3292,54 +3543,6 @@ TEST_CASE(a_redirected_fetch_reports_the_end_time_of_its_final_body_to_webdriver
 
     // The final body's completion reports the network phases of the final load.
     EXPECT_EQ(completed->request_starts[1], Web::HighResolutionTime::coarsen_time(agent_timing_info->final_network_request_start_time()) - time_origin);
-}
-
-TEST_CASE(the_next_response_of_a_manual_redirect_takes_the_end_time_last_set_for_the_fetch)
-{
-    Core::EventLoop event_loop;
-    install_font_plugin();
-    FetchHarness harness;
-    auto started = harness.record_started_fetches();
-    StandInRequestServer request_server { harness };
-    WebDriverBiDiSession session { { "network.responseCompleted"_string }, [](Web::HTML::Navigable const&, String const&, JsonValue) { } };
-
-    auto record = make_ref_counted<AlgorithmCalls>();
-    auto request = harness.create_navigation_request_for("http://127.0.0.1:8000/manual-redirect"sv);
-    auto controller = GC::make_root(harness.fetch(request, recording_responses(harness.realm->heap(), record)));
-    auto& control_block = controller->control_block();
-
-    // WebDriver BiDi completes the redirect, which sets the fetch's end time before the redirect is handed over.
-    auto redirect_id = request_server.wait_for_request("GET"sv);
-    request_server.send_headers(redirect_id, 302, { { "Location"sv, "/final"sv } });
-    harness.run_until_responses(record, 1);
-    auto redirect_end_time = control_block.end_time();
-    EXPECT_NE(redirect_end_time, 0);
-    auto redirect_timing_info = control_block.agent_timing_info();
-    VERIFY(redirect_timing_info);
-    EXPECT_EQ(redirect_timing_info->end_time(), redirect_end_time);
-
-    {
-        Web::HTML::TemporaryExecutionContext execution_context { *harness.realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        controller->process_next_manual_redirect();
-    }
-    auto final_id = request_server.wait_for_request("GET"sv);
-    request_server.send_headers(final_id, 200);
-    request_server.send_finished(final_id, finished_timing_info(2000));
-    harness.run_until_responses(record, 2);
-    run_until_encoded_size(harness, record->responses[1]->record()->unsafe_response(), 1234);
-
-    // The final response's timing info takes the fetch's end time, and the redirect and network fields of its own hop.
-    auto final_timing_info = control_block.agent_timing_info();
-    VERIFY(final_timing_info);
-    EXPECT_NE(final_timing_info.ptr(), redirect_timing_info.ptr());
-    EXPECT_EQ(final_timing_info->end_time(), redirect_end_time);
-    VERIFY(started->fetch_params.size() == 1);
-    auto const& engine_timing_info = *started->fetch_params[0]->timing_info();
-    EXPECT_NE(engine_timing_info.redirect_end_time(), redirect_timing_info->redirect_end_time());
-    EXPECT_EQ(final_timing_info->redirect_start_time(), engine_timing_info.redirect_start_time());
-    EXPECT_EQ(final_timing_info->redirect_end_time(), engine_timing_info.redirect_end_time());
-    EXPECT_EQ(final_timing_info->post_redirect_start_time(), engine_timing_info.post_redirect_start_time());
-    expect_network_phases_of(*final_timing_info, finished_timing_info(2000));
 }
 
 TEST_CASE(a_cors_preflight_reports_none_of_its_network_phases_to_its_fetch)

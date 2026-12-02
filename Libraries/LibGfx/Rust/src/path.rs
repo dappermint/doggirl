@@ -90,10 +90,7 @@ unsafe extern "C" fn collect_missing_glyph_outline(
     // SAFETY: `context` is the sink passed by `append_glyph_outlines_cached()` and `outline` is valid for this call.
     unsafe {
         let sink = &mut *context.cast::<MissingGlyphOutlineSink<'_>>();
-        let data = &*outline;
-        let verbs = ak::slice_from_raw_parts(data.verbs.cast::<PathVerb>(), data.verb_count);
-        let points = ak::slice_from_raw_parts(data.points, data.point_count);
-        let conic_weights = ak::slice_from_raw_parts(data.conic_weights, data.conic_weight_count);
+        let (verbs, points, conic_weights) = (*outline).as_slices();
         sink.fetched.push(CachedGlyphOutline {
             font_id: sink.font_id,
             glyph_id: sink.glyphs[glyph_index].glyph_id,

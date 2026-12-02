@@ -68,7 +68,7 @@ pub mod options {
             if let Ok(value) = std::env::var("LIBJS_JIT")
                 && value.trim() != "off"
             {
-                WARNING.call_once(|| eprintln!("LIBJS_JIT: This build has no JIT, ignoring LIBJS_JIT={value}"));
+                WARNING.call_once(|| ak::warnln!("LIBJS_JIT: This build has no JIT, ignoring LIBJS_JIT={value}"));
             }
             Self
         }
@@ -186,7 +186,7 @@ pub mod translate {
     use crate::layout::function_object::FunctionObject;
     use crate::layout::value::Value;
 
-    #[derive(Clone, libjs_runtime_macros::Trace)]
+    #[derive(Clone, libgc_api::Trace)]
     pub struct CallSiteFrame {
         pub function: Gc<FunctionObject>,
         pub executable: Gc<Executable>,

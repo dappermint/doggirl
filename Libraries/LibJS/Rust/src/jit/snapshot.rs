@@ -23,8 +23,9 @@ use libjs_jit::snapshot::{
     ExecutableSnapshot, FeedbackSnapshot, ForwardedCallSnapshot, Forwarding, FunctionFrameFields, GlobalCacheSnapshot,
     GlobalValueSnapshot, GlobalsSnapshot, InlinedFunctionSnapshot, InliningLimits, Intrinsic, KeyedFeedbackSnapshot,
     LexicalEnvironmentTemplateSnapshot, List, NativeCallTarget, ObjectShapeCacheSnapshot, OrdinaryHasInstanceSnapshot,
-    PropertyCacheEntrySnapshot, PropertyCacheEntryType, PropertyCacheKind, PropertyCacheSnapshot, ShapeSnapshot,
-    Snapshot, SnapshotWriter, StressOptions, SuperBaseSnapshot, SuperConstructTarget, TypedArraySnapshot,
+    PrimitiveMethodSnapshot, PrimitiveReceiver, PropertyCacheEntrySnapshot, PropertyCacheEntryType, PropertyCacheKind,
+    PropertyCacheSnapshot, ShapeSnapshot, Snapshot, SnapshotWriter, StressOptions, SuperBaseSnapshot,
+    SuperConstructTarget, TypedArraySnapshot,
 };
 
 use super::allocation::{
@@ -707,6 +708,7 @@ impl SnapshotBuilder<'_> {
                 PropertyCacheSnapshot {
                     kind: PropertyCacheKind::Megamorphic,
                     entries: List::empty(),
+                    primitive_method: None,
                 },
                 u8::MAX,
             );
@@ -718,6 +720,7 @@ impl SnapshotBuilder<'_> {
                     PropertyCacheSnapshot {
                         kind: PropertyCacheKind::Empty,
                         entries: List::empty(),
+                        primitive_method: None,
                     },
                     0,
                 );
@@ -729,6 +732,7 @@ impl SnapshotBuilder<'_> {
                     PropertyCacheSnapshot {
                         kind: PropertyCacheKind::Empty,
                         entries: List::empty(),
+                        primitive_method: None,
                     },
                     0,
                 );
@@ -741,6 +745,13 @@ impl SnapshotBuilder<'_> {
         //     properties of those prototypes. JIT code speculating on such entries would check for an object and exit
         //     for every primitive, so caches with them are left to the fast paths, which look these up themselves.
         let is_megamorphic = kind == PropertyCacheKind::Megamorphic;
+        let realm = caller.realm;
+        let primitive_method = [
+            (PrimitiveReceiver::String, realm.string_prototype(self.vm)),
+            (PrimitiveReceiver::Number, realm.number_prototype(self.vm)),
+        ]
+        .into_iter()
+        .find_map(|(receiver, prototype)| self.primitive_method(cache, receiver, prototype));
         let known_shape_slot = if is_megamorphic {
             known_shape.and_then(|shape| cache.megamorphic_entry_for_shape(shape, 0))
         } else {
@@ -757,6 +768,7 @@ impl SnapshotBuilder<'_> {
                     PropertyCacheSnapshot {
                         kind,
                         entries: List::empty(),
+                        primitive_method,
                     },
                     if is_megamorphic { u8::MAX } else { 0 },
                 );
@@ -768,7 +780,11 @@ impl SnapshotBuilder<'_> {
                     _ => List::empty(),
                 };
             return (
-                PropertyCacheSnapshot { kind, entries },
+                PropertyCacheSnapshot {
+                    kind,
+                    entries,
+                    primitive_method,
+                },
                 if is_megamorphic { u8::MAX } else { 1 },
             );
         }
@@ -798,9 +814,53 @@ impl SnapshotBuilder<'_> {
             PropertyCacheSnapshot {
                 kind,
                 entries: self.snapshot.end(entries),
+                primitive_method,
             },
             cache_size,
         )
+    }
+
+    /// The object `prototype`, the prototype of the primitives of `receiver`, holds in the property of `cache`, if the
+    /// cache only ever looked the property up for such primitives and found an object there (such as a method), whose
+    /// slot can be watched.
+    fn primitive_method(
+        &mut self,
+        cache: &PropertyLookupCache,
+        receiver: PrimitiveReceiver,
+        prototype: Gc<Object>,
+    ) -> Option<PrimitiveMethodSnapshot> {
+        if cache.tier() != PropertyLookupCacheTier::Monomorphic {
+            return None;
+        }
+        let shape = prototype.shape();
+        let mut entries = cache
+            .entries()
+            .iter()
+            .map(|slot| slot.get())
+            .filter(|entry| entry.entry_type != PropertyLookupCacheEntryType::Empty);
+        let (entry, None) = (entries.next()?, entries.next()) else {
+            return None;
+        };
+        if entry.entry_type != PropertyLookupCacheEntryType::GetOwnProperty
+            || entry.shape != Some(ShapeKey::of(shape))
+            || entry.prototype.is_some()
+            || shape.is_dictionary()
+            || entry.property_offset >= shape.property_count()
+            || shape.was_slot_replaced(entry.property_offset)
+        {
+            return None;
+        }
+        let value = prototype.get_direct(entry.property_offset);
+        if !value.is_object() {
+            return None;
+        }
+        let watchpoint = shape.watch_slot_for_replacements(self.vm, entry.property_offset)?;
+        Some(PrimitiveMethodSnapshot {
+            receiver,
+            method: self.cell(value.as_object()),
+            intrinsic: intrinsic_of(self.vm, Some(value.as_cell())),
+            watchpoint: self.cell(watchpoint),
+        })
     }
 
     /// What the global variable caches of `executable`, whose frames run in the realm of `caller`, know about the global
@@ -1857,7 +1917,7 @@ impl SnapshotBuilder<'_> {
                 .unwrap_or_default(),
             builtin: matches!(entry.function, Some(InlinedFunction::Builtin(_))),
             mapped_arguments_alias_parameters: arguments_function
-                .is_some_and(|function| !function.mapped_argument_names().is_empty()),
+                .is_some_and(|function| !function.shared_data().mapped_argument_names().is_empty()),
             supports_legacy_arguments: arguments_function
                 .is_some_and(|function| function.supports_legacy_caller_or_arguments()),
             new_object_shape: Some(new_object_shape),

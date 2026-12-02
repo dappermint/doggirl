@@ -146,11 +146,11 @@ struct AtomIndex {
     /// The slots, by size: each is twice the one before, and the last made is the one in use.
     generations: [OnceLock<Box<[AtomIndexSlot]>>; 32],
     current: AtomicUsize,
-    /// Odd while `lay_out()` is clearing and repopulating slots; even otherwise.
-    layout_epoch: AtomicUsize,
     /// How many slots hold a key, and how many of those keys have an atom. Only the lock's holder reads these.
     used: AtomicUsize,
     live: AtomicUsize,
+    /// Odd while `lay_out()` is rewriting slots in place, even otherwise.
+    layout_seq: AtomicUsize,
 }
 
 impl Default for AtomIndex {
@@ -158,9 +158,9 @@ impl Default for AtomIndex {
         Self {
             generations: std::array::from_fn(|_| OnceLock::new()),
             current: AtomicUsize::new(usize::MAX),
-            layout_epoch: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
+            layout_seq: AtomicUsize::new(0),
         }
     }
 }
@@ -198,13 +198,13 @@ impl AtomIndex {
     }
 
     fn get_consistent(&self, key: u64) -> Result<Option<StyleAtomID>, ()> {
-        let before = self.layout_epoch.load(Ordering::Acquire);
+        let before = self.layout_seq.load(Ordering::Acquire);
         if before & 1 != 0 {
             return Err(());
         }
         let found = self.get(key);
         std::sync::atomic::fence(Ordering::Acquire);
-        if self.layout_epoch.load(Ordering::Relaxed) != before {
+        if self.layout_seq.load(Ordering::Relaxed) != before {
             return Err(());
         }
         Ok(found)
@@ -267,7 +267,7 @@ impl AtomIndex {
     /// Have the slots hold nothing but the keys with an atom, with room for `wanted` of them: in the slots in use where
     /// they fit in a quarter of those, as a reader that misses meanwhile goes on to the lock, or in twice as many.
     fn lay_out(&self, wanted: usize) {
-        self.layout_epoch.fetch_add(1, Ordering::SeqCst);
+        self.layout_seq.fetch_add(1, Ordering::Release);
         let current = self.current.load(Ordering::Relaxed);
         let live: Vec<(u64, u32)> = self.slots().map_or_else(Vec::new, |slots| {
             slots
@@ -298,7 +298,7 @@ impl AtomIndex {
         for (key, atom) in live {
             self.insert(key, StyleAtomID(atom));
         }
-        self.layout_epoch.fetch_add(1, Ordering::SeqCst);
+        self.layout_seq.fetch_add(1, Ordering::Release);
     }
 }
 

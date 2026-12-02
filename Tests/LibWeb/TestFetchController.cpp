@@ -5,16 +5,16 @@
  */
 
 #include <AK/NeverDestroyed.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/WholeBodyTransport.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/WholeBodyTransport.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 
 using Web::Fetch::Engine::FetchEngineRecords;
 using Web::Fetch::Engine::WholeBodyTransport;
@@ -90,7 +90,7 @@ TEST_CASE(a_cors_preflight_stops_its_own_body_transport_and_not_that_of_its_fetc
     auto controller = GC::make_root(FetchController::create(registry));
     auto fetch_params = create_fetch_params(*controller);
     fetch_params->set_engine_record(start_fetch(records));
-    auto preflight_fetch_params = FetchParams::create(controller->token(), registry.make_weak_ptr(), Web::Fetch::Infrastructure::FetchControlBlock::create(), Web::Fetch::Infrastructure::Request::create(), Web::Fetch::Infrastructure::FetchTimingInfo::create(), Web::current_loader_config());
+    auto preflight_fetch_params = FetchParams::create(controller->token(), Web::Fetch::Infrastructure::FetchControlBlock::create(), Web::Fetch::Infrastructure::Request::create(), Web::Fetch::Infrastructure::FetchTimingInfo::create(), Web::current_loader_config());
     preflight_fetch_params->set_engine_record(*fetch_params->engine_record());
     preflight_fetch_params->set_cors_preflight_id(fetch_params->engine_record()->start_cors_preflight());
 

@@ -5,10 +5,10 @@
  */
 
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
 
@@ -62,9 +62,7 @@ GC::Ref<SourceSnapshotParams> snapshot_source_snapshot_params(GC::Ptr<DOM::Docum
         //     a clone of sourceDocument's policy container
         source_document->policy_container()->clone(),
 
-        // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
-        // Transfer the one-shot activation and browsing-context-group facts with the source snapshot.
-        source_document->text_directive_user_activation(),
+        // NB: The browsing-context-group facts travel with the source snapshot.
         source_document->browsing_context_group_has_multiple_contexts(),
         source_document->browsing_context_group_has_remote_contexts());
 }

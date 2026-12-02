@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ak::waiter_list::AgentWaiter;
 use ak::{Utf16FlyString, Utf16String};
-use libjs_runtime_macros::Trace;
+use libgc_api::Trace;
+use libgc_api::capi::{self, GCVisitor};
 
 use super::dispatch_tables::VmDispatchTables;
 use super::interpreter_stack::InterpreterStackMemory;
@@ -31,7 +32,6 @@ use crate::bytecode::property_access::Strict;
 use crate::debugger::Debugger;
 use crate::embedding::hooks::Embedder;
 use crate::embedding::host::registry::{HostClassFastCache, HostClassRegistry};
-use crate::gc::capi::{self, GCVisitor};
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
@@ -40,7 +40,7 @@ use crate::gc::heap::Heap;
 use crate::gc::heap_function::HeapFunction;
 use crate::gc::root::{MarkedVec, Root, RootSet};
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::Visitor;
 use crate::gc::weak_container::WeakContainer;
 use crate::jit::code::INLINED_CALL_SITE_BIT;
 use crate::jit::options::Options as JitOptions;
@@ -75,6 +75,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_prototype::NativeFunctionSourceSyntax;
+use crate::runtime::indexed_properties::IndexedDictionary;
 use crate::runtime::job_callback::{JobCallback, call_job_callback, make_job_callback};
 use crate::runtime::json_object::JsonStringifyCache;
 use crate::runtime::json_text_parser::JsonParseCache;
@@ -82,7 +83,7 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{FunctionIndexedDictionary, IntrinsicAccessor};
+use crate::runtime::object::IntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
 use crate::runtime::property_key::PropertyKey;
@@ -115,6 +116,94 @@ pub enum CompilationType {
     IndirectEval,
     Function,
     Timer,
+}
+
+/// Backing memory for `Vm`'s native function table, mapped anonymously on Unix so unused entries do not fault in pages.
+struct NativeFunctionTableMemory {
+    #[cfg(not(windows))]
+    entries: NonNull<NativeFunctionTableEntry>,
+    #[cfg(windows)]
+    entries: Box<[NativeFunctionTableEntry]>,
+}
+
+impl NativeFunctionTableMemory {
+    #[cfg(not(windows))]
+    const BYTE_SIZE: usize = NATIVE_FUNCTION_TABLE_CAPACITY * size_of::<NativeFunctionTableEntry>();
+
+    fn allocate() -> Self {
+        #[cfg(not(windows))]
+        {
+            // SAFETY: An anonymous private mapping is zero-initialized by the OS, which is a valid
+            // NativeFunctionTableEntry (no function and the first function type).
+            let memory = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    Self::BYTE_SIZE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert!(memory != libc::MAP_FAILED, "mapping the native function table failed");
+            Self {
+                entries: NonNull::new(memory.cast()).expect("mapped native function table is non-null"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
+            let entries = unsafe {
+                Box::<[NativeFunctionTableEntry]>::new_zeroed_slice(NATIVE_FUNCTION_TABLE_CAPACITY).assume_init()
+            };
+            Self { entries }
+        }
+    }
+
+    fn as_ptr(&self) -> *const NativeFunctionTableEntry {
+        #[cfg(not(windows))]
+        {
+            self.entries.as_ptr()
+        }
+        #[cfg(windows)]
+        {
+            self.entries.as_ptr()
+        }
+    }
+
+    fn as_slice(&self) -> &[NativeFunctionTableEntry] {
+        #[cfg(not(windows))]
+        // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries for the life of `self`.
+        unsafe {
+            ak::slice_from_raw_parts(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+        }
+        #[cfg(windows)]
+        {
+            &self.entries
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [NativeFunctionTableEntry] {
+        #[cfg(not(windows))]
+        // SAFETY: `entries` points to `NATIVE_FUNCTION_TABLE_CAPACITY` initialized entries and `&mut self` is exclusive.
+        unsafe {
+            ak::slice_from_raw_parts_mut(self.entries.as_ptr(), NATIVE_FUNCTION_TABLE_CAPACITY)
+        }
+        #[cfg(windows)]
+        {
+            &mut self.entries
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for NativeFunctionTableMemory {
+    fn drop(&mut self) {
+        // SAFETY: `entries` was mapped with `mmap` of `Self::BYTE_SIZE` bytes in `allocate()`.
+        unsafe {
+            libc::munmap(self.entries.as_ptr().cast(), Self::BYTE_SIZE);
+        }
+    }
 }
 
 /// The intrinsic accessors of each object that still has any, by the object's address.
@@ -581,15 +670,15 @@ pub struct Vm {
     execution_context_stack_storage: RefCell<Vec<ExecutionContextStackEntry>>,
     /// All NATIVE_FUNCTION_TABLE_CAPACITY entries, of which the first native_function_count are registered. The rest
     /// have no function.
-    native_function_table: RefCell<Box<[NativeFunctionTableEntry]>>,
+    native_function_table: RefCell<NativeFunctionTableMemory>,
     native_function_count: Cell<u32>,
     /// The index of each function in the native function table, by its address and type.
     native_function_indices: RefCell<HashMap<(usize, u32), u32>>,
     /// The indexed property dictionaries of the ECMAScript function objects that have one. Those objects have no
     /// pointer to their indexed elements (see `EcmascriptFunctionFields`), and hardly any of them has indexed
-    /// properties. The objects trace their dictionaries, which go away with their entries.
+    /// properties. The objects trace their dictionary cells.
     pub(crate) function_indexed_dictionaries:
-        RefCell<HashMap<Gc<Object>, FunctionIndexedDictionary, foldhash::fast::RandomState>>,
+        RefCell<HashMap<Gc<Object>, Gc<IndexedDictionary>, foldhash::fast::RandomState>>,
     roots: RootSet,
 
     pub names: CommonPropertyNames,
@@ -734,10 +823,7 @@ impl Vm {
         let heap_region_base = capi::gc_heap_region_base();
         let primitive_storage_cage_base = crate::runtime::array_buffer::primitive_storage_cage_base();
         let interpreter_stack_memory = InterpreterStackMemory::allocate();
-        // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
-        let native_function_table = unsafe {
-            Box::<[NativeFunctionTableEntry]>::new_zeroed_slice(NATIVE_FUNCTION_TABLE_CAPACITY).assume_init()
-        };
+        let native_function_table = NativeFunctionTableMemory::allocate();
         #[cfg_attr(
             ladybird_gc_lints,
             expect(
@@ -969,6 +1055,7 @@ impl Vm {
         &self.head.interpreter_stack
     }
 
+    #[inline]
     pub fn running_execution_context(&self) -> Option<NonNull<ExecutionContext>> {
         NonNull::new(self.head.running_execution_context.get())
     }
@@ -1509,7 +1596,7 @@ impl Vm {
         }
     }
 
-    /// Frees the indexed dictionaries of functions that died in this collection. The map is keyed by the identity of
+    /// Forgets the indexed dictionaries of functions that died in this collection. The map is keyed by the identity of
     /// the functions, which moves do not change, and a collection that moves a function rewrites its key.
     fn remove_dead_functions_from_indexed_dictionaries(&self, sweep: &Sweep<'_>) {
         let mut dictionaries = self.function_indexed_dictionaries.borrow_mut();
@@ -2335,7 +2422,7 @@ impl Vm {
             (index as usize) < NATIVE_FUNCTION_TABLE_CAPACITY,
             "the native function table is full"
         );
-        self.native_function_table.borrow_mut()[index as usize] = entry;
+        self.native_function_table.borrow_mut().as_mut_slice()[index as usize] = entry;
         self.native_function_count.set(index + 1);
         self.native_function_indices.borrow_mut().insert(key, index);
         index
@@ -2343,7 +2430,7 @@ impl Vm {
 
     pub fn native_function(&self, index: u32, expected_type: NativeFunctionType) -> RawNativeFunctionPointer {
         let table = self.native_function_table.borrow();
-        let entry = &table[(index & NATIVE_FUNCTION_TABLE_INDEX_MASK) as usize];
+        let entry = &table.as_slice()[(index & NATIVE_FUNCTION_TABLE_INDEX_MASK) as usize];
         assert!(entry.function_type == expected_type);
         assert!(entry.function.is_some());
         entry.function
@@ -2412,6 +2499,7 @@ impl Vm {
         unsafe { &*capi::gc_cell_heap_context(core::ptr::from_ref(cell).cast()).cast::<Vm>() }
     }
 
+    #[inline]
     pub(crate) fn running_execution_context_ref(&self) -> &ExecutionContext {
         self.running_execution_context_if_any()
             .expect("there is a running execution context")
@@ -2421,6 +2509,7 @@ impl Vm {
     ///
     /// NB: Callers that deallocate the running frame keep using running_execution_context(), since the reference
     ///     would outlive the frame.
+    #[inline]
     pub(crate) fn running_execution_context_if_any(&self) -> Option<&ExecutionContext> {
         // SAFETY: The running execution context is live while it runs, which outlasts any use of this reference by
         // the code running in it.
@@ -2429,14 +2518,17 @@ impl Vm {
     }
 
     /// The number of arguments the running execution context has slots for.
+    #[inline]
     pub fn argument_count(&self) -> usize {
         self.running_execution_context_ref().argument_count.get() as usize
     }
 
+    #[inline]
     pub fn argument(&self, index: usize) -> Value {
         self.running_execution_context_ref().argument(index)
     }
 
+    #[inline]
     pub fn this_value(&self) -> Value {
         let this_value = self.running_execution_context_ref().this_value.get();
         assert!(!this_value.is_empty(), "the running execution context has a this value");

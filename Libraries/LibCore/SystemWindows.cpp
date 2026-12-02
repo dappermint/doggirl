@@ -131,20 +131,14 @@ ErrorOr<int> dup(int handle)
     if (handle < 0) {
         return Error::from_windows_error(ERROR_INVALID_HANDLE);
     }
-    if (is_socket(handle)) {
-        WSAPROTOCOL_INFOW pi = {};
-        if (WSADuplicateSocketW(handle, GetCurrentProcessId(), &pi))
-            return Error::from_windows_error();
-        SOCKET socket = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, &pi, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-        if (socket == INVALID_SOCKET)
-            return Error::from_windows_error();
-        return socket;
-    } else {
-        HANDLE new_handle = 0;
-        if (!DuplicateHandle(GetCurrentProcess(), to_handle(handle), GetCurrentProcess(), &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
-            return Error::from_windows_error();
-        return to_fd(new_handle);
-    }
+    // NB: Winsock has a call of its own for copying a socket, which opens the process that the copy is for by its ID.
+    //     A process in a sandbox may be kept from opening anything that way, itself included. A socket is a handle like
+    //     any other, though, and Winsock takes up a handle to a socket that it has not seen before the first time it is
+    //     used, as it does for the sockets that a process inherits or is handed.
+    HANDLE new_handle = 0;
+    if (!DuplicateHandle(GetCurrentProcess(), to_handle(handle), GetCurrentProcess(), &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return Error::from_windows_error();
+    return to_fd(new_handle);
 }
 
 bool is_socket(int handle)
@@ -423,6 +417,26 @@ ErrorOr<Array<int, 2>> pipe2(int flags, PipeReadEnd read_end)
     }
 
     return Array<int, 2> { to_fd(read_handle), to_fd(write_handle) };
+}
+
+ErrorOr<int> open_socket_poller()
+{
+    // Any name under \Device\Afd opens a handle that polls can be issued through.
+    static constexpr wchar_t device_name[] = L"\\Device\\Afd\\Ladybird";
+    UNICODE_STRING name {
+        .Length = sizeof(device_name) - sizeof(wchar_t),
+        .MaximumLength = sizeof(device_name),
+        .Buffer = const_cast<PWSTR>(device_name),
+    };
+    OBJECT_ATTRIBUTES attributes {};
+    attributes.Length = sizeof(attributes);
+    attributes.ObjectName = &name;
+    IO_STATUS_BLOCK io_status {};
+    HANDLE poller = nullptr;
+    NTSTATUS status = g_system.NtCreateFile(&poller, SYNCHRONIZE, &attributes, &io_status, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0);
+    if (!NT_SUCCESS(status))
+        return Error::from_windows_error(RtlNtStatusToDosError(status));
+    return to_fd(poller);
 }
 
 ErrorOr<bool> isatty(int handle)

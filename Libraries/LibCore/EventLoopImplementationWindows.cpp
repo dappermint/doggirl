@@ -10,6 +10,7 @@
 #include <AK/Array.h>
 #include <AK/Assertions.h>
 #include <AK/Atomic.h>
+#include <AK/AtomicRefCounted.h>
 #include <AK/Diagnostics.h>
 #include <AK/HashMap.h>
 #include <AK/Mutex.h>
@@ -19,6 +20,7 @@
 #include <AK/Time.h>
 #include <AK/Windows.h>
 #include <AK/kmalloc.h>
+#include <LibCore/AccessBroker.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementationWindows.h>
 #include <LibCore/Notifier.h>
@@ -134,9 +136,32 @@ static void dispatch_pending_signals()
     }
 }
 
-struct EventLoopWake final : CompletionPacket {
-    OwnHandle wait_packet;
-    OwnHandle wait_event;
+static CompletionPacket s_wake_packet { CompletionType::Wake };
+
+// What a thread wakes the event loop of another through: a packet posted to the completion port that the loop waits
+// on. It has a handle of its own to the port and outlives the state of the thread it wakes, so a wake that comes once
+// that thread is gone posts to a port that nothing waits on anymore, and not to a handle that was closed.
+struct ThreadWaker final : public AtomicRefCounted<ThreadWaker> {
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit ThreadWaker(HANDLE completion_port)
+    {
+        VERIFY(DuplicateHandle(GetCurrentProcess(), completion_port, GetCurrentProcess(), &port.handle, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    }
+
+    void wake()
+    {
+        // A wake that the loop has yet to take wakes it for this one as well.
+        if (is_pending.exchange(true, AK::MemoryOrder::memory_order_acq_rel))
+            return;
+        if (PostQueuedCompletionStatus(port.handle, 0, reinterpret_cast<ULONG_PTR>(&s_wake_packet), nullptr))
+            return;
+        is_pending.store(false, AK::MemoryOrder::memory_order_release);
+        dbgln("Failed to wake an event loop: {}", Error::from_windows_error());
+    }
+
+    OwnHandle port;
+    Atomic<bool> is_pending { false };
 };
 
 // All timers of a thread share one waitable timer, armed for the earliest deadline. Own bookkeeping (rather than a
@@ -258,7 +283,8 @@ struct EventLoopProcess {
     pid_t pid;
     ULONG_PTR completion_key;
     Function<void(pid_t)> exit_handler;
-    OwnHandle jobobject;
+    // Queued to the completion port of the thread that registered the process, once the process has exited.
+    OwnHandle wait_packet;
 };
 
 static ULONG_PTR allocate_process_completion_key()
@@ -279,19 +305,11 @@ struct ThreadData {
 
     ThreadData()
         : master_timer(make<EventLoopMasterTimer>())
-        , wake_data(make<EventLoopWake>())
     {
-        wake_data->type = CompletionType::Wake;
-        wake_data->wait_event.handle = CreateEvent(NULL, FALSE, FALSE, NULL);
-
         // Consider a way for different event loops to have a different number of threads
         iocp.handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
         VERIFY(iocp.handle);
-
-        NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&wake_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
-        VERIFY(NT_SUCCESS(status));
-        status = g_system.NtAssociateWaitCompletionPacket(wake_data->wait_packet.handle, iocp.handle, wake_data->wait_event.handle, wake_data.ptr(), NULL, 0, 0, NULL);
-        VERIFY(NT_SUCCESS(status));
+        waker = adopt_ref(*new ThreadWaker(iocp.handle));
 
         master_timer->type = CompletionType::Timer;
         // A high-resolution timer avoids rounding short deadlines up to the default ~16ms timer tick.
@@ -299,16 +317,13 @@ struct ThreadData {
         if (!master_timer->timer.handle)
             master_timer->timer.handle = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
         VERIFY(master_timer->timer.handle);
-        status = g_system.NtCreateWaitCompletionPacket(&master_timer->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
-        VERIFY(NT_SUCCESS(status));
-    }
-    ~ThreadData()
-    {
-        NTSTATUS status = g_system.NtCancelWaitCompletionPacket(wake_data->wait_packet.handle, TRUE);
+        NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&master_timer->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
         VERIFY(NT_SUCCESS(status));
     }
 
     OwnHandle iocp;
+    // Every event loop of this thread is woken through this.
+    RefPtr<ThreadWaker> waker;
 
     // A handle to AFD that sockets are polled through, opened when the first socket is watched. Its polls complete to
     // the completion port with socket_poll_packet as their key.
@@ -339,9 +354,6 @@ struct ThreadData {
     // The deadline the master timer is currently armed for, to skip redundant SetWaitableTimer calls.
     Optional<MonotonicTime> armed_deadline;
     NonnullOwnPtr<EventLoopMasterTimer> master_timer;
-
-    // The wake completion packet is posted to the thread's event loop to wake it.
-    NonnullOwnPtr<EventLoopWake> wake_data;
 };
 
 static thread_local ThreadData* s_thread_data;
@@ -404,9 +416,8 @@ static void arm_master_timer(ThreadData& thread_data)
 }
 
 EventLoopImplementationWindows::EventLoopImplementationWindows()
-    : m_wake_event(ThreadData::the()->wake_data->wait_event.handle)
+    : m_waker(*ThreadData::the()->waker)
 {
-    VERIFY(m_wake_event);
 }
 
 EventLoopImplementationWindows::~EventLoopImplementationWindows()
@@ -425,17 +436,11 @@ int EventLoopImplementationWindows::exec()
 
 static constexpr bool debug_event_loop = false;
 
-static void handle_process_message(OVERLAPPED_ENTRY const& entry)
+static void handle_process_exit(OVERLAPPED_ENTRY const& entry)
 {
-    // A job delivers its message identifier in place of the byte count, which propagates through lpNumberOfBytes to
-    // dwNumberOfBytesTransferred.
-    // See: https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port#remarks
-    DWORD const event_type = entry.dwNumberOfBytesTransferred;
-    if (event_type != JOB_OBJECT_MSG_EXIT_PROCESS && event_type != JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS)
-        return;
-
-    // A job also reports the exits of its process's descendants, which may have jobs of their own, so the exit is only
-    // taken from the job that was registered for the exiting process.
+    // The packet of a process carries the ID of the process where an operation would carry its OVERLAPPED. The ID of a
+    // process that was unregistered may name another by now, so the exit is only taken with the key it was registered
+    // under.
     auto const process_id = static_cast<pid_t>(reinterpret_cast<intptr_t>(entry.lpOverlapped));
     auto owned_process = s_processes.with_locked([&](auto& processes) -> Optional<NonnullOwnPtr<EventLoopProcess>> {
         auto process = processes.get(process_id);
@@ -485,19 +490,15 @@ static NotificationType afd_poll_events_to_notification_type(ULONG events)
 
 static void open_afd(ThreadData& thread_data)
 {
-    // Any name under \Device\Afd opens a handle that polls can be issued through.
-    static constexpr wchar_t device_name[] = L"\\Device\\Afd\\Ladybird";
-    UNICODE_STRING name {
-        .Length = sizeof(device_name) - sizeof(wchar_t),
-        .MaximumLength = sizeof(device_name),
-        .Buffer = const_cast<PWSTR>(device_name),
-    };
-    OBJECT_ATTRIBUTES attributes {};
-    attributes.Length = sizeof(attributes);
-    attributes.ObjectName = &name;
-    IO_STATUS_BLOCK io_status {};
-    NTSTATUS status = g_system.NtCreateFile(&thread_data.afd.handle, SYNCHRONIZE, &attributes, &io_status, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, 0, NULL, 0);
-    VERIFY(NT_SUCCESS(status));
+    auto poller = System::open_socket_poller();
+    if (poller.is_error()) {
+        // A process in a sandbox may be kept from opening anything by name, the device included, though it is still
+        // handed sockets to watch. It has the process that launched it open the device.
+        auto* broker = AccessBroker::the();
+        VERIFY(broker);
+        poller = broker->open_socket_poller();
+    }
+    thread_data.afd.handle = to_handle(MUST(poller));
     VERIFY(CreateIoCompletionPort(thread_data.afd.handle, thread_data.iocp.handle, reinterpret_cast<ULONG_PTR>(&thread_data.socket_poll_packet), 0));
 }
 
@@ -638,7 +639,7 @@ static void cancel_pipe_read(EventLoopPipeNotifier& notifier_data)
 static void handle_completion(ThreadData& thread_data, OVERLAPPED_ENTRY const& entry, ThreadEventQueue& event_queue)
 {
     if (is_process_completion_key(entry.lpCompletionKey)) {
-        handle_process_message(entry);
+        handle_process_exit(entry);
         return;
     }
     auto* packet = reinterpret_cast<CompletionPacket*>(entry.lpCompletionKey);
@@ -648,9 +649,10 @@ static void handle_completion(ThreadData& thread_data, OVERLAPPED_ENTRY const& e
         return;
     }
     if (packet->type == CompletionType::Wake) {
-        auto* wake_data = static_cast<EventLoopWake*>(packet);
-        NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(wake_data->wait_packet.handle, thread_data.iocp.handle, wake_data->wait_event.handle, wake_data, NULL, 0, 0, NULL);
-        VERIFY(NT_SUCCESS(status));
+        // NB: The events are processed once every packet that was taken has been handled. So, what a thread queued
+        //     before it found a wake still pending here is seen by this pump, and one that wakes the loop from here on
+        //     posts a packet of its own.
+        thread_data.waker->is_pending.store(false, AK::MemoryOrder::memory_order_release);
         return;
     }
     if (packet->type == CompletionType::Timer) {
@@ -753,7 +755,7 @@ void EventLoopImplementationWindows::quit(int code)
 
 void EventLoopImplementationWindows::wake()
 {
-    SetEvent(m_wake_event);
+    m_waker->wake();
 }
 
 static SOCKET base_socket(int fd)
@@ -934,25 +936,24 @@ void EventLoopManagerWindows::register_process(pid_t pid, ESCAPING Function<void
         if (processes.contains(pid))
             return;
 
-        HANDLE process_handle = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        // NB: Waiting for a process takes no more than the right to wait for it. A job would tell of its exit as well, but
+        //     a process can only be put in a second job if neither job limits what it may do with windows, and the
+        //     sandbox of a helper is a job that does.
+        HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
         VERIFY(process_handle);
-
-        HANDLE job_object_handle = CreateJobObject(nullptr, nullptr);
-        VERIFY(job_object_handle);
-
-        BOOL succeeded = AssignProcessToJobObject(job_object_handle, process_handle);
-        VERIFY(succeeded);
 
         auto process_data = make<EventLoopProcess>();
         process_data->process.handle = process_handle;
         process_data->pid = pid;
         process_data->completion_key = allocate_process_completion_key();
         process_data->exit_handler = move(exit_handler);
-        process_data->jobobject.handle = job_object_handle;
 
-        JOBOBJECT_ASSOCIATE_COMPLETION_PORT joacp = { .CompletionKey = reinterpret_cast<PVOID>(process_data->completion_key), .CompletionPort = thread_data->iocp.handle };
-        succeeded = SetInformationJobObject(job_object_handle, JobObjectAssociateCompletionPortInformation, &joacp, sizeof(JOBOBJECT_ASSOCIATE_COMPLETION_PORT));
-        VERIFY(succeeded);
+        NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&process_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
+        VERIFY(NT_SUCCESS(status));
+        // A process is signaled once it has exited, and stays so, which queues the packet at once for one that already
+        // has.
+        status = g_system.NtAssociateWaitCompletionPacket(process_data->wait_packet.handle, thread_data->iocp.handle, process_handle, reinterpret_cast<PVOID>(process_data->completion_key), reinterpret_cast<PVOID>(static_cast<intptr_t>(pid)), 0, 0, NULL);
+        VERIFY(NT_SUCCESS(status));
 
         processes.set(pid, move(process_data));
     });
@@ -967,9 +968,9 @@ void EventLoopManagerWindows::unregister_process(pid_t pid)
         return;
 
     auto process_data = maybe_process.release_value();
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT joacp = { .CompletionKey = nullptr, .CompletionPort = nullptr };
-    BOOL succeeded = SetInformationJobObject(process_data->jobobject.handle, JobObjectAssociateCompletionPortInformation, &joacp, sizeof(JOBOBJECT_ASSOCIATE_COMPLETION_PORT));
-    VERIFY(succeeded);
+    // This takes the packet out of the queue as well, if the process has exited meanwhile. A packet that a pump has
+    // already taken finds its process gone, and is dropped.
+    (void)g_system.NtCancelWaitCompletionPacket(process_data->wait_packet.handle, TRUE);
 }
 
 void EventLoopManagerWindows::did_post_event()

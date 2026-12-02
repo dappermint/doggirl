@@ -16,9 +16,10 @@
 #endif
 #include <Compositor/SkiaBackendContext.h>
 
+#include <core/SkGraphics.h>
 #include <core/SkSurface.h>
-#include <gpu/ganesh/GrContextOptions.h>
 #include <gpu/ganesh/GrDirectContext.h>
+#include <stdlib.h>
 
 #ifdef USE_DIRECTX
 #    include <AK/Windows.h>
@@ -48,15 +49,17 @@ constexpr bool AllocatedWithSystemAllocator<skgpu::VulkanExtensions> = true;
 
 namespace Gfx {
 
-#if defined(AK_OS_MACOS) || defined(USE_DIRECTX) || defined(USE_VULKAN)
-static constexpr size_t skia_resource_cache_limit = 256 * MiB;
-#endif
+static constexpr size_t skia_resource_cache_limit = 96 * MiB;
 static constexpr auto skia_deferred_cleanup_interval = AK::Duration::from_seconds(1);
-static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(5);
+static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(2);
+#ifdef AK_OS_MACOS
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(5);
-static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(6);
-static constexpr auto skia_resource_cache_high_watermark = 384 * MiB;
-static constexpr auto skia_resource_cache_critical_watermark = 512 * MiB;
+#else
+static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(1);
+#endif
+static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(1);
+static constexpr auto skia_resource_cache_high_watermark = 144 * MiB;
+static constexpr auto skia_resource_cache_critical_watermark = 192 * MiB;
 
 static auto& main_thread_context()
 {
@@ -113,11 +116,19 @@ static void flush_surface(SkiaBackendContext& backend_context, PaintingSurface& 
     context.flush(&surface.sk_surface(), backend_access_for(surface), flush_info);
 }
 
+// A lost GPU context can't be recovered in place, so the Compositor exits and the Browser relaunches it.
+[[noreturn]] static void exit_for_lost_gpu_context()
+{
+    warnln("Compositor: The GPU context was lost, so the Compositor exits to be relaunched");
+    _Exit(1);
+}
+
 void SkiaBackendContext::flush_and_submit(PaintingSurface& surface)
 {
     auto& context = *sk_context();
     flush_surface(*this, surface, {});
-    context.submit(GrSyncCpu::kYes);
+    if (!context.submit(GrSyncCpu::kYes))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -129,7 +140,8 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     flush_surface(*this, surface, flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -141,7 +153,8 @@ void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
     flush_info.fFinishedProc = invoke_async_flush_callback;
     flush_info.fFinishedContext = new Function<void()>(move(callback));
     context.flush(flush_info);
-    VERIFY(context.submit(GrSyncCpu::kNo));
+    if (!context.submit(GrSyncCpu::kNo))
+        exit_for_lost_gpu_context();
 
     perform_post_flush_cleanup();
 }
@@ -155,13 +168,7 @@ void SkiaBackendContext::perform_post_flush_cleanup()
     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
 
-    auto const now = MonotonicTime::now();
-    if (s_last_deferred_cleanup.has_value() && now - *s_last_deferred_cleanup < skia_deferred_cleanup_interval)
-        return;
-
-    s_last_deferred_cleanup = now;
-    context->performDeferredCleanup(skia_deferred_cleanup_resource_age);
-
+    // NB: Every flush restarts the idle timer, before the throttle below, so that it only fires once rendering stops.
     if (!m_idle_cleanup_timer) {
         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
             auto& context = *sk_context();
@@ -171,18 +178,34 @@ void SkiaBackendContext::perform_post_flush_cleanup()
     }
     m_idle_cleanup_timer->restart();
 
-    size_t resource_bytes = 0;
-    context->getResourceCacheUsage(nullptr, &resource_bytes);
-    if (resource_bytes < skia_resource_cache_high_watermark)
+    auto const now = MonotonicTime::now();
+    if (s_last_deferred_cleanup.has_value() && now - *s_last_deferred_cleanup < skia_deferred_cleanup_interval)
         return;
+
+    s_last_deferred_cleanup = now;
+    context->performDeferredCleanup(skia_deferred_cleanup_resource_age);
+
     if (s_last_aggressive_cleanup.has_value() && now - *s_last_aggressive_cleanup < skia_aggressive_cleanup_interval)
         return;
 
-    s_last_aggressive_cleanup = now;
-    context->performDeferredCleanup(std::chrono::milliseconds(0));
+    size_t resource_bytes = 0;
     context->getResourceCacheUsage(nullptr, &resource_bytes);
-    if (resource_bytes >= skia_resource_cache_critical_watermark)
+    if (resource_bytes >= skia_resource_cache_high_watermark) {
+        s_last_aggressive_cleanup = now;
+        context->performDeferredCleanup(std::chrono::milliseconds(0));
+        context->getResourceCacheUsage(nullptr, &resource_bytes);
+        if (resource_bytes >= skia_resource_cache_critical_watermark)
+            context->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+        return;
+    }
+
+    // NB: During continuous video playback or animations, m_idle_cleanup_timer keeps resetting and never fires.
+    //     When the cache exceeds its target limit, purge unlocked scratch resources so transient GPU textures do not
+    //     accumulate while leaving hot scratch textures intact when usage is under budget.
+    if (resource_bytes > skia_resource_cache_limit) {
+        s_last_aggressive_cleanup = now;
         context->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+    }
 }
 
 size_t SkiaBackendContext::resource_cache_bytes() const
@@ -200,6 +223,11 @@ bool SkiaBackendContext::can_hold_texture_of_size(IntSize size) const
         return false;
     auto max_texture_size = context->maxTextureSize();
     return size.width() <= max_texture_size && size.height() <= max_texture_size;
+}
+
+void SkiaBackendContext::initialize_cpu_raster_for_this_cpu()
+{
+    SkGraphics::Init();
 }
 
 void SkiaBackendContext::initialize_gpu_backend(Optional<GpuDeviceIdentity> const& preferred_device)
@@ -363,10 +391,7 @@ RefPtr<SkiaBackendContext> SkiaBackendContext::create_vulkan_context(VulkanConte
     backend_context.fMemoryAllocator = create_skia_vulkan_memory_allocator(vulkan_context);
     VERIFY(backend_context.fMemoryAllocator);
 
-    GrContextOptions options;
-    options.fReduceOpsTaskSplitting = GrContextOptions::Enable::kNo;
-
-    sk_sp<GrDirectContext> ctx = GrDirectContexts::MakeVulkan(backend_context, options);
+    sk_sp<GrDirectContext> ctx = GrDirectContexts::MakeVulkan(backend_context);
     VERIFY(ctx);
     ctx->setResourceCacheLimit(skia_resource_cache_limit);
     return adopt_ref(*new SkiaVulkanBackendContext(ctx, vulkan_context, move(extensions)));

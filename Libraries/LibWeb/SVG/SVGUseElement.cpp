@@ -5,16 +5,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapHashTable.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Namespace.h>
@@ -27,10 +26,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGUseElement);
-
-SVGUseElement::SVGUseElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGUseElement::SVGUseElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -121,7 +118,7 @@ void SVGUseElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancest
     //     shadow tree that is being discarded. inserted() processes the URL again.
     if (!is_connected() && m_load_event_delayer.has_value()) {
         stop_using_resource_document();
-        set_href({});
+        m_href = {};
     }
 }
 
@@ -134,20 +131,20 @@ void SVGUseElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_
 
     auto was_in_document_tree = old_ancestor->root().is_document();
     auto is_in_document_tree = root().is_document();
-    if (was_in_document_tree == is_in_document_tree)
-        return;
-
-    if (was_in_document_tree) {
+    if (was_in_document_tree && !is_in_document_tree)
         unregister_for_referenced_element_changes();
+    else if (!was_in_document_tree && is_in_document_tree)
+        register_for_referenced_element_changes();
+
+    // A move into another node tree may change the element our reference resolves to.
+    if (auto instance_root = this->instance_root()) {
+        if (instance_root->corresponding_element().ptr() != referenced_element().ptr())
+            request_reclone();
         return;
     }
 
-    register_for_referenced_element_changes();
-
-    if (!instance_root()
-        && m_href.has_value() && m_href->fragment().has_value() && is_referenced_element_same_document()) {
-        clone_element_tree_as_our_shadow_tree(referenced_element());
-    }
+    if (auto to_clone = referenced_element())
+        clone_element_tree_as_our_shadow_tree(to_clone);
 }
 
 void SVGUseElement::finalize()
@@ -164,40 +161,13 @@ void SVGUseElement::register_for_referenced_element_changes()
     if (m_list_node.is_in_list())
         return;
     document().register_svg_use_element({}, *this);
-    if (m_cached_fragment_id.has_value()) {
-        document().register_svg_use_element_fragment_id({}, *m_cached_fragment_id, *this);
-        m_registered_in_fragment_id_map = true;
-    }
 }
 
 void SVGUseElement::unregister_for_referenced_element_changes()
 {
-    if (m_registered_in_fragment_id_map) {
-        if (m_cached_fragment_id.has_value())
-            document().unregister_svg_use_element_fragment_id({}, *m_cached_fragment_id, *this);
-        m_registered_in_fragment_id_map = false;
-    }
     if (!m_list_node.is_in_list())
         return;
     document().unregister_svg_use_element({}, *this);
-}
-
-void SVGUseElement::set_href(Optional<URL::URL> href)
-{
-    if (m_registered_in_fragment_id_map) {
-        if (m_cached_fragment_id.has_value())
-            document().unregister_svg_use_element_fragment_id({}, *m_cached_fragment_id, *this);
-        m_registered_in_fragment_id_map = false;
-    }
-    m_href = move(href);
-    if (m_href.has_value() && m_href->fragment().has_value())
-        m_cached_fragment_id = decode_fragment_identifier(*m_href->fragment());
-    else
-        m_cached_fragment_id = {};
-    if (m_list_node.is_in_list() && m_cached_fragment_id.has_value()) {
-        document().register_svg_use_element_fragment_id({}, *m_cached_fragment_id, *this);
-        m_registered_in_fragment_id_map = true;
-    }
 }
 
 void SVGUseElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -242,7 +212,7 @@ void SVGUseElement::process_the_url(Optional<Utf16String> const& href)
     // it with the document base URL. If all parts other than the target fragment are equal, this is
     // a same-document URL reference, and processing the URL must continue as indicated in Identifying
     // the target element with the current document as the referenced document.
-    set_href(document_containing_reference().encoding_parse_url(href.value_or({})));
+    m_href = document_containing_reference().encoding_parse_url(href.value_or({}));
     if (m_href.has_value() && is_referenced_element_same_document()) {
         clone_element_tree_as_our_shadow_tree(referenced_element());
         return;
@@ -315,11 +285,12 @@ void SVGUseElement::svg_element_changed_before_parsing_complete(SVGElement& svg_
 
 void SVGUseElement::svg_element_removed(SVGElement& svg_element)
 {
-    if (!m_cached_fragment_id.has_value() || !m_href.has_value() || !is_referenced_element_same_document()) {
+    if (!m_href.has_value() || !m_href->fragment().has_value() || !is_referenced_element_same_document()) {
         return;
     }
 
-    if (svg_element.id() == m_cached_fragment_id) {
+    auto id = decode_fragment_identifier(*m_href->fragment());
+    if (svg_element.get_attribute_value("id"_utf16_fly_string) == id) {
         shadow_root()->remove_all_children();
     }
 }
@@ -327,23 +298,38 @@ void SVGUseElement::svg_element_removed(SVGElement& svg_element)
 // https://svgwg.org/svg2-draft/linking.html#processingURL-target
 GC::Ptr<DOM::Element> SVGUseElement::referenced_element() const
 {
-    if (!m_href.has_value() || !m_cached_fragment_id.has_value())
+    if (!m_href.has_value())
         return nullptr;
 
-    if (is_referenced_element_same_document())
-        return document_containing_reference().get_element_by_id(*m_cached_fragment_id);
+    if (!m_href->fragment().has_value())
+        return nullptr;
+
+    if (is_referenced_element_same_document()) {
+        auto id = decode_fragment_identifier(*m_href->fragment());
+        // NB: A same-document reference resolves in the node tree that contains the use element, so a use element in
+        //     a shadow tree references elements in that shadow tree. An element instance resolves its reference in the
+        //     tree of its corresponding element, or, once unlinked from it, in the tree of the use element whose
+        //     shadow tree it is in.
+        DOM::Node const* node_containing_reference = corresponding_element() ? static_cast<DOM::Node const*>(corresponding_element().ptr()) : this;
+        auto const* shadow_root = as_if<DOM::ShadowRoot>(node_containing_reference->root());
+        while (shadow_root && shadow_root->host() && is<SVGUseElement>(*shadow_root->host()))
+            shadow_root = as_if<DOM::ShadowRoot>(shadow_root->host()->root());
+        if (shadow_root)
+            return shadow_root->get_element_by_id(id);
+        return document_containing_reference().get_element_by_id(id);
+    }
 
     if (!m_resource_document || !m_resource_document->document())
         return nullptr;
 
-    return m_resource_document->document()->get_element_by_id(*m_cached_fragment_id);
+    return m_resource_document->document()->get_element_by_id(decode_fragment_identifier(*m_href->fragment()));
 }
 
 void SVGUseElement::discard_the_url()
 {
     clone_element_tree_as_our_shadow_tree(nullptr);
     stop_using_resource_document();
-    set_href({});
+    m_href = {};
 }
 
 void SVGUseElement::stop_using_resource_document()
@@ -511,11 +497,6 @@ bool SVGUseElement::would_create_circular_reference_impl(
 GC::Ptr<SVGElement> SVGUseElement::instance_root() const
 {
     return const_cast<DOM::ShadowRoot&>(*shadow_root()).first_child_of_type<SVGElement>();
-}
-
-CSS::ElementBoxKind SVGUseElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgGraphics;
 }
 
 }

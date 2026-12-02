@@ -6,6 +6,7 @@
 
 #include <AK/Debug.h>
 #include <AK/Utf16String.h>
+#include <LibCore/DirIterator.h>
 #include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
 #include <LibFileSystem/FileSystem.h>
@@ -29,13 +30,23 @@ static constexpr StringView cache_directory_for_mode(DiskCache::Mode mode)
     VERIFY_NOT_REACHED();
 }
 
+LexicalPath DiskCache::directory_for(Mode mode, LexicalPath const& cache_root)
+{
+    return cache_root.append(cache_directory_for_mode(mode));
+}
+
 ErrorOr<Optional<DiskCache>> DiskCache::create(Mode mode, LexicalPath const& cache_root)
 {
-    auto cache_directory = cache_root.append(cache_directory_for_mode(mode));
+    auto cache_directory = directory_for(mode, cache_root);
 
-    // Start with a clean slate in test mode. The index is in-memory, but the cache files themselves are leftover.
-    if (mode == Mode::Testing)
-        remove(mode, cache_root);
+    // Start with a clean slate in test mode. The index is in-memory, but the cache files themselves are leftover. The
+    // directory itself stays, as whoever launched this process may have set it up for the sandbox of this process,
+    // and a new directory in its place would not be set up.
+    if (mode == Mode::Testing) {
+        Core::DirIterator leftovers { cache_directory.string(), Core::DirIterator::Flags::SkipParentAndBaseDir };
+        while (leftovers.has_next())
+            (void)FileSystem::remove(leftovers.next_full_path(), FileSystem::RecursionMode::Allowed);
+    }
 
     TRY(Core::Directory::create(cache_directory, Core::Directory::CreateDirectories::Yes));
 
@@ -57,7 +68,7 @@ ErrorOr<Optional<DiskCache>> DiskCache::create(Mode mode, LexicalPath const& cac
 
 void DiskCache::remove(Mode mode, LexicalPath const& cache_root)
 {
-    (void)FileSystem::remove(cache_root.append(cache_directory_for_mode(mode)).string(), FileSystem::RecursionMode::Allowed);
+    (void)FileSystem::remove(directory_for(mode, cache_root).string(), FileSystem::RecursionMode::Allowed);
 }
 
 DiskCache::DiskCache(Mode mode, NonnullRefPtr<Database::Database> database, LexicalPath cache_directory, CacheIndex index)

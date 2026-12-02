@@ -376,7 +376,6 @@ pub(crate) fn get_promise_for_wait_for_all(vm: &Vm, realm: Gc<Realm>, promises: 
 /// The state of waiting for all of some promises, https://webidl.spec.whatwg.org/#wait-for-all, whose success and
 /// failure steps settle `promise`.
 #[derive(Trace)]
-#[gc(crate = libjs_rust)]
 struct WaitForAll {
     promise: WebIdlPromise,
     realm: Gc<Realm>,
@@ -605,7 +604,7 @@ pub(crate) fn deferred_invoke<C: Trace + Clone + 'static>(vm: &Vm, captures: C, 
 
 /// Performs the steps with the captures in parallel, https://html.spec.whatwg.org/multipage/infrastructure.html#in-parallel,
 /// with an execution context of the realm on the stack.
-pub(crate) fn in_parallel<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Realm>, captures: C, steps: fn(&Vm, C)) {
+pub(crate) fn in_parallel<C: Trace + Clone + 'static>(vm: &Vm, realm: Gc<Realm>, captures: C, steps: fn(&Vm, C)) {
     let cell = pending_steps(vm, captures, steps);
     // SAFETY: The realm and the cell are live.
     unsafe { web_bindings_run_in_parallel(realm.as_ptr().cast(), cell, run_pending_steps) };

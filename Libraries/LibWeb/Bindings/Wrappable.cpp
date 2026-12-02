@@ -27,6 +27,11 @@ namespace Web::Bindings {
 
 Wrappable::Wrappable() = default;
 
+Wrappable::Wrappable(EmbedderTypeIdIsWritten tag)
+    : JS::Cell(tag)
+{
+}
+
 struct PreservedWrapper {
     GC::Weak<WrapperWorld> world;
     GC::Ptr<JS::HostObject> wrapper;
@@ -38,8 +43,9 @@ static HashMap<GCAllocatedWrappable*, Vector<PreservedWrapper>>& non_main_world_
     return *preserved_wrappers;
 }
 
-GCAllocatedWrappable::~GCAllocatedWrappable()
+void GCAllocatedWrappable::finalize()
 {
+    Base::finalize();
     if (has_non_main_world_preserved_wrappers()) [[unlikely]]
         non_main_world_preserved_wrappers().remove(this);
 }
@@ -72,6 +78,11 @@ void Wrappable::visit_edges(GC::Cell::Visitor& visitor)
 void GCAllocatedWrappable::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
+    visit_preserved_wrapper_edges(visitor);
+}
+
+void GCAllocatedWrappable::visit_preserved_wrapper_edges(GC::Cell::Visitor& visitor)
+{
     if (main_world_wrapper_is_preserved()) {
         VERIFY(m_main_world_wrapper);
         visitor.visit(*m_main_world_wrapper);
@@ -111,7 +122,6 @@ void Wrappable::set_cached_main_world_wrapper(JS::HostObject& wrapper)
     }
 
     m_main_world_wrapper = wrapper;
-    mark_needs_destruction();
 }
 
 void Wrappable::clear_cached_main_world_wrapper(JS::HostObject const& wrapper)
@@ -223,8 +233,7 @@ void preserve_wrapper(Wrappable& wrappable, JS::HostObject& wrapper)
     if (wrappable.is_owned_by_rust_interface_object())
         return;
 
-    VERIFY(wrappable.is_gc_allocated_wrappable());
-    auto& gc_allocated_wrappable = static_cast<GCAllocatedWrappable&>(wrappable);
+    auto& gc_allocated_wrappable = as<GCAllocatedWrappable>(wrappable);
     auto& world = host_defined_wrapper_world(wrapper.shape().realm());
 
     // Script can still run against a detached world's realm (e.g. a pending microtask after
@@ -265,8 +274,7 @@ bool wrapper_is_preserved(JS::HostObject const& wrapper)
     //     wrappable.
     if (wrappable->is_owned_by_rust_interface_object())
         return host_defined_wrapper_world(wrapper.shape().realm()).is_main_world();
-    VERIFY(wrappable->is_gc_allocated_wrappable());
-    auto const& gc_allocated_wrappable = static_cast<GCAllocatedWrappable const&>(*wrappable);
+    auto const& gc_allocated_wrappable = as<GCAllocatedWrappable>(*wrappable);
 
     auto& world = host_defined_wrapper_world(wrapper.shape().realm());
     if (world.is_main_world())

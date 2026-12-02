@@ -24,7 +24,7 @@ use libjs_jit::artifact::Patch;
 #[cfg(windows)]
 use ak::windows_code_memory;
 
-const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+const CHUNK_SIZE: usize = 1024 * 1024;
 const ALLOCATION_ALIGNMENT: usize = 64;
 
 /// How much of the start of a chunk holds no code.
@@ -382,7 +382,7 @@ impl FreeBlock {
     }
 }
 
-/// A first-fit allocator over chunks that stay mapped until the allocator goes away. Free blocks are kept sorted by
+/// A first-fit allocator over chunks, which stay mapped while they hold code. Free blocks are kept sorted by
 /// address and coalesced within their chunk. Chunks that the kernel happened to map next to each other may differ in
 /// how their writes are protected (see `write_codes_in_chunk()`), so no block, and no allocation, spans two of them.
 #[derive(Default)]
@@ -464,21 +464,41 @@ impl CodeAllocator {
         let merge_right = index < self.free_blocks.len()
             && self.free_blocks[index].chunk == chunk
             && end == self.free_blocks[index].start;
-        match (merge_left, merge_right) {
+        let merged_index = match (merge_left, merge_right) {
             (true, true) => {
                 let right_size = self.free_blocks[index].size;
                 self.free_blocks[index - 1].size += size + right_size;
                 self.free_blocks.remove(index);
+                index - 1
             }
             (true, false) => {
                 self.free_blocks[index - 1].size += size;
+                index - 1
             }
             (false, true) => {
                 self.free_blocks[index].start = start;
                 self.free_blocks[index].size += size;
+                index
             }
             (false, false) => {
                 self.free_blocks.insert(index, FreeBlock { start, size, chunk });
+                index
+            }
+        };
+        // Unmap completely empty chunks so flushed JIT code returns memory to the OS, but keep one empty chunk mapped
+        // so code that comes and goes at the boundary between chunks does not map and unmap one each time.
+        let is_empty = |chunks: &[Chunk], block: &FreeBlock| block.size == chunks[block.chunk].size - CHUNK_HEADER_SIZE;
+        let another_chunk_is_empty = self
+            .free_blocks
+            .iter()
+            .any(|block| block.chunk != chunk && is_empty(&self.chunks, block));
+        if another_chunk_is_empty && is_empty(&self.chunks, &self.free_blocks[merged_index]) {
+            self.free_blocks.remove(merged_index);
+            self.chunks.remove(chunk);
+            for block in &mut self.free_blocks {
+                if block.chunk > chunk {
+                    block.chunk -= 1;
+                }
             }
         }
     }
@@ -662,6 +682,6 @@ impl Drop for ExecutableMemory {
 fn write_perf_map_entry(address: *const u8, size: usize, name: &str) {
     let name = if name.is_empty() { "<anonymous>" } else { name };
     if ak::perf_map::write_perf_map_entry(address as usize, size, &format!("JIT {name}")).is_err() {
-        eprintln!("LIBJS_JIT: Unable to write /tmp/perf-{}.map", std::process::id());
+        ak::warnln!("LIBJS_JIT: Unable to write /tmp/perf-{}.map", std::process::id());
     }
 }

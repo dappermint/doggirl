@@ -19,7 +19,6 @@ class SVGUseElement final
     : public SVGGraphicsElement
     , public SVGURIReferenceMixin<SupportsXLinkHref::Yes> {
     WEB_WRAPPABLE(SVGUseElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGUseElement);
 
 public:
     virtual ~SVGUseElement() override = default;
@@ -50,7 +49,7 @@ public:
     GC::Ptr<SVGElement> instance_root() const;
 
 private:
-    SVGUseElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGUseElement(DOM::RustMadePrefix);
 
     virtual void initialize_element() override;
     virtual void visit_edges(Cell::Visitor&) override;
@@ -59,10 +58,6 @@ private:
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    virtual bool is_svg_use_element() const override { return true; }
-
-    virtual CSS::ElementBoxKind box_kind() const override;
 
     virtual bool needs_preparation_for_style_computation() const override { return m_reclone_pending; }
     virtual void prepare_for_style_computation() override;
@@ -86,14 +81,11 @@ private:
     bool would_create_circular_reference_impl(Element const& target, GC::HeapHashTable<GC::Ref<Element const>>& visited) const;
     void register_for_referenced_element_changes();
     void unregister_for_referenced_element_changes();
-    void set_href(Optional<URL::URL>);
 
     bool m_needs_parsing_complete_reclone { false };
     bool m_reclone_pending { false };
-    bool m_registered_in_fragment_id_map { false };
 
     Optional<URL::URL> m_href;
-    Optional<Utf16FlyString> m_cached_fragment_id;
 
     GC::Ptr<DOM::DocumentObserver> m_document_observer;
     GC::Ptr<SVGResourceDocument> m_resource_document;
@@ -105,12 +97,5 @@ private:
 public:
     using DocumentUseElementList = IntrusiveList<&SVGUseElement::m_list_node>;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGUseElement>() const { return is_svg_use_element(); }
 
 }

@@ -77,7 +77,9 @@ static void apply_case_mapping_to(Utf16View const& string, CaseMapping mapping, 
         source_length = owned_source->length();
     }
 
-    char const* locale_name = nullptr;
+    // NB: An empty name is ICU's root locale, which no language tailors. A null name would be the default locale of the
+    //     process, which maps an English i to a dotted capital I on a Turkish system.
+    char const* locale_name = "";
     if (locale.has_value()) {
         auto locale_string = MUST(locale->to_utf8(AllowLonelySurrogates::Yes));
         if (auto locale_data = LocaleData::for_locale(locale_string.bytes_as_string_view()); locale_data.has_value())

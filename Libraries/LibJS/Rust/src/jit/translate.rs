@@ -23,11 +23,10 @@
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
-use crate::layout::shape::Shape;
+use libgc_api::Trace;
 use libjs_abi::register;
 use libjs_jit::code::{CALLEE_SLOT, Repr, ResumeMode, SiteKind, ValueLocation, VirtualObjectDescriptorKind};
 use libjs_jit::snapshot::CellId;
-use libjs_runtime_macros::Trace;
 
 use super::allocation::{clone_function, sample_in};
 use super::code::{
@@ -46,6 +45,7 @@ use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
+use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{create_mapped_arguments_object, create_unmapped_arguments_object};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -537,7 +537,7 @@ pub(super) fn create_arguments_object(vm: &Vm, frame: &ExecutionContext, mapped:
     Value::from_object(create_mapped_arguments_object(
         vm,
         function,
-        ecmascript_function.mapped_argument_names(),
+        ecmascript_function.shared_data(),
         passed_arguments,
         frame.variable_environment().expect("a function runs in an environment"),
     ))
@@ -742,7 +742,7 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
         // NB: The code is identified by its executable and how often that executable's code was discarded before.
         let stress = if is_stress_exit { " (stress)" } else { "" };
         if executable == compiled_executable {
-            eprintln!(
+            ak::warnln!(
                 "JIT exit: {} pc {} {:?}{stress}, code {:p}/{}",
                 super::describe_executable(&executable),
                 frame_state.pc(),
@@ -751,7 +751,7 @@ pub(super) fn exit(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, ind
                 compiled_executable.jit_discard_count()
             );
         } else {
-            eprintln!(
+            ak::warnln!(
                 "JIT exit: {} pc {} {:?}{stress}, inlined into {}, code {:p}/{}",
                 super::describe_executable(&executable),
                 frame_state.pc(),
@@ -1194,7 +1194,7 @@ fn note_legacy_arguments_read(vm: &Vm, root: &ExecutionContext, code: &JitCode, 
         compiled_executable.note_learned_jit_exit_site();
     }
     if vm.jit.options.log_exits && !code.is_invalidated() {
-        eprintln!(
+        ak::warnln!(
             "JIT invalidate: {}, legacy arguments of {} read at pc {}",
             super::describe_executable(&compiled_executable),
             super::describe_executable(&executable),

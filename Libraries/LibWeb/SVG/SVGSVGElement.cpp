@@ -6,7 +6,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -27,10 +26,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR_WITH_BATCH_DESTRUCTOR(SVGSVGElement);
-
-SVGSVGElement::SVGSVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, qualified_name)
+SVGSVGElement::SVGSVGElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -61,7 +58,6 @@ void SVGSVGElement::adopted_from(DOM::Document& old_document)
     // A time container follows the document timeline of the document it was created for, so an adopted svg element
     // creates a new one once it is inserted.
     m_time_container = nullptr;
-    m_cached_fallback_view_box_for_svg_as_image = {};
 }
 
 void SVGSVGElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
@@ -78,11 +74,6 @@ void SVGSVGElement::create_time_container_if_outermost()
         return;
     m_time_container = SMILTimeContainer::create(document());
     document().begin_smil_time_container_once_loaded(*m_time_container);
-}
-
-CSS::ElementBoxKind SVGSVGElement::box_kind() const
-{
-    return CSS::ElementBoxKind::SvgSvg;
 }
 
 Optional<CSS::Length> SVGSVGElement::width_attribute_length() const
@@ -132,11 +123,11 @@ void SVGSVGElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16
 
     if (name.equals_ignoring_ascii_case(SVG::AttributeNames::width)) {
         m_cached_width_attribute_length = {};
-        m_cached_fallback_view_box_for_svg_as_image = {};
+        update_fallback_view_box_for_svg_as_image();
     }
     if (name.equals_ignoring_ascii_case(SVG::AttributeNames::height)) {
         m_cached_height_attribute_length = {};
-        m_cached_fallback_view_box_for_svg_as_image = {};
+        update_fallback_view_box_for_svg_as_image();
     }
 }
 
@@ -218,14 +209,12 @@ void SVGSVGElement::children_changed(ChildrenChangedMetadata const&)
     }
 }
 
-Optional<ViewBox> SVGSVGElement::fallback_view_box_for_svg_as_image() const
+void SVGSVGElement::update_fallback_view_box_for_svg_as_image()
 {
-    if (m_cached_fallback_view_box_for_svg_as_image.has_value())
-        return *m_cached_fallback_view_box_for_svg_as_image;
-
     // AD-HOC: This creates a fallback viewBox for SVGs used as images.
     //         If the <svg> element has width and height, but no viewBox,
     //         we fall back to a synthetic viewBox="0 0 width height".
+
     Optional<double> width;
     Optional<double> height;
 
@@ -237,11 +226,11 @@ Optional<ViewBox> SVGSVGElement::fallback_view_box_for_svg_as_image() const
     if (auto height_length = height_attribute_length(); height_length.has_value())
         height = height_length->to_px(resolution_context).to_double();
 
-    Optional<ViewBox> result;
-    if (width.has_value() && width.value() > 0 && height.has_value() && height.value() > 0)
-        result = ViewBox { 0, 0, width.value(), height.value() };
-    m_cached_fallback_view_box_for_svg_as_image = result;
-    return result;
+    if (width.has_value() && width.value() > 0 && height.has_value() && height.value() > 0) {
+        m_fallback_view_box_for_svg_as_image = ViewBox { 0, 0, width.value(), height.value() };
+    } else {
+        m_fallback_view_box_for_svg_as_image = {};
+    }
 }
 
 // The active view is the one input to the published attribute facts that no attribute of this element names, so
@@ -280,8 +269,8 @@ Optional<ViewBox> SVGSVGElement::active_view_box() const
         return view_box;
 
     // NOTE: If the parent is a document, we're an <svg> element used as an image.
-    if (parent() && parent()->is_document())
-        return fallback_view_box_for_svg_as_image();
+    if (parent() && parent()->is_document() && m_fallback_view_box_for_svg_as_image.has_value())
+        return m_fallback_view_box_for_svg_as_image;
 
     return {};
 }

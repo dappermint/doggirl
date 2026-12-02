@@ -29,13 +29,8 @@ class WEB_API SVGElement
     , public HTML::GlobalEventHandlers
     , public HTML::HTMLOrSVGOrMathMLElement<SVGElement> {
     WEB_WRAPPABLE(SVGElement, DOM::Element);
-    GC_DECLARE_ALLOCATOR(SVGElement);
 
 public:
-    virtual bool requires_svg_container() const override { return true; }
-
-    virtual CSS::ElementBoxKind box_kind() const override;
-
     // ^EventTarget
     virtual bool is_focusable() const override;
 
@@ -55,9 +50,7 @@ public:
 
     // Republishes the element's parsed attributes to the layout node arena, which is where a running
     // layout pass reads them.
-    bool attribute_affects_svg_attribute_facts(Utf16FlyString const& local_name) const;
     void publish_svg_attribute_facts();
-    void synchronize_dirty_presentation_attribute_style(Badge<DOM::Document>);
 
     bool is_resource_element() const;
     bool is_referenceable_in_display_none_subtree() const;
@@ -67,18 +60,21 @@ public:
 
     virtual bool is_presentational_hint(Utf16FlyString const&) const final override;
     virtual void apply_presentational_hints(Vector<CSS::StyleProperty>&) const final override;
-    virtual bool updates_presentational_hints_incrementally() const final override { return true; }
+    virtual bool publishes_presentational_hints_on_arrival() const final override { return true; }
+    Vector<CSS::StyleProperty> const& presentation_attribute_style() const;
+    void publish_presentation_attribute_style();
 
     virtual SVGFitToViewBox const* fit_to_view_box() const { return nullptr; }
 
     void register_resource_box_referencing_element(Badge<DOM::CommitMessages>, DOM::Element&);
     void mark_resource_box_referencing_elements_for_content_change();
+    void update_boxes_clipped_by_enclosing_clip_path_after_style_change(Layout::BegunRead const&, CSS::InstalledStyle const& old_style, CSS::InstalledStyle const& new_style);
     void note_svg_paint_resource_description_may_have_changed();
 
     RefPtr<CSS::StyleValue const> parse_presentation_attribute(CSS::PropertyID, Utf16View) const;
 
 protected:
-    SVGElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
@@ -101,11 +97,7 @@ private:
     // ^HTML::GlobalEventHandlers
     virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const&) override { return *this; }
 
-    virtual bool is_svg_element() const final { return true; }
-
-    Vector<CSS::StyleProperty> const& presentation_attribute_style() const;
     void update_presentation_attribute_style(Utf16FlyString const& name, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_);
-    void publish_presentation_attribute_style();
 
     enum class ElementInstancesToInvalidate {
         All,
@@ -116,7 +108,6 @@ private:
     GC::Ptr<SVGAnimatedString> m_class_name_animated_string;
 
     mutable Optional<Vector<CSS::StyleProperty>> m_presentation_attribute_style;
-    bool m_presentation_attribute_style_dirty { false };
 
     // Many reflecting attributes are marked as SameObject so we cache the objects we create here.
     HashMap<Utf16FlyString, GC::Ref<SVGAnimatedLength>> m_reflected_attribute_cache;
@@ -127,12 +118,5 @@ private:
     // boxes are not attached under this element's own layout position.
     Vector<GC::Weak<DOM::Element>> m_resource_box_referencing_elements;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGElement>() const { return is_svg_element_wrappable(); }
 
 }

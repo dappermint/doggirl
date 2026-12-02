@@ -8,6 +8,10 @@
 #include <AK/ByteString.h>
 #include <AK/Enumerate.h>
 #include <AK/Format.h>
+#include <AK/Optional.h>
+#include <AK/ScopeGuard.h>
+#include <AK/Time.h>
+#include <AK/Vector.h>
 #include <LibPlatformFeatures/SystemFacts.h>
 #include <RequestServer/AIA.h>
 #include <RequestServer/CURL.h>
@@ -19,7 +23,66 @@
 #include <openssl/x509v3.h>
 #include <string.h>
 
+#if defined(AK_OS_WINDOWS)
+#    include <RequestServer/SystemTrustWindows.h>
+#endif
+
 namespace RequestServer {
+
+// The cipher suites that browsers offer, in their order of preference.
+static constexpr Array s_tls13_cipher_suites = {
+    "TLS_AES_128_GCM_SHA256"sv,
+    "TLS_AES_256_GCM_SHA384"sv,
+    "TLS_CHACHA20_POLY1305_SHA256"sv,
+};
+
+static constexpr Array s_tls12_cipher_suites = {
+    "ECDHE-ECDSA-AES128-GCM-SHA256"sv,
+    "ECDHE-RSA-AES128-GCM-SHA256"sv,
+    "ECDHE-ECDSA-AES256-GCM-SHA384"sv,
+    "ECDHE-RSA-AES256-GCM-SHA384"sv,
+    "ECDHE-ECDSA-CHACHA20-POLY1305"sv,
+    "ECDHE-RSA-CHACHA20-POLY1305"sv,
+    // Servers that support none of the suites above need one of these.
+    "ECDHE-RSA-AES128-SHA"sv,
+    "ECDHE-RSA-AES256-SHA"sv,
+    "AES128-GCM-SHA256"sv,
+    "AES256-GCM-SHA384"sv,
+    "AES128-SHA"sv,
+    "AES256-SHA"sv,
+};
+
+struct CipherSuiteLists {
+    ByteString tls13;
+    ByteString tls12;
+};
+
+// The host's OpenSSL configuration can disable cipher suites, and we leave those out of what we offer.
+static CipherSuiteLists const& enabled_cipher_suites()
+{
+    static CipherSuiteLists const lists = [] {
+        auto* context = SSL_CTX_new(TLS_client_method());
+        ScopeGuard free_context = [&] { SSL_CTX_free(context); };
+        auto* enabled = context ? SSL_CTX_get_ciphers(context) : nullptr;
+
+        Vector<StringView> enabled_names;
+        for (int i = 0; i < sk_SSL_CIPHER_num(enabled); ++i) {
+            auto const* name = SSL_CIPHER_get_name(sk_SSL_CIPHER_value(enabled, i));
+            enabled_names.append({ name, strlen(name) });
+        }
+
+        auto join_enabled = [&](ReadonlySpan<StringView> cipher_suites) {
+            Vector<StringView> names;
+            for (auto cipher_suite : cipher_suites) {
+                if (enabled_names.contains_slow(cipher_suite))
+                    names.append(cipher_suite);
+            }
+            return ByteString::join(':', names);
+        };
+        return CipherSuiteLists { join_enabled(s_tls13_cipher_suites), join_enabled(s_tls12_cipher_suites) };
+    }();
+    return lists;
+}
 
 ErrorOr<void> initialize_libcurl()
 {
@@ -28,6 +91,9 @@ ErrorOr<void> initialize_libcurl()
         warnln("curl_global_init failed: {}", curl_easy_strerror(result));
         return Error::from_string_literal("Failed to initialize libcurl");
     }
+
+    // OpenSSL reads its configuration for this, which the sandbox may not allow later.
+    (void)enabled_cipher_suites();
     return {};
 }
 
@@ -65,6 +131,48 @@ static void share_certificate_store(SSL_CTX* ssl_context)
 }
 #endif
 
+#ifdef AK_OS_WINDOWS
+// curl reads the certificates that Windows trusts when it is asked to, and opens the stores that they are in as
+// something to write to as well. The system refuses that to a process of low integrity, which RequestServer is in its
+// sandbox, and curl then goes on with no certificate that it trusts, so it would turn every server away. The stores
+// can still be opened to be read, so they are read here, and what is in them is added to what curl trusts. They are
+// read again as often as curl would read them again.
+static void trust_certificates_of_system(SSL_CTX* ssl_context)
+{
+    static constexpr auto s_lifetime_of_certificates = AK::Duration::from_seconds(24 * 60 * 60);
+    static Vector<X509*> s_certificates;
+    static Optional<MonotonicTime> s_expiry_of_certificates;
+
+    auto now = MonotonicTime::now_coarse();
+    if (!s_expiry_of_certificates.has_value() || now >= *s_expiry_of_certificates) {
+        Vector<X509*> certificates;
+        for (auto const& encoded_certificate : certificates_trusted_by_system()) {
+            auto const* bytes = encoded_certificate.data();
+            if (auto* certificate = d2i_X509(nullptr, &bytes, static_cast<long>(encoded_certificate.size())))
+                certificates.append(certificate);
+            else
+                ERR_clear_error();
+        }
+
+        // NB: Stores that could not be read leave what was read before, and are read again for the next connection.
+        if (!certificates.is_empty()) {
+            for (auto* certificate : s_certificates)
+                X509_free(certificate);
+            s_certificates = move(certificates);
+            s_expiry_of_certificates = now + s_lifetime_of_certificates;
+        }
+    }
+
+    // NB: The store takes a reference of its own to what it is given. curl shares a store between connections, so a
+    //     certificate may be in it already, which OpenSSL does not take for an error.
+    auto* store = SSL_CTX_get_cert_store(ssl_context);
+    for (auto* certificate : s_certificates) {
+        if (X509_STORE_add_cert(store, certificate) != 1)
+            ERR_clear_error();
+    }
+}
+#endif
+
 // curl matches the server's certificate against its Common Name when the certificate has no DNS or IP subject
 // alternative name. Fail verification of such certificates, so that only subject alternative names identify a server.
 static int verify_server_certificate_has_subject_alt_name(int preverify_ok, X509_STORE_CTX* context)
@@ -89,6 +197,15 @@ static int verify_server_certificate_has_subject_alt_name(int preverify_ok, X509
     return 0;
 }
 
+static Optional<StringView> openssl_version_used_by_curl()
+{
+    auto const* version_info = curl_version_info(CURLVERSION_NOW);
+    VERIFY(version_info);
+    if (!version_info->ssl_version)
+        return {};
+    return PlatformFeatures::OpenSSLFacts::openssl_version_from_curl_ssl_version({ version_info->ssl_version, strlen(version_info->ssl_version) });
+}
+
 // Our SSL context callbacks require OpenSSL's SSL_CTX.
 static bool curl_uses_openssl()
 {
@@ -97,11 +214,7 @@ static bool curl_uses_openssl()
     // the one Ladybird was built against. Both are then loaded, and the structures of one handed to the other corrupt
     // memory, so leave curl's SSL_CTX alone in that case.
     static auto const uses_openssl = [] {
-        auto const* version_info = curl_version_info(CURLVERSION_NOW);
-        VERIFY(version_info);
-        if (!version_info->ssl_version)
-            return false;
-        auto curl_openssl_version = PlatformFeatures::OpenSSLFacts::openssl_version_from_curl_ssl_version({ version_info->ssl_version, strlen(version_info->ssl_version) });
+        auto curl_openssl_version = openssl_version_used_by_curl();
         if (!curl_openssl_version.has_value())
             return false;
 
@@ -117,8 +230,36 @@ static bool curl_uses_openssl()
     return uses_openssl;
 }
 
+CURLcode configure_tls_handshake(CURL* handle)
+{
+    // Other TLS backends read these options in a syntax of their own.
+    static auto const tls_backend_is_openssl = openssl_version_used_by_curl().has_value();
+    if (!tls_backend_is_openssl)
+        return CURLE_OK;
+
+    static auto const supports_https_proxies = (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTPS_PROXY) != 0;
+    auto set_cipher_suites = [&](CURLoption option, CURLoption proxy_option, ByteString const& cipher_suites) {
+        // The host's configuration enables none of our cipher suites, so its own list stays.
+        if (cipher_suites.is_empty())
+            return CURLE_OK;
+        if (auto result = curl_easy_setopt(handle, option, cipher_suites.characters()); result != CURLE_OK)
+            return result;
+        if (!supports_https_proxies)
+            return CURLE_OK;
+        return curl_easy_setopt(handle, proxy_option, cipher_suites.characters());
+    };
+
+    auto const& cipher_suites = enabled_cipher_suites();
+    if (auto result = set_cipher_suites(CURLOPT_TLS13_CIPHERS, CURLOPT_PROXY_TLS13_CIPHERS, cipher_suites.tls13); result != CURLE_OK)
+        return result;
+    return set_cipher_suites(CURLOPT_SSL_CIPHER_LIST, CURLOPT_PROXY_SSL_CIPHER_LIST, cipher_suites.tls12);
+}
+
 CURLcode configure_certificate_verification(CURL* handle, AIACollector& collector)
 {
+    if (auto result = configure_tls_handshake(handle); result != CURLE_OK)
+        return result;
+
     // Exceptions may allow another host name, so our OpenSSL verifier must check names instead of curl.
     // Other backends keep curl's host name checks.
     collector.checks_host_name = curl_uses_openssl() && has_any_certificate_exception(collector.host, collector.port);
@@ -159,6 +300,10 @@ CURLcode configure_ssl_context(CURL*, [[maybe_unused]] void* ssl_context, [[mayb
 #ifdef AK_OS_MACOS
     if (uses_openssl)
         share_certificate_store(static_cast<SSL_CTX*>(ssl_context));
+#endif
+#ifdef AK_OS_WINDOWS
+    if (uses_openssl)
+        trust_certificates_of_system(static_cast<SSL_CTX*>(ssl_context));
 #endif
     // curl keeps one SSL context callback per handle, and AIA has to run against the same SSL_CTX configured above. So
     // both are applied here. The collector arrives as CURLOPT_SSL_CTX_DATA and is null on handles lacking AIA state.

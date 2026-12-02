@@ -36,7 +36,6 @@ typedef struct GCRoot GCRoot;
 typedef struct GCWeakImpl GCWeakImpl;
 
 typedef void (*GCCallback)(void* context);
-typedef void (*GCDestroyDeadCells)(size_t cell_base, size_t cell_size, size_t word_index, uint64_t dead);
 
 // Called whenever the heap gathers its roots. Every cell passed to root_visitor is kept alive by this collection.
 // root_visitor only accepts cells and values, not possible values, and the callback must not allocate.
@@ -71,6 +70,10 @@ typedef struct GCCellTypeInfo {
     void (*destroy)(GCCell*);
     size_t (*external_memory_size)(GCCell const*);
     char const* (*class_name)(GCCell const*, size_t* length);
+    // Whether a cell of a type whose allocator lets it be traced on any thread must be traced on the thread that owns
+    // its heap. Asked before the collector traces the cell on another thread, while every cell is live or dead as the
+    // collection found it, so it may only read the cell.
+    bool (*traced_on_owner_thread)(GCCell const*);
 } GCCellTypeInfo;
 
 // Everything a foreign implementation of cells needs to agree on with this build of LibGC.
@@ -116,8 +119,6 @@ GC_API void gc_get_layout(GCLayout*, size_t layout_size);
 // region on first use.
 GC_API uintptr_t gc_heap_region_base(void);
 GC_API uintptr_t gc_primitive_storage_cage_base(void);
-// The table of 256-byte block descriptors indexed by (address - heap_region_base) / block_size.
-GC_API void const* gc_block_descriptors(void);
 
 GC_API GCHeap* gc_heap_create(GCGatherRootsCallback, void* context, bool become_thread_default);
 // Finalizes and destroys every remaining cell. Roots created with gc_root_create() must be destroyed first. The final
@@ -143,7 +144,6 @@ GC_API void gc_heap_deferral_state(GCHeap*, size_t** deferrals, bool** collect_w
 GC_API bool gc_heap_should_collect_on_every_allocation(GCHeap const*);
 GC_API void gc_heap_set_should_collect_on_every_allocation(GCHeap*, bool);
 GC_API void gc_heap_set_incremental_sweep_enabled(GCHeap*, bool);
-GC_API void gc_heap_finish_pending_incremental_sweep(GCHeap*);
 GC_API void gc_heap_uproot_cell(GCHeap*, GCCell*);
 // The bounds of the stack of the thread that created the heap; base is the lowest address.
 GC_API void gc_heap_stack_bounds(GCHeap const*, uintptr_t* base, uintptr_t* top);
@@ -179,17 +179,13 @@ GC_API void gc_allocator_set_traced_on_owner_thread_only(GCAllocator*);
 // may only be movable if everything that keeps its address without visiting it as a slot either pins it or forgets it
 // (see gc_cell_will_move()). It must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_movable(GCAllocator*);
-// Lets sweeping skip per-cell destructors for blocks where no cell has been marked with
-// gc_cell_mark_needs_destruction(). Must be called before the allocator allocates a cell.
-GC_API void gc_allocator_set_conditional_destructor(GCAllocator*);
-// Lets post-mark finalization skip blocks where no cell has been marked with
-// gc_cell_mark_needs_finalization(). Must be called before the allocator allocates a cell.
-GC_API void gc_allocator_set_conditional_finalize(GCAllocator*);
-// Sets a non-reentrant batch destructor invoked once per 64-cell bitmap word during sweep.
-// Must be called before the allocator allocates a cell.
-GC_API void gc_allocator_set_destroy_dead_cells(GCAllocator*, GCDestroyDeadCells);
-GC_API void gc_cell_mark_needs_destruction(GCCell const*);
-GC_API void gc_cell_mark_needs_finalization(GCCell const*);
+// Makes the allocator hand out large cells, each of its own size, through gc_heap_allocate_large_storage_cell() only.
+// The cell size of its type info is then the smallest size of its cells. Each large cell takes blocks of its own, which
+// go back to the pool of the allocator's type once it dies, and never moves. It must be called before the allocator
+// allocates a cell, and never together with gc_allocator_set_movable().
+GC_API void gc_allocator_set_large(GCAllocator*);
+// How many bytes a large cell of at least `size` bytes has room for, as it takes whole blocks.
+GC_API size_t gc_large_cell_capacity(size_t size);
 
 // Returns uninitialized storage for one cell.
 GC_API GCCell* gc_heap_allocate_cell(GCHeap*, GCAllocator*);
@@ -198,6 +194,8 @@ GC_API GCCell* gc_heap_allocate_cell(GCHeap*, GCAllocator*);
 // to anything across the growth. It still counts towards the next collection, which the next allocation that may
 // collect starts.
 GC_API GCCell* gc_heap_allocate_storage_cell(GCHeap*, GCAllocator*);
+// Like gc_heap_allocate_storage_cell(), for a large cell of `size` bytes from an allocator of large cells.
+GC_API GCCell* gc_heap_allocate_large_storage_cell(GCHeap*, GCAllocator*, size_t size);
 // Each allocator takes the free cells of one block at a time into the heap, as a local free list of the cells that were
 // freed and a range of cells that were never allocated, so that allocating is usually popping that list or bumping
 // the cursor of that range, and code that allocates cells itself (like the Rust heap) does either inline:
@@ -220,6 +218,8 @@ GC_API GCCell* gc_heap_allocate_storage_cell(GCHeap*, GCAllocator*);
 // the range are always empty while the heap collects on every allocation. Returns null if cells must always be
 // allocated through the heap, as in builds that poison free cells for AddressSanitizer.
 GC_API GCCell** gc_heap_allocator_local_free_list(GCHeap*, GCAllocator*);
+// The heap the cell was allocated in, as code that only has a cell allocates others beside it.
+GC_API GCHeap* gc_cell_heap(GCCell const*);
 // The context that the heap of the cell was created with, as code that only has a cell finds the rest of its runtime.
 GC_API void* gc_cell_heap_context(GCCell const*);
 // The type info the cell's block was allocated with.
@@ -257,6 +257,8 @@ GC_API GCCell* gc_root_cell(GCRoot const*);
 // Weak references are returned with one reference already taken, which the caller releases with
 // gc_weak_impl_unref(). The pointer lives at weak_impl_pointer_offset and becomes null once the cell is collected.
 GC_API GCWeakImpl* gc_heap_create_weak_impl(GCHeap*, GCCell*);
+// Like gc_heap_create_weak_impl(), with the heap the cell was allocated in.
+GC_API GCWeakImpl* gc_cell_create_weak_impl(GCCell*);
 GC_API GCWeakImpl* gc_weak_impl_null(void);
 GC_API void gc_weak_impl_ref(GCWeakImpl*);
 GC_API void gc_weak_impl_unref(GCWeakImpl*);

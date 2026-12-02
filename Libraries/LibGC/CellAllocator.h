@@ -27,16 +27,6 @@
 #define GC_DEFINE_ALLOCATOR(ClassName) \
     GC::TypeIsolatingCellAllocator<ClassName> ClassName::cell_allocator { #ClassName##sv }
 
-// For Cell types whose destructors never allocate GC cells or re-enter the allocator, runs dead-cell
-// destructors in a single non-virtual C++ loop per 64-cell sweep bitmap word.
-#define GC_DEFINE_ALLOCATOR_WITH_BATCH_DESTRUCTOR(ClassName) \
-    GC::TypeIsolatingCellAllocator<ClassName> ClassName::cell_allocator { #ClassName##sv, &GC::CellTypeThunks::destroy_dead_cells<ClassName> }
-
-// Like GC_DEFINE_ALLOCATOR_WITH_BATCH_DESTRUCTOR, and also skips per-cell destruction for any block
-// where no cell called mark_needs_destruction().
-#define GC_DEFINE_ALLOCATOR_WITH_CONDITIONAL_BATCH_DESTRUCTOR(ClassName) \
-    GC::TypeIsolatingCellAllocator<ClassName> ClassName::cell_allocator { #ClassName##sv, &GC::CellTypeThunks::destroy_dead_cells<ClassName>, GC::ConditionalDestructor::Yes }
-
 namespace GC::FFI {
 
 struct Allocator;
@@ -71,20 +61,10 @@ public:
     bool is_movable() const { return m_movable; }
     void set_movable() { m_movable = true; }
 
-    // Whether blocks of this allocator only need per-cell destruction when marked via
-    // gc_cell_mark_needs_destruction().
-    bool is_conditional_destructor() const { return m_conditional_destructor; }
-    void set_conditional_destructor() { m_conditional_destructor = true; }
-
-    // Whether blocks of this allocator only need post-mark finalization when marked via
-    // gc_cell_mark_needs_finalization().
-    bool is_conditional_finalize() const { return m_conditional_finalize; }
-    void set_conditional_finalize() { m_conditional_finalize = true; }
-
-    // Optional non-reentrant batch destructor invoked once per 64-cell bitmap word during sweep.
-    using DestroyDeadCellsFn = void (*)(size_t cell_base, size_t cell_size, size_t word_index, u64 dead);
-    DestroyDeadCellsFn destroy_dead_cells() const { return m_destroy_dead_cells; }
-    void set_destroy_dead_cells(DestroyDeadCellsFn fn) { m_destroy_dead_cells = fn; }
+    // Whether the allocator hands out large cells, each of its own size in blocks of its own, see
+    // gc_allocator_set_large(). The cell size is then the smallest size of its cells.
+    bool is_large() const { return m_large; }
+    void set_large() { m_large = true; }
 
     // Where each heap keeps its allocator for this descriptor, see Heap::cell_allocator_for().
     size_t index() const { return m_index; }
@@ -106,9 +86,7 @@ private:
     size_t m_index { 0 };
     TraceThread m_trace_thread { TraceThread::OwnerThreadOnly };
     bool m_movable { false };
-    bool m_conditional_destructor { false };
-    bool m_conditional_finalize { false };
-    DestroyDeadCellsFn m_destroy_dead_cells { nullptr };
+    bool m_large { false };
 };
 
 // The cells of one type in one heap. LibGC's Rust core keeps the allocator's blocks, hands out their free cells in runs
@@ -162,6 +140,9 @@ public:
         return allocate_cell_slow(heap);
     }
 
+    // A large cell of `size` bytes, from an allocator of large cells.
+    Cell* allocate_large_cell(Heap&, size_t size);
+
     // Hands the local free cells back to the local block.
     void give_back_local_free_list(Badge<Heap>);
 
@@ -179,6 +160,9 @@ public:
     }
 
     size_t block_count() const;
+    // How many bytes the blocks take, which a large cell counts all of its blocks for.
+    size_t block_bytes() const;
+    bool is_large() const { return m_descriptor.is_large(); }
     bool is_local_block(HeapBlock const&) const;
     bool has_blocks_pending_sweep() const;
 
@@ -206,26 +190,14 @@ private:
     FFI::Allocator* m_allocator { nullptr };
 };
 
-enum class ConditionalDestructor : u8 {
-    No,
-    Yes,
-};
-
 template<typename T>
 class GC_API TypeIsolatingCellAllocator final : public CellAllocatorDescriptorBase {
 public:
     using CellType = T;
 
-    explicit TypeIsolatingCellAllocator(
-        StringView class_name,
-        DestroyDeadCellsFn destroy_dead_cells = nullptr,
-        ConditionalDestructor conditional_destructor = ConditionalDestructor::No)
+    explicit TypeIsolatingCellAllocator(StringView class_name)
         : CellAllocatorDescriptorBase(cell_type_info_for<T>, class_name)
     {
-        if (destroy_dead_cells)
-            set_destroy_dead_cells(destroy_dead_cells);
-        if (conditional_destructor == ConditionalDestructor::Yes)
-            set_conditional_destructor();
     }
 };
 
