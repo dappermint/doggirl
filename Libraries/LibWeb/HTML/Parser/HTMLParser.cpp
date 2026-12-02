@@ -129,8 +129,23 @@ template<typename CodeUnit>
 static Utf16String utf16_string_from_ascii_code_units(ReadonlySpan<CodeUnit> code_units)
 {
     return Utf16String::create_uninitialized_ascii(code_units.size(), [&](Bytes buffer) {
-        for (size_t i = 0; i < code_units.size(); ++i)
-            buffer[i] = static_cast<u8>(code_units[i]);
+        if constexpr (sizeof(CodeUnit) == 1) {
+            if (!code_units.is_empty())
+                __builtin_memcpy(buffer.data(), code_units.data(), code_units.size());
+        } else {
+            size_t i = 0;
+#if ARCH(AARCH64)
+            while (i + 16 <= code_units.size()) {
+                uint16x8_t lo = vld1q_u16(reinterpret_cast<u16 const*>(code_units.data() + i));
+                uint16x8_t hi = vld1q_u16(reinterpret_cast<u16 const*>(code_units.data() + i + 8));
+                uint8x16_t packed = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+                vst1q_u8(buffer.data() + i, packed);
+                i += 16;
+            }
+#endif
+            for (; i < code_units.size(); ++i)
+                buffer[i] = static_cast<u8>(code_units[i]);
+        }
     });
 }
 

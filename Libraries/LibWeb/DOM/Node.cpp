@@ -2949,6 +2949,17 @@ GC::Ptr<ShadowRoot> Node::containing_shadow_root()
 static_assert(IsTriviallyCopyable<GC::Ref<Node>> && sizeof(GC::Ref<Node>) == sizeof(void*));
 static_assert(IsTriviallyCopyable<GC::Ptr<Node>> && sizeof(GC::Ptr<Node>) == sizeof(void*));
 
+static bool has_inclusive_form_or_fieldset_ancestor(Document const& document, Node const* node)
+{
+    if (!document.has_form_or_fieldset_element())
+        return false;
+    for (auto const* current = node; current; current = current->parent()) {
+        if (is<HTML::HTMLFormElement>(*current) || is<HTML::HTMLFieldSetElement>(*current))
+            return true;
+    }
+    return false;
+}
+
 // The callbacks through which libweb_rust's DOM algorithms (see Rust/src/dom/hooks.rs) run the virtual hooks of nodes
 // and the steps whose state C++ keeps.
 class RustDOMHooks {
@@ -2987,7 +2998,7 @@ public:
         RustFFI::ConnectedInsertionFacts facts {};
         facts.bdi_local_name_raw = HTML::TagNames::bdi.raw_identity();
         facts.document_has_auto_directionality = document.has_element_with_auto_directionality();
-        facts.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
+        facts.parent_has_form_or_fieldset_ancestor = has_inclusive_form_or_fieldset_ancestor(document, parent);
         facts.eligible = subtree_arrival_recorded
             && !is<ShadowRoot>(parent->root())
             && !document.page().keyboard_scroll_tracks_document(document)
@@ -3132,11 +3143,10 @@ public:
         children_removal.document_has_auto_directionality = document.has_element_with_auto_directionality();
         children_removal.document_has_render_blocking_elements = document.has_render_blocking_elements();
         children_removal.document_has_top_layer_elements = document.has_top_layer_elements();
-        children_removal.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
+        children_removal.parent_has_form_or_fieldset_ancestor = has_inclusive_form_or_fieldset_ancestor(document, parent);
         children_removal.document_accessibility_interested = document.page().accessibility_interested();
-        children_removal.subtree_holds_focused_area = document.focused_area()
-            && document.focused_area().ptr() != parent
-            && parent->is_shadow_including_inclusive_ancestor_of(*document.focused_area());
+        children_removal.keyboard_scroll_tracks_document = document.page().keyboard_scroll_tracks_document(document);
+        children_removal.focused_area = reinterpret_cast<size_t>(document.focused_area().ptr());
         if (parent->is_tracked_by_style_engine()) {
             for (auto* child = parent->first_child(); child; child = child->next_sibling())
                 child->update_layout_tree_for_removal(*parent);
@@ -3190,10 +3200,9 @@ public:
             facts.document_has_auto_directionality = document.has_element_with_auto_directionality();
             facts.document_has_render_blocking_elements = document.has_render_blocking_elements();
             facts.document_has_top_layer_elements = document.has_top_layer_elements();
-            facts.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
+            facts.parent_has_form_or_fieldset_ancestor = has_inclusive_form_or_fieldset_ancestor(document, parent);
             facts.document_accessibility_interested = document.page().accessibility_interested();
-            facts.subtree_holds_focused_area = document.focused_area()
-                && node->is_shadow_including_inclusive_ancestor_of(*document.focused_area());
+            facts.focused_area = reinterpret_cast<size_t>(document.focused_area().ptr());
             node->schedule_list_item_renumber_for_removal();
             facts.holds_a_propagating_state_source = CSS::Invalidation::holds_a_propagating_state_source(*node);
         } else {
@@ -3203,10 +3212,10 @@ public:
             facts.document_has_auto_directionality = children_removal->document_has_auto_directionality;
             facts.document_has_render_blocking_elements = children_removal->document_has_render_blocking_elements;
             facts.document_has_top_layer_elements = children_removal->document_has_top_layer_elements;
-            facts.document_has_form_or_fieldset_element = children_removal->document_has_form_or_fieldset_element;
+            facts.parent_has_form_or_fieldset_ancestor = children_removal->parent_has_form_or_fieldset_ancestor;
             facts.document_accessibility_interested = children_removal->document_accessibility_interested;
             facts.parent_in_inert_html_subtree = children_removal->parent_in_inert_html_subtree;
-            facts.subtree_holds_focused_area = children_removal->subtree_holds_focused_area;
+            facts.focused_area = children_removal->focused_area;
             // NB: Every child has the same list owner, so the first child that renumbers it answers for all of them.
             if (!children_removal->list_owner_renumber_scheduled)
                 children_removal->list_owner_renumber_scheduled = node->schedule_list_item_renumber_for_removal();

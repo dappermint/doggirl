@@ -13,6 +13,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/HTML/HTMLSlotElement.h>
 
 namespace Web::CSS::Invalidation {
 
@@ -106,6 +107,14 @@ static Array<PropagatingState, 1> propagating_states(DOM::Document& document)
 
 static bool subtree_holds_propagating_state_source(DOM::Node const& subtree, CSS::PseudoClass pseudo_class, DOM::Node const& source)
 {
+    if (&source == &subtree)
+        return true;
+    if (!subtree.is_connected() && source.is_connected() && !is<DOM::ShadowRoot>(subtree.root()))
+        return false;
+    if (!subtree.has_children()
+        && !is<HTML::HTMLSlotElement>(subtree)
+        && !(is<DOM::Element>(subtree) && static_cast<DOM::Element const&>(subtree).shadow_root()))
+        return false;
     if (ancestor_traversal_for_pseudo_class(pseudo_class) == AncestorTraversal::FlatTree) {
         for (auto const* node = &source; node; node = node->flat_tree_parent()) {
             if (node == &subtree)

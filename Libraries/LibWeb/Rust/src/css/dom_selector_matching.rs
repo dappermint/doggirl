@@ -234,26 +234,50 @@ pub struct DomSelectorProgram {
     html_namespace: Option<crate::css::style::AtomLease>,
     /// Cached `required_name_bits` for `(case_sensitive, ignore_case)`, computed lazily on the first subtree walk.
     required_name_bits_cache: std::cell::Cell<Option<(u64, u64)>>,
+    /// Cached `names_in_the_tree` bitmasks `(sensitive, insensitive)`, computed lazily on the first subtree walk.
+    tree_filter_masks_cache: std::cell::OnceCell<Box<[(u64, u64)]>>,
 }
 
 impl DomSelectorProgram {
     /// The attribute names and the classes every match carries, as bits of the DOM's filter of names in a subtree. A
     /// class compared ignoring case can be written in another case than the element's.
-    fn required_name_bits(&self, dom: &FfiDomSelectorCallbacks, ignore_case: bool) -> u64 {
+    fn required_name_bits(&self, ignore_case: bool) -> u64 {
         let (sensitive, insensitive) = self.required_name_bits_cache.get().unwrap_or_else(|| {
             let attribute_bits = self
                 .required_attribute_names
                 .iter()
-                .fold(0, |bits, &name| bits | unsafe { (dom.name_filter_bit)(name) });
+                .fold(0, |bits, &name| bits | unsafe { crate::dom::attributes::name_filter_bit(name) });
             let class_bits = self
                 .subject_classes
                 .iter()
-                .fold(0, |bits, &name| bits | unsafe { (dom.name_filter_bit)(name) });
+                .fold(0, |bits, &name| bits | unsafe { crate::dom::attributes::name_filter_bit(name) });
             let cached = (attribute_bits | class_bits, attribute_bits);
             self.required_name_bits_cache.set(Some(cached));
             cached
         });
         if ignore_case { insensitive } else { sensitive }
+    }
+
+    /// Cached `(sensitive, insensitive)` filter bitmasks for each selector's `names_in_the_tree`.
+    fn tree_filter_masks(&self) -> &[(u64, u64)] {
+        self.tree_filter_masks_cache.get_or_init(|| {
+            self.names_in_the_tree
+                .iter()
+                .map(|names| {
+                    let mut sensitive = 0u64;
+                    let mut insensitive = 0u64;
+                    for &(is_class, name) in names {
+                        // SAFETY: Each `name` in `names_in_the_tree` is a live interned raw identity kept by `raws`.
+                        let bit = unsafe { crate::dom::attributes::name_filter_bit(name) };
+                        sensitive |= bit;
+                        if !is_class {
+                            insensitive |= bit;
+                        }
+                    }
+                    (sensitive, insensitive)
+                })
+                .collect()
+        })
     }
 }
 
@@ -511,6 +535,7 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         sources: selectors.into_boxed_slice(),
         html_namespace,
         required_name_bits_cache: std::cell::Cell::new(None),
+        tree_filter_masks_cache: std::cell::OnceCell::new(),
     }))
 }
 
@@ -1382,17 +1407,15 @@ unsafe fn query_subtree(
     if query_run.query.sources.is_empty() {
         return Ok(());
     }
-    let dom = query_run.evaluator.subject.dom;
     // SAFETY: Guaranteed by the caller.
     let root = unsafe { Node::from_cell(root, main_thread) };
     // A tree lacking a name of every selector holds no match. A class compared ignoring case can be written in another
     // case than the element's.
     let ignore_case = query_run.evaluator.subject.ids_and_classes_ignore_case;
     let tree_names = tree_name_filter(root);
-    if query_run.query.names_in_the_tree.iter().all(|names| {
-        names.iter().any(|&(is_class, name)| {
-            !(is_class && ignore_case) && tree_names & unsafe { (dom.name_filter_bit)(name) } == 0
-        })
+    if query_run.query.tree_filter_masks().iter().all(|&(sensitive, insensitive)| {
+        let required = if ignore_case { insensitive } else { sensitive };
+        tree_names & required != required
     }) {
         return Ok(());
     }
@@ -1404,8 +1427,9 @@ unsafe fn query_subtree(
         true => 0,
         false => query_run.query.subject_classes.first().copied().unwrap_or(0),
     };
-    let names = query_run.query.required_name_bits(dom, ignore_case);
-    let next = |node| next_element_in_subtree(node, root, local_name, class_name, names);
+    let required_attr_name = query_run.query.required_attribute_names.first().copied().unwrap_or(0);
+    let names = query_run.query.required_name_bits(ignore_case);
+    let next = |node| next_element_in_subtree(node, root, local_name, class_name, required_attr_name, names);
     let mut candidate = match from {
         // SAFETY: Guaranteed by the caller.
         Some(from) => unsafe { Node::from_cell(from.as_ref(), main_thread) }.as_element(),
@@ -1458,6 +1482,7 @@ fn next_element_in_subtree<'q>(
     root: Node<'q>,
     local_name: usize,
     class_name: usize,
+    required_attr_name: usize,
     names: u64,
 ) -> Option<Element<'q>> {
     let mut next = node.next_in_subtree(root);
@@ -1470,6 +1495,12 @@ fn next_element_in_subtree<'q>(
             }
             if (local_name == 0 || element.local_name().raw_identity() == local_name)
                 && (class_name == 0 || element.classes().iter().any(|class| class.raw_identity() == class_name))
+                && (required_attr_name == 0
+                    || element.core().style_attribute_is_dirty()
+                    || element
+                        .attributes()
+                        .iter()
+                        .any(|attr| attr.name().local_name().raw_identity() == required_attr_name))
             {
                 return Some(element);
             }
@@ -1524,8 +1555,8 @@ mod tests {
 
         let walk = |local_name, class_name, names| {
             core::iter::successors(
-                next_element_in_subtree(root, root, local_name, class_name, names),
-                |element| next_element_in_subtree(element.node(), root, local_name, class_name, names),
+                next_element_in_subtree(root, root, local_name, class_name, 0, names),
+                |element| next_element_in_subtree(element.node(), root, local_name, class_name, 0, names),
             )
             .collect::<Vec<_>>()
         };
@@ -1536,11 +1567,11 @@ mod tests {
         assert_eq!(walk(raw("span"), raw("a"), 0b10), [first_span]);
         // NB: The walk stays under the node it starts from.
         assert_eq!(
-            next_element_in_subtree(first_div.node(), first_div.node(), 0, 0, 0),
+            next_element_in_subtree(first_div.node(), first_div.node(), 0, 0, 0, 0),
             Some(first_span)
         );
         assert_eq!(
-            next_element_in_subtree(first_span.node(), first_div.node(), 0, 0, 0),
+            next_element_in_subtree(first_span.node(), first_div.node(), 0, 0, 0, 0),
             None
         );
     }

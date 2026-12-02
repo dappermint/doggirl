@@ -128,7 +128,26 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
 
         // NB: The callback does what the removal does for the page, list numbering, slots, layout and the style engine
         //     while the subtree still stands where it did, and keeps what every child shares in children_removal.
-        let facts = hooks::prepare_removal(main_thread, node, parent, Some(&mut children_removal));
+        let facts = if children_removal.children_style_and_layout_detached
+            && !children_removal.keyboard_scroll_tracks_document
+            && !children_removal.a_child_holds_a_propagating_state_source
+            && (children_removal.list_owner_renumber_scheduled || !node.is_element())
+        {
+            RemovalFacts {
+                was_connected: node.is_connected(),
+                was_tracked_by_style_engine: children_removal.was_tracked_by_style_engine,
+                holds_a_propagating_state_source: false,
+                document_has_auto_directionality: children_removal.document_has_auto_directionality,
+                document_has_render_blocking_elements: children_removal.document_has_render_blocking_elements,
+                document_has_top_layer_elements: children_removal.document_has_top_layer_elements,
+                parent_has_form_or_fieldset_ancestor: children_removal.parent_has_form_or_fieldset_ancestor,
+                document_accessibility_interested: children_removal.document_accessibility_interested,
+                parent_in_inert_html_subtree: children_removal.parent_in_inert_html_subtree,
+                focused_area: children_removal.focused_area,
+            }
+        } else {
+            hooks::prepare_removal(main_thread, node, parent, Some(&mut children_removal))
+        };
 
         // 4. For each NodeIterator object iterator whose root’s node document is node’s node document: run the
         //    NodeIterator pre-remove steps given node and iterator.

@@ -473,7 +473,7 @@ bool record_subtree_connecting(DOM::Node& root)
         return false;
     if (auto* style_engine = style_engine_for(*root.parent())) {
         mark_style_arrival_pending(root, *style_engine);
-        return !style_engine->may_have_waiting_children();
+        return !style_engine->may_have_waiting_children() || !element_whose_waiting_children_hold(root);
     }
     return false;
 }

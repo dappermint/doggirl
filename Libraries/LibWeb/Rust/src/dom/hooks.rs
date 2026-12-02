@@ -94,7 +94,7 @@ pub struct ConnectedInsertionFacts {
     pub eligible: bool,
     pub parent_in_inert_html_subtree: bool,
     pub document_has_auto_directionality: bool,
-    pub document_has_form_or_fieldset_element: bool,
+    pub parent_has_form_or_fieldset_ancestor: bool,
     pub bdi_local_name_raw: usize,
 }
 
@@ -109,10 +109,10 @@ pub struct RemovalFacts {
     pub document_has_auto_directionality: bool,
     pub document_has_render_blocking_elements: bool,
     pub document_has_top_layer_elements: bool,
-    pub document_has_form_or_fieldset_element: bool,
+    pub parent_has_form_or_fieldset_ancestor: bool,
     pub document_accessibility_interested: bool,
     pub parent_in_inert_html_subtree: bool,
-    pub subtree_holds_focused_area: bool,
+    pub focused_area: usize,
 }
 
 /// What the C++ side of removing all children of a parent keeps across the removals, whose steps that concern only the
@@ -131,10 +131,11 @@ pub struct ChildrenRemoval {
     pub document_has_auto_directionality: bool,
     pub document_has_render_blocking_elements: bool,
     pub document_has_top_layer_elements: bool,
-    pub document_has_form_or_fieldset_element: bool,
+    pub parent_has_form_or_fieldset_ancestor: bool,
     pub document_accessibility_interested: bool,
     pub parent_in_inert_html_subtree: bool,
-    pub subtree_holds_focused_area: bool,
+    pub keyboard_scroll_tracks_document: bool,
+    pub focused_area: usize,
 }
 
 /// What the C++ side of moving a node keeps across the move, opaque to Rust: DOM::MoveScope, which lives in the C++ frame

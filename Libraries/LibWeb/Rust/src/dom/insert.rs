@@ -352,7 +352,7 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
                     descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
                 if !has_post_connection_steps
                     && descendant.core().awaits_connection_steps()
-                    && connected_insertion_steps_do_nothing(descendant, facts)
+                    && connected_insertion_steps_do_nothing(descendant, node, facts)
                 {
                     descendant.core().take_awaits_connection_steps();
                 } else {
@@ -384,7 +384,7 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
         }
         // OPTIMIZATION: The cores tell which nodes the insertion steps have nothing to do for, see steps.rs.
         if insertion_steps_do_nothing(inclusive_descendant)
-            || connected_facts.is_some_and(|facts| connected_insertion_steps_do_nothing(inclusive_descendant, facts))
+            || connected_facts.is_some_and(|facts| connected_insertion_steps_do_nothing(inclusive_descendant, node, facts))
         {
             return;
         }

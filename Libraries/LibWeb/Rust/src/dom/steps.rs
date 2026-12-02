@@ -263,9 +263,32 @@ fn has_nearby_non_empty_text_sibling(node: NodeRef) -> bool {
     false
 }
 
+#[inline(always)]
+fn has_form_or_fieldset_ancestor_within_subtree(node: NodeRef, subtree_root: NodeRef) -> bool {
+    if node == subtree_root {
+        return false;
+    }
+    let mut current = node.parent();
+    while let Some(ancestor) = current {
+        let class_id = ancestor.class_id();
+        if class_id.is_a(NodeClassId::HTMLFormElement) || class_id.is_a(NodeClassId::HTMLFieldSetElement) {
+            return true;
+        }
+        if ancestor == subtree_root {
+            break;
+        }
+        current = ancestor.parent();
+    }
+    false
+}
+
 /// Whether the insertion steps with `node`, which has just connected under an arrival-tracked subtree, and the custom
 /// element steps 3.1-3.3 in run_insertion_steps, have nothing to do. If so, updates `editable` to false and answers true.
-pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &ConnectedInsertionFacts) -> bool {
+pub(super) fn connected_insertion_steps_do_nothing(
+    node: NodeRef,
+    subtree_root: NodeRef,
+    facts: &ConnectedInsertionFacts,
+) -> bool {
     if !facts.eligible {
         return false;
     }
@@ -305,7 +328,9 @@ pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &Connec
         return false;
     };
     if class_id.steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS) != 0 {
-        if facts.document_has_form_or_fieldset_element {
+        if facts.parent_has_form_or_fieldset_ancestor
+            || has_form_or_fieldset_ancestor_within_subtree(node, subtree_root)
+        {
             return false;
         }
         match class_id {
@@ -359,7 +384,7 @@ pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &Connec
 /// Whether the removing steps for connected `node` have nothing to do in C++.
 #[inline(always)]
 pub(super) fn connected_removing_steps_do_nothing(node: NodeRef, facts: &RemovalFacts) -> bool {
-    if !facts.was_connected || facts.subtree_holds_focused_area {
+    if !facts.was_connected || core::ptr::from_ref(node.cell()).addr() == facts.focused_area {
         return false;
     }
     if is_character_data_or_doctype(node) {
@@ -380,7 +405,7 @@ pub(super) fn connected_removing_steps_do_nothing(node: NodeRef, facts: &Removal
         return false;
     };
     if class_id.steps() & NODE_CLASS_HAS_REMOVING_STEPS != 0 {
-        if facts.document_has_form_or_fieldset_element {
+        if facts.parent_has_form_or_fieldset_ancestor {
             return false;
         }
         match class_id {

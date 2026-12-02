@@ -670,7 +670,7 @@ fn set_classes(element: NodeRef, value: Option<usize>) {
 /// # Safety
 ///
 /// `name` must be the raw word of a live string, which lives for the call.
-unsafe fn name_filter_bit(name: usize) -> u64 {
+pub(crate) unsafe fn name_filter_bit(name: usize) -> u64 {
     // SAFETY: Guaranteed by the caller.
     1 << (unsafe { string_hash(name) } % 64)
 }
