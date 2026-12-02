@@ -525,6 +525,18 @@ impl Allocator {
         true
     }
 
+    fn sweep_blocks(&self, max_blocks: usize, defer_decommit: bool, stats: &mut SweepStats) -> usize {
+        let mut swept = 0usize;
+        while swept < max_blocks {
+            let Some(block) = self.lists.borrow_mut().pending_sweep.pop() else {
+                break;
+            };
+            self.sweep_block(block, defer_decommit, stats);
+            swept += 1;
+        }
+        swept
+    }
+
     /// Sweeps `block` now if the incremental sweep has yet to, which a test does instead of the sweep timer.
     fn sweep_pending_block(&self, block: usize, stats: &mut SweepStats) {
         {
@@ -951,6 +963,22 @@ pub unsafe extern "C" fn rust_gc_allocator_sweep_next_block(
 ) -> bool {
     // SAFETY: Forwarded from the caller.
     abort_on_panic(|| unsafe { allocator_from(allocator) }.sweep_next_block(defer_decommit, stats))
+}
+
+/// Sweeps up to `max_blocks` pending blocks of the allocator and returns how many were swept.
+///
+/// # Safety
+///
+/// As for allocator_from().
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_gc_allocator_sweep_blocks(
+    allocator: *const Allocator,
+    max_blocks: usize,
+    defer_decommit: bool,
+    stats: &mut SweepStats,
+) -> usize {
+    // SAFETY: Forwarded from the caller.
+    abort_on_panic(|| unsafe { allocator_from(allocator) }.sweep_blocks(max_blocks, defer_decommit, stats))
 }
 
 /// Sweeps `block` now if the incremental sweep has yet to.

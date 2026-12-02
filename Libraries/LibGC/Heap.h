@@ -395,7 +395,6 @@ private:
     void free_weak_blocks();
     void run_post_gc_tasks();
 
-    bool sweep_next_block_untimed(size_t& swept_blocks);
     void record_sweep_duration(i64 duration_ns);
     void did_sweep(size_t swept_blocks, i64 duration_ns);
     void start_incremental_sweep();

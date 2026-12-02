@@ -668,6 +668,12 @@ void NodeWithStyle::did_update_style_record()
     if (scroll_snap_strictness != CSS::ScrollSnapStrictness::None)
         document().set_may_have_scroll_snap_areas();
 
+    // Non-root elements without scroll-snap strictness can neither register as a snap container nor need forgetting
+    // when the document tracks no snapped areas.
+    if (!is_viewport() && node != document().document_element()
+        && scroll_snap_strictness == CSS::ScrollSnapStrictness::None && document().has_no_snapped_areas())
+        return;
+
     // NB: The root element's style can be published before the layout tree gives the document a viewport to snap
     //     with, and is published again once building the layout tree binds this node's style record.
     auto const* snap_container = scroll_snap_container_of(*this, node);

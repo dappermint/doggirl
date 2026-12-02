@@ -25,6 +25,8 @@ namespace Web::DOM {
 
 GC_DEFINE_ALLOCATOR(Event);
 
+static_assert(GC::CellTypeThunks::has_conditional_finalize<Event>());
+
 static_assert(sizeof(RustFFI::EventPathItem) == 16 && alignof(RustFFI::EventPathItem) == 4);
 static_assert(offsetof(RustFFI::EventPathItem, invocation_target) == 0);
 static_assert(offsetof(RustFFI::EventPathItem, shadow_adjusted_target) == 4);

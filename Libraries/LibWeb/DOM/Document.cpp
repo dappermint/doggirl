@@ -298,6 +298,8 @@
 
 namespace Web::DOM {
 
+static_assert(!GC::CellTypeThunks::has_conditional_finalize<Document>());
+
 // What dispatching the events of the pending animation event queue of a document asks of the document.
 struct PendingAnimationEventHost {
     void* context;

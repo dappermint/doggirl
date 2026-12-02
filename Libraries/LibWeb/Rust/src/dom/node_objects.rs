@@ -498,11 +498,18 @@ unsafe extern "C" fn external_memory_size(cell: *const c_void) -> usize {
 /// LibGC must be destroying the object, which nothing reads after this but its Drop.
 #[inline(always)]
 unsafe fn destroy_slots<T: NodeObject>(object: &T) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
     let objects = node_objects();
     let node = object.node();
     // SAFETY: Guaranteed by the caller.
     unsafe {
-        if prefix_of::<NodePrefix, _>(node).needs_cxx_destroy(objects.null_weak_impl) {
+        let node_prefix = prefix_of::<NodePrefix, _>(node);
+        let slot = node_prefix.node_directory_slot.replace(0);
+        if slot != 0 {
+            super::node_directory::free_slot_index(&mut main_thread, slot);
+        }
+        if node_prefix.needs_cxx_destroy(objects.null_weak_impl) {
             (objects.hooks.destroy_slots)(node);
         }
     }

@@ -411,7 +411,7 @@ impl NodePrefix {
     }
 
     /// Whether DOM::Node::finalize() has anything to do for the dead node: preserved wrappers outside the main world
-    /// to forget, or a node directory slot to free.
+    /// to forget.
     ///
     /// # Safety
     ///
@@ -419,9 +419,7 @@ impl NodePrefix {
     #[inline(always)]
     pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !self.event_target.wrappable.preservation_flags.holds([0]) || self.node_directory_slot.get() != 0
-        }
+        unsafe { !self.event_target.wrappable.preservation_flags.holds([0]) }
     }
 
     /// Whether a C++ member in the slots of the finalized node holds anything its destructor has to release: a weak
@@ -629,8 +627,7 @@ impl ElementPrefix {
     }
 
     /// Whether DOM::Element::finalize() has anything to do for the dead element: preserved wrappers outside the main
-    /// world to forget, a node directory slot to free, the declarations of its style attribute or its animations to
-    /// destroy.
+    /// world to forget or its animations to destroy.
     ///
     /// # Safety
     ///
@@ -639,17 +636,13 @@ impl ElementPrefix {
     pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
         let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
-        unsafe {
-            !node.event_target.wrappable.preservation_flags.holds([0])
-                || node.node_directory_slot.get() != 0
-                || !self.inline_declarations.holds([0])
-                || !self.animations.holds([0])
-        }
+        unsafe { !node.event_target.wrappable.preservation_flags.holds([0]) || !self.animations.holds([0]) }
     }
 
     /// Whether a C++ member in the slots of the finalized element holds anything its destructor has to release: a weak
-    /// reference to its wrapper, its event target data, its rare data, its animations, its installed style, its
-    /// presentational hints or its lang value. `null_weak_impl` is what a null GC::Weak holds.
+    /// reference to its wrapper, its event target data, its rare data, the declarations of its style attribute, its
+    /// animations, its installed style, its presentational hints or its lang value. `null_weak_impl` is what a null
+    /// GC::Weak holds.
     ///
     /// # Safety
     ///
@@ -662,6 +655,7 @@ impl ElementPrefix {
             !node.event_target.wrappable.main_world_wrapper.holds([null_weak_impl])
                 || !node.event_target.data.is_null()
                 || !node.rare_data.is_null()
+                || !self.inline_declarations.holds([0])
                 || !self.animations.holds([0])
                 || !self.installed_style.holds([0])
                 || !self.published_presentational_hint_properties.holds([0; 3])

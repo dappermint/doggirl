@@ -961,6 +961,8 @@ public:
     // Rust/src/dom/element_core.rs.
     u8 class_state() const { return m_element_core.class_state; }
 
+    using ConditionalFinalizeBase = Element;
+
 protected:
     // The presentational hints of the classes whose steps are in C++, see Rust/src/dom/element_steps.rs, which
     // attribute_is_presentational_hint() and append_presentational_hints() run.

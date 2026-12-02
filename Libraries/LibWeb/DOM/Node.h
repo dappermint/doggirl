@@ -194,7 +194,7 @@ public:
     Element* flat_tree_parent_element();
     Element const* flat_tree_parent_element() const { return const_cast<Node*>(this)->flat_tree_parent_element(); }
 
-    virtual ~Node();
+    GC_ALLOW_CELL_DESTRUCTOR virtual ~Node();
 
     NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
@@ -617,6 +617,8 @@ public:
     {
         return const_cast<Node*>(this)->containing_shadow_root();
     }
+
+    using ConditionalFinalizeBase = Node;
 
 protected:
     friend class HTMLCollection;

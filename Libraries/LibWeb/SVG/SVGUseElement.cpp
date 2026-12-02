@@ -31,6 +31,8 @@ SVGUseElement::SVGUseElement(DOM::RustMadePrefix prefix)
 {
 }
 
+static_assert(!GC::CellTypeThunks::has_conditional_finalize<SVGUseElement>());
+
 void SVGUseElement::initialize_element()
 {
     // NOTE: The spec says "The shadow tree is open (inspectable by script), but read-only."

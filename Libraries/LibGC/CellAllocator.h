@@ -212,6 +212,8 @@ public:
     explicit TypeIsolatingCellAllocator(StringView class_name)
         : CellAllocatorDescriptorBase(cell_type_info_for<T>, class_name)
     {
+        if constexpr (CellTypeThunks::has_conditional_finalize<T>())
+            set_conditional_finalize();
     }
 };
 

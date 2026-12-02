@@ -371,13 +371,15 @@ Element::Element(RustMadePrefix prefix)
 
 Element::~Element()
 {
+    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, nullptr));
     m_element_core.~ElementCore();
 }
+
+static_assert(GC::CellTypeThunks::has_conditional_finalize<Element>());
 
 void Element::finalize()
 {
     Base::finalize();
-    CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, nullptr));
     finalize_animations();
 }
 
@@ -5830,7 +5832,6 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             bool quirks = document().in_quirks_mode();
             if (!text.is_empty()) {
                 if (auto* shared = inline_style_blocks.find(text, quirks)) {
-                    GC::mark_cell_needs_finalization(this);
                     CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, shared));
                     return;
                 }
@@ -5842,7 +5843,6 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             auto* declarations = parse_css_property_declaration_block(parsing_params, text, &parsed_cleanly).leak_handle();
             if (parsed_cleanly && !text.is_empty())
                 inline_style_blocks.insert(text, quirks, *declarations);
-            GC::mark_cell_needs_finalization(this);
             CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, declarations));
         };
         // https://html.spec.whatwg.org/multipage/dom.html#the-style-attribute

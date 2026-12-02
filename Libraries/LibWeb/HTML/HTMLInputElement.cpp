@@ -128,6 +128,8 @@ HTMLInputElement::HTMLInputElement(DOM::RustMadePrefix prefix)
 
 HTMLInputElement::~HTMLInputElement() = default;
 
+static_assert(GC::CellTypeThunks::has_conditional_finalize<HTMLInputElement>());
+
 // `:user-valid` and `:user-invalid` turn on the first time the user has interacted with the
 // control, which no attribute and no value says. The style engine is told what the element now
 // holds rather than asking.

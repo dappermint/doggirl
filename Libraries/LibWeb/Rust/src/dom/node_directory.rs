@@ -13,8 +13,9 @@
 //! number holds exactly, as the ones handed to devtools and WebDriver clients are read. Slot 0 names no node, so a node
 //! holds 0 until it is named, and ends the list of free slots.
 //!
-//! A node keeps its slot in its NodePrefix. A slot holds its node as a plain pointer, which the node's finalizer clears
-//! as it frees the slot, so it never names a dead node.
+//! A node keeps its slot in its NodePrefix. A slot holds its node as a plain pointer, which the node's destructor clears
+//! as it frees the slot, while Node::from_unique_id() checks GC mark state for dead unswept cells so it never names
+//! a dead node.
 
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
@@ -100,17 +101,17 @@ fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
     slot.generation = (slot.generation % MAX_GENERATION) + 1;
     slot.node = Some(NonNull::from(node.cell()));
     node_slot.set(index);
-    // SAFETY: The node is live, and the node directory slot must be released on finalization.
-    unsafe { libgc_api::capi::gc_cell_mark_needs_finalization(core::ptr::from_ref(node.cell()).cast()) };
+    // SAFETY: The node is live, and the node directory slot must be released on destruction.
+    unsafe { libgc_api::capi::gc_cell_mark_needs_destruction(core::ptr::from_ref(node.cell()).cast()) };
     unique_id_of_slot(directory, index)
 }
 
-/// Frees the slot of `node`, if it has one.
+/// Frees `index` in the directory and returns it to the free list.
 ///
-/// NB: The node keeps the index of the slot, so that the finalizer of a subclass that runs after DOM::Node's still reads
-///     the unique ID the node had.
-fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
-    let index = node.node_directory_slot().get();
+/// # Safety
+///
+/// `index` must be an allocated non-zero slot whose node has been cleared from its NodePrefix.
+pub(super) fn free_slot_index(main_thread: &mut MainThread<'_>, index: u32) {
     if index == 0 {
         return;
     }
@@ -124,6 +125,12 @@ fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
         directory.oldest_free = index;
     }
     directory.newest_free = index;
+}
+
+/// Frees the slot of `node`, if it has one.
+fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
+    let index = node.node_directory_slot().replace(0);
+    free_slot_index(main_thread, index);
 }
 
 /// The unique ID of `node`, for DOM::Node.
@@ -159,11 +166,11 @@ pub unsafe extern "C" fn rust_dom_node_from_unique_id(unique_id: i64) -> Option<
     slot.node
 }
 
-/// Frees the slot of `node` in the directory, if it has one, as LibGC finalizes the node, for DOM::Node.
+/// Frees the slot of `node` in the directory, if it has one, as the node is destroyed, for DOM::Node.
 ///
 /// # Safety
 ///
-/// `node` must be a node that is being finalized, and the call must be made on the main thread.
+/// `node` must be a node that is being destroyed, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_free_node_directory_slot(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.

@@ -389,6 +389,10 @@ unsafe fn destroy<T: ElementLayoutObject>(object: &T) {
     let element = object.element();
     // SAFETY: Guaranteed by the caller. The destructor of DOM::Element takes the core as release() leaves it.
     unsafe {
+        let slot = element.parent_node.node.node_directory_slot.replace(0);
+        if slot != 0 {
+            super::node_directory::free_slot_index(&mut main_thread, slot);
+        }
         let has_payload = class_flags(core::ptr::from_ref(object).cast()) & NODE_OBJECT_HAS_PAYLOAD != 0;
         element.core.release(&mut main_thread);
         let objects = element_objects();

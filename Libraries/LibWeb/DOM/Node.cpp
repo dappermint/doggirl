@@ -16,6 +16,7 @@
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
+#include <LibGC/HeapBlock.h>
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
 #include <LibJS/Runtime/ExternalMemory.h>
@@ -188,7 +189,13 @@ static Utf16String generated_content_accessible_text(Element const& element, CSS
 Node* Node::from_unique_id(UniqueNodeID unique_id)
 {
     // NB: libweb_rust keeps the node directory, see Rust/src/dom/node_directory.rs.
-    return RustFFI::rust_dom_node_from_unique_id(unique_id.value());
+    auto* node = RustFFI::rust_dom_node_from_unique_id(unique_id.value());
+    if (!node)
+        return nullptr;
+    auto const* block = GC::HeapBlock::from_cell(node);
+    if ((block->is_pending_sweep() || block->is_being_swept() || node->heap().is_collecting()) && !node->is_marked())
+        return nullptr;
+    return node;
 }
 
 Node::Node(VtableProbe)
@@ -218,7 +225,11 @@ Node::Node(RustMadePrefix prefix)
 {
 }
 
-Node::~Node() = default;
+Node::~Node()
+{
+    if (m_node_directory_slot)
+        RustFFI::rust_dom_free_node_directory_slot(this);
+}
 
 // https://drafts.csswg.org/css-ui/#propdef-user-select
 CSS::UserSelect Node::user_select_used_value() const
@@ -297,8 +308,6 @@ Node::RareData& Node::ensure_rare_data() const
 void Node::finalize()
 {
     Base::finalize();
-    if (m_node_directory_slot)
-        RustFFI::rust_dom_free_node_directory_slot(this);
 }
 
 UniqueNodeID Node::unique_id() const

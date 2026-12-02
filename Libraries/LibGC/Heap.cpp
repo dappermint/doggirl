@@ -2212,8 +2212,9 @@ void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measure
         for (auto& allocator : m_all_cell_allocators) {
             auto* rust_allocator = allocator.rust_allocator({});
             FFI::SweepStats stats {};
-            FFI::rust_gc_allocator_start_sweep(rust_allocator);
-            while (FFI::rust_gc_allocator_sweep_next_block(rust_allocator, false, &stats)) { }
+            auto pending = FFI::rust_gc_allocator_start_sweep(rust_allocator);
+            if (pending > 0)
+                FFI::rust_gc_allocator_sweep_blocks(rust_allocator, pending, false, &stats);
             collected_cells += stats.collected_cells;
             live_cells += stats.live_cells;
             collected_cell_bytes += stats.collected_bytes;
@@ -2279,31 +2280,6 @@ void Heap::did_sweep_blocks_for_allocation(Badge<CellAllocator>, size_t swept_bl
 {
     // NB: An allocation from a destructor that a sweep runs is part of that sweep, whose time already counts.
     did_sweep(swept_blocks, m_block_sweeps_in_progress == 0 ? duration_ns : 0);
-}
-
-bool Heap::sweep_next_block_untimed(size_t& swept_blocks)
-{
-    if (!m_incremental_sweep_active)
-        return true;
-
-    if (is_gc_deferred())
-        return true;
-
-    // Find the next allocator that has blocks pending sweep.
-    while (auto* allocator = m_allocators_to_sweep.first()) {
-        FFI::SweepStats stats {};
-        if (FFI::rust_gc_allocator_sweep_next_block(allocator->rust_allocator({}), true, &stats)) {
-            m_blocks_swept += stats.swept_blocks;
-            swept_blocks += stats.swept_blocks;
-            if (!allocator->has_blocks_pending_sweep())
-                allocator->m_sweep_list_node.remove();
-            return false;
-        }
-        // Allocator was drained by allocation-directed sweeping.
-        allocator->m_sweep_list_node.remove();
-    }
-
-    return true;
 }
 
 void Heap::start_incremental_sweep()
@@ -2375,17 +2351,25 @@ void Heap::finish_pending_incremental_sweep()
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] Finishing pending sweep...");
     size_t blocks_swept = 0;
     auto start_ns = sweep_clock_now_ns();
-    while (m_incremental_sweep_active) {
-        if (sweep_next_block_untimed(blocks_swept)) {
-            auto elapsed_ns = sweep_clock_now_ns() - start_ns;
-            record_sweep_duration(elapsed_ns);
-            record_incremental_sweep_batch(blocks_swept, elapsed_ns / 1'000, true);
-            finish_incremental_sweep();
+    while (auto* allocator = m_allocators_to_sweep.first()) {
+        if (!m_incremental_sweep_active || is_gc_deferred()) {
+            if (blocks_swept > 0)
+                record_sweep_duration(sweep_clock_now_ns() - start_ns);
             return;
         }
+        FFI::SweepStats stats {};
+        auto swept = FFI::rust_gc_allocator_sweep_blocks(allocator->rust_allocator({}), NumericLimits<size_t>::max(), true, &stats);
+        if (swept > 0) {
+            m_blocks_swept += stats.swept_blocks;
+            blocks_swept += stats.swept_blocks;
+        }
+        if (allocator->m_sweep_list_node.is_in_list() && !allocator->has_blocks_pending_sweep())
+            allocator->m_sweep_list_node.remove();
     }
-    if (blocks_swept > 0)
-        record_sweep_duration(sweep_clock_now_ns() - start_ns);
+    auto elapsed_ns = sweep_clock_now_ns() - start_ns;
+    record_sweep_duration(elapsed_ns);
+    record_incremental_sweep_batch(blocks_swept, elapsed_ns / 1'000, true);
+    finish_incremental_sweep();
 }
 
 void Heap::sweep_in_step_with_allocation()
@@ -2417,13 +2401,23 @@ void Heap::sweep_in_step_with_allocation()
     size_t blocks_swept = 0;
     auto start_ns = sweep_clock_now_ns();
     while (finish_all || m_blocks_swept < target_swept) {
-        if (sweep_next_block_untimed(blocks_swept)) {
+        auto* allocator = m_allocators_to_sweep.first();
+        if (!allocator) {
             auto elapsed_ns = sweep_clock_now_ns() - start_ns;
             record_sweep_duration(elapsed_ns);
             record_incremental_sweep_batch(blocks_swept, elapsed_ns / 1'000, false);
             finish_incremental_sweep();
             return;
         }
+        size_t const want = finish_all ? NumericLimits<size_t>::max() : (target_swept - m_blocks_swept);
+        FFI::SweepStats stats {};
+        auto swept = FFI::rust_gc_allocator_sweep_blocks(allocator->rust_allocator({}), want, true, &stats);
+        if (swept > 0) {
+            m_blocks_swept += stats.swept_blocks;
+            blocks_swept += stats.swept_blocks;
+        }
+        if (allocator->m_sweep_list_node.is_in_list() && (swept < want || !allocator->has_blocks_pending_sweep()))
+            allocator->m_sweep_list_node.remove();
         if (!m_incremental_sweep_active || is_gc_deferred())
             break;
     }
@@ -2463,8 +2457,10 @@ void Heap::sweep_on_timer()
     auto start_ns = sweep_clock_now_ns();
     auto deadline_ns = start_ns + static_cast<i64>(GC_INCREMENTAL_SWEEP_SLICE_MS) * 1'000'000;
     auto now_ns = start_ns;
+    static constexpr size_t TIMER_SWEEP_BATCH = 32;
     while (now_ns < deadline_ns) {
-        if (sweep_next_block_untimed(blocks_swept)) {
+        auto* allocator = m_allocators_to_sweep.first();
+        if (!allocator) {
             now_ns = sweep_clock_now_ns();
             auto elapsed_ns = now_ns - start_ns;
             record_sweep_duration(elapsed_ns);
@@ -2473,6 +2469,14 @@ void Heap::sweep_on_timer()
             finished_sweep = true;
             break;
         }
+        FFI::SweepStats stats {};
+        auto swept = FFI::rust_gc_allocator_sweep_blocks(allocator->rust_allocator({}), TIMER_SWEEP_BATCH, true, &stats);
+        if (swept > 0) {
+            m_blocks_swept += stats.swept_blocks;
+            blocks_swept += stats.swept_blocks;
+        }
+        if (allocator->m_sweep_list_node.is_in_list() && (swept < TIMER_SWEEP_BATCH || !allocator->has_blocks_pending_sweep()))
+            allocator->m_sweep_list_node.remove();
         if (!m_incremental_sweep_active || is_gc_deferred())
             break;
         now_ns = sweep_clock_now_ns();

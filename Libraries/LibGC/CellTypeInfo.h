@@ -81,6 +81,14 @@ struct CellTypeThunks {
     }
 
     template<typename T>
+    static constexpr bool has_conditional_finalize()
+    {
+        if constexpr (requires { typename T::ConditionalFinalizeBase; })
+            return IsSame<decltype(&T::finalize), void (T::ConditionalFinalizeBase::*)()>;
+        return false;
+    }
+
+    template<typename T>
     static constexpr bool overrides_external_memory_size()
     {
         return !IsSame<decltype(&T::external_memory_size), size_t (Cell::*)() const>;
