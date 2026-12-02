@@ -57,7 +57,6 @@ ALLOWED = {
     "Libraries/LibURL/Rust/src/origin.rs:OPAQUE_NONCE_PREFIX": "each copy initializes its own 64-bit CSPRNG prefix once, so opaque origin nonces stay unique across copies",
     "Libraries/LibURL/Rust/src/origin.rs:OPAQUE_NONCE_COUNTER": "monotonic counter paired with this copy's random 64-bit OPAQUE_NONCE_PREFIX, so opaque origin nonces stay unique across copies",
     "Libraries/LibWeb/HTML/Parser/Rust/src/fragment.rs:SPARE_TAPE": "per-thread allocation pool; a second copy costs memory, never an answer",
-    "Libraries/LibWeb/HTML/Parser/Rust/src/fragment.rs:TAG_NAMES": "immutable table of the C++ fly strings of tag names; each copy reads the same strings",
     "Libraries/LibWeb/HTML/Parser/Rust/src/parser/test_host.rs:FAKE_DOM": "the fake DOM of tree builder unit tests, in the cargo test binary that has no C++ side",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_LISTS": "per-thread allocation pool; a second copy costs memory, never an answer",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_VALUES": "per-thread allocation pool; a second copy costs memory, never an answer",

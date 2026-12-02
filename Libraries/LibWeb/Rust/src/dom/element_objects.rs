@@ -798,6 +798,39 @@ pub unsafe extern "C" fn rust_dom_create_element(
     NonNull::from(element.cell())
 }
 
+/// Makes an element of `class_id` in `document` with qualified name `name`, initial ELEMENT_* `flags`, and
+/// `custom_element_state` (for classes whose objects Rust makes whole), for detached fragment parsing.
+///
+/// # Safety
+///
+/// `document` must be a live document, `name` live parts of a qualified name, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_create_element_with_state(
+    document: &NodeCell,
+    class_id: NodeClassId,
+    name: &QualifiedNameImpl,
+    flags: u8,
+    custom_element_state: u8,
+) -> NonNull<NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
+    debug_assert!(index != u8::MAX, "Rust defines the objects of the class");
+    let name = attributes::hold_qualified_name(name);
+    let element = create_element(
+        &mut main_thread,
+        document,
+        usize::from(index),
+        name,
+        flags,
+        custom_element_state,
+    );
+    NonNull::from(element.cell())
+}
+
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.
 const _: () = assert!(size_of::<ElementObject>() == 296 && align_of::<ElementObject>() == 8);
 const _: () = assert!(size_of::<HTMLElementObject>() == 320 && align_of::<HTMLElementObject>() == 8);

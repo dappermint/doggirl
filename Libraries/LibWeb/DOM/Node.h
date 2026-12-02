@@ -291,6 +291,11 @@ public:
         VERIFY(!is_connected() && &node->document() == &document());
         append_child_impl(node);
     }
+    void parser_append_fresh_child_without_insertion_steps(GC::Ref<Node> node, Node& subtree_root)
+    {
+        VERIFY(!is_connected() && &node->document() == &document());
+        RustFFI::rust_dom_parser_append_fresh_child(this, node.ptr(), &subtree_root);
+    }
     void remove(bool suppress_observers = false);
     void remove_all_children(bool suppress_observers = false);
 

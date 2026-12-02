@@ -123,6 +123,9 @@ impl ClassNamesField {
         // SAFETY: Guaranteed by the caller. The field owns a reference to each class it holds, and the outline buffer, if
         //         there is one, is a vector this field allocated with the capacity it keeps.
         unsafe {
+            if *self.size.get() == 0 && (*self.outline_buffer.get()).is_null() {
+                return;
+            }
             let size = core::ptr::replace(self.size.get(), 0) as usize;
             let capacity = core::ptr::replace(self.capacity.get(), 1) as usize;
             let outline_buffer = core::ptr::replace(self.outline_buffer.get(), core::ptr::null());
@@ -211,7 +214,8 @@ impl Drop for TakenClassNames {
 
 #[inline(always)]
 fn empty_fly_string() -> ak::Utf16FlyString {
-    ak::Utf16FlyString::from_utf8("")
+    // SAFETY: EMPTY_FLY_STRING_RAW is a constant short string holding no reference.
+    unsafe { ak::Utf16FlyString::from_raw_owned(super::strings::EMPTY_FLY_STRING_RAW) }
 }
 
 /// Appends the class `class`, whose reference passes to the call, to the classes `classes`.
@@ -862,7 +866,9 @@ impl ElementCore {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             self.qualified_name.release_leaving_null(main_thread);
-            drop(self.id.replace(None));
+            if self.id.get().is_some() {
+                drop(self.id.replace(None));
+            }
             self.classes.clear();
             self.attributes.destroy(main_thread);
         }

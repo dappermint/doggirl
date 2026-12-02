@@ -54,7 +54,8 @@ void move_style_hover(DOM::Document&, GC::Ptr<DOM::Node> node);
 // Called once a subtree has been linked into a connected tree. Marks it as waiting to arrive: the
 // elements, text nodes and shadow roots in it that have no style node identity yet take one, and
 // the elements record their arrival, only once something observes the style engine.
-WEB_API void record_subtree_connecting(DOM::Node& root);
+// Answers true if the arrival was recorded with no waiting children in the engine.
+WEB_API bool record_subtree_connecting(DOM::Node& root);
 
 // Called once a node has been linked into a connected tree. Marks the element as waiting to arrive
 // if it has no style node identity yet and no subtree waiting to arrive covers it.
@@ -95,6 +96,7 @@ WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Lay
 
 // Called while the subtree is still linked, so its old relations are still readable.
 WEB_API void record_subtree_disconnecting(DOM::Node&);
+WEB_API void record_all_children_disconnecting(DOM::Node& parent);
 
 // Report that an element moved without leaving the tree. `moveBefore()` keeps the element's state
 // and its identity, so nothing disconnects and nothing connects, and only its relations move.

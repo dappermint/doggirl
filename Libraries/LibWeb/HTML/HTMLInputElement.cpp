@@ -227,6 +227,39 @@ void HTMLInputElement::set_checked(bool checked)
     DOM::RustFFI::rust_html_input_set_checkedness(this, checked);
 }
 
+void HTMLInputElement::set_value_from_detached_fragment(Utf16String const& raw_value)
+{
+    VERIFY(!is_connected() && !parent());
+    if (type_state() == TypeAttributeState::Checkbox) {
+        m_text_control_core.value = raw_value;
+        return;
+    }
+    if (type_state() == TypeAttributeState::Text) {
+        auto view = raw_value.utf16_view();
+        bool has_newline = false;
+        if (view.has_latin1_storage()) {
+            for (u8 byte : view.latin1_span()) {
+                if (byte == '\r' || byte == '\n') {
+                    has_newline = true;
+                    break;
+                }
+            }
+        } else {
+            for (char16_t ch : view.utf16_span()) {
+                if (ch == u'\r' || ch == u'\n') {
+                    has_newline = true;
+                    break;
+                }
+            }
+        }
+        if (!has_newline) {
+            m_text_control_core.value = raw_value;
+            return;
+        }
+    }
+    m_text_control_core.value = value_sanitization_algorithm(raw_value);
+}
+
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
 bool HTMLInputElement::indeterminate() const
 {

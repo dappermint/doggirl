@@ -382,6 +382,54 @@ impl NodePrefix {
             rare_data: RareDataField::null(),
         }
     }
+
+    /// Whether C++ keeps cells in the slots of the node: a preserved wrapper, event target data, or rare data.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a live node, which C++ does not change during the call.
+    #[inline(always)]
+    pub(super) unsafe fn has_cxx_edges(&self) -> bool {
+        let event_target = &self.event_target;
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            !event_target.wrappable.preservation_flags.holds([0])
+                || !event_target.data.is_null()
+                || !self.rare_data.is_null()
+        }
+    }
+
+    /// Whether DOM::Node::finalize() has anything to do for the dead node: preserved wrappers outside the main world
+    /// to forget, or a node directory slot to free.
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn needs_cxx_finalize(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            !self.event_target.wrappable.preservation_flags.holds([0]) || self.node_directory_slot.get() != 0
+        }
+    }
+
+    /// Whether a C++ member in the slots of the finalized node holds anything its destructor has to release: a weak
+    /// reference to its wrapper, its event target data, or its rare data. `null_weak_impl` is what a null GC::Weak
+    /// holds.
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn needs_cxx_destroy(&self, null_weak_impl: u64) -> bool {
+        let event_target = &self.event_target;
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            !event_target.wrappable.main_world_wrapper.holds([null_weak_impl])
+                || !event_target.data.is_null()
+                || !self.rare_data.is_null()
+        }
+    }
 }
 
 impl ParentNodePrefix {
@@ -396,13 +444,13 @@ impl ParentNodePrefix {
 }
 
 /// The custom element state that C++ gives a new element, CustomElementState::Undefined.
-pub(super) const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
+pub const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
 /// CustomElementState::Uncustomized.
-pub(super) const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
+pub const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
 /// CustomElementState::Precustomized.
-pub(super) const CUSTOM_ELEMENT_STATE_PRECUSTOMIZED: u8 = 3;
+pub const CUSTOM_ELEMENT_STATE_PRECUSTOMIZED: u8 = 3;
 /// CustomElementState::Custom.
-pub(super) const CUSTOM_ELEMENT_STATE_CUSTOM: u8 = 4;
+pub const CUSTOM_ELEMENT_STATE_CUSTOM: u8 = 4;
 /// The states of the contenteditable attribute, as HTML::ContentEditableState numbers them.
 pub(crate) const CONTENT_EDITABLE_STATE_TRUE: u8 = 0;
 pub(crate) const CONTENT_EDITABLE_STATE_FALSE: u8 = 1;
@@ -486,6 +534,12 @@ impl ElementPrefix {
             let [record] = self.installed_style.read();
             core::ptr::with_exposed_provenance::<Record>(record as usize).as_ref()
         }
+    }
+
+    /// The custom element state of the element, see CUSTOM_ELEMENT_STATE_*.
+    #[inline(always)]
+    pub(super) fn custom_element_state(&self) -> u8 {
+        self.custom_element_state.get()
     }
 
     /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, the event

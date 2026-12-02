@@ -85,6 +85,11 @@ public:
 
     Utf16FlyString type() const;
     TypeAttributeState type_state() const { return static_cast<TypeAttributeState>(class_state()); }
+    void set_type_state_from_detached_fragment(TypeAttributeState state)
+    {
+        VERIFY(!is_connected() && !parent());
+        set_class_state(to_underlying(state));
+    }
     void set_type(Utf16View);
 
     Utf16String default_value() const { return get_attribute_value(HTML::AttributeNames::value); }
@@ -93,6 +98,7 @@ public:
     // NB: libweb_rust works out the value and sets it, see Rust/src/html/input_state.rs.
     Utf16String value() const;
     WebIDL::ExceptionOr<void> set_value(Utf16View);
+    void set_value_from_detached_fragment(Utf16String const&);
 
     // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
     bool run_input_step(DOM::RustFFI::InputStep, bool flag);
@@ -112,6 +118,11 @@ public:
 
     bool checked() const { return has_text_control_flag(DOM::RustFFI::INPUT_CHECKED); }
     void set_checked(bool);
+    void set_checked_from_detached_fragment(bool checked)
+    {
+        VERIFY(!is_connected() && !parent());
+        set_text_control_flag(DOM::RustFFI::INPUT_CHECKED, checked);
+    }
 
     bool indeterminate() const;
     void set_indeterminate(bool);

@@ -172,6 +172,43 @@ pub unsafe extern "C" fn rust_dom_insert_child(parent: &NodeCell, node: &NodeCel
     insert_child(&mut main_thread, parent, node, child);
 }
 
+/// Appends `node`, which the parser has just created and which has no children or parent, to `parent` in a detached
+/// fragment rooted at `subtree_root`, without touching `node`'s empty subtree filters or running tree-version bumps.
+///
+/// # Safety
+///
+/// The nodes must be live, `parent` must be disconnected, `node` must be a fresh parentless leaf, and the call must be
+/// made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_parser_append_fresh_child(
+    parent: &NodeCell,
+    node: &NodeCell,
+    subtree_root: &NodeCell,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live.
+    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let (parent, node, subtree_root) = (reference(parent), reference(node), reference(subtree_root));
+    debug_assert!(
+        !parent.is_connected()
+            && node.parent().is_none()
+            && node.first_child().is_none()
+            && node.last_child().is_none()
+    );
+    let node_core = node.core();
+    let last_child = parent.core().last_child();
+    match parent.last_child() {
+        Some(last_child) => last_child.core().set_next_sibling(Some(node.pointer())),
+        None => parent.core().set_first_child(Some(node.pointer())),
+    }
+    node_core.set_previous_sibling(last_child);
+    parent.core().set_last_child(Some(node.pointer()));
+    node_core.set_parent(Some(parent.pointer()));
+    node_core.set_root(subtree_root.pointer());
+    child_index::child_linked(parent, node, None);
+}
+
 /// Adds `delta` to the count of animations associated with the shadow-including inclusive subtree of `node` and of each
 /// of its shadow-including ancestors, for the animations of an element and for a shadow root that is attached.
 ///

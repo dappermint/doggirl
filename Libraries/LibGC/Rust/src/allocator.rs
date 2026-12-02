@@ -57,15 +57,23 @@ pub struct AllocatorConfig {
     /// How far into a block its first cell is.
     pub cells_offset: u32,
     pub cell_size: u32,
+    pub cell_state_offset: u32,
+    pub cell_state_live: u8,
+    pub cell_state_dead: u8,
     pub traced_on_owner_thread_only: bool,
     pub movable: bool,
     /// Whether the allocator hands out large cells, each of its own size in blocks of its own, rather than cells of
     /// cell_size, which is then the smallest size of its cells. See allocate_large().
     pub large: bool,
+    pub has_address_sanitizer: bool,
     /// What the callbacks get, which is C++'s `CellAllocator`.
     pub context: *mut c_void,
+    /// Counter on `GC::Heap` tracking active swept-cell destructors (`m_block_sweeps_in_progress`).
+    pub block_sweeps_in_progress: *mut usize,
     pub initialize_block: InitializeBlock,
     pub free_cell: FreeCell,
+    /// Direct destructor thunk (`CellTypeInfo::destroy`), or null if none.
+    pub destroy_cell: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 /// What sweeping blocks did, which the sweeps add to what the caller passes in.
@@ -539,28 +547,93 @@ impl Allocator {
                 allocated[word] &= !dead;
                 stats.collected_cells += dead.count_ones() as usize;
             }
-        }
-        for word in 0..CELL_BITMAP_WORDS {
-            loop {
-                // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
-                let dead = self.allocated(block)[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
-                if dead == 0 {
-                    break;
+        } else if !self.config.has_address_sanitizer
+            && self.config.cell_state_offset != 0
+            && let Some(destroy_cell) = self.config.destroy_cell
+        {
+            struct SweepDepthGuard(*mut usize);
+            impl SweepDepthGuard {
+                fn enter(counter: *mut usize) -> Self {
+                    if !counter.is_null() {
+                        // SAFETY: Only the heap owner thread accesses `m_block_sweeps_in_progress`.
+                        unsafe { *counter += 1 };
+                    }
+                    Self(counter)
                 }
-                let index = word * 64 + dead.trailing_zeros() as usize;
-                kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
-                let cell = self.cell_address(block, index);
-                // SAFETY: The cell is allocated.
-                let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
-                // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
-                // SAFETY: The cell is allocated and nothing marked it, so nothing reaches it any more.
-                unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, true) };
-                if moved_since_hashed {
-                    // SAFETY: The cell is one of the heap's, and moved since it was hashed.
-                    unsafe { forget_identity_hash(self.config.heap, cell) };
+            }
+            impl Drop for SweepDepthGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: Matches the increment in `enter()`.
+                        unsafe { *self.0 -= 1 };
+                    }
                 }
-                bitmap::clear(self.allocated(block), index);
-                stats.collected_cells += 1;
+            }
+
+            let state_offset = self.config.cell_state_offset as usize;
+            #[cfg(debug_assertions)]
+            let state_live = self.config.cell_state_live;
+            let state_dead = self.config.cell_state_dead;
+            let stride = self.config.cell_size as usize;
+            let cell_base = block + self.config.cells_offset as usize - self.first_cell_index * stride;
+            let mut sweep_depth_guard: Option<SweepDepthGuard> = None;
+
+            for word in 0..CELL_BITMAP_WORDS {
+                let not_marked = !self.mark_word(block, word).load(Ordering::Relaxed);
+                loop {
+                    // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
+                    let dead = self.allocated(block)[word] & not_marked;
+                    if dead == 0 {
+                        break;
+                    }
+                    if sweep_depth_guard.is_none() {
+                        sweep_depth_guard = Some(SweepDepthGuard::enter(self.config.block_sweeps_in_progress));
+                    }
+                    let index = word * 64 + dead.trailing_zeros() as usize;
+                    kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
+                    let cell = cell_base + index * stride;
+                    // SAFETY: The cell is allocated.
+                    let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
+                    // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
+                    // SAFETY: The cell is live, allocated, and unmarked; `destroy_cell` is `CellTypeInfo::destroy`.
+                    unsafe {
+                        let state = core::ptr::with_exposed_provenance_mut::<u8>(cell + state_offset);
+                        #[cfg(debug_assertions)]
+                        debug_assert_eq!(state.read(), state_live);
+                        destroy_cell(cell as *mut c_void);
+                        state.write(state_dead);
+                    }
+                    if moved_since_hashed {
+                        // SAFETY: The cell is one of the heap's, and moved since it was hashed.
+                        unsafe { forget_identity_hash(self.config.heap, cell) };
+                    }
+                    bitmap::clear(self.allocated(block), index);
+                    stats.collected_cells += 1;
+                }
+            }
+        } else {
+            for word in 0..CELL_BITMAP_WORDS {
+                loop {
+                    // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
+                    let dead = self.allocated(block)[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
+                    if dead == 0 {
+                        break;
+                    }
+                    let index = word * 64 + dead.trailing_zeros() as usize;
+                    kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
+                    let cell = self.cell_address(block, index);
+                    // SAFETY: The cell is allocated.
+                    let moved_since_hashed = unsafe { has_moved_since_hashed(cell) };
+                    // NB: The cell stays allocated while its destructor runs, so nothing that it allocates takes its slot.
+                    // SAFETY: The cell is allocated and nothing marked it, so nothing reaches it any more.
+                    unsafe { (self.config.free_cell)(self.config.context, cell as *mut c_void, true) };
+                    if moved_since_hashed {
+                        // SAFETY: The cell is one of the heap's, and moved since it was hashed.
+                        unsafe { forget_identity_hash(self.config.heap, cell) };
+                    }
+                    bitmap::clear(self.allocated(block), index);
+                    stats.collected_cells += 1;
+                }
             }
         }
         // SAFETY: As above.
@@ -797,6 +870,20 @@ pub unsafe extern "C" fn rust_gc_allocator_sweep_pending_block(
     abort_on_panic(|| unsafe { allocator_from(allocator) }.sweep_pending_block(block as usize, stats));
 }
 
+/// Whether the next slow-path allocation would sweep a pending block.
+///
+/// # Safety
+///
+/// As for allocator_from().
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_gc_allocator_will_sweep_on_allocate(allocator: *const Allocator) -> bool {
+    // SAFETY: Forwarded from the caller.
+    abort_on_panic(|| {
+        let lists = unsafe { allocator_from(allocator) }.lists.borrow();
+        lists.usable.is_empty() && !lists.pending_sweep.is_empty()
+    })
+}
+
 /// # Safety
 ///
 /// As for allocator_from().
@@ -950,12 +1037,18 @@ mod tests {
                 local: heap.local.get(),
                 cells_offset: 64,
                 cell_size,
+                cell_state_offset: 0,
+                cell_state_live: 0,
+                cell_state_dead: 1,
                 traced_on_owner_thread_only: false,
                 movable: !large,
                 large,
+                has_address_sanitizer: false,
                 context: &raw mut *heap as *mut c_void,
+                block_sweeps_in_progress: core::ptr::null_mut(),
                 initialize_block,
                 free_cell,
+                destroy_cell: None,
             };
             // SAFETY: The config describes this heap, which outlives the allocator.
             heap.allocator = unsafe { rust_gc_allocator_create(&config) };

@@ -55,12 +55,17 @@ struct Region {
     base: usize,
     last_chunk_offset: usize,
     chunks: Mutex<Chunks>,
+    #[cfg(target_os = "macos")]
+    chunk_prepared: Condvar,
 }
 
 struct Chunks {
     next_chunk_offset: usize,
     /// A committed chunk whose pages are faulted in already, which is the next one that blocks come from.
     prepared_chunk: Option<usize>,
+    /// True while the decommit worker is faulting pages into a newly committed chunk before publishing it.
+    #[cfg(target_os = "macos")]
+    preparing_chunk: bool,
     /// The blocks of the current chunk that were never used.
     next_unused_block: usize,
     unused_blocks_end: usize,
@@ -92,13 +97,20 @@ impl Region {
     }
 
     /// Takes the next chunk, committed, as the one that unused blocks come from.
-    fn take_next_chunk(&self, chunks: &mut Chunks) -> usize {
+    fn take_next_chunk<'a>(&'a self, mut chunks: MutexGuard<'a, Chunks>) -> (usize, MutexGuard<'a, Chunks>) {
+        #[cfg(target_os = "macos")]
+        while chunks.preparing_chunk {
+            chunks = self
+                .chunk_prepared
+                .wait(chunks)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
         let chunk = match chunks.prepared_chunk.take() {
             Some(chunk) => chunk,
-            None => self.commit_next_chunk(chunks),
+            None => self.commit_next_chunk(&mut chunks),
         };
         sanitizer::poison(chunk, CHUNK_SIZE);
-        chunk
+        (chunk, chunks)
     }
 
     /// Takes `count` blocks in a row that were never used.
@@ -116,7 +128,8 @@ impl Region {
             if chunks.next_unused_block + count * BLOCK_SIZE <= chunks.unused_blocks_end {
                 run = chunks.next_unused_block;
             } else {
-                let chunk = self.take_next_chunk(&mut chunks);
+                let (chunk, next_chunks) = self.take_next_chunk(chunks);
+                chunks = next_chunks;
                 if chunk == chunks.unused_blocks_end {
                     // The run starts with the blocks left in the current chunk and goes on into the next one.
                     run = chunks.next_unused_block;
@@ -134,7 +147,8 @@ impl Region {
                 // NB: Chunks are committed one after another, and the prepared chunk is always the last one committed,
                 //     so the chunks committed after this one follow it in the region.
                 while end < run + count * BLOCK_SIZE {
-                    let chunk = self.take_next_chunk(&mut chunks);
+                    let (chunk, next_chunks) = self.take_next_chunk(chunks);
+                    chunks = next_chunks;
                     assert_eq!(chunk, end, "the chunks of a run of blocks are in a row");
                     end += CHUNK_SIZE;
                 }
@@ -147,7 +161,7 @@ impl Region {
         //     is already running prepares chunks: starting it here could start a second thread before the process is
         //     sandboxed, which some sandboxes do not allow.
         if took_chunk
-            && cfg!(any(target_os = "linux", target_os = "android"))
+            && cfg!(any(target_os = "linux", target_os = "android", target_os = "macos"))
             && let Some(worker) = DecommitWorker::the_if_started()
         {
             worker.request_prepared_chunk();
@@ -160,19 +174,39 @@ impl Region {
     fn prepare_chunk(&self) {
         let chunk = {
             let mut chunks = lock(&self.chunks);
+            #[cfg(target_os = "macos")]
+            let no_spare_chunk = chunks.preparing_chunk || chunks.next_chunk_offset > self.last_chunk_offset;
+            #[cfg(not(target_os = "macos"))]
+            let no_spare_chunk = chunks.next_chunk_offset > self.last_chunk_offset;
             // NB: Running out of the region is left to take_unused_run(), on the thread that needs another chunk.
-            if chunks.prepared_chunk.is_some() || chunks.next_chunk_offset > self.last_chunk_offset {
+            if chunks.prepared_chunk.is_some() || no_spare_chunk {
                 return;
             }
             let chunk = self.commit_next_chunk(&mut chunks);
-            // NB: The chunk is there to take before its pages are in, so that a thread that needs another chunk
-            //     meanwhile takes this one rather than commit the next, which might not exist.
-            chunks.prepared_chunk = Some(chunk);
+            #[cfg(target_os = "macos")]
+            {
+                // NB: On macOS, `os::populate` writes one byte per page to fault pages in, so publish the chunk only
+                //     after faulting completes to avoid racing with a mutator initializing blocks in it.
+                chunks.preparing_chunk = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // NB: The chunk is there to take before its pages are in, so that a thread that needs another chunk
+                //     meanwhile takes this one rather than commit the next, which might not exist.
+                chunks.prepared_chunk = Some(chunk);
+            }
             chunk
         };
-        // SAFETY: The chunk was just committed. Faulting its pages in leaves their contents alone, so a thread may use
-        //         its blocks already.
+        // SAFETY: The chunk was just committed. On Linux/Android, `MADV_POPULATE_WRITE` leaves contents alone; on
+        //         macOS, `preparing_chunk` keeps the chunk exclusive to this worker until published below.
         unsafe { os::populate(block_pointer(chunk), CHUNK_SIZE) };
+        #[cfg(target_os = "macos")]
+        {
+            let mut chunks = lock(&self.chunks);
+            chunks.prepared_chunk = Some(chunk);
+            chunks.preparing_chunk = false;
+            self.chunk_prepared.notify_all();
+        }
     }
 
     fn committed_end(&self) -> usize {
@@ -296,6 +330,11 @@ impl FreeRuns {
     }
 }
 
+/// On macOS, reusing a discarded block requires a synchronous madvise(MADV_FREE_REUSE) call on the allocating thread,
+/// so freshly freed blocks stay warm for 1-2 generation intervals (5-10s) before the decommit worker discards them.
+#[cfg(target_os = "macos")]
+const MACOS_WARM_GENERATION_AGE: Duration = Duration::from_millis(5000);
+
 #[derive(Default)]
 struct PoolState {
     /// Blocks whose pages were discarded, which the system may have taken back.
@@ -305,6 +344,12 @@ struct PoolState {
     returned_blocks: FreeRuns,
     /// Blocks that were freed but not discarded yet. They are the first ones to reuse, with no system call at all.
     freshly_freed: FreeRuns,
+    /// On macOS, freed runs that survived one warm generation and will be discarded on the next unless reused first.
+    #[cfg(target_os = "macos")]
+    aging_freed: FreeRuns,
+    /// When this pool last aged its warm freed runs on macOS.
+    #[cfg(target_os = "macos")]
+    last_aged_at: Option<Instant>,
     /// Whether the pool is one of large cells, which hands out runs of several blocks, and joins its free runs when
     /// they are next to each other. See join_runs().
     joins_runs: bool,
@@ -321,6 +366,8 @@ impl BlockPool {
     /// large cells does this before it takes any blocks, so that every run the pool ever has is joined.
     pub(crate) fn join_runs(&self) {
         let mut state = lock(&self.state);
+        #[cfg(target_os = "macos")]
+        debug_assert!(state.aging_freed.is_empty());
         debug_assert!(
             state.joins_runs
                 || (state.freshly_freed.is_empty() && state.blocks.is_empty() && state.returned_blocks.is_empty())
@@ -338,12 +385,25 @@ impl BlockPool {
             );
             if let Some(run) = state.freshly_freed.take(count) {
                 (Some(run), false)
-            } else if let Some(run) = state.blocks.take(count) {
-                (Some(run), true)
-            } else if let Some(run) = state.returned_blocks.take(count) {
-                (Some(run), true)
             } else {
-                (None, false)
+                #[cfg(target_os = "macos")]
+                if let Some(run) = state.aging_freed.take(count) {
+                    (Some(run), false)
+                } else if let Some(run) = state.blocks.take(count) {
+                    (Some(run), true)
+                } else if let Some(run) = state.returned_blocks.take(count) {
+                    (Some(run), true)
+                } else {
+                    (None, false)
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Some(run) = state.blocks.take(count) {
+                    (Some(run), true)
+                } else if let Some(run) = state.returned_blocks.take(count) {
+                    (Some(run), true)
+                } else {
+                    (None, false)
+                }
             }
         };
         let run = run.unwrap_or_else(|| region().take_unused_run(count));
@@ -363,6 +423,10 @@ impl BlockPool {
         sanitizer::unregister_root_region(start, run.size());
         let needs_registering = {
             let mut state = lock(&self.state);
+            #[cfg(target_os = "macos")]
+            if state.freshly_freed.is_empty() && state.aging_freed.is_empty() {
+                state.last_aged_at = Some(Instant::now());
+            }
             let join = state.joins_runs;
             state.freshly_freed.add(run, join);
             defer_decommit && !core::mem::replace(&mut state.in_decommit_registry, true)
@@ -376,6 +440,11 @@ impl BlockPool {
         let runs = {
             let mut state = lock(&self.state);
             let mut runs = state.freshly_freed.take_all();
+            #[cfg(target_os = "macos")]
+            {
+                runs.extend(state.aging_freed.take_all());
+                state.last_aged_at = None;
+            }
             // NB: Discarded pages stay in the process until the system runs short of memory.
             if cfg!(any(target_os = "linux", target_os = "android")) {
                 runs.extend(state.blocks.take_all());
@@ -416,7 +485,7 @@ impl DecommitWorker {
                 state: Mutex::new(WorkerState {
                     pending: Vec::new(),
                     kicked: false,
-                    chunk_requested: false,
+                    chunk_requested: cfg!(target_os = "macos"),
                     last_return_of_cold_blocks: Instant::now(),
                 }),
                 condition: Condvar::new(),
@@ -467,9 +536,13 @@ impl DecommitWorker {
                             .wait(state)
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                     } else {
+                        #[cfg(target_os = "macos")]
+                        let wait_duration = MACOS_WARM_GENERATION_AGE.min(cold_block_age());
+                        #[cfg(not(target_os = "macos"))]
+                        let wait_duration = cold_block_age();
                         let (next_state, timeout) = self
                             .condition
-                            .wait_timeout(state, cold_block_age())
+                            .wait_timeout(state, wait_duration)
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state = next_state;
                         if timeout.timed_out() {
@@ -511,10 +584,36 @@ impl DecommitWorker {
     }
 
     fn process_one(&self, pool: Arc<BlockPool>, return_cold_blocks: bool) {
-        let (to_process, cold_blocks) = {
+        let (to_process, cold_blocks, keep_warm_pending) = {
             let mut state = lock(&pool.state);
             state.in_decommit_registry = false;
-            let to_process = state.freshly_freed.take_all();
+            let to_process = {
+                #[cfg(target_os = "macos")]
+                {
+                    let now = Instant::now();
+                    let age = MACOS_WARM_GENERATION_AGE.min(cold_block_age());
+                    let last_aged = *state.last_aged_at.get_or_insert(now);
+                    if now.duration_since(last_aged) >= age {
+                        state.last_aged_at = Some(now);
+                        let expired = state.aging_freed.take_all();
+                        state.aging_freed = core::mem::take(&mut state.freshly_freed);
+                        if state.aging_freed.is_empty() {
+                            state.last_aged_at = None;
+                        }
+                        expired
+                    } else {
+                        Vec::new()
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    state.freshly_freed.take_all()
+                }
+            };
+            #[cfg(target_os = "macos")]
+            let keep_warm_pending = !state.freshly_freed.is_empty() || !state.aging_freed.is_empty();
+            #[cfg(not(target_os = "macos"))]
+            let keep_warm_pending = false;
             // NB: Blocks whose pages were discarded stay in the process until the system runs short of memory, and
             //     only their own type can reuse them. What that type did not reuse since the last time will likely
             //     stay unused.
@@ -523,7 +622,7 @@ impl DecommitWorker {
             } else {
                 Vec::new()
             };
-            (to_process, cold_blocks)
+            (to_process, cold_blocks, keep_warm_pending)
         };
 
         // NB: The system calls happen outside the pool's lock, so that its heaps can go on allocating and freeing, and
@@ -554,8 +653,7 @@ impl DecommitWorker {
                 state.returned_blocks.add(run, join);
             }
             // NB: So a pool is only on the list while it has blocks to look at, however many pools there are.
-            cfg!(any(target_os = "linux", target_os = "android"))
-                && !state.blocks.is_empty()
+            (keep_warm_pending || (cfg!(any(target_os = "linux", target_os = "android")) && !state.blocks.is_empty()))
                 && !core::mem::replace(&mut state.in_decommit_registry, true)
         };
         if needs_registering {
@@ -580,10 +678,14 @@ pub extern "C" fn rust_gc_heap_region_init(base: *mut u8, first_chunk_offset: us
             chunks: Mutex::new(Chunks {
                 next_chunk_offset: first_chunk_offset,
                 prepared_chunk: None,
+                #[cfg(target_os = "macos")]
+                preparing_chunk: false,
                 next_unused_block: 0,
                 unused_blocks_end: 0,
                 leftover_blocks: Vec::new(),
             }),
+            #[cfg(target_os = "macos")]
+            chunk_prepared: Condvar::new(),
         };
         assert!(REGION.set(region).is_ok(), "the heap region is set up once");
     });

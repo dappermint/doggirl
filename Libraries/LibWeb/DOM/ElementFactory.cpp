@@ -11,6 +11,7 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/HTMLTokenizerRustFFI.h>
 #include <LibWeb/HTML/CustomElements/CustomElementAlgorithms.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementName.h>
@@ -823,6 +824,141 @@ WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16Fl
 
     // 7. Return result.
     return GC::Ref { *result };
+}
+
+template<typename ElementType>
+static GC::Ref<Element> create_fragment_element(Document& document, QualifiedName const& qualified_name, bool uses_document_global_registry, GC::Ptr<HTML::CustomElementRegistry> registry)
+{
+    u8 const flags = uses_document_global_registry ? RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY : 0;
+    if constexpr (element_class_has_payload<ElementType>) {
+        auto& node = *RustFFI::rust_dom_create_element_with_state(&document, NodeClassTraits<ElementType>::id, qualified_name.identity(), flags, RustFFI::CUSTOM_ELEMENT_STATE_UNDEFINED);
+        auto& element = GC::CellConstructionHook<ElementType>::construct_payload(node);
+        element.initialize_element();
+        element.set_custom_element_state(CustomElementState::Uncustomized);
+        if (!uses_document_global_registry && registry)
+            element.set_custom_element_registry(registry);
+        return element;
+    } else {
+        auto& node = *RustFFI::rust_dom_create_element_with_state(&document, NodeClassTraits<ElementType>::id, qualified_name.identity(), flags, RustFFI::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED);
+        auto& element = static_cast<ElementType&>(node);
+        if (!uses_document_global_registry && registry)
+            element.set_custom_element_registry(registry);
+        return element;
+    }
+}
+
+GC::Ref<Element> create_builtin_html_element_for_fragment(Document& document, u8 tag_kind, bool uses_document_global_registry, GC::Ptr<HTML::CustomElementRegistry> registry)
+{
+    static_assert(!element_class_has_payload<HTML::HTMLElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLDivElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLLIElement>);
+    static_assert(element_class_has_payload<HTML::HTMLInputElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLLabelElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLButtonElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLSpanElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLAnchorElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLUListElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLOListElement>);
+    static_assert(!element_class_has_payload<HTML::HTMLBRElement>);
+
+    struct FragmentQualifiedNames {
+        QualifiedName a { HTML::TagNames::a, {}, Namespace::HTML };
+        QualifiedName article { HTML::TagNames::article, {}, Namespace::HTML };
+        QualifiedName aside { HTML::TagNames::aside, {}, Namespace::HTML };
+        QualifiedName b { HTML::TagNames::b, {}, Namespace::HTML };
+        QualifiedName big { HTML::TagNames::big, {}, Namespace::HTML };
+        QualifiedName br { HTML::TagNames::br, {}, Namespace::HTML };
+        QualifiedName button { HTML::TagNames::button, {}, Namespace::HTML };
+        QualifiedName code { HTML::TagNames::code, {}, Namespace::HTML };
+        QualifiedName div { HTML::TagNames::div, {}, Namespace::HTML };
+        QualifiedName em { HTML::TagNames::em, {}, Namespace::HTML };
+        QualifiedName footer { HTML::TagNames::footer, {}, Namespace::HTML };
+        QualifiedName header { HTML::TagNames::header, {}, Namespace::HTML };
+        QualifiedName i { HTML::TagNames::i, {}, Namespace::HTML };
+        QualifiedName input { HTML::TagNames::input, {}, Namespace::HTML };
+        QualifiedName label { HTML::TagNames::label, {}, Namespace::HTML };
+        QualifiedName li { HTML::TagNames::li, {}, Namespace::HTML };
+        QualifiedName main { HTML::TagNames::main, {}, Namespace::HTML };
+        QualifiedName nav { HTML::TagNames::nav, {}, Namespace::HTML };
+        QualifiedName ol { HTML::TagNames::ol, {}, Namespace::HTML };
+        QualifiedName s { HTML::TagNames::s, {}, Namespace::HTML };
+        QualifiedName section { HTML::TagNames::section, {}, Namespace::HTML };
+        QualifiedName small { HTML::TagNames::small, {}, Namespace::HTML };
+        QualifiedName span { HTML::TagNames::span, {}, Namespace::HTML };
+        QualifiedName strike { HTML::TagNames::strike, {}, Namespace::HTML };
+        QualifiedName strong { HTML::TagNames::strong, {}, Namespace::HTML };
+        QualifiedName tt { HTML::TagNames::tt, {}, Namespace::HTML };
+        QualifiedName u { HTML::TagNames::u, {}, Namespace::HTML };
+        QualifiedName ul { HTML::TagNames::ul, {}, Namespace::HTML };
+    };
+    static NeverDestroyed<FragmentQualifiedNames> s_names;
+    auto const& names = *s_names;
+
+    auto make_plain_html_element = [&](QualifiedName const& qualified_name) -> GC::Ref<Element> {
+        return create_fragment_element<HTML::HTMLElement>(document, qualified_name, uses_document_global_registry, registry);
+    };
+
+    switch (static_cast<RustFfiHtmlFragmentTag>(tag_kind)) {
+    case RustFfiHtmlFragmentTag::Div:
+        return create_fragment_element<HTML::HTMLDivElement>(document, names.div, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Li:
+        return create_fragment_element<HTML::HTMLLIElement>(document, names.li, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Input:
+        return create_fragment_element<HTML::HTMLInputElement>(document, names.input, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Label:
+        return create_fragment_element<HTML::HTMLLabelElement>(document, names.label, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Button:
+        return create_fragment_element<HTML::HTMLButtonElement>(document, names.button, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Span:
+        return create_fragment_element<HTML::HTMLSpanElement>(document, names.span, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::A:
+        return create_fragment_element<HTML::HTMLAnchorElement>(document, names.a, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Ul:
+        return create_fragment_element<HTML::HTMLUListElement>(document, names.ul, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Ol:
+        return create_fragment_element<HTML::HTMLOListElement>(document, names.ol, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Br:
+        return create_fragment_element<HTML::HTMLBRElement>(document, names.br, uses_document_global_registry, registry);
+    case RustFfiHtmlFragmentTag::Article:
+        return make_plain_html_element(names.article);
+    case RustFfiHtmlFragmentTag::Aside:
+        return make_plain_html_element(names.aside);
+    case RustFfiHtmlFragmentTag::B:
+        return make_plain_html_element(names.b);
+    case RustFfiHtmlFragmentTag::Big:
+        return make_plain_html_element(names.big);
+    case RustFfiHtmlFragmentTag::Code:
+        return make_plain_html_element(names.code);
+    case RustFfiHtmlFragmentTag::Em:
+        return make_plain_html_element(names.em);
+    case RustFfiHtmlFragmentTag::Footer:
+        return make_plain_html_element(names.footer);
+    case RustFfiHtmlFragmentTag::Header:
+        return make_plain_html_element(names.header);
+    case RustFfiHtmlFragmentTag::I:
+        return make_plain_html_element(names.i);
+    case RustFfiHtmlFragmentTag::Main:
+        return make_plain_html_element(names.main);
+    case RustFfiHtmlFragmentTag::Nav:
+        return make_plain_html_element(names.nav);
+    case RustFfiHtmlFragmentTag::S:
+        return make_plain_html_element(names.s);
+    case RustFfiHtmlFragmentTag::Section:
+        return make_plain_html_element(names.section);
+    case RustFfiHtmlFragmentTag::Small:
+        return make_plain_html_element(names.small);
+    case RustFfiHtmlFragmentTag::Strike:
+        return make_plain_html_element(names.strike);
+    case RustFfiHtmlFragmentTag::Strong:
+        return make_plain_html_element(names.strong);
+    case RustFfiHtmlFragmentTag::Tt:
+        return make_plain_html_element(names.tt);
+    case RustFfiHtmlFragmentTag::U:
+        return make_plain_html_element(names.u);
+    case RustFfiHtmlFragmentTag::None:
+        break;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

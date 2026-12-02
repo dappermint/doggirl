@@ -20,6 +20,7 @@ use super::range::live_range_pre_remove_steps;
 use super::range::live_range_pre_remove_steps_for_all_children;
 use super::slots::assign_slots_after_unlinking;
 use super::steps::after_removal_unlink_does_nothing;
+use super::steps::connected_removing_steps_do_nothing;
 use super::steps::removing_steps_do_nothing;
 use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_descendant;
@@ -75,6 +76,7 @@ pub(crate) fn remove(main_thread: &mut MainThread<'_>, node: NodeRef, suppress_o
         parent,
         parent_root,
         facts.was_tracked_by_style_engine,
+        facts.fast_skip_text_removing_steps,
     );
 
     // 15. Add transient registered observers given node and parent.
@@ -165,6 +167,7 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
             parent,
             parent_root,
             facts.was_tracked_by_style_engine,
+            facts.fast_skip_text_removing_steps,
         );
 
         // 15. Add transient registered observers given node and parent.
@@ -239,6 +242,7 @@ fn run_removing_steps_for_subtree(
     parent: NodeRef,
     parent_root: NodeRef,
     was_tracked_by_style_engine: bool,
+    fast_skip_text_removing_steps: bool,
 ) {
     // 11. Let isParentConnected be parent’s connected.
     // 12. If node is custom and isParentConnected is true, then enqueue a custom element callback reaction with node,
@@ -248,8 +252,12 @@ fn run_removing_steps_for_subtree(
     //         same goes for each descendant below, whose removing steps run before its reaction is enqueued.
     // OPTIMIZATION: The cores tell which nodes of a subtree the style engine did not track the removing steps have
     //               nothing to do for, see steps.rs. Neither is such a node custom with a connected parent.
-    let steps_may_do_something =
-        |node| was_tracked_by_style_engine || !removing_steps_do_nothing(node, parent, parent_root);
+    let steps_may_do_something = |node| {
+        if connected_removing_steps_do_nothing(node, fast_skip_text_removing_steps) {
+            return false;
+        }
+        was_tracked_by_style_engine || !removing_steps_do_nothing(node, parent, parent_root)
+    };
     // NB: A subtree that leaves a connected tree becomes disconnected as a whole, and the elements with IDs in it
     //     leave the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any removing
     //     steps run, since those can ask about nodes that come later in the subtree.

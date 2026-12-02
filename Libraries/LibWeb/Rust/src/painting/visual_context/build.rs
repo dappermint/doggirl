@@ -243,6 +243,7 @@ impl BoxFacts {
                         .map(|(path, bounding_rect, fill_rule)| (std::sync::Arc::new(path), bounding_rect, fill_rule));
             }
             if style_queries::has_css_mask_image(mask_values)
+                || style_queries::clip_path_is_url(mask_values)
                 || (has_children && kind.is_some_and(node_painting::supports_svg_masking))
             {
                 let masks_backdrop = facts

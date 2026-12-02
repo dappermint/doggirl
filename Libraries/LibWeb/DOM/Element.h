@@ -249,6 +249,21 @@ public:
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
 
     void append_attribute(QualifiedName, Utf16String value);
+    void append_attribute_without_callbacks_from_detached_parser(QualifiedName const& name, Utf16String value, u64 name_filter_bit)
+    {
+        VERIFY(!is_connected() && !parent());
+        RustFFI::rust_dom_append_detached_attribute_raw(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw(), name_filter_bit);
+    }
+    void append_single_class_attribute_from_detached_parser(QualifiedName const& name, Utf16String value, u64 name_filter_bit, Utf16FlyString const& single_class, u64 single_class_filter_bit)
+    {
+        VERIFY(!is_connected() && !parent());
+        RustFFI::rust_dom_append_detached_single_class_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw(), name_filter_bit, single_class.raw_identity(), single_class_filter_bit);
+    }
+    void append_id_attribute_from_detached_parser(QualifiedName const& name, Utf16String value, u64 name_filter_bit)
+    {
+        VERIFY(!is_connected() && !parent());
+        RustFFI::rust_dom_append_detached_id_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw(), name_filter_bit);
+    }
     void ensure_attribute_capacity(size_t);
     void remove_attribute(Utf16FlyString const& name);
     void remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name);
@@ -266,6 +281,10 @@ public:
     static u64 name_filter_bit(Utf16FlyString const& name) { return 1ull << (name.hash() % 64); }
     u64 subtree_name_filter() const { return m_element_core.subtree_name_filter; }
     void add_to_subtree_name_filter(u64 bits);
+    void merge_detached_child_subtree_filters(Element const& child)
+    {
+        m_element_core.subtree_name_filter |= child.m_element_core.subtree_name_filter;
+    }
 
     GC::Ptr<NamedNodeMap const> attributes() const;
     GC::Ptr<NamedNodeMap> attributes();

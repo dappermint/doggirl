@@ -467,12 +467,15 @@ void record_document_tree_tracked(DOM::Document& document)
     StyleEngineFFI::style_engine_set_element_unique_node_id(style_engine.host(), document.style_node_id(), static_cast<u64>(document.unique_id().value()));
 }
 
-void record_subtree_connecting(DOM::Node& root)
+bool record_subtree_connecting(DOM::Node& root)
 {
     if (!root.parent())
-        return;
-    if (auto* style_engine = style_engine_for(*root.parent()))
+        return false;
+    if (auto* style_engine = style_engine_for(*root.parent())) {
         mark_style_arrival_pending(root, *style_engine);
+        return !style_engine->may_have_waiting_children();
+    }
+    return false;
 }
 
 // A node that is no element hovers the element it is inside of.
@@ -2179,6 +2182,51 @@ void record_subtree_disconnecting(DOM::Node& root)
 
     // Only once no element still names a shadow root as its parent can the root give up its own
     // identity.
+    for (auto const& shadow_root : shadow_roots)
+        record_shadow_root_disconnecting(shadow_root);
+}
+
+void record_all_children_disconnecting(DOM::Node& parent)
+{
+    auto* style_engine = style_engine_for(parent);
+    if (auto const* hovered = style_engine ? hovered_element_of(parent.document().hovered_node()) : nullptr;
+        hovered && hovered != &parent && parent.is_shadow_including_inclusive_ancestor_of(*hovered)) {
+        style_engine->record_hover({});
+    }
+    if (auto* parent_element = as_if<DOM::Element>(parent); parent_element && style_engine_for_identified(*parent_element)) {
+        bool had_text = false;
+        for (auto const* child = parent.first_child(); child; child = child->next_sibling()) {
+            if (auto const* text = as_if<DOM::Text>(*child); text && !text->data().is_empty()) {
+                had_text = true;
+                break;
+            }
+        }
+        if (had_text)
+            record_feature(*parent_element, StyleEngineFFI::FfiFeatureKind::Emptiness, 0, StyleEngineFFI::FfiFeatureValueKind::Present, 0);
+    }
+    auto parent_id = parent.style_node_id();
+    auto root_tree_scope = tree_scope_of(parent.root());
+    GC::RootVector<GC::Ref<DOM::ShadowRoot>> shadow_roots;
+    Vector<StyleNodeID, 64> departing_texts;
+    for (auto* child = parent.first_child(); child; child = child->next_sibling()) {
+        if (auto identity = child->style_node_id(); style_engine && identity != no_style_node && !child->is_shadow_root())
+            StyleEngineFFI::style_engine_unlink_style_node_from_dom_order(style_engine->host(), identity, parent_id);
+        auto disconnect_element = [&](DOM::Node& node, TreeScopeID) {
+            if (auto* element = as_if<DOM::Element>(node)) {
+                element->set_child_style_arrivals_wait(false);
+                record_element_disconnecting(*element, &node == child ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed);
+            } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
+                shadow_roots.append(*shadow_root);
+            } else if (auto* text = as_if<DOM::Text>(node); text && style_engine && text->style_node_id() != no_style_node) {
+                departing_texts.append(text->style_node_id());
+                text->document().style_computer().unregister_style_node(text->style_node_id());
+                text->set_style_node_id(no_style_node);
+            }
+        };
+        for_each_shadow_including_inclusive_descendant_with_scope(*child, root_tree_scope, disconnect_element);
+    }
+    if (!departing_texts.is_empty())
+        StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
     for (auto const& shadow_root : shadow_roots)
         record_shadow_root_disconnecting(shadow_root);
 }

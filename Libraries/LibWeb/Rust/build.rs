@@ -3184,6 +3184,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "EventListenerList".to_string(),
         "EventCore".to_string(),
         "EventHooks".to_string(),
+        "ConnectedInsertionFacts".to_string(),
         "InsertionKind".to_string(),
         "RangeCore".to_string(),
         "NodeIteratorCore".to_string(),

@@ -57,6 +57,7 @@ use super::prefix::NodePrefix;
 use super::prefix::ParentNodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::TextPrefix;
+use super::prefix::prefix_of;
 use super::qualified_name::QualifiedNameImpl;
 use super::slots::ShadowRootCore;
 use crate::stage::MainThread;
@@ -230,7 +231,7 @@ unsafe fn payload_allocator_of<T: PayloadObject>(index: usize) -> Allocator {
     let type_info = CellTypeInfo {
         cell_size: facts.cell_size,
         external_memory_size: Some(external_memory_size),
-        ..cell::type_info_of::<T>(Some(finalize))
+        ..cell::type_info_of::<T>(Some(finalize_payload))
     };
     // SAFETY: Guaranteed by the caller; nothing reads the type info before this writes it, and it lives for the rest of
     //         the process, at an address unique to the class.
@@ -391,6 +392,10 @@ const fn type_info_of<T: NodeObject>() -> CellTypeInfo {
 /// Visits the cells the members in the opaque slots of `node` hold, which T's Trace calls after tracing its fields.
 #[inline(always)]
 fn visit_slot_edges(node: &NodeCell, visitor: &mut Visitor<'_>) {
+    // SAFETY: LibGC traces live nodes, which C++ does not change meanwhile.
+    if !unsafe { prefix_of::<NodePrefix, _>(node).has_cxx_edges() } {
+        return;
+    }
     let Some(raw) = visitor.as_raw() else {
         return;
     };
@@ -400,8 +405,20 @@ fn visit_slot_edges(node: &NodeCell, visitor: &mut Visitor<'_>) {
 
 /// # Safety
 ///
-/// Only LibGC calls it, with a dead node of a class whose objects Rust defines.
+/// Only LibGC calls it, with a dead node of a non-payload class whose objects Rust defines.
 unsafe extern "C" fn finalize(cell: *mut c_void) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        if prefix_of::<NodePrefix, _>(cell).needs_cxx_finalize() {
+            (node_objects().hooks.finalize)(&*cell.cast::<NodeCell>());
+        }
+    }
+}
+
+/// # Safety
+///
+/// Only LibGC calls it, with a dead node of a class of PAYLOAD_CLASSES.
+unsafe extern "C" fn finalize_payload(cell: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     unsafe { (node_objects().hooks.finalize)(&*cell.cast::<NodeCell>()) }
 }
@@ -421,8 +438,14 @@ unsafe extern "C" fn external_memory_size(cell: *const c_void) -> usize {
 /// LibGC must be destroying the object, which nothing reads after this but its Drop.
 #[inline(always)]
 unsafe fn destroy_slots<T: NodeObject>(object: &T) {
+    let objects = node_objects();
+    let node = object.node();
     // SAFETY: Guaranteed by the caller.
-    unsafe { (node_objects().hooks.destroy_slots)(object.node()) }
+    unsafe {
+        if prefix_of::<NodePrefix, _>(node).needs_cxx_destroy(objects.null_weak_impl) {
+            (objects.hooks.destroy_slots)(node);
+        }
+    }
 }
 
 /// Allocates a node of `T` in the heap of `document`, whose value `make` makes from its node pointer, with `allocator`,

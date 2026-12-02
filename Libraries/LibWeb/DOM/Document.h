@@ -1816,6 +1816,7 @@ public:
     // https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements
     [[nodiscard]] bool allows_adding_render_blocking_elements() const;
 
+    [[nodiscard]] bool has_render_blocking_elements() const { return !m_render_blocking_elements.is_empty(); }
     [[nodiscard]] bool is_render_blocking_element(GC::Ref<Element>) const;
 
     void add_render_blocking_element(GC::Ref<Element>);

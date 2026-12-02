@@ -1078,6 +1078,100 @@ pub unsafe extern "C" fn rust_dom_append_an_attribute(
     release_qualified_name(&mut main_thread, name);
 }
 
+/// Appends an attribute to a brand-new detached element without running observers or attribute change callbacks.
+///
+/// # Safety
+///
+/// `element` must be a detached parentless element, `name` live parts of a qualified name, `value` an owned raw word of
+/// an AK::Utf16String whose reference passes to the call, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_detached_attribute_raw(
+    element: &NodeCell,
+    name: NonNull<QualifiedNameImpl>,
+    value: usize,
+    name_filter_bit: u64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    debug_assert!(!element.is_connected() && element.parent().is_none());
+    // SAFETY: The caller passes its reference to the value.
+    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+    // SAFETY: The caller keeps the name's parts alive for the call.
+    let name = hold_qualified_name(unsafe { name.as_ref() });
+    let core = element.element_core().expect("only an element has attributes");
+    core.subtree_name_filter_cell()
+        .set(core.subtree_name_filter() | name_filter_bit);
+    // SAFETY: Nothing borrows an attribute of the list.
+    unsafe { core.attribute_list().append(name, value) };
+}
+
+/// Appends a single-token `class` attribute to a brand-new detached element without running observers or callbacks.
+///
+/// # Safety
+///
+/// As for `rust_dom_append_detached_attribute_raw`, plus `single_class` must be the raw word of a live
+/// AK::Utf16FlyString borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_detached_single_class_attribute(
+    element: &NodeCell,
+    name: NonNull<QualifiedNameImpl>,
+    value: usize,
+    name_filter_bit: u64,
+    single_class: usize,
+    single_class_filter_bit: u64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    debug_assert!(!element.is_connected() && element.parent().is_none());
+    // SAFETY: The caller passes its reference to the value.
+    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+    // SAFETY: The caller keeps the name's parts alive for the call.
+    let name = hold_qualified_name(unsafe { name.as_ref() });
+    let core = element.element_core().expect("only an element has attributes");
+    core.subtree_name_filter_cell()
+        .set(core.subtree_name_filter() | name_filter_bit | single_class_filter_bit);
+    // SAFETY: Nothing borrows an attribute of the list.
+    unsafe { core.attribute_list().append(name, value) };
+    // SAFETY: The caller keeps `single_class` alive for the call.
+    let class = unsafe { ak::Utf16FlyString::from_raw_borrowed(single_class) };
+    // SAFETY: Nothing borrows the element's classes.
+    unsafe { core.class_names().append(class) };
+}
+
+/// Appends an `id` attribute to a brand-new detached element without running observers or callbacks.
+///
+/// # Safety
+///
+/// As for `rust_dom_append_detached_attribute_raw`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_detached_id_attribute(
+    element: &NodeCell,
+    name: NonNull<QualifiedNameImpl>,
+    value: usize,
+    name_filter_bit: u64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    debug_assert!(!element.is_connected() && element.parent().is_none());
+    // SAFETY: Borrow the string for `set_id` before taking ownership for the attribute list.
+    let _ = set_id(element, Some(value));
+    // SAFETY: The caller passes its reference to the value.
+    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+    // SAFETY: The caller keeps the name's parts alive for the call.
+    let name = hold_qualified_name(unsafe { name.as_ref() });
+    let core = element.element_core().expect("only an element has attributes");
+    core.subtree_name_filter_cell()
+        .set(core.subtree_name_filter() | name_filter_bit);
+    // SAFETY: Nothing borrows an attribute of the list.
+    unsafe { core.attribute_list().append(name, value) };
+}
+
 /// Makes room in `element`'s attribute list for `capacity` attributes, for the C++ that creates elements with as many.
 ///
 /// # Safety

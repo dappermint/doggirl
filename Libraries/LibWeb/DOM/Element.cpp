@@ -2487,7 +2487,7 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
 
     // https://html.spec.whatwg.org/multipage/dom.html#render-blocking-mechanism
     // Whenever a render-blocking element el becomes browsing-context disconnected, unblock rendering on el.
-    if (old_root.is_connected() && document().is_render_blocking_element(*this))
+    if (old_root.is_connected() && document().has_render_blocking_elements() && document().is_render_blocking_element(*this))
         unblock_rendering();
 
     if (old_root.is_connected()) {

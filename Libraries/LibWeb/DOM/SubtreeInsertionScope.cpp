@@ -11,10 +11,12 @@
 
 namespace Web::DOM {
 
-SubtreeInsertionScope::SubtreeInsertionScope(Node& parent)
+SubtreeInsertionScope::SubtreeInsertionScope(Node& parent, Node* subtree_root, bool subtree_arrival_recorded_without_waiting_children)
     : m_parent(parent)
     , m_document(parent.document())
+    , m_subtree_root(subtree_root)
     , m_enclosing_scope(m_document->subtree_insertion_scope())
+    , m_subtree_arrival_recorded_without_waiting_children(subtree_arrival_recorded_without_waiting_children)
 {
     m_document->set_subtree_insertion_scope({}, this);
 }

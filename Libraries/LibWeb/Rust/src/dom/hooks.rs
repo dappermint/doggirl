@@ -86,6 +86,18 @@ impl Inserter for ParserInserter {
     const KIND: InsertionKind = InsertionKind::Parser;
 }
 
+/// Facts checked once before inserting a connected subtree, letting Rust skip C++ insertion steps for plain HTML
+/// elements and character data nodes whose inherited state does not change.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectedInsertionFacts {
+    pub eligible: bool,
+    pub parent_in_inert_html_subtree: bool,
+    pub document_has_auto_directionality: bool,
+    pub disallowed_attr_bits: u64,
+    pub bdi_local_name_raw: usize,
+}
+
 /// What the C++ side of removing a node found before the node left its parent's children, which the steps after need.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +106,8 @@ pub struct RemovalFacts {
     pub was_tracked_by_style_engine: bool,
     /// Whether the subtree holds the focused or hovered node, whose state its old ancestors lose.
     pub holds_a_propagating_state_source: bool,
+    /// Whether connected text/comment/doctype removing steps can be skipped without calling into C++.
+    pub fast_skip_text_removing_steps: bool,
 }
 
 /// What the C++ side of removing all children of a parent keeps across the removals, whose steps that concern only the
@@ -105,6 +119,12 @@ pub struct ChildrenRemoval {
     pub a_child_holds_a_propagating_state_source: bool,
     /// Whether a removed child has scheduled the renumbering of its list owner's list, which every child shares.
     pub list_owner_renumber_scheduled: bool,
+    /// Whether style and layout detachment for all children already ran in batch.
+    pub children_style_and_layout_detached: bool,
+    /// Value of `was_tracked_by_style_engine` captured in batch when `children_style_and_layout_detached` is true.
+    pub was_tracked_by_style_engine: bool,
+    /// Whether connected text/comment/doctype removing steps can be skipped across all children.
+    pub fast_skip_removing_steps: bool,
 }
 
 /// What the C++ side of moving a node keeps across the move, opaque to Rust: DOM::MoveScope, which lives in the C++ frame
@@ -3020,6 +3040,9 @@ pub(crate) fn begin_removing_all_children(main_thread: &mut MainThread<'_>, pare
         return ChildrenRemoval {
             a_child_holds_a_propagating_state_source: false,
             list_owner_renumber_scheduled: false,
+            children_style_and_layout_detached: false,
+            was_tracked_by_style_engine: false,
+            fast_skip_removing_steps: false,
         };
     }
     // SAFETY: The callback is called on the main thread with a live node.
@@ -3074,6 +3097,7 @@ pub(crate) fn prepare_removal(
             was_connected: false,
             was_tracked_by_style_engine: false,
             holds_a_propagating_state_source: false,
+            fast_skip_text_removing_steps: false,
         };
     }
     // SAFETY: The callback is called on the main thread with live nodes.

@@ -9,6 +9,7 @@
 
 use super::adopt::adopt;
 use super::hooks;
+use super::hooks::ConnectedInsertionFacts;
 use super::hooks::DomInserter;
 use super::hooks::Inserter;
 use super::hooks::InsertionKind;
@@ -27,7 +28,9 @@ use super::remove::remove_all_children;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::slots::assign_slots_after_linking;
+use super::steps::connected_insertion_steps_do_nothing;
 use super::steps::insertion_steps_do_nothing;
+use super::steps::nearest_html_element_is_inert;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::bump_dom_tree_version;
 use crate::stage::MainThread;
@@ -209,7 +212,7 @@ fn insert_nodes<I: Inserter>(
         if I::KIND == InsertionKind::Dom && parent.is_connected() {
             hooks::inserted_into_connected_children(main_thread, parent, node, &mut any_node_has_post_connection_steps);
         } else {
-            run_insertion_steps_for_subtree::<I>(main_thread, node, &mut any_node_has_post_connection_steps);
+            run_insertion_steps_for_subtree::<I>(main_thread, node, &mut any_node_has_post_connection_steps, None);
         }
     }
 
@@ -312,6 +315,7 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     any_node_has_post_connection_steps: &mut bool,
+    connected_facts: Option<&ConnectedInsertionFacts>,
 ) {
     // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
     //    1. If inclusiveDescendant is connected, inclusiveDescendant is an element, and inclusiveDescendant’s custom
@@ -355,7 +359,9 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
             }
         }
         // OPTIMIZATION: The cores tell which nodes the insertion steps have nothing to do for, see steps.rs.
-        if insertion_steps_do_nothing(inclusive_descendant) {
+        if insertion_steps_do_nothing(inclusive_descendant)
+            || connected_facts.is_some_and(|facts| connected_insertion_steps_do_nothing(inclusive_descendant, facts))
+        {
             return;
         }
         hooks::run_insertion_steps::<I>(main_thread, inclusive_descendant);
@@ -417,10 +423,23 @@ pub unsafe extern "C" fn rust_dom_parser_insert(parent: &NodeCell, node: &NodeCe
 ///
 /// The node must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_run_insertion_steps(node: &NodeCell, any_node_has_post_connection_steps: &mut bool) {
+pub unsafe extern "C" fn rust_dom_run_insertion_steps(
+    node: &NodeCell,
+    any_node_has_post_connection_steps: &mut bool,
+    mut facts: ConnectedInsertionFacts,
+) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
     let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    run_insertion_steps_for_subtree::<DomInserter>(&mut main_thread, node, any_node_has_post_connection_steps);
+    if facts.eligible {
+        facts.parent_in_inert_html_subtree = node.parent().is_some_and(nearest_html_element_is_inert);
+    }
+    let connected_facts = facts.eligible.then_some(&facts);
+    run_insertion_steps_for_subtree::<DomInserter>(
+        &mut main_thread,
+        node,
+        any_node_has_post_connection_steps,
+        connected_facts,
+    );
 }

@@ -13,6 +13,7 @@
 #include <AK/JsonObjectSerializer.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Vector.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/DeferGC.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapRegion.h>
@@ -1405,15 +1406,23 @@ void Node::inserted()
     recompute_editable_subtree_flag();
     derive_inside_blocking_wheel_event_handler_state_after_tree_change(*this);
 
+    auto* insertion_scope = document().subtree_insertion_scope();
+    bool const covered_by_subtree_arrival = insertion_scope
+        && insertion_scope->subtree_arrival_recorded_without_waiting_children()
+        && insertion_scope->subtree_root()->style_arrival_pending()
+        && &root() == &insertion_scope->parent().root();
+
     // Text an element clones into its shadow tree from its own insertion steps is not covered by a
     // subtree arrival either, so it waits to arrive from here.
-    if (auto* text = as_if<Text>(*this); text && text->style_node_id() == 0)
-        CSS::record_text_connected(*text);
+    if (!covered_by_subtree_arrival) {
+        if (auto* text = as_if<Text>(*this); text && text->style_node_id() == 0)
+            CSS::record_text_connected(*text);
+    }
 
     if (auto* element = as_if<Element>(*this)) {
         // The content an element clones into its shadow tree from its own insertion steps lands under
         // a root that connects only when this walk reaches it, so no subtree arrival covered it.
-        if (element->style_node_id() == 0)
+        if (!covered_by_subtree_arrival && element->style_node_id() == 0)
             CSS::record_element_connected(*element);
         if (is<HTML::HTMLSlotElement>(*element)) {
             if (auto parent = element->parent_element())
@@ -2965,12 +2974,28 @@ public:
         // the chain it lands under.
         CSS::Invalidation::invalidate_style_after_subtree_place_changed(*node, nullptr);
 
-        CSS::record_subtree_connecting(*node);
+        bool subtree_arrival_recorded = CSS::record_subtree_connecting(*node);
 
-        SubtreeInsertionScope subtree_insertion_scope { *parent };
+        SubtreeInsertionScope subtree_insertion_scope { *parent, node, subtree_arrival_recorded };
+
+        auto& document = parent->document();
+        static u64 const disallowed_attr_bits = Element::name_filter_bit(HTML::AttributeNames::nonce)
+            | Element::name_filter_bit(HTML::AttributeNames::autofocus)
+            | Element::name_filter_bit(HTML::AttributeNames::dir)
+            | Element::name_filter_bit(HTML::AttributeNames::style)
+            | Element::name_filter_bit(HTML::AttributeNames::name)
+            | Element::name_filter_bit(HTML::AttributeNames::inert);
+        RustFFI::ConnectedInsertionFacts facts {};
+        facts.disallowed_attr_bits = disallowed_attr_bits;
+        facts.bdi_local_name_raw = HTML::TagNames::bdi.raw_identity();
+        facts.document_has_auto_directionality = document.has_element_with_auto_directionality();
+        facts.eligible = subtree_arrival_recorded
+            && !is<ShadowRoot>(parent->root())
+            && !document.page().keyboard_scroll_state_is_current()
+            && !ContentBlocker::the().has_cosmetic_rules();
 
         // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
-        RustFFI::rust_dom_run_insertion_steps(node, any_node_has_post_connection_steps);
+        RustFFI::rust_dom_run_insertion_steps(node, any_node_has_post_connection_steps, facts);
     }
 
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -3105,6 +3130,29 @@ public:
 
         RustFFI::ChildrenRemoval children_removal {};
         children_removal.a_child_holds_a_propagating_state_source = CSS::Invalidation::descendants_hold_a_propagating_state_source(*parent);
+        children_removal.fast_skip_removing_steps = !document.has_element_with_auto_directionality()
+            && (!document.focused_area()
+                || document.focused_area().ptr() == parent
+                || !parent->is_shadow_including_inclusive_ancestor_of(*document.focused_area()));
+        if (parent->is_tracked_by_style_engine()) {
+            for (auto* child = parent->first_child(); child; child = child->next_sibling())
+                child->update_layout_tree_for_removal(*parent);
+            if (auto* arena = document.layout_node_arena_if_created()) {
+                Vector<u32> style_nodes;
+                for (auto* child = parent->first_child(); child; child = child->next_sibling()) {
+                    child->for_each_shadow_including_inclusive_descendant([&](Node& node) {
+                        if (auto style_node = Layout::Node::style_node_of(&node).value())
+                            style_nodes.append(style_node);
+                        return TraversalDecision::Continue;
+                    });
+                }
+                if (!style_nodes.is_empty())
+                    Layout::RustFFI::render_state_detach_remaining_rows_for_removal(arena->host(), style_nodes.span());
+            }
+            CSS::record_all_children_disconnecting(*parent);
+            children_removal.children_style_and_layout_detached = true;
+            children_removal.was_tracked_by_style_engine = true;
+        }
         return children_removal;
     }
 
@@ -3131,21 +3179,27 @@ public:
         }
         RustFFI::RemovalFacts facts {};
         facts.was_connected = node->is_connected();
-        facts.was_tracked_by_style_engine = node->is_tracked_by_style_engine();
-        if (facts.was_connected)
+        if (facts.was_connected && document.page().keyboard_scroll_state_is_current())
             document.page().keyboard_scroll_dom_tree_changed(*node);
 
         if (!children_removal) {
+            facts.was_tracked_by_style_engine = node->is_tracked_by_style_engine();
+            facts.fast_skip_text_removing_steps = !document.has_element_with_auto_directionality()
+                && (!document.focused_area() || !node->is_shadow_including_inclusive_ancestor_of(*document.focused_area()));
             node->schedule_list_item_renumber_for_removal();
             facts.holds_a_propagating_state_source = CSS::Invalidation::holds_a_propagating_state_source(*node);
         } else {
+            facts.was_tracked_by_style_engine = children_removal->children_style_and_layout_detached
+                ? children_removal->was_tracked_by_style_engine
+                : node->is_tracked_by_style_engine();
+            facts.fast_skip_text_removing_steps = children_removal->fast_skip_removing_steps;
             // NB: Every child has the same list owner, so the first child that renumbers it answers for all of them.
             if (!children_removal->list_owner_renumber_scheduled)
                 children_removal->list_owner_renumber_scheduled = node->schedule_list_item_renumber_for_removal();
             facts.holds_a_propagating_state_source = children_removal->a_child_holds_a_propagating_state_source && CSS::Invalidation::holds_a_propagating_state_source(*node);
         }
 
-        if (facts.was_tracked_by_style_engine) {
+        if (facts.was_tracked_by_style_engine && !(children_removal && children_removal->children_style_and_layout_detached)) {
             // Layout goes first, while the removed nodes still have the StyleNodeIDs the style engine retires.
             node->update_layout_tree_for_removal(*parent);
             node->detach_remaining_layout_nodes_for_removal();
