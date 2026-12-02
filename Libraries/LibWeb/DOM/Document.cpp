@@ -4189,6 +4189,12 @@ void Document::adopt_node_from_other_document(Node& node, Document& old_document
     //     make the answer more conservative.
     if (old_document.may_have_blocking_wheel_event_listener())
         set_may_have_blocking_wheel_event_listener();
+    if (old_document.has_form_or_fieldset_element())
+        set_has_form_or_fieldset_element();
+    if (old_document.has_inert_element())
+        set_has_inert_element();
+    if (old_document.has_svg_paint_resource_element())
+        set_has_svg_paint_resource_element();
 
     GC::RootVector<GC::Ref<ShadowRoot>> shadow_roots_with_adopted_sheets;
 

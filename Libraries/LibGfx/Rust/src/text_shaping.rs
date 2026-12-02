@@ -13,6 +13,7 @@
 use crate::font::{CaseLanguage, CaseMapping, FfiShapeFeature, FfiShapingFont, FontHandle};
 use crate::harfbuzz::{self, HbBuffer, HbFeature, HbFont, HbGlyphInfo, HbGlyphPosition};
 use crate::text_layout::{JoiningContext, ShapedGlyph, TextType};
+use std::cell::Cell;
 use std::ffi::{c_int, c_uint, c_void};
 
 /// HarfBuzz positions glyphs in 1/64ths of a pixel, as `Gfx::text_shaping_resolution` says.
@@ -178,13 +179,71 @@ fn for_each_case_mapped_code_point(
     }
 }
 
+struct ReusableHbBuffer(Cell<*mut HbBuffer>);
+
+impl Drop for ReusableHbBuffer {
+    fn drop(&mut self) {
+        let buffer = self.0.get();
+        if !buffer.is_null() {
+            // SAFETY: The buffer was created by hb_buffer_create() and is owned by this thread-local slot.
+            unsafe { harfbuzz::hb_buffer_destroy(buffer) };
+        }
+    }
+}
+
+thread_local! {
+    static SHAPING_BUFFER: ReusableHbBuffer = const { ReusableHbBuffer(Cell::new(std::ptr::null_mut())) };
+}
+
 /// A HarfBuzz buffer that this thread made and that nothing else refers to.
 struct ShapingBuffer(*mut HbBuffer);
 
+impl ShapingBuffer {
+    fn acquire() -> Self {
+        let cached = SHAPING_BUFFER
+            .try_with(|slot| slot.0.replace(std::ptr::null_mut()))
+            .unwrap_or(std::ptr::null_mut());
+        if !cached.is_null() {
+            // SAFETY: `cached` is a live buffer removed from `SHAPING_BUFFER` for exclusive use by this guard.
+            unsafe { harfbuzz::hb_buffer_reset(cached) };
+            Self(cached)
+        } else {
+            // SAFETY: hb_buffer_create() gives a buffer that only this call refers to.
+            Self(unsafe { harfbuzz::hb_buffer_create() })
+        }
+    }
+}
+
 impl Drop for ShapingBuffer {
     fn drop(&mut self) {
-        // SAFETY: The buffer was made by hb_buffer_create(), and is let go of once.
-        unsafe { harfbuzz::hb_buffer_destroy(self.0) };
+        let buffer = self.0;
+        if buffer.is_null() {
+            return;
+        }
+        let stashed = SHAPING_BUFFER
+            .try_with(|slot| {
+                if slot.0.get().is_null() {
+                    // SAFETY: `buffer` is exclusively owned by this guard; clearing frees glyphs while retaining allocation.
+                    unsafe { harfbuzz::hb_buffer_clear_contents(buffer) };
+                    slot.0.set(buffer);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !stashed {
+            // SAFETY: The buffer was made by hb_buffer_create(), and is let go of once.
+            unsafe { harfbuzz::hb_buffer_destroy(buffer) };
+        }
+    }
+}
+
+fn is_all_ascii(text: ShapingText) -> bool {
+    match text {
+        ShapingText::Ascii(_) => true,
+        ShapingText::Latin1(bytes) => bytes.iter().fold(0u8, |acc, &b| acc | b) < 0x80,
+        ShapingText::Utf16(units) => units.iter().fold(0u16, |acc, &u| acc | u) < 0x80,
     }
 }
 
@@ -243,9 +302,7 @@ fn shape_into_buffer(
     joining_context: JoiningContext,
     vertical_forms: bool,
 ) -> (ShapingBuffer, Vec<u32>) {
-    // SAFETY: hb_buffer_create() gives a buffer that only this call refers to, or HarfBuzz's inert empty one, which
-    //         every call below takes too.
-    let buffer = ShapingBuffer(unsafe { harfbuzz::hb_buffer_create() });
+    let buffer = ShapingBuffer::acquire();
 
     // A zero width joiner as context before or after the text gives the letters at its edges the forms that join them
     // to letters outside it.
@@ -279,7 +336,12 @@ fn shape_into_buffer(
                 harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
             }
         }
-        if let ShapingText::Ascii(_) = text {
+        let ascii_fast_path = font.case_mapping == CaseMapping::None
+            && !joining_context.joins_before
+            && !joining_context.joins_after
+            && text_type != TextType::Rtl
+            && is_all_ascii(text);
+        if ascii_fast_path {
             // Fast path for ASCII: we know it's Latin script, LTR direction.
             harfbuzz::hb_buffer_set_script(buffer.0, harfbuzz::SCRIPT_LATIN);
             harfbuzz::hb_buffer_set_direction(buffer.0, harfbuzz::DIRECTION_LTR);
@@ -523,13 +585,24 @@ pub(crate) fn shape_text(
     let mut point_y = 0.0f32;
     let mut requires_context_for_breaks = false;
 
-    let trailing_whitespace_length_in_code_units = length_of_trailing_run(text, is_trailing_space);
+    let is_ascii = text.iter().fold(0u16, |acc, &cu| acc | cu) < 0x80;
+    let trailing_whitespace_length_in_code_units =
+        length_of_trailing_run(text, if is_ascii { is_ascii_space } else { is_trailing_space });
     let mut trailing_whitespace_advance = 0.0f32;
     let mut trailing_ascii_whitespace_advance = 0.0f32;
     let first_trailing_whitespace_offset = text_length - trailing_whitespace_length_in_code_units;
-    let first_trailing_ascii_whitespace_offset = text_length - length_of_trailing_run(text, is_ascii_space);
+    let first_trailing_ascii_whitespace_offset = if is_ascii {
+        first_trailing_whitespace_offset
+    } else {
+        text_length - length_of_trailing_run(text, is_ascii_space)
+    };
 
-    let is_right_to_left = buffer.is_right_to_left();
+    let is_right_to_left = !(is_ascii
+        && text_type != TextType::Rtl
+        && font.case_mapping().0 == CaseMapping::None
+        && !joining_context.joins_before
+        && !joining_context.joins_after)
+        && buffer.is_right_to_left();
     let cluster_length_in_code_units = |index: usize| -> usize {
         let starting_offset = glyph_info[index].cluster;
         let different_cluster = if is_right_to_left {
@@ -557,14 +630,29 @@ pub(crate) fn shape_text(
 
     // A glyph is left unpainted only when everything in its cluster is default-ignorable. A cluster that merely starts
     // with one, such as a Hangul syllable whose initial is the choseong filler, still shows its other characters.
-    let should_paint_glyph = |index: usize| -> bool {
+    let should_paint_glyph = |index: usize, cluster_len: usize| -> bool {
         let starting_offset = glyph_info[index].cluster as usize;
         if starting_offset >= text_length {
             return true;
         }
-        let cluster = &text[starting_offset..starting_offset + cluster_length_in_code_units(index)];
+        let cluster = &text[starting_offset..starting_offset + cluster_len];
+        if is_ascii {
+            for &unit in cluster {
+                if (0x20..=0x7E).contains(&unit) {
+                    return true;
+                }
+                // SAFETY: The lookup reads only immutable Unicode tables.
+                if !unsafe { ladybird_gfx_code_point_is_default_ignorable(u32::from(unit)) } {
+                    return true;
+                }
+            }
+            return false;
+        }
         let mut has_hangul_filler = false;
         for code_point in code_points(cluster) {
+            if (0x20..=0x7E).contains(&code_point) {
+                return true;
+            }
             if is_hangul_filler(code_point) {
                 has_hangul_filler = true;
                 continue;
@@ -587,11 +675,11 @@ pub(crate) fn shape_text(
     for i in 0..glyph_count {
         let info = &glyph_info[i];
         let position = &positions[i];
+        let glyph_length = glyph_length_in_code_units(i);
         // Every glyph of a cluster gets the same answer, so it's worked out once, at the cluster's first glyph.
         if i == 0 || glyph_info[i - 1].cluster != info.cluster {
-            should_paint = should_paint_glyph(i);
+            should_paint = should_paint_glyph(i, glyph_length);
         }
-        let glyph_length = glyph_length_in_code_units(i);
         requires_context_for_breaks |=
             glyph_length > 1 || (harfbuzz::glyph_info_glyph_flags(info) & harfbuzz::GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
         let x = (point_x - 0.0) + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
@@ -610,12 +698,14 @@ pub(crate) fn shape_text(
             i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster;
         let mut extra_advance = 0.0f32;
         if is_last_glyph_of_cluster {
-            if letter_spacing != 0.0 && cluster_takes_letter_spacing(text, info.cluster) {
+            if letter_spacing != 0.0 && (is_ascii || cluster_takes_letter_spacing(text, info.cluster)) {
                 extra_advance = letter_spacing;
             }
-            let starting_offset = info.cluster as usize;
-            if starting_offset < text_length && is_word_separator(code_point_at(text, starting_offset)) {
-                extra_advance += word_spacing;
+            if word_spacing != 0.0 {
+                let starting_offset = info.cluster as usize;
+                if starting_offset < text_length && is_word_separator(code_point_at(text, starting_offset)) {
+                    extra_advance += word_spacing;
+                }
             }
         }
 

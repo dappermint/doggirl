@@ -230,6 +230,8 @@ mod ffi {
     unsafe extern "C" {
         pub fn hb_buffer_create() -> *mut HbBuffer;
         pub fn hb_buffer_destroy(buffer: *mut HbBuffer);
+        pub fn hb_buffer_reset(buffer: *mut HbBuffer);
+        pub fn hb_buffer_clear_contents(buffer: *mut HbBuffer);
         pub fn hb_buffer_add(buffer: *mut HbBuffer, codepoint: u32, cluster: c_uint);
         pub fn hb_buffer_set_content_type(buffer: *mut HbBuffer, content_type: u32);
         pub fn hb_buffer_add_codepoints(
