@@ -281,6 +281,48 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_js_call(executable, pc, None, call_function)
     }
 
+    /// A generic `CallWithArgumentArray`: routes through `call_stub` with
+    /// `CALL_WITH_ARGUMENT_ARRAY_SENTINEL` in the argument count and the boxed
+    /// arguments array at `[sp + 0]`, falling back to `jit_call` when the
+    /// array is not a small packed Array or the callee is non-inlineable.
+    pub(super) fn emit_generic_call_with_argument_array(
+        &mut self,
+        executable: u32,
+        pc: u32,
+    ) -> Result<(), CompileFailure> {
+        let decoded = self.decoded(executable, pc)?;
+        let next_pc = decoded.next_pc();
+        let Instruction::CallWithArgumentArray {
+            dst,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = decoded.instruction
+        else {
+            return Err(CompileFailure::InvalidBytecode {
+                pc,
+                reason: "generic call with argument array of a non-CallWithArgumentArray instruction",
+            });
+        };
+        let registers = M::ARGUMENT_GPRS;
+        let scratch = self.pinned.scratch;
+        self.masm.allocate_stack(16);
+        self.store_call_operand(&Address::new(M::STACK_POINTER, 0), CallOperand::Slot(arguments))?;
+        self.load_call_operand(scratch, CallOperand::Slot(this_value))?;
+        self.load_call_operand(registers[0], CallOperand::Slot(callee))?;
+        self.masm.move64(registers[1], scratch);
+        self.masm
+            .move_imm64(registers[2], super::call_stub::CALL_WITH_ARGUMENT_ARRAY_SENTINEL);
+        self.masm
+            .move_imm64(registers[3], u64::from(pc) | (u64::from(next_pc) << 32));
+        self.masm.move_imm32(registers[4], dst.raw());
+        self.masm.call_absolute(self.runtime.dynamic_calls.call_stub);
+        self.masm.add64_imm(M::STACK_POINTER, M::STACK_POINTER, 16);
+        self.emit_continuation_check(next_pc, &[]);
+        Ok(())
+    }
+
     /// A generic `CallConstruct`, `SuperCall` or `SuperCallWithForwardedArguments`:
     /// through the construct stub (see `RuntimeInfo::construct_stub`), with
     /// the constructor as its own new target for `CallConstruct` and the
@@ -514,7 +556,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_closure_check(&mut self, value: Gpr, shared_data: CellId, temp: Gpr, fail: Label) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.dynamic_calls;
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, fail);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, fail);
         self.emit_unbox_cell(temp, value);
         self.masm
             .load16(scratch, &Address::new(temp, self.runtime.offsets.object_flags as i32));
@@ -562,7 +604,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         call: &JsCall,
         function: InlinedFunctionSnapshot,
     ) -> Result<(), CompileFailure> {
-        let (aux, temp, slow, this_operand) = (call.aux, call.temp, call.slow, call.this_operand);
+        let (aux, slow, this_operand) = (call.aux, call.slow, call.this_operand);
         // Bind `this` like the interpreter's call fast path: as is for
         // strict callees, the global `this` for null and undefined in
         // sloppy ones, and objects only (the generic call boxes
@@ -572,14 +614,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             if !function.strict {
                 let bound = self.masm.new_label();
                 let not_nullish = self.masm.new_label();
-                self.masm.shr64_imm(temp, aux, 48);
-                self.masm.or32_imm(temp, temp, 1);
-                self.masm
-                    .branch32_imm(Condition::NotEqual, temp, i32::from(value::NULL_TAG), not_nullish);
+                self.masm.branch_on_nullish(Condition::NotEqual, aux, not_nullish);
                 self.move_value(aux, self.boxed_object(function.global_this));
                 self.masm.jump(bound);
                 self.masm.bind(not_nullish);
-                self.branch_on_tag(Condition::NotEqual, aux, value::OBJECT_TAG, temp, slow);
+                self.branch_on_tag(Condition::NotEqual, aux, value::OBJECT_TAG, slow);
                 self.masm.bind(bound);
             }
         }

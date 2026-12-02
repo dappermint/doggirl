@@ -983,7 +983,8 @@ impl Machine {
         let code = crate::asm::executable_code::ExecutableCode::new(&compiled.code);
         // NB: Native code enters JIT code through the entry trampoline.
         let trampoline = crate::asm::executable_code::ExecutableCode::new(
-            &generate_entry_trampoline::<crate::asm::MacroAssembler>().expect("the trampoline assembles"),
+            &generate_entry_trampoline::<crate::asm::MacroAssembler>(snapshot.runtime.heap_region_base)
+                .expect("the trampoline assembles"),
         );
         type Trampoline = extern "sysv64" fn(*mut u64, *mut u64, u64) -> JitResult;
         // SAFETY: The trampoline implements `Trampoline`, and compiled code
@@ -2489,7 +2490,8 @@ fn aarch64_code_disassembles() {
         .iter()
         .position(|line| line.starts_with("b."))
         .expect("a stack limit check");
-    assert!(lines[check + 1].starts_with("stp x29, x30, [sp"), "{text}");
+    assert!(lines[check + 1].starts_with("sub sp, sp, #"), "{text}");
+    assert!(lines[check + 2].starts_with("stp x29, x30, [sp"), "{text}");
     assert!(text.contains("blr"), "{text}");
     assert!(text.contains("ret"), "{text}");
     // NB: The slow paths of JumpLessThan and NewArray leave through sites.

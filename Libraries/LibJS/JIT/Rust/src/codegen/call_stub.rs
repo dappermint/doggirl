@@ -61,6 +61,9 @@ use ak::ZoneSet;
 
 /// Selects the caller's stack arguments after the receiver of a forwarded call.
 const STACK_ARGUMENTS_AFTER_RECEIVER: u64 = 1;
+/// Marker in `registers[2]` (`argument_count`) indicating a `CallWithArgumentArray`
+/// invocation whose boxed arguments array sits at the top of the caller's native stack.
+pub(super) const CALL_WITH_ARGUMENT_ARRAY_SENTINEL: u64 = 1u64 << 63;
 
 /// Where the stub keeps its inputs and what must survive calls into the
 /// runtime and the callee, relative to the stack pointer.
@@ -234,6 +237,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             annotations: ZoneVec::new_in(&zone),
             block: BlockId(0),
             deferred_cache_probes: ZoneVec::new_in(&zone),
+            deferred_primitive_bases: ZoneVec::new_in(&zone),
             deferred_vm_cache_probes: ZoneVec::new_in(&zone),
             leave_arguments: ZoneVec::new_in(&zone),
             leave_stubs: ZoneVec::new_in(&zone),
@@ -329,13 +333,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch_test64(Condition::NonZero, metadata, layout.metadata_strict, strict);
         if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
             let not_object = self.masm.new_label();
-            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, not_object);
+            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, not_object);
             self.masm.jump(strict);
             self.masm.bind(not_object);
-            self.masm.shr64_imm(cell, scratch, 48);
-            self.masm.or32_imm(cell, cell, 1);
-            self.masm
-                .branch32_imm(Condition::NotEqual, cell, i32::from(value::NULL_TAG), from_runtime);
+            self.masm.branch_on_nullish(Condition::NotEqual, scratch, from_runtime);
             self.emit_load_compressed_cell(
                 cell,
                 &Address::new(function, self.runtime.offsets.object_shape as i32),
@@ -349,7 +350,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.branch_test64(Condition::Zero, cell, u64::MAX, from_runtime);
             self.box_cell_with_tag(scratch, cell, value::OBJECT_TAG);
         } else {
-            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, from_runtime);
+            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, from_runtime);
         }
         self.masm.bind(strict);
         self.masm.store64(&prepared_this, scratch);
@@ -373,14 +374,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .and32_imm(scratch, scratch, layout.function_environment_size_class_mask);
         self.masm.move_imm64(cell, layout.function_environment_free_lists);
-        self.masm.load64(
-            scratch,
-            &Address {
-                base: cell,
-                index: Some((scratch, Scale::Eight)),
-                displacement: 0,
-            },
-        );
+        self.masm
+            .load64(scratch, &Address::indexed(cell, scratch, Scale::Eight, 0));
         self.emit_pop_free_list_of(scratch, cell, heap, from_runtime);
 
         // The environment, from the template's words and the call.
@@ -538,11 +533,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             pcs,
         );
 
+        let unpack_argument_array =
+            (kind == StubKind::Call && runtime.layout.object_indexed_elements != 0).then(|| self.masm.new_label());
+        if let Some(unpack_argument_array) = unpack_argument_array {
+            self.masm.branch_test64(
+                Condition::NonZero,
+                argument_count,
+                CALL_WITH_ARGUMENT_ARRAY_SENTINEL,
+                unpack_argument_array,
+            );
+        }
+
         match kind {
             StubKind::Call | StubKind::Construct | StubKind::CallForwarding => {
                 // The callee must be an object.
                 self.masm.move64(temp, callee_value);
-                self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, scratch, slow);
+                self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, slow);
                 self.emit_unbox_cell(function_register, temp);
                 self.masm
                     .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
@@ -600,11 +606,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.load64(scratch, &vm_field(layout.vm_native_function_table));
                 self.masm.load64(
                     scratch,
-                    &Address {
-                        base: scratch,
-                        index: Some((temp, Scale::One)),
-                        displacement: layout.native_function_table_entry_function as i32,
-                    },
+                    &Address::indexed(
+                        scratch,
+                        temp,
+                        Scale::One,
+                        layout.native_function_table_entry_function as i32,
+                    ),
                 );
                 if let Some(apply_unwrap) = apply_unwrap {
                     self.masm.move_imm64(temp, layout.apply_function_address);
@@ -677,7 +684,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     let rt_layout = runtime.layout;
                     // The value passed as this is the function being called.
                     self.masm.load64(function_register, &this_local);
-                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, scratch, slow);
+                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, slow);
 
                     // The first two arguments are the target's receiver and argument array.
                     self.masm.move_imm64(other, value::UNDEFINED);
@@ -695,16 +702,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                         &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32 + 8),
                     );
                     // Nullish argArray -> 0 arguments.
-                    self.masm.shr64_imm(scratch, receiver, 48);
-                    self.masm.or32_imm(scratch, scratch, 1);
-                    self.masm.branch32_imm(
-                        Condition::Equal,
-                        scratch,
-                        i32::from(value::NULL_TAG),
-                        no_forwarded_arguments,
-                    );
+                    self.masm
+                        .branch_on_nullish(Condition::Equal, receiver, no_forwarded_arguments);
                     // Otherwise require a non-interfering packed Array with length <= 64 and length <= capacity.
-                    self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, scratch, slow);
+                    self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
                     self.emit_unbox_cell(temp, receiver);
                     let required = u32::from(rt_layout.object_flag_has_magical_length);
                     let forbidden = u32::from(rt_layout.object_flag_may_interfere);
@@ -744,7 +745,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 if let Some(call_unwrap) = call_unwrap {
                     self.masm.bind(call_unwrap);
                     self.masm.load64(function_register, &this_local);
-                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, scratch, slow);
+                    self.branch_on_tag(Condition::NotEqual, function_register, value::OBJECT_TAG, slow);
 
                     self.masm.move_imm64(other, value::UNDEFINED);
                     self.masm.load64(temp, &argument_count_local);
@@ -967,13 +968,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.load64(receiver, &this_local);
             if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
                 let not_object = self.masm.new_label();
-                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, not_object);
+                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, not_object);
                 self.masm.jump(have_receiver);
                 self.masm.bind(not_object);
-                self.masm.shr64_imm(temp, receiver, 48);
-                self.masm.or32_imm(temp, temp, 1);
-                self.masm
-                    .branch32_imm(Condition::NotEqual, temp, i32::from(value::NULL_TAG), slow);
+                self.masm.branch_on_nullish(Condition::NotEqual, receiver, slow);
                 self.emit_load_compressed_cell(
                     temp,
                     &Address::new(function_register, offsets.object_shape as i32),
@@ -987,7 +985,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
                 self.box_cell_with_tag(receiver, temp, value::OBJECT_TAG);
             } else {
-                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, slow);
+                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
             }
             self.masm.jump(have_receiver);
             self.masm.bind(strict);
@@ -1010,11 +1008,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load64(callee_frame, &vm_field(offsets.vm_interpreter_stack_top));
         self.masm.load_effective_address(
             scratch,
-            &Address {
-                base: callee_frame,
-                index: Some((temp, Scale::Eight)),
-                displacement: offsets.execution_context_slots as i32,
-            },
+            &Address::indexed(
+                callee_frame,
+                temp,
+                Scale::Eight,
+                offsets.execution_context_slots as i32,
+            ),
         );
         self.masm.branch64_memory(
             Condition::Below,
@@ -1077,11 +1076,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.sub32(temp, temp, formal_count);
         self.masm.load_effective_address(
             scratch,
-            &Address {
-                base: callee_frame,
-                index: Some((temp, Scale::Eight)),
-                displacement: offsets.execution_context_slots as i32,
-            },
+            &Address::indexed(
+                callee_frame,
+                temp,
+                Scale::Eight,
+                offsets.execution_context_slots as i32,
+            ),
         );
         let executable_local = self.stub_local(local::EXECUTABLE);
         self.masm.store64(&executable_local, executable_register);
@@ -1094,14 +1094,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch32_imm(Condition::Equal, formal_count, 0, filled);
         self.masm.move_imm64(receiver, value::UNDEFINED);
         self.masm.bind(fill);
-        self.masm.store64(
-            &Address {
-                base: scratch,
-                index: Some((temp, Scale::Eight)),
-                displacement: 0,
-            },
-            receiver,
-        );
+        self.masm
+            .store64(&Address::indexed(scratch, temp, Scale::Eight, 0), receiver);
         self.masm.add32_imm(temp, temp, 1);
         self.masm.sub32_imm(formal_count, formal_count, 1);
         self.masm.branch32_imm(Condition::NotEqual, formal_count, 0, fill);
@@ -1152,6 +1146,81 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.call_absolute(runtime.finish_direct_call);
         self.masm.jump(leave);
 
+        if let Some(unpack_argument_array) = unpack_argument_array {
+            self.masm.bind(unpack_argument_array);
+            let rt_layout = runtime.layout;
+            self.masm.load64(
+                receiver,
+                &Address::new(M::STACK_POINTER, self.frame.caller_stack_offset as i32),
+            );
+            self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
+            self.emit_unbox_cell(temp, receiver);
+            let required = u32::from(rt_layout.object_flag_has_magical_length);
+            let forbidden = u32::from(rt_layout.object_flag_may_interfere);
+            self.masm
+                .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
+            self.masm.and32_imm(scratch, scratch, required | forbidden);
+            self.masm
+                .branch32_imm(Condition::NotEqual, scratch, required as i32, slow);
+            self.masm.load32(
+                callee_frame,
+                &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+            );
+            let empty_arg_array = self.masm.new_label();
+            let arg_array_ready = self.masm.new_label();
+            self.masm
+                .branch32_imm(Condition::Equal, callee_frame, 0, empty_arg_array);
+            self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);
+            self.masm.load8(
+                scratch,
+                &Address::new(temp, rt_layout.object_indexed_storage_kind as i32),
+            );
+            self.masm.branch32_imm(
+                Condition::NotEqual,
+                scratch,
+                i32::from(rt_layout.indexed_storage_kind_packed),
+                slow,
+            );
+            self.masm
+                .load64(temp, &Address::new(temp, rt_layout.object_indexed_elements as i32));
+            self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
+            self.masm
+                .load32(scratch, &Address::new(temp, rt_layout.indexed_elements_capacity));
+            self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
+            let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
+            let arg_source_local = self.stub_local(local::ARG_SOURCE);
+            self.masm.store64(&argument_count_local, callee_frame);
+            self.masm.store64(&arg_source_local, receiver);
+            self.masm.jump(arg_array_ready);
+
+            self.masm.bind(empty_arg_array);
+            self.masm.store_imm64(&argument_count_local, 0);
+            self.masm.store_imm64(&arg_source_local, 0);
+
+            self.masm.bind(arg_array_ready);
+            let callee_local = self.stub_local(local::CALLEE);
+            self.masm.load64(temp, &callee_local);
+            self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, slow);
+            self.emit_unbox_cell(function_register, temp);
+            self.masm
+                .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
+            self.masm.branch_test32(
+                Condition::NonZero,
+                temp,
+                u32::from(layout.object_flag_is_ecmascript_function),
+                ecmascript_function,
+            );
+            if has_raw_native_fast_path {
+                self.masm.branch_test32(
+                    Condition::NonZero,
+                    temp,
+                    u32::from(layout.object_flag_is_raw_native_function),
+                    native_function_without_forwarding,
+                );
+            }
+            self.masm.jump(bound_unwrap.unwrap_or(slow));
+        }
+
         // Everything else takes the generic path.
         self.masm.bind(slow);
         self.masm.load64(temp, &caller_realm_local);
@@ -1197,24 +1266,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let owned = self.masm.new_label();
         self.masm.branch64_memory(
             Condition::Equal,
-            &Address {
-                base: table,
-                index: Some((entry_slot, Scale::Eight)),
-                displacement: layout.jit_entry_table_owners as i32,
-            },
+            &Address::indexed(table, entry_slot, Scale::Eight, layout.jit_entry_table_owners as i32),
             executable,
             owned,
         );
         self.masm.move_imm32(entry_slot, 0);
         self.masm.bind(owned);
-        self.masm.load64(
-            entry,
-            &Address {
-                base: table,
-                index: Some((entry_slot, Scale::Eight)),
-                displacement: 0,
-            },
-        );
+        self.masm
+            .load64(entry, &Address::indexed(table, entry_slot, Scale::Eight, 0));
         self.masm.move64(registers[0], self.pinned.vm);
         self.masm.call_register(entry);
     }
@@ -1230,7 +1289,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let runtime = self.runtime;
         let offsets = runtime.offsets;
         let registers = M::ARGUMENT_GPRS;
-        let (vm, frame, scratch) = (self.pinned.vm, self.pinned.frame, self.pinned.scratch);
+        let (vm, frame) = (self.pinned.vm, self.pinned.frame);
         let vm_field = |offset: u32| Address::new(vm, offset as i32);
         let [result, status] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let (temp, other) = (registers[3], registers[4]);
@@ -1254,7 +1313,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .branch64_imm(Condition::NotEqual, result, value::UNDEFINED as i64, returned_value);
         self.masm.load64(other, &value_local);
-        self.branch_on_tag(Condition::Equal, other, value::OBJECT_TAG, scratch, returned_value);
+        self.branch_on_tag(Condition::Equal, other, value::OBJECT_TAG, returned_value);
         self.masm
             .load64(result, &Address::new(temp, offsets.execution_context_this_value as i32));
         self.masm.bind(returned_value);
@@ -1268,10 +1327,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // 13. If kind is base, return thisArgument.
         // NB: The value from the runtime is thisArgument for a base constructor, and the empty value for a derived one.
         let have_result = self.masm.new_label();
-        self.branch_on_tag(Condition::Equal, result, value::OBJECT_TAG, scratch, have_result);
+        self.branch_on_tag(Condition::Equal, result, value::OBJECT_TAG, have_result);
         self.masm.load64(temp, &value_local);
         let error = self.masm.new_label();
-        self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, scratch, error);
+        self.branch_on_tag(Condition::NotEqual, temp, value::OBJECT_TAG, error);
         self.masm.move64(result, temp);
         self.masm.bind(have_result);
         self.emit_stub_store_result(StubKind::Construct, result, temp);
@@ -1443,11 +1502,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.sub32(source_base, source_base, index);
                 self.masm.load_effective_address(
                     source_base,
-                    &Address {
-                        base: self.pinned.frame,
-                        index: Some((source_base, Scale::Eight)),
-                        displacement: offsets.execution_context_slots as i32,
-                    },
+                    &Address::indexed(
+                        self.pinned.frame,
+                        source_base,
+                        Scale::Eight,
+                        offsets.execution_context_slots as i32,
+                    ),
                 );
             }
             StubKind::AccessorGet | StubKind::PutByValueSetter => unreachable!(),
@@ -1455,22 +1515,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm32(index, 0);
         let copy = self.masm.new_label();
         self.masm.bind(copy);
-        self.masm.load64(
-            value_register,
-            &Address {
-                base: source_base,
-                index: Some((index, Scale::Eight)),
-                displacement: 0,
-            },
-        );
-        self.masm.store64(
-            &Address {
-                base: destination,
-                index: Some((index, Scale::Eight)),
-                displacement: 0,
-            },
-            value_register,
-        );
+        self.masm
+            .load64(value_register, &Address::indexed(source_base, index, Scale::Eight, 0));
+        self.masm
+            .store64(&Address::indexed(destination, index, Scale::Eight, 0), value_register);
         self.masm.add32_imm(index, index, 1);
         self.masm.branch32(Condition::NotEqual, index, count, copy);
         self.masm.bind(copied);
@@ -1498,7 +1546,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let have_accessor = self.masm.new_label();
         let null_getter = self.masm.new_label();
 
-        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, scratch, slow);
+        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, slow);
         self.emit_unbox_cell(object, object);
         self.masm.load64(entry, &Address::new(shape, 0));
         self.emit_load_compressed_cell(shape, &Address::new(object, offsets.object_shape as i32));
@@ -1531,7 +1579,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_megamorphic_tag as i64,
             slow,
         );
-        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, found_site_entry, try_vm_cache);
+        self.emit_megamorphic_cache_lookup(
+            shape,
+            entry,
+            MegamorphicKey::Named,
+            None,
+            found_site_entry,
+            try_vm_cache,
+        );
 
         // Matched an entry in the site cache.
         self.masm.bind(found_site_entry);
@@ -1580,7 +1635,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
         self.masm
             .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, scratch, slow);
+        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
         self.masm.jump(have_accessor);
 
         // Megamorphic site miss: probe the VM keyed property lookup cache.
@@ -1657,7 +1712,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
             self.masm
                 .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-            self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, scratch, slow);
+            self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
         }
 
         self.masm.bind(have_accessor);
@@ -1700,8 +1755,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let function_register = registers[4];
         let scratch = self.pinned.scratch;
 
-        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, scratch, slow);
-        self.branch_on_tag(Condition::NotEqual, shape, value::STRING_TAG, scratch, slow);
+        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, slow);
+        self.branch_on_tag(Condition::NotEqual, shape, value::STRING_TAG, slow);
         self.emit_unbox_cell(name, shape);
         self.masm
             .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
@@ -1761,7 +1816,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load64(shape, &Address::new(object, offsets.object_named_properties as i32));
         self.masm
             .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, scratch, slow);
+        self.branch_on_tag(Condition::NotEqual, entry, value::ACCESSOR_TAG, slow);
         self.emit_unbox_cell(entry, entry);
         self.emit_load_compressed_cell_or_branch(
             function_register,
@@ -1782,11 +1837,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             let dst_local = self.stub_local(local::DST);
             self.masm.load32(temp, &dst_local);
             self.masm.store64(
-                &Address {
-                    base: self.pinned.frame,
-                    index: Some((temp, Scale::Eight)),
-                    displacement: self.runtime.offsets.execution_context_slots as i32,
-                },
+                &Address::indexed(
+                    self.pinned.frame,
+                    temp,
+                    Scale::Eight,
+                    self.runtime.offsets.execution_context_slots as i32,
+                ),
                 result,
             );
         }
@@ -1844,11 +1900,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .load64(native_frame, &vm_field(offsets.vm_interpreter_stack_top));
         self.masm.load_effective_address(
             temp,
-            &Address {
-                base: native_frame,
-                index: Some((count, Scale::Eight)),
-                displacement: offsets.execution_context_slots as i32,
-            },
+            &Address::indexed(
+                native_frame,
+                count,
+                Scale::Eight,
+                offsets.execution_context_slots as i32,
+            ),
         );
         self.masm.load64(other, &vm_field(offsets.vm_interpreter_stack_limit));
         self.masm.branch64(Condition::Above, temp, other, slow);
@@ -1910,11 +1967,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.load64(scratch, &vm_field(layout.vm_native_function_table));
         self.masm.load64(
             scratch,
-            &Address {
-                base: scratch,
-                index: Some((temp, Scale::One)),
-                displacement: layout.native_function_table_entry_function as i32,
-            },
+            &Address::indexed(
+                scratch,
+                temp,
+                Scale::One,
+                layout.native_function_table_entry_function as i32,
+            ),
         );
         self.masm.move64(registers[0], vm);
         self.masm.call_register(scratch);

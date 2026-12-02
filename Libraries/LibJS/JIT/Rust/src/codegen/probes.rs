@@ -15,6 +15,7 @@ mod property;
 pub(super) use megamorphic::MegamorphicKey;
 pub(super) use property::CacheRegisters;
 pub(super) use property::DeferredCacheProbe;
+pub(super) use property::DeferredPrimitiveBase;
 pub(super) use property::DeferredVmCacheProbe;
 pub(super) use property::PUT_BY_ID_RECORD_BYTES;
 

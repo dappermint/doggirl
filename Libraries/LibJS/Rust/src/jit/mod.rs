@@ -541,11 +541,12 @@ impl JitState {
     }
 
     /// The entry trampoline (see `libjs_jit::codegen::generate_entry_trampoline()`).
-    pub(crate) fn entry_trampoline(&self) -> EntryTrampoline {
+    pub(crate) fn entry_trampoline(&self, heap_region_base: u64) -> EntryTrampoline {
         self.entry_trampoline
             .get_or_init(|| {
-                let code = libjs_jit::codegen::generate_entry_trampoline::<libjs_jit::asm::MacroAssembler>()
-                    .expect("the entry trampoline can be generated");
+                let code =
+                    libjs_jit::codegen::generate_entry_trampoline::<libjs_jit::asm::MacroAssembler>(heap_region_base)
+                        .expect("the entry trampoline can be generated");
                 // NB: On Windows, the trampoline goes first in a chunk of its own, whose unwind info then describes
                 //     its prologue: native code calls it, and keeps no frame pointer that a stack walk from the
                 //     prologue could take for the trampoline's.

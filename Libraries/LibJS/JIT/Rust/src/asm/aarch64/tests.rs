@@ -711,6 +711,10 @@ mod macro_assembler {
         Address::indexed(register, index, scale, displacement)
     }
 
+    fn indexed_u32(register: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address {
+        Address::indexed_u32(register, index, scale, displacement)
+    }
+
     #[test]
     fn veneer_pools_do_not_split_the_moves_of_a_cell() {
         // NB: Sweep the distance so that some pool is due between the movz and the movk of the cell, which the cell
@@ -750,13 +754,14 @@ mod macro_assembler {
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
             "ldr x0, [x1, #0x8]" => |m| m.load64(X0, &base(X1, 8));
             "ldur x0, [x1, #-0x8]" => |m| m.load64(X0, &base(X1, -8));
-            "mov x16, #0x10000; ldr x0, [x1, x16]" => |m| m.load64(X0, &base(X1, 0x10000));
-            "mov x16, #0x8000; ldr d0, [sp, x16]" => |m| m.load_double(D0, &base(SP, 32768));
+            "add x16, x1, #0x10, lsl #0xc; ldr x0, [x16]" => |m| m.load64(X0, &base(X1, 0x10000));
+            "add x16, sp, #0x8, lsl #0xc; ldr d0, [x16]" => |m| m.load_double(D0, &base(SP, 32768));
             "ldr x0, [x1, x2, lsl #0x3]" => |m| m.load64(X0, &indexed(X1, X2, Scale::Eight, 0));
+            "ldr x0, [x1, w2, uxtw #0x3]" => |m| m.load64(X0, &indexed_u32(X1, X2, Scale::Eight, 0));
             "ldrb w0, [x1, x2]" => |m| m.load8(X0, &indexed(X1, X2, Scale::One, 0));
             "add x16, x1, x2, uxtx #0x3; ldr w0, [x16]" => |m| m.load32(X0, &indexed(X1, X2, Scale::Eight, 0));
-            "mov x16, #0x10; add x16, sp, x16; ldr x0, [x16, x2, lsl #0x3]" => |m| m.load64(X0, &indexed(SP, X2, Scale::Eight, 16));
-            "mov x16, #0x3; add x16, x1, x16, uxtx; add x16, x16, x2, lsl #0x2; ldrb w0, [x16]" => |m| m.load8(X0, &indexed(X1, X2, Scale::Four, 3));
+            "add x16, sp, x2, lsl #0x3; ldr x0, [x16, #0x10]" => |m| m.load64(X0, &indexed(SP, X2, Scale::Eight, 16));
+            "add x16, x1, x2, uxtx #0x2; ldrb w0, [x16, #0x3]" => |m| m.load8(X0, &indexed(X1, X2, Scale::Four, 3));
             "ldrsh x3, [x4, #0x2]" => |m| m.load16_sign_extend(X3, &base(X4, 2));
             "ldrsw x3, [x4, #0x4]" => |m| m.load32_sign_extend(X3, &base(X4, 4));
             "str xzr, [sp, #0x8]" => |m| m.store_imm64(&base(SP, 8), 0);
@@ -776,6 +781,8 @@ mod macro_assembler {
             "mov x17, #0x3456; movk x17, #0x12, lsl #0x10; add x0, x1, x17" => |m| m.add64_imm(X0, X1, 0x12_3456);
             "add sp, sp, #0x10, lsl #0xc" => |m| m.add64_imm(SP, SP, 0x10000);
             "mov x17, #0x3456; movk x17, #0x12, lsl #0x10; sub sp, sp, x17" => |m| m.sub64_imm(SP, SP, 0x12_3456);
+            "movk x0, #0x7ffa, lsl #0x30" => |m| m.insert_high16(X0, 0x7ffa);
+            "add x0, x22, x1, lsl #0x3" => |m| m.add64_lsl(X0, X22, X1, 3);
             "and x0, x1, #0xff" => |m| m.and64_imm(X0, X1, 0xff);
             "mov x17, #0x1234; and x0, x1, x17" => |m| m.and64_imm(X0, X1, 0x1234);
             "mov x0, x1" => |m| m.or64_imm(X0, X1, 0);
@@ -807,9 +814,14 @@ mod macro_assembler {
             "cmn x0, #0x1; b.lt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::LessThan, X0, -1, l));
             "mov x17, #0x10000000000; cmp x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::Equal, X0, 1 << 40, l));
             "tbnz x0, #0x30, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, 1 << 48, l));
+            "cbz x0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, u64::MAX, l));
             "tst x0, #0xffff000000000000; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, 0xffff_0000_0000_0000, l));
             "tst w0, #0x80000000; b.mi 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Negative, X0, 0x8000_0000, l));
             "mov x17, #0x1234; tst x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, 0x1234, l));
+            "mov x17, #0xfff9; cmp x17, x0, lsr #0x30; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_on_high16(Condition::Equal, X0, 0xfff9, l));
+            "ubfx x17, x0, #0x33, #0xc; cmp w17, #0xfff; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_on_non_double_bits(Condition::Equal, X0, l));
+            "mov x17, #0x3fff; cmp x17, x0, lsr #0x31; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_on_nullish(Condition::Equal, X0, l));
+            "ldr w16, [x1]; cbz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_memory_imm(Condition::Equal, &base(X1, 0), 0, l));
             "ldr x16, [x1, #0x8]; cmp x16, #0x7; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_memory_imm(Condition::NotEqual, &base(X1, 8), 7, l));
             "ldr w16, [x1]; cmn w16, #0x2; b.ge 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_memory_imm(Condition::GreaterThanOrEqual, &base(X1, 0), -2, l));
             "smull x17, w1, w2; cmp x17, w17, sxtw; b.ne 0x0; mov w0, w17" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_overflow(X0, X1, X2, l));
@@ -839,7 +851,7 @@ mod macro_assembler {
         assert_eq!(frame.locals_size, 32);
         assert_eq!(frame.caller_stack_offset, 96);
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
-            "stp x29, x30, [sp, #-0x10]!; mov x29, sp; stp x19, x20, [sp, #-0x10]!; str x21, [sp, #-0x10]!; str d8, [sp, #-0x10]!; sub sp, sp, #0x20; add sp, sp, #0x20; ldr d8, [sp], #0x10; ldr x21, [sp], #0x10; ldp x19, x20, [sp], #0x10; ldp x29, x30, [sp], #0x10" => |m| {
+            "sub sp, sp, #0x60; stp x29, x30, [sp, #0x50]; add x29, sp, #0x50; stp x19, x20, [sp, #0x40]; str x21, [sp, #0x30]; str d8, [sp, #0x20]; ldp x19, x20, [sp, #0x40]; ldr x21, [sp, #0x30]; ldr d8, [sp, #0x20]; ldp x29, x30, [sp, #0x50]; add sp, sp, #0x60" => |m| {
                 m.emit_prologue(&frame);
                 m.emit_epilogue(&frame);
             };

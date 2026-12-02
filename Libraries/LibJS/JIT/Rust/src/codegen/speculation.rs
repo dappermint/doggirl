@@ -20,8 +20,6 @@ use crate::ir::Comparison;
 use crate::ir::NodeId;
 use crate::ir::value;
 
-const BOOLEAN_SHIFTED: u64 = (value::BOOLEAN_TAG as u64) << 48;
-
 /// The condition of an int32 comparison.
 pub(super) fn int32_condition(comparison: Comparison) -> Condition {
     match comparison {
@@ -41,8 +39,8 @@ pub(super) fn int32_condition(comparison: Comparison) -> Condition {
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_check_int32(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (input, output, scratch) = (self.input(node, 0), self.output(node), self.pinned.scratch);
-        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, scratch, exit);
+        let (input, output) = (self.input(node, 0), self.output(node));
+        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, exit);
         self.masm.move32(output, input);
     }
 
@@ -78,13 +76,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `dst` = the tagged value of the int32 in `int32`.
     pub(super) fn emit_box_int32(&mut self, dst: Gpr, int32: Gpr) {
         self.masm.move32(dst, int32);
-        self.masm.or64_imm(dst, dst, value::tagged(value::INT32_TAG));
+        self.masm.insert_high16(dst, value::INT32_TAG);
     }
 
     /// `dst` = the tagged boolean of the 0 or 1 in `boolean`.
     pub(super) fn emit_box_bool(&mut self, dst: Gpr, boolean: Gpr) {
         self.masm.move32(dst, boolean);
-        self.masm.or64_imm(dst, dst, BOOLEAN_SHIFTED);
+        self.masm.insert_high16(dst, value::BOOLEAN_TAG);
     }
 
     /// `dst` = the tagged value of the value of representation `repr` in

@@ -86,6 +86,18 @@ pub(in crate::codegen) enum VmCacheProbe {
     },
 }
 
+/// A primitive base check of a `ProbePropertyCache` node, out of line so that
+/// the object hot path falls straight through into `emit_unbox_cell`.
+pub(in crate::codegen) struct DeferredPrimitiveBase {
+    pub(in crate::codegen) node: NodeId,
+    pub(in crate::codegen) entry: Label,
+    pub(in crate::codegen) base: Gpr,
+    pub(in crate::codegen) object: Gpr,
+    pub(in crate::codegen) executable: u32,
+    pub(in crate::codegen) have_object: Label,
+    pub(in crate::codegen) fail: Label,
+}
+
 /// The bytes of the record the `PutById` cache probe takes: the base and
 /// the value.
 pub(in crate::codegen) const PUT_BY_ID_RECORD_BYTES: u32 = 16;
@@ -189,7 +201,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             );
             self.masm
                 .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
-            self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, found, megamorphic_miss);
+            self.emit_megamorphic_cache_lookup(
+                shape,
+                entry,
+                MegamorphicKey::Named,
+                None,
+                found,
+                megamorphic_miss,
+            );
             self.masm.bind(not_megamorphic);
         }
         self.masm.branch_test64(Condition::Zero, entry, u64::MAX, miss);
@@ -221,7 +240,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_megamorphic_tag as i64,
             miss,
         );
-        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, found, megamorphic_miss);
+        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, None, found, megamorphic_miss);
         self.masm.bind(found);
         self.branch_unless_dictionary_generation_matches(shape, entry, miss);
         Ok(())
@@ -233,6 +252,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     fn probe_cache_entry_after_first(
         &mut self,
         registers: &CacheRegisters,
+        hash_temp: Option<Gpr>,
         miss: Label,
         megamorphic_miss: Label,
     ) {
@@ -262,7 +282,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_megamorphic_tag as i64,
             miss,
         );
-        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, found, megamorphic_miss);
+        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Named, hash_temp, found, megamorphic_miss);
         self.masm.bind(found);
         self.branch_unless_dictionary_generation_matches(shape, entry, miss);
     }
@@ -413,36 +433,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         });
 
         let base = self.input(node, 0);
-        self.masm.shr64_imm(scratch, base, value::TAG_SHIFT);
-        let snapshot = &self.snapshot.executables[executable as usize];
-        let prototypes = [
-            (value::STRING_TAG, snapshot.string_prototype),
-            (value::INT32_TAG, snapshot.number_prototype),
-            (value::BOOLEAN_TAG, snapshot.boolean_prototype),
-        ]
-        .map(|(tag, prototype)| Some((tag, prototype?, self.masm.new_label())));
-        let (is_object, have_object) = (self.masm.new_label(), self.masm.new_label());
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::OBJECT_TAG), is_object);
-        for (tag, _, label) in prototypes.iter().flatten() {
-            self.masm
-                .branch32_imm(Condition::Equal, scratch, i32::from(*tag), *label);
-        }
-        // Doubles are numbers too.
-        if let Some((_, _, number)) = prototypes.iter().flatten().find(|(tag, ..)| *tag == value::INT32_TAG) {
-            self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-            self.masm
-                .branch32_imm(Condition::NotEqual, scratch, i32::from(value::BASE_TAG), *number);
-        }
-        self.masm.jump(fail);
-        for (_, prototype, label) in prototypes.into_iter().flatten() {
-            self.masm.bind(label);
-            self.move_cell(object, prototype);
-            self.masm.jump(have_object);
-        }
-        self.masm.bind(is_object);
+        let (not_object, have_object) = (self.masm.new_label(), self.masm.new_label());
+        self.branch_on_tag(Condition::NotEqual, base, value::OBJECT_TAG, not_object);
         self.emit_unbox_cell(object, base);
         self.masm.bind(have_object);
+        self.deferred_primitive_bases.push(DeferredPrimitiveBase {
+            node,
+            entry: not_object,
+            base,
+            object,
+            executable,
+            have_object,
+            fail,
+        });
         // NB: The runtime also fills the VM's keyed lookup cache for the names of megamorphic caches (see
         //     `get_with_property_lookup_cache()`).
         let vm_cache_name = self.megamorphic_cache_name(executable, property);
@@ -486,7 +489,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: Accessors take the slow path, which calls them.
         let property = self.cached_property_address(&registers, object);
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, self.pinned.scratch, fail);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
         self.masm.move64(output, entry);
         if let (Some(name), Some(vm_cache)) = (vm_cache_name, vm_cache) {
             self.deferred_vm_cache_probes.push(DeferredVmCacheProbe {
@@ -627,7 +630,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm
             .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, scratch, fail);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
         self.masm.move64(output, entry);
         self.masm.jump(done);
     }
@@ -650,6 +653,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let layout = self.runtime.layout;
         let (base, source, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let registers = self.cache_registers(node);
+        let storage = self.temp(node, 3);
         let CacheRegisters { object, shape, entry } = registers;
         let (failure, stored, done) = (self.probe_failure_label(), self.masm.new_label(), self.masm.new_label());
         let (others, change, transition) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
@@ -668,11 +672,43 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         } else {
             failure.0
         };
+        let vm_cache_name = self.megamorphic_cache_name(executable, name_index);
+        let vm_cache = vm_cache_name.map(|_| self.masm.new_label());
+        let was_megamorphic = self.snapshot[self.snapshot.executables[executable as usize].property_caches]
+            .get(cache_index as usize)
+            .is_some_and(|cache| cache.kind == PropertyCacheKind::Megamorphic);
 
         self.unbox_object_or_branch(object, base, failure.0);
         self.emit_load_compressed_cell(shape, &Address::new(object, self.runtime.offsets.object_shape as i32));
         self.property_cache_address(entry, executable, cache_index)?;
         self.masm.load64(entry, &Address::new(entry, 0));
+        if was_megamorphic {
+            let not_megamorphic = self.masm.new_label();
+            let found_megamorphic = self.masm.new_label();
+            self.masm.move64(scratch, entry);
+            self.masm
+                .and64_imm(scratch, scratch, !layout.property_lookup_cache_data_pointer_mask);
+            self.masm.branch64_imm(
+                Condition::NotEqual,
+                scratch,
+                layout.property_lookup_cache_megamorphic_tag as i64,
+                not_megamorphic,
+            );
+            self.masm
+                .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
+            self.emit_megamorphic_cache_lookup(
+                shape,
+                entry,
+                MegamorphicKey::Named,
+                Some(storage),
+                found_megamorphic,
+                vm_cache.unwrap_or(probe),
+            );
+            self.masm.bind(found_megamorphic);
+            self.branch_unless_dictionary_generation_matches(shape, entry, probe);
+            self.masm.jump(change);
+            self.masm.bind(not_megamorphic);
+        }
         self.masm.branch_test64(Condition::Zero, entry, u64::MAX, probe);
         self.masm.move64(scratch, entry);
         self.masm
@@ -700,7 +736,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: The address uses the scratch register, so the tag check must not.
         let property = self.cached_property_address(&registers, object);
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, probe);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, probe);
         self.masm.store64(&property, source);
         self.masm.jump(stored);
         self.masm.bind(no_data_write);
@@ -714,9 +750,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
         // The entry for the object's shape among the others.
         self.masm.bind(others);
-        let vm_cache_name = self.megamorphic_cache_name(executable, name_index);
-        let vm_cache = vm_cache_name.map(|_| self.masm.new_label());
-        self.probe_cache_entry_after_first(&registers, probe, vm_cache.unwrap_or(probe));
+        self.probe_cache_entry_after_first(&registers, Some(storage), probe, vm_cache.unwrap_or(probe));
         self.masm.branch32_memory_imm(
             Condition::NotEqual,
             &Address::new(entry, layout.property_lookup_cache_entry_type as i32),
@@ -724,7 +758,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             change,
         );
         self.masm.bind(transition);
-        let storage = self.temp(node, 3);
         let fields = self.site_addition_entry_fields();
         self.emit_add_own_property(node, &registers, fields, source, storage, probe);
         if let (Some(name), Some(vm_cache)) = (vm_cache_name, vm_cache) {
@@ -839,6 +872,40 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             prototype_chain_validity: layout.property_lookup_cache_entry_prototype_chain_validity as i32,
             new_shape: layout.property_lookup_cache_entry_new_shape as i32,
             property_offset: layout.property_lookup_cache_entry_property_offset as i32,
+        }
+    }
+
+    /// Primitive prototype resolutions of `ProbePropertyCache`, out of line.
+    pub(in crate::codegen) fn emit_deferred_primitive_bases(&mut self) {
+        for deferred in self.deferred_primitive_bases.take() {
+            self.emitting = Some(deferred.node);
+            self.masm.bind(deferred.entry);
+            let snapshot = &self.snapshot.executables[deferred.executable as usize];
+            if let Some(prototype) = snapshot.string_prototype {
+                let not_string = self.masm.new_label();
+                self.branch_on_tag(Condition::NotEqual, deferred.base, value::STRING_TAG, not_string);
+                self.move_cell(deferred.object, prototype);
+                self.masm.jump(deferred.have_object);
+                self.masm.bind(not_string);
+            }
+            if let Some(prototype) = snapshot.boolean_prototype {
+                let not_boolean = self.masm.new_label();
+                self.branch_on_tag(Condition::NotEqual, deferred.base, value::BOOLEAN_TAG, not_boolean);
+                self.move_cell(deferred.object, prototype);
+                self.masm.jump(deferred.have_object);
+                self.masm.bind(not_boolean);
+            }
+            if let Some(prototype) = snapshot.number_prototype {
+                let is_number = self.masm.new_label();
+                self.branch_on_tag(Condition::Equal, deferred.base, value::INT32_TAG, is_number);
+                self.masm
+                    .branch_on_non_double_bits(Condition::Equal, deferred.base, deferred.fail);
+                self.masm.bind(is_number);
+                self.move_cell(deferred.object, prototype);
+                self.masm.jump(deferred.have_object);
+            } else {
+                self.masm.jump(deferred.fail);
+            }
         }
     }
 

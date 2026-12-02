@@ -1012,6 +1012,37 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
+    fn branch_on_high16(&mut self, condition: Condition, value: Gpr, tag: u16, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_rr(W64, SCRATCH, value);
+        self.assembler.shift_ri(ShiftOp::Shr, W64, SCRATCH, 48);
+        self.branch_group(|m| {
+            m.assembler.cmp_ri(W32, SCRATCH, i32::from(tag));
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
+    fn branch_on_non_double_bits(&mut self, condition: Condition, value: Gpr, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_rr(W64, SCRATCH, value);
+        self.assembler.shift_ri(ShiftOp::Shr, W64, SCRATCH, 48);
+        self.assembler.alu_ri(AluOp::And, W32, SCRATCH, 0x7ff8);
+        self.branch_group(|m| {
+            m.assembler.cmp_ri(W32, SCRATCH, 0x7ff8);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
+    fn branch_on_nullish(&mut self, condition: Condition, value: Gpr, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.mov_rr(W64, SCRATCH, value);
+        self.assembler.shift_ri(ShiftOp::Shr, W64, SCRATCH, 49);
+        self.branch_group(|m| {
+            m.assembler.cmp_ri(W32, SCRATCH, 0x3fff);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
     fn compare32_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr) {
         self.assembler.cmp_rr(W32, lhs, rhs);
         self.set_condition(condition_code(condition), dst);

@@ -166,10 +166,20 @@ impl MacroAssembler<'_> {
         let base = address.base;
         let displacement = address.displacement;
         let size = 1 << size_log2;
+        let disp_fits_offset =
+            (displacement >= 0 && displacement % size == 0 && displacement / size < 4096)
+                || (-256..256).contains(&displacement);
         let Some((index, scale)) = address.index else {
-            let scaled = displacement >= 0 && displacement % size == 0 && displacement / size < 4096;
-            if scaled || (-256..256).contains(&displacement) {
+            if disp_fits_offset {
                 return MemOperand::Offset(base, displacement);
+            }
+            if let Some((imm12, shift12)) = arithmetic_immediate(u64::from(displacement.unsigned_abs())) {
+                if displacement >= 0 {
+                    self.assembler.add_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
+                } else {
+                    self.assembler.sub_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
+                }
+                return MemOperand::Offset(ADDRESS_SCRATCH, 0);
             }
             self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
             return MemOperand::Register {
@@ -179,35 +189,48 @@ impl MacroAssembler<'_> {
                 shifted: false,
             };
         };
+        let extend = if address.index_extend_u32 {
+            Extend::Uxtw
+        } else {
+            Extend::Uxtx
+        };
         let scale = u32::from(scale.log2());
         let index_fits = scale == 0 || scale == size_log2;
         if displacement == 0 && index_fits {
             return MemOperand::Register {
                 base,
                 index,
-                extend: Extend::Uxtx,
+                extend,
                 shifted: scale != 0,
             };
         }
-        if displacement == 0 {
+        if disp_fits_offset {
             // The extended form accepts SP as the base.
             self.assembler
-                .add_extended(W64, ADDRESS_SCRATCH, base, index, Extend::Uxtx, scale as u8);
-            return MemOperand::Offset(ADDRESS_SCRATCH, 0);
+                .add_extended(W64, ADDRESS_SCRATCH, base, index, extend, scale as u8);
+            return MemOperand::Offset(ADDRESS_SCRATCH, displacement);
         }
-        self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
-        self.assembler
-            .add_extended(W64, ADDRESS_SCRATCH, base, ADDRESS_SCRATCH, Extend::Uxtx, 0);
+        if let Some((imm12, shift12)) = arithmetic_immediate(u64::from(displacement.unsigned_abs())) {
+            if displacement >= 0 {
+                self.assembler.add_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
+            } else {
+                self.assembler.sub_imm(W64, ADDRESS_SCRATCH, base, imm12, shift12);
+            }
+        } else {
+            self.assembler.mov_imm(W64, ADDRESS_SCRATCH, displacement as i64 as u64);
+            self.assembler
+                .add_extended(W64, ADDRESS_SCRATCH, base, ADDRESS_SCRATCH, Extend::Uxtx, 0);
+        }
         if index_fits {
             return MemOperand::Register {
                 base: ADDRESS_SCRATCH,
                 index,
-                extend: Extend::Uxtx,
+                extend,
                 shifted: scale != 0,
             };
         }
         self.assembler
-            .add(W64, ADDRESS_SCRATCH, ADDRESS_SCRATCH, index, Shift::Lsl, scale as u8);
+            .add_extended(W64, ADDRESS_SCRATCH, ADDRESS_SCRATCH, index, extend, scale as u8);
         MemOperand::Offset(ADDRESS_SCRATCH, 0)
     }
 
@@ -430,8 +453,20 @@ impl MacroAssembler<'_> {
     /// Branches on `value & mask` for a Zero/NonZero/Negative/PositiveOrZero
     /// condition.
     fn branch_test(&mut self, width: Width, condition: Condition, value: Gpr, mask: u64, target: Label) {
+        let all_ones = match width {
+            W32 => u64::from(u32::MAX),
+            W64 => u64::MAX,
+        };
         let zero_test = matches!(condition, Condition::Zero | Condition::Equal);
         let non_zero_test = matches!(condition, Condition::NonZero | Condition::NotEqual);
+        if mask == all_ones && (zero_test || non_zero_test) {
+            if zero_test {
+                self.assembler.cbz(width, value, target);
+            } else {
+                self.assembler.cbnz(width, value, target);
+            }
+            return;
+        }
         if mask.is_power_of_two() && (zero_test || non_zero_test) {
             let bit = mask.trailing_zeros() as u8;
             if zero_test {
@@ -483,30 +518,34 @@ impl MacroAssembler<'_> {
         }
     }
 
-    /// Pushes registers in pairs with pre-indexed stores, in ascending order.
-    fn push_registers(&mut self, registers: &[u8], is_fpr: bool) {
+    /// Stores registers in pairs at `[sp + offset]` downward, returning the new offset.
+    fn store_saved_registers(&mut self, registers: &[u8], is_fpr: bool, mut offset: i32) -> i32 {
         for pair in registers.chunks(2) {
+            offset -= 16;
             match (pair, is_fpr) {
-                ([a, b], false) => self.assembler.stp(Gpr(*a), Gpr(*b), PairOperand::PreIndex(SP, -16)),
-                ([a, b], true) => self.assembler.stp_d(Fpr(*a), Fpr(*b), PairOperand::PreIndex(SP, -16)),
-                ([a], false) => self.assembler.str(W64, Gpr(*a), MemOperand::PreIndex(SP, -16)),
-                ([a], true) => self.assembler.str_d(Fpr(*a), MemOperand::PreIndex(SP, -16)),
+                ([a, b], false) => self.assembler.stp(Gpr(*a), Gpr(*b), PairOperand::Offset(SP, offset)),
+                ([a, b], true) => self.assembler.stp_d(Fpr(*a), Fpr(*b), PairOperand::Offset(SP, offset)),
+                ([a], false) => self.assembler.str(W64, Gpr(*a), MemOperand::Offset(SP, offset)),
+                ([a], true) => self.assembler.str_d(Fpr(*a), MemOperand::Offset(SP, offset)),
                 _ => unreachable!(),
             }
         }
+        offset
     }
 
-    /// Pops what `push_registers` pushed.
-    fn pop_registers(&mut self, registers: &[u8], is_fpr: bool) {
-        for pair in registers.chunks(2).rev() {
+    /// Loads what `store_saved_registers` stored.
+    fn load_saved_registers(&mut self, registers: &[u8], is_fpr: bool, mut offset: i32) -> i32 {
+        for pair in registers.chunks(2) {
+            offset -= 16;
             match (pair, is_fpr) {
-                ([a, b], false) => self.assembler.ldp(Gpr(*a), Gpr(*b), PairOperand::PostIndex(SP, 16)),
-                ([a, b], true) => self.assembler.ldp_d(Fpr(*a), Fpr(*b), PairOperand::PostIndex(SP, 16)),
-                ([a], false) => self.assembler.ldr(W64, Gpr(*a), MemOperand::PostIndex(SP, 16)),
-                ([a], true) => self.assembler.ldr_d(Fpr(*a), MemOperand::PostIndex(SP, 16)),
+                ([a, b], false) => self.assembler.ldp(Gpr(*a), Gpr(*b), PairOperand::Offset(SP, offset)),
+                ([a, b], true) => self.assembler.ldp_d(Fpr(*a), Fpr(*b), PairOperand::Offset(SP, offset)),
+                ([a], false) => self.assembler.ldr(W64, Gpr(*a), MemOperand::Offset(SP, offset)),
+                ([a], true) => self.assembler.ldr_d(Fpr(*a), MemOperand::Offset(SP, offset)),
                 _ => unreachable!(),
             }
         }
+        offset
     }
 }
 
@@ -650,6 +689,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.sxtw(dst, src);
     }
 
+    fn insert_high16(&mut self, dst: Gpr, imm16: u16) {
+        self.assembler.movk(W64, dst, imm16, 48);
+    }
+
     fn load8(&mut self, dst: Gpr, address: &Address) {
         self.load_store(MemOp::Ldrb, dst.0, address);
     }
@@ -738,8 +781,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn load_effective_address(&mut self, dst: Gpr, address: &Address) {
         let mut base = address.base;
         if let Some((index, scale)) = address.index {
+            let extend = if address.index_extend_u32 {
+                Extend::Uxtw
+            } else {
+                Extend::Uxtx
+            };
             self.assembler
-                .add_extended(W64, dst, address.base, index, Extend::Uxtx, scale.log2());
+                .add_extended(W64, dst, address.base, index, extend, scale.log2());
             base = dst;
         }
         if address.displacement != 0 {
@@ -837,6 +885,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn add64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i64) {
         self.arithmetic_imm(ArithmeticOp::Add, W64, dst, lhs, imm);
+    }
+
+    fn add64_lsl(&mut self, dst: Gpr, base: Gpr, shifted: Gpr, amount: u8) {
+        self.assembler.add(W64, dst, base, shifted, Shift::Lsl, amount);
     }
 
     fn sub32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) {
@@ -1056,8 +1108,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch32_memory_imm(&mut self, condition: Condition, address: &Address, imm: i32, target: Label) {
         self.load_store(MemOp::LdrW, ADDRESS_SCRATCH.0, address);
-        self.compare_imm(W32, ADDRESS_SCRATCH, i64::from(imm));
-        self.assembler.b_cond(condition_code(condition), target);
+        self.branch_compare_imm(W32, condition, ADDRESS_SCRATCH, i64::from(imm), target);
     }
 
     fn branch32_memory_cell(
@@ -1083,8 +1134,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
         self.load_store(MemOp::Ldrh, ADDRESS_SCRATCH.0, address);
-        self.compare_imm(W32, ADDRESS_SCRATCH, i64::from(imm));
-        self.assembler.b_cond(condition_code(condition), target);
+        self.branch_compare_imm(W32, condition, ADDRESS_SCRATCH, i64::from(imm), target);
     }
 
     fn branch64_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {
@@ -1095,8 +1145,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch64_memory_imm(&mut self, condition: Condition, address: &Address, imm: i64, target: Label) {
         self.load_store(MemOp::LdrX, ADDRESS_SCRATCH.0, address);
-        self.compare_imm(W64, ADDRESS_SCRATCH, imm);
-        self.assembler.b_cond(condition_code(condition), target);
+        self.branch_compare_imm(W64, condition, ADDRESS_SCRATCH, imm, target);
     }
 
     fn branch_test32(&mut self, condition: Condition, value: Gpr, mask: u32, target: Label) {
@@ -1105,6 +1154,27 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
         self.branch_test(W64, condition, value, mask, target);
+    }
+
+    fn branch_on_high16(&mut self, condition: Condition, value: Gpr, tag: u16, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.movz(W64, VALUE_SCRATCH, tag, 0);
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 48);
+        self.assembler.b_cond(condition_code(condition), target);
+    }
+
+    fn branch_on_non_double_bits(&mut self, condition: Condition, value: Gpr, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.ubfm(W64, VALUE_SCRATCH, value, 51, 62);
+        self.assembler.cmp_imm(W32, VALUE_SCRATCH, 0xfff, false);
+        self.assembler.b_cond(condition_code(condition), target);
+    }
+
+    fn branch_on_nullish(&mut self, condition: Condition, value: Gpr, target: Label) {
+        debug_assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.movz(W64, VALUE_SCRATCH, 0x3fff, 0);
+        self.assembler.subs(W64, XZR, VALUE_SCRATCH, value, Shift::Lsr, 49);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn compare32_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr) {
@@ -1301,25 +1371,69 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn emit_prologue(&mut self, frame: &MachineFrame) {
-        self.assembler.stp(FP, LR, PairOperand::PreIndex(SP, -16));
-        self.assembler.mov_sp(FP, SP);
+        let gpr_area = 16 * frame.saved_gprs.len().div_ceil(2) as u32;
+        let fpr_area = 16 * frame.saved_fprs.len().div_ceil(2) as u32;
+        let saved_area = gpr_area + fpr_area + 16;
+        let total = frame.caller_stack_offset;
+        if saved_area == 16 && (frame.locals_size == 0 || total > 512) {
+            self.assembler.stp(FP, LR, PairOperand::PreIndex(SP, -16));
+            self.assembler.mov_sp(FP, SP);
+            if frame.locals_size != 0 {
+                self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
+            }
+            return;
+        }
         let (gprs, gpr_count) = encodings(frame.saved_gprs.iter().map(|register| register.0));
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
-        self.push_registers(&gprs[..gpr_count], false);
-        self.push_registers(&fprs[..fpr_count], true);
-        if frame.locals_size != 0 {
-            self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
+        if total <= 512 {
+            self.assembler.sub_imm(W64, SP, SP, total, false);
+            let fp_offset = (total - 16) as i32;
+            self.assembler.stp(FP, LR, PairOperand::Offset(SP, fp_offset));
+            self.assembler.add_imm(W64, FP, SP, fp_offset as u32, false);
+            let offset = self.store_saved_registers(&gprs[..gpr_count], false, fp_offset);
+            self.store_saved_registers(&fprs[..fpr_count], true, offset);
+        } else {
+            self.assembler.sub_imm(W64, SP, SP, saved_area, false);
+            let fp_offset = (saved_area - 16) as i32;
+            self.assembler.stp(FP, LR, PairOperand::Offset(SP, fp_offset));
+            self.assembler.add_imm(W64, FP, SP, fp_offset as u32, false);
+            let offset = self.store_saved_registers(&gprs[..gpr_count], false, fp_offset);
+            self.store_saved_registers(&fprs[..fpr_count], true, offset);
+            if frame.locals_size != 0 {
+                self.arithmetic_imm(ArithmeticOp::Sub, W64, SP, SP, i64::from(frame.locals_size));
+            }
         }
     }
 
     fn emit_epilogue(&mut self, frame: &MachineFrame) {
-        if frame.locals_size != 0 {
-            self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
+        let gpr_area = 16 * frame.saved_gprs.len().div_ceil(2) as u32;
+        let fpr_area = 16 * frame.saved_fprs.len().div_ceil(2) as u32;
+        let saved_area = gpr_area + fpr_area + 16;
+        let total = frame.caller_stack_offset;
+        if saved_area == 16 && (frame.locals_size == 0 || total > 512) {
+            if frame.locals_size != 0 {
+                self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
+            }
+            self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
+            return;
         }
         let (gprs, gpr_count) = encodings(frame.saved_gprs.iter().map(|register| register.0));
         let (fprs, fpr_count) = encodings(frame.saved_fprs.iter().map(|register| register.0));
-        self.pop_registers(&fprs[..fpr_count], true);
-        self.pop_registers(&gprs[..gpr_count], false);
-        self.assembler.ldp(FP, LR, PairOperand::PostIndex(SP, 16));
+        if total <= 512 {
+            let fp_offset = (total - 16) as i32;
+            let offset = self.load_saved_registers(&gprs[..gpr_count], false, fp_offset);
+            self.load_saved_registers(&fprs[..fpr_count], true, offset);
+            self.assembler.ldp(FP, LR, PairOperand::Offset(SP, fp_offset));
+            self.assembler.add_imm(W64, SP, SP, total, false);
+        } else {
+            if frame.locals_size != 0 {
+                self.arithmetic_imm(ArithmeticOp::Add, W64, SP, SP, i64::from(frame.locals_size));
+            }
+            let fp_offset = (saved_area - 16) as i32;
+            let offset = self.load_saved_registers(&gprs[..gpr_count], false, fp_offset);
+            self.load_saved_registers(&fprs[..fpr_count], true, offset);
+            self.assembler.ldp(FP, LR, PairOperand::Offset(SP, fp_offset));
+            self.assembler.add_imm(W64, SP, SP, saved_area, false);
+        }
     }
 }

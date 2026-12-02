@@ -67,7 +67,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             return;
         };
         let CacheRegisters { object, shape, entry } = registers;
-        let scratch = self.pinned.scratch;
         if let Some(missing) = missing {
             let own = self.masm.new_label();
             self.masm.jump(own);
@@ -88,7 +87,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(own);
         }
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, scratch, miss);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, miss);
         self.masm.move64(output, entry);
         self.masm.jump(done);
     }
@@ -127,7 +126,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         };
         let CacheRegisters { object, entry, .. } = registers;
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, miss);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, miss);
         self.masm.store64(&property, source);
         self.masm.jump(done);
         let Some(addition) = addition else {
@@ -223,7 +222,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let name = entry;
         match key {
             KeyName::Value(key) => {
-                self.branch_on_tag(Condition::NotEqual, key, value::STRING_TAG, scratch, miss);
+                self.branch_on_tag(Condition::NotEqual, key, value::STRING_TAG, miss);
                 self.emit_unbox_cell(name, key);
                 self.masm
                     .load64(name, &Address::new(name, layout.primitive_string_storage as i32));
@@ -307,7 +306,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm
                 .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
             self.emit_load_compressed_cell(shape, &Address::new(object, self.runtime.offsets.object_shape as i32));
-            self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, found, miss);
+            self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, None, found, miss);
             self.masm.bind(not_megamorphic);
         }
         self.masm.branch_test64(Condition::Zero, entry, u64::MAX, miss);
@@ -350,7 +349,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_megamorphic_tag as i64,
             miss,
         );
-        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, found, miss);
+        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, None, found, miss);
         self.masm.bind(found);
         let expected = Address::new(entry, layout.property_lookup_cache_entry_dictionary_generation as i32);
         self.branch_unless_dictionary_generation_is(shape, expected, [shape, scratch], miss);
@@ -460,7 +459,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm
             .load64(scratch, &Address::indexed(cache, offset, Scale::Eight, 0));
-        self.branch_on_tag(Condition::Equal, scratch, value::ACCESSOR_TAG, offset, miss);
+        self.branch_on_tag(Condition::Equal, scratch, value::ACCESSOR_TAG, miss);
         self.masm.move64(output, scratch);
         self.masm.jump(hit);
     }
@@ -474,7 +473,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         executable: u32,
         cache: u32,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (base, key, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let (object, shape, entry) = (self.temp(node, 0), self.temp(node, 1), self.temp(node, 2));
@@ -497,7 +495,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, scratch, fail);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
         self.masm.move64(output, entry);
         self.masm.jump(done);
 
@@ -556,7 +554,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: The address uses the scratch register, so the tag check must not.
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, entry, fail);
+        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
         self.masm.store64(&property, source);
         self.masm.jump(stored);
 
@@ -609,7 +607,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             hit: done,
             miss: failure.0,
         });
-        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, scratch, failure.0);
+        self.branch_on_tag(Condition::NotEqual, object, value::OBJECT_TAG, failure.0);
         if own && self.graph.node(node).inputs.len() == 4 {
             let probe_cache = self.masm.new_label();
             self.emit_unbox_cell(registers.object, object);
@@ -679,7 +677,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let layout = self.runtime.layout;
         let (address, elements) = (registers.object, registers.shape);
         let not_index = self.masm.new_label();
-        self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, scratch, not_index);
+        self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, not_index);
         self.masm.branch_test32(Condition::NonZero, key, 0x8000_0000, probe);
         self.emit_unbox_cell(address, object);
         self.masm.load16(

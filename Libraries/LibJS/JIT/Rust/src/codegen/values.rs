@@ -89,25 +89,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Branches to `target` where the tag of `value` compares to `tag` by
-    /// `condition` (`Equal` or `NotEqual`). Leaves the tag in `temp`, which
-    /// may be `value`.
-    pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, temp: Gpr, target: Label) {
-        self.masm.shr64_imm(temp, value, value::TAG_SHIFT);
-        self.masm.branch32_imm(condition, temp, i32::from(tag), target);
+    /// `condition` (`Equal` or `NotEqual`).
+    pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, target: Label) {
+        self.masm.branch_on_high16(condition, value, tag, target);
     }
 
     /// Branches to `target` unless `value` is a double other than NaN.
     fn branch_if_not_double(&mut self, value: Gpr, target: Label) {
-        let scratch = self.pinned.scratch;
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
-        self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), target);
+        self.masm.branch_on_non_double_bits(Condition::Equal, value, target);
     }
 
     fn box_int32(&mut self, dst: Gpr, integer: Gpr) {
         self.masm.move32(dst, integer);
-        self.masm.or64_imm(dst, dst, value::tagged(value::INT32_TAG));
+        self.masm.insert_high16(dst, value::INT32_TAG);
     }
 
     /// Boxes a double the way `JS::Value(double)` does: as an int32 if it is
@@ -133,8 +127,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Branches to `fail` unless `value` is an object; puts the object's
     /// address in `dst` otherwise.
     pub(super) fn unbox_object_or_branch(&mut self, dst: Gpr, value: Gpr, fail: Label) {
-        let scratch = self.pinned.scratch;
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, fail);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, fail);
         self.emit_unbox_cell(dst, value);
     }
 }

@@ -214,7 +214,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// the new number the output.
     pub(in crate::codegen) fn emit_append_element_node(&mut self, node: NodeId) {
         let (object, index, value) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
-        let (elements, output, scratch) = (self.temp(node, 0), self.output(node), self.pinned.scratch);
+        let (elements, output) = (self.temp(node, 0), self.output(node));
         let layout = self.runtime.layout;
         let size = Address::new(object, layout.object_indexed_array_like_size as i32);
         self.masm.move32(output, index);
@@ -222,9 +222,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store32(&size, output);
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
-        self.masm.move32(scratch, index);
-        self.masm
-            .store64(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+        if M::ARCHITECTURE == crate::asm::Architecture::AArch64 {
+            self.masm
+                .store64(&Address::indexed_u32(elements, index, Scale::Eight, 0), value);
+        } else {
+            let scratch = self.pinned.scratch;
+            self.masm.move32(scratch, index);
+            self.masm
+                .store64(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+        }
     }
 
     /// Puts the prototype of `object` in `dst`, or branches to `fail`

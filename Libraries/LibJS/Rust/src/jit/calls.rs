@@ -1030,13 +1030,18 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let (length, dst) = if opcode == OpCode::Call as u8 {
         let call = instruction_at::<op::Call>(&executable, pc);
         (call.length(), call.dst.0.into())
+    } else if opcode == OpCode::CallWithArgumentArray as u8 {
+        let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
+        (op::CallWithArgumentArray::LENGTH, call.dst.0.into())
     } else if opcode == OpCode::GetById as u8 {
         let get = instruction_at::<op::GetById>(&executable, pc);
         (op::GetById::LENGTH, get.dst.0.into())
     } else if opcode == OpCode::PutByValue as u8 {
         (op::PutByValue::LENGTH, crate::bytecode::operand::Operand::INVALID)
     } else {
-        unreachable!("libjs_jit_finish_direct_call runs Call, GetById or PutByValue instructions only");
+        unreachable!(
+            "libjs_jit_finish_direct_call runs Call, CallWithArgumentArray, GetById or PutByValue instructions only"
+        );
     };
     let site = JitCallSite {
         frame,

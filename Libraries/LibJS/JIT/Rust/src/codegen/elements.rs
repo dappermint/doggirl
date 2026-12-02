@@ -51,7 +51,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// address in `object`, and branches to `fail` otherwise.
     fn branch_unless_typed_array(&mut self, value: Gpr, object: Gpr, fail: Label) {
         let scratch = self.pinned.scratch;
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, fail);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, fail);
         self.emit_unbox_cell(object, value);
         self.masm
             .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
@@ -77,7 +77,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 .branch32_imm(Condition::NotEqual, scratch, i32::from(kind_value), fail);
             return;
         }
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, fail);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, fail);
         self.emit_unbox_cell(object, value);
         self.masm
             .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
@@ -126,7 +126,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let exit = self.exit_site(node);
         let (value, object) = (self.input(node, 0), self.temp(node, 0));
         let scratch = self.pinned.scratch;
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, exit);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, exit);
         self.emit_unbox_cell(object, value);
         self.masm
             .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
@@ -219,7 +219,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// The address of the element a load or store accesses. Uses `temp`
     /// and the scratch register, folding constant indices into offsets.
     fn element_address(&mut self, node: NodeId, temp: Gpr, kind: ElementsKind) -> Address {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let storage = self.input(node, 0);
         let index = self.input_value(node, 1);
@@ -229,8 +228,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     .load64(temp, &Address::new(storage, layout.object_indexed_elements as i32));
                 match index {
                     InputValue::Register(index) => {
-                        self.masm.move32(scratch, index);
-                        Address::indexed(temp, scratch, Scale::Eight, 0)
+                        if M::ARCHITECTURE == crate::asm::Architecture::AArch64 {
+                            Address::indexed_u32(temp, index, Scale::Eight, 0)
+                        } else {
+                            self.masm.move32(self.pinned.scratch, index);
+                            Address::indexed(temp, self.pinned.scratch, Scale::Eight, 0)
+                        }
                     }
                     InputValue::Constant(index) => {
                         let offset = u64::from(index as u32) << Scale::Eight.log2();
@@ -249,8 +252,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 match index {
                     // NB: Stores use the scratch register for their values.
                     InputValue::Register(index) => {
-                        self.masm.move32(temp, index);
-                        Address::indexed(storage, temp, scale(element), 0)
+                        if M::ARCHITECTURE == crate::asm::Architecture::AArch64 {
+                            Address::indexed_u32(storage, index, scale(element), 0)
+                        } else {
+                            self.masm.move32(temp, index);
+                            Address::indexed(storage, temp, scale(element), 0)
+                        }
                     }
                     InputValue::Constant(index) => {
                         let offset = u64::from(index as u32) << scale(element).log2();

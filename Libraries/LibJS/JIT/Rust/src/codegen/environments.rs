@@ -324,11 +324,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let slow = failure.0;
         let environment_binding = self.masm.new_label();
         let registers = self.emit_global_variable_prologue(node, 0, cache_index, environment_binding, slow)?;
-        let (object, temp) = (registers.object, registers.temp);
+        let object = registers.object;
 
         let property = self.global_property_address(&registers);
         self.masm.load64(object, &property);
-        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, temp, slow);
+        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, slow);
         self.masm.move64(output, object);
         self.masm.jump(done);
 
@@ -361,7 +361,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let property = self.global_property_address(&registers);
         // NB: The address uses `temp` and the scratch register; `object` is free.
         self.masm.load64(object, &property);
-        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, object, slow);
+        self.branch_on_tag(Condition::Equal, object, value::ACCESSOR_TAG, slow);
         self.masm.load8(
             object,
             &Address::new(cache, layout.global_variable_cache_writes_data_property as i32),

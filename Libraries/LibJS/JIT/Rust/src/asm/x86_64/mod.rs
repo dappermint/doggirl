@@ -359,6 +359,7 @@ impl<'a> Assembler<'a> {
                 self.buffer.add_fixup(*label, at, FixupKind::X86Rel32);
             }
             Rm::Mem(address) => {
+                debug_assert!(!address.index_extend_u32, "indexed_u32 is AArch64-only");
                 let base = address.base.0 & 7;
                 let displacement = address.displacement;
                 // [rbp]/[r13] without displacement would mean RIP-relative or

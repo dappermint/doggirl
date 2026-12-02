@@ -154,6 +154,7 @@ pub struct Address {
     pub base: Gpr,
     pub index: Option<(Gpr, Scale)>,
     pub displacement: i32,
+    pub index_extend_u32: bool,
 }
 
 impl Address {
@@ -162,6 +163,7 @@ impl Address {
             base,
             index: None,
             displacement,
+            index_extend_u32: false,
         }
     }
 
@@ -170,6 +172,16 @@ impl Address {
             base,
             index: Some((index, scale)),
             displacement,
+            index_extend_u32: false,
+        }
+    }
+
+    pub const fn indexed_u32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Self {
+        Self {
+            base,
+            index: Some((index, scale)),
+            displacement,
+            index_extend_u32: true,
         }
     }
 }

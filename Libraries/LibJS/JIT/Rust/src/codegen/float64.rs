@@ -37,15 +37,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// values.
     pub(in crate::codegen) fn emit_check_number(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (input, output, scratch) = (self.input(node, 0), self.float_output(node), self.pinned.scratch);
+        let (input, output) = (self.input(node, 0), self.float_output(node));
         let (int32, double, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, scratch, int32);
-        // NB: The double test of emit_double_test(), on the tag branch_on_tag() left in the scratch register.
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), double);
-        self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), exit);
+        self.branch_on_tag(Condition::Equal, input, value::INT32_TAG, int32);
+        self.masm.branch_on_non_double_bits(Condition::NotEqual, input, double);
+        self.branch_on_tag(Condition::NotEqual, input, value::BASE_TAG, exit);
         self.masm.bind(double);
         self.masm.move_gpr_to_double(output, input);
         self.masm.jump(done);
@@ -57,14 +53,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Jumps to `yes` if the tagged `value` is a double, and to `no`
     /// otherwise.
     pub(in crate::codegen) fn emit_double_test(&mut self, value: Gpr, yes: Label, no: Label) {
-        let scratch = self.pinned.scratch;
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
         // NB: Canonical NaN has the tag bits other values have set.
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), yes);
-        self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, i32::from(value::BASE_TAG), yes);
+        self.masm.branch_on_non_double_bits(Condition::NotEqual, value, yes);
+        self.branch_on_tag(Condition::Equal, value, value::BASE_TAG, yes);
         self.masm.jump(no);
     }
 

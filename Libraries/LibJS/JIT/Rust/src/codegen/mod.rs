@@ -148,26 +148,37 @@ pub struct PinnedRegisters {
     /// The register allocator's scratch register: moves between stack slots
     /// go through it, and node lowerings may clobber it.
     pub scratch: Gpr,
+    /// On AArch64, the heap region base held in a callee-saved register so
+    /// cell unboxing, decompression and boxing skip loading the 64-bit constant.
+    pub heap_base: Option<Gpr>,
 }
 
 /// The register allocator's view of the target, and the registers codegen
-/// pins: the first three callee-saved allocatable registers.
+/// pins: the first three (or four on AArch64) callee-saved allocatable registers.
 pub fn target_registers<M: PortableMacroAssembler>() -> (RegisterSet, PinnedRegisters) {
     let mut callee_saved = M::CALLEE_SAVED_GPRS.intersection(M::ALLOCATABLE_GPRS).iter();
     let mut next = || {
         callee_saved
             .next()
-            .expect("the target has three callee-saved registers")
+            .expect("the target has enough callee-saved registers")
     };
+    let vm = next();
+    let frame = next();
+    let scratch = next();
+    let heap_base = (M::ARCHITECTURE == Architecture::AArch64).then(&mut next);
     let pinned = PinnedRegisters {
-        vm: next(),
-        frame: next(),
-        scratch: next(),
+        vm,
+        frame,
+        scratch,
+        heap_base,
     };
-    let allocatable = M::ALLOCATABLE_GPRS
+    let mut allocatable = M::ALLOCATABLE_GPRS
         .without(pinned.vm)
         .without(pinned.frame)
         .without(pinned.scratch);
+    if let Some(heap_base) = pinned.heap_base {
+        allocatable = allocatable.without(heap_base);
+    }
     // NB: Lowerings compute with the first floating point registers (see
     //     `Codegen::lowering_fpr()`), which hold no values.
     let allocatable_fprs = M::ALLOCATABLE_FPRS
@@ -378,6 +389,7 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     /// The block being emitted.
     block: BlockId,
     deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
+    deferred_primitive_bases: ZoneVec<'a, probes::DeferredPrimitiveBase>,
     deferred_vm_cache_probes: ZoneVec<'a, probes::DeferredVmCacheProbe>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
@@ -544,6 +556,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         annotations: ZoneVec::new_in(work),
         block: BlockId(0),
         deferred_cache_probes: ZoneVec::new_in(work),
+        deferred_primitive_bases: ZoneVec::new_in(work),
         deferred_vm_cache_probes: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
         deferred_storage_growths: ZoneVec::new_in(work),
@@ -1800,8 +1813,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::CheckPropertyAbsenceCacheable => {
                 let exit = self.exit_site(node_id);
                 let (value, object, class) = (self.input(node_id, 0), self.temp(node_id, 0), self.temp(node_id, 1));
-                let scratch = self.pinned.scratch;
-                self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, exit);
+                self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, exit);
                 self.emit_unbox_cell(object, value);
                 self.branch_unless_cacheable_for_property_absence(object, class, exit);
             }
@@ -1952,8 +1964,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let exit = self.exit_site(node_id);
                 let start = self.input(node_id, 0);
                 debug_assert_eq!(start, M::ARGUMENT_GPRS[2]);
-                let scratch = self.pinned.scratch;
-                self.branch_on_tag(Condition::NotEqual, start, value::INT32_TAG, scratch, exit);
+                self.branch_on_tag(Condition::NotEqual, start, value::INT32_TAG, exit);
                 self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
                 self.masm.move64(M::ARGUMENT_GPRS[1], self.pinned.frame);
                 self.masm.call_absolute(self.runtime.slice_arguments);
@@ -1962,7 +1973,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let output = self.output(node_id);
                 let count = self.frame_field(self.runtime.offsets.execution_context_passed_argument_count);
                 self.masm.load32(output, &count);
-                self.masm.or64_imm(output, output, value::int32(0));
+                self.masm.insert_high16(output, value::INT32_TAG);
             }
             Op::LoadArgument { arguments_base } => self.emit_load_argument(node_id, *arguments_base)?,
             Op::Jump { target } => self.jump_to(*target),
@@ -2021,14 +2032,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             Op::CheckObject => {
                 let exit = self.exit_site(node_id);
-                let scratch = self.pinned.scratch;
-                self.branch_on_tag(
-                    Condition::NotEqual,
-                    self.input(node_id, 0),
-                    value::OBJECT_TAG,
-                    scratch,
-                    exit,
-                );
+                self.branch_on_tag(Condition::NotEqual, self.input(node_id, 0), value::OBJECT_TAG, exit);
             }
             Op::CheckShape { shapes } => self.emit_check_shape(node_id, shapes),
             Op::CheckPrototypeChainValid { validity } => {
@@ -2091,7 +2095,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm.load64(output, &storage);
                 self.masm.load64(output, &slot);
                 if let Some(exit) = exit {
-                    self.branch_on_tag(Condition::Equal, output, value::ACCESSOR_TAG, self.pinned.scratch, exit);
+                    self.branch_on_tag(Condition::Equal, output, value::ACCESSOR_TAG, exit);
                 }
             }
             Op::StoreNamed { offset, holds_data } => {
@@ -2297,8 +2301,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
         // OrdinaryHasInstance throws unless the prototype is an object, and
         // values that are not objects have no prototype chain.
-        self.branch_on_tag(Condition::NotEqual, prototype, value::OBJECT_TAG, scratch, exit);
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_found);
+        self.branch_on_tag(Condition::NotEqual, prototype, value::OBJECT_TAG, exit);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, not_found);
         self.emit_unbox_cell(object, value);
         self.masm.bind(walk);
         // Only objects with the ordinary [[GetPrototypeOf]] have the
@@ -2424,7 +2428,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     fn emit_load_argument(&mut self, node_id: NodeId, arguments_base: u32) -> Result<(), CompileFailure> {
         let exit = self.exit_site(node_id);
         let (index, output, scratch) = (self.input(node_id, 0), self.output(node_id), self.pinned.scratch);
-        self.branch_on_tag(Condition::NotEqual, index, value::INT32_TAG, scratch, exit);
+        self.branch_on_tag(Condition::NotEqual, index, value::INT32_TAG, exit);
         let count = self.frame_field(self.runtime.offsets.execution_context_passed_argument_count);
         self.masm.load32(scratch, &count);
         self.masm.move32(output, index);
@@ -2530,7 +2534,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.masm.load64(dst, &storage);
         let slot = self.named_property_address(dst, offset)?;
         self.masm.load64(dst, &slot);
-        self.branch_on_tag(Condition::NotEqual, dst, value::ACCESSOR_TAG, self.pinned.scratch, exit);
+        self.branch_on_tag(Condition::NotEqual, dst, value::ACCESSOR_TAG, exit);
         self.emit_unbox_cell(dst, dst);
         let field = match part {
             crate::ir::AccessorPart::Getter => self.runtime.offsets.accessor_getter,
@@ -2543,7 +2547,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     /// a cell value, which is in the heap region whatever the value is.
     fn emit_unbox_cell(&mut self, dst: Gpr, value: Gpr) {
         self.masm.and64_imm(dst, value, self.runtime.heap_region_offset_mask);
-        self.masm.add64_imm(dst, dst, self.runtime.heap_region_base as i64);
+        if let Some(heap_base) = self.pinned.heap_base {
+            self.masm.add64(dst, dst, heap_base);
+        } else {
+            self.masm.add64_imm(dst, dst, self.runtime.heap_region_base as i64);
+        }
     }
 
     /// `dst = the class of the cell at cell`, which the cell's block holds,
@@ -2568,8 +2576,12 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     /// compressed cell pointer in `dst` (zero-extended, not null) names,
     /// which is in the heap region whatever its 32 bits are.
     fn emit_decompress_cell(&mut self, dst: Gpr) {
-        self.masm.shl64_imm(dst, dst, COMPRESSED_POINTER_SHIFT);
-        self.masm.add64_imm(dst, dst, self.runtime.heap_region_base as i64);
+        if let Some(heap_base) = self.pinned.heap_base {
+            self.masm.add64_lsl(dst, heap_base, dst, COMPRESSED_POINTER_SHIFT);
+        } else {
+            self.masm.shl64_imm(dst, dst, COMPRESSED_POINTER_SHIFT);
+            self.masm.add64_imm(dst, dst, self.runtime.heap_region_base as i64);
+        }
     }
 
     /// Loads the compressed cell pointer field at `address`, which is not
@@ -2730,7 +2742,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let scratch = self.pinned.scratch;
         let not_callable = self.masm.new_label();
         let done = self.masm.new_label();
-        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_callable);
+        self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, not_callable);
         self.emit_unbox_cell(scratch, value);
         self.masm.load16(
             scratch,
@@ -2794,14 +2806,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     .branch64_imm(when(Condition::Equal), input, value::UNDEFINED as i64, target);
             }
             BranchCondition::Nullish => {
-                // Undefined and null only differ in the lowest tag bit.
-                self.masm.shr64_imm(scratch, input, 48);
-                self.masm.or32_imm(scratch, scratch, 1);
-                self.masm
-                    .branch32_imm(when(Condition::Equal), scratch, i32::from(value::NULL_TAG), target);
+                self.masm.branch_on_nullish(when(Condition::Equal), input, target);
             }
             BranchCondition::Object => {
-                self.branch_on_tag(when(Condition::Equal), input, value::OBJECT_TAG, scratch, target);
+                self.branch_on_tag(when(Condition::Equal), input, value::OBJECT_TAG, target);
             }
             BranchCondition::ElementsKind(kind) => self.emit_branch_on_elements_kind(node, kind, target, invert),
             BranchCondition::IndexInBounds => {
@@ -2856,7 +2864,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 );
             }
             BranchCondition::Int32Value => {
-                self.branch_on_tag(when(Condition::Equal), input, value::INT32_TAG, scratch, target);
+                self.branch_on_tag(when(Condition::Equal), input, value::INT32_TAG, target);
             }
             BranchCondition::Int32OrBoolean => {
                 // NB: The int32 tag follows the boolean tag.
@@ -2867,7 +2875,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     .branch32_imm(when(Condition::BelowOrEqual), scratch, 1, target);
             }
             BranchCondition::String => {
-                self.branch_on_tag(when(Condition::Equal), input, value::STRING_TAG, scratch, target);
+                self.branch_on_tag(when(Condition::Equal), input, value::STRING_TAG, target);
             }
             BranchCondition::Double
             | BranchCondition::ResolvedString
@@ -2918,7 +2926,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             (self.label(if_true), self.label(if_false), self.label(fallback));
         let boolean = self.masm.new_label();
         let other = self.masm.new_label();
-        self.branch_on_tag(Condition::Equal, input, value::BOOLEAN_TAG, scratch, boolean);
+        self.masm.shr64_imm(scratch, input, value::TAG_SHIFT);
+        self.masm
+            .branch32_imm(Condition::Equal, scratch, i32::from(value::BOOLEAN_TAG), boolean);
         self.masm
             .branch32_imm(Condition::NotEqual, scratch, i32::from(value::INT32_TAG), other);
         self.masm.branch_test32(Condition::NonZero, input, u32::MAX, true_label);
@@ -2970,6 +2980,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     ) -> Result<Option<OutputSource>, CompileFailure> {
         if opcode == crate::bytecode::OpCode::Call && self.makes_dynamic_calls() {
             self.emit_generic_js_call(executable, pc)?;
+            return Ok(None);
+        }
+        if opcode == crate::bytecode::OpCode::CallWithArgumentArray
+            && self.makes_dynamic_calls()
+            && self.runtime.layout.object_indexed_elements != 0
+        {
+            self.emit_generic_call_with_argument_array(executable, pc)?;
             return Ok(None);
         }
         if matches!(

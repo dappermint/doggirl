@@ -167,6 +167,10 @@ pub trait PortableMacroAssembler: Sized {
     /// Zero-extends.
     fn move_imm32(&mut self, dst: Gpr, imm: u32);
     fn sign_extend32_to_64(&mut self, dst: Gpr, src: Gpr);
+    /// Replaces bits `48..64` of `dst` with `imm16`, preserving the low 48 bits.
+    fn insert_high16(&mut self, dst: Gpr, imm16: u16) {
+        self.or64_imm(dst, dst, u64::from(imm16) << 48);
+    }
 
     // Memory.
     fn load8(&mut self, dst: Gpr, address: &Address);
@@ -232,6 +236,12 @@ pub trait PortableMacroAssembler: Sized {
     fn add32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i32);
     fn add64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn add64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i64);
+    /// `dst = base + (shifted << amount)`. `dst` must not alias `base`.
+    fn add64_lsl(&mut self, dst: Gpr, base: Gpr, shifted: Gpr, amount: u8) {
+        debug_assert_ne!(dst, base);
+        self.shl64_imm(dst, shifted, amount);
+        self.add64(dst, dst, base);
+    }
     fn sub32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn sub32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: i32);
     fn sub64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
@@ -314,6 +324,15 @@ pub trait PortableMacroAssembler: Sized {
     /// Negative or PositiveOrZero.
     fn branch_test32(&mut self, condition: Condition, value: Gpr, mask: u32, target: Label);
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label);
+    /// Branches to `target` if `(value >> 48) as u16` compares to `tag` by
+    /// `condition` (`Equal` or `NotEqual`). Clobbers only macro-assembler scratch.
+    fn branch_on_high16(&mut self, condition: Condition, value: Gpr, tag: u16, target: Label);
+    /// Branches to `target` if `((value >> 48) & 0x7FF8) == 0x7FF8` (`Equal`, i.e., not a non-NaN
+    /// double) or `!=` (`NotEqual`). Clobbers only macro-assembler scratch.
+    fn branch_on_non_double_bits(&mut self, condition: Condition, value: Gpr, target: Label);
+    /// Branches to `target` if `value` is `undefined` or `null` (`Equal`) or neither (`NotEqual`).
+    /// Clobbers only macro-assembler scratch.
+    fn branch_on_nullish(&mut self, condition: Condition, value: Gpr, target: Label);
     /// Sets `dst` to 1 if `lhs condition rhs`, else 0.
     fn compare32_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn compare32_imm_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, imm: i32);

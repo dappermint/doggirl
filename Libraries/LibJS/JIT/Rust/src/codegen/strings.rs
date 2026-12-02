@@ -239,7 +239,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let strings = self.runtime.layout.typeof_strings;
         let done = self.masm.new_label();
         let object = self.masm.new_label();
-        self.branch_on_tag(Condition::Equal, value, value::OBJECT_TAG, scratch, object);
+        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
+        self.masm
+            .branch32_imm(Condition::Equal, scratch, i32::from(value::OBJECT_TAG), object);
         let tags = [
             (value::STRING_TAG, strings.string),
             (value::UNDEFINED_TAG, strings.undefined),

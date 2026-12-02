@@ -39,13 +39,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// Looks up the entry for the shape in `shape` (and the key, if keyed)
     /// in the megamorphic cache data that `entry` points to, and branches to
-    /// `found` with the entry in `entry`, or to `miss`. Clobbers the scratch
-    /// register.
+    /// `found` with the entry in `entry`, or to `miss`. When `hash_temp` is
+    /// provided (distinct from `shape`, `entry`, `key` and scratch), hashes
+    /// once across both probe levels. Clobbers the scratch register.
     pub(in crate::codegen) fn emit_megamorphic_cache_lookup(
         &mut self,
         shape: Gpr,
         entry: Gpr,
         key: MegamorphicKey,
+        hash_temp: Option<Gpr>,
         found: Label,
         miss: Label,
     ) {
@@ -59,39 +61,64 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             (1, layout.property_lookup_cache_megamorphic_primary_entries),
             (2, layout.property_lookup_cache_megamorphic_secondary_entries),
         ];
+        if let Some(hash) = hash_temp {
+            debug_assert_ne!(hash, shape);
+            debug_assert_ne!(hash, entry);
+            debug_assert_ne!(hash, scratch);
+            match key {
+                MegamorphicKey::Named => self.masm.move32(hash, shape),
+                MegamorphicKey::Keyed { key } => {
+                    debug_assert_ne!(hash, key);
+                    self.masm.xor32(hash, shape, key);
+                }
+            }
+            self.masm.mul32_imm(
+                hash,
+                hash,
+                layout.property_lookup_cache_megamorphic_hash_multiplier,
+            );
+        }
         for (level, table) in tables {
             // The byte offset of the entry in the table: the index (the
             // level-th `bits` from the top of the hash) times the entry size.
-            match key {
-                MegamorphicKey::Named => self.masm.move32(scratch, shape),
-                MegamorphicKey::Keyed { key } => self.masm.xor32(scratch, shape, key),
-            }
-            self.masm.mul32_imm(
-                scratch,
-                scratch,
-                layout.property_lookup_cache_megamorphic_hash_multiplier,
-            );
             let shift = 32 - level * bits - entry_size_log2;
-            self.masm.shr32_imm(scratch, scratch, shift as u8);
+            match hash_temp {
+                Some(hash) => self.masm.shr32_imm(scratch, hash, shift as u8),
+                None => {
+                    match key {
+                        MegamorphicKey::Named => self.masm.move32(scratch, shape),
+                        MegamorphicKey::Keyed { key } => self.masm.xor32(scratch, shape, key),
+                    }
+                    self.masm.mul32_imm(
+                        scratch,
+                        scratch,
+                        layout.property_lookup_cache_megamorphic_hash_multiplier,
+                    );
+                    self.masm.shr32_imm(scratch, scratch, shift as u8);
+                }
+            }
             self.masm
                 .and32_imm(scratch, scratch, ((1u32 << bits) - 1) << entry_size_log2);
-            let candidate = Address::indexed(entry, scratch, Scale::One, table as i32);
+            self.masm.load_effective_address(
+                scratch,
+                &Address::indexed(entry, scratch, Scale::One, table as i32),
+            );
             let next = self.masm.new_label();
             if let MegamorphicKey::Keyed { key } = key {
-                let candidate_key = Address {
-                    displacement: candidate.displacement + layout.property_lookup_cache_entry_key as i32,
-                    ..candidate
-                };
-                self.masm
-                    .branch64_memory(Condition::NotEqual, &candidate_key, key, next);
+                self.masm.branch64_memory(
+                    Condition::NotEqual,
+                    &Address::new(scratch, layout.property_lookup_cache_entry_key as i32),
+                    key,
+                    next,
+                );
             }
-            let candidate_shape = Address {
-                displacement: candidate.displacement + layout.property_lookup_cache_entry_shape as i32,
-                ..candidate
-            };
-            self.masm
-                .branch64_memory(Condition::NotEqual, &candidate_shape, shape, next);
-            self.masm.load_effective_address(entry, &candidate);
+            self.masm.branch64_memory(
+                Condition::NotEqual,
+                &Address::new(scratch, layout.property_lookup_cache_entry_shape as i32),
+                shape,
+                next,
+            );
+            self.masm.move64(entry, scratch);
             self.masm.jump(found);
             self.masm.bind(next);
         }

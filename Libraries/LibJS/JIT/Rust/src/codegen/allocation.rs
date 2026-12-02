@@ -74,6 +74,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     ///     tag, which a forged value may have set, so values are only ever
     ///     decoded with `emit_unbox_cell()`, which masks them.
     pub(super) fn box_cell_with_tag(&mut self, dst: Gpr, src: Gpr, tag: u16) {
+        if let Some(heap_base) = self.pinned.heap_base {
+            self.masm.sub64(dst, src, heap_base);
+            self.masm.insert_high16(dst, tag);
+            return;
+        }
         let difference = (u64::from(tag) << value::TAG_SHIFT) | self.runtime.heap_region_base;
         if dst == src {
             self.masm.xor64_imm(dst, src, difference);
