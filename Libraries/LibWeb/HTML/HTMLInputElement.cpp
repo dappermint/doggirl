@@ -77,7 +77,7 @@
 namespace Web::HTML {
 
 // NB: Keep the element from growing; its state moves to Rust over time.
-static_assert(sizeof(HTMLInputElement) <= 704);
+static_assert(sizeof(HTMLInputElement) <= 752);
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name, DOM::EventInit const& event_init = {})
 {

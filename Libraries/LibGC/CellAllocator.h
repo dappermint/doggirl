@@ -61,6 +61,11 @@ public:
     bool is_movable() const { return m_movable; }
     void set_movable() { m_movable = true; }
 
+    // Whether post-mark finalization may skip blocks where no cell has been marked with
+    // gc_cell_mark_needs_finalization().
+    bool is_conditional_finalize() const { return m_conditional_finalize; }
+    void set_conditional_finalize() { m_conditional_finalize = true; }
+
     // Whether the allocator hands out large cells, each of its own size in blocks of its own, see
     // gc_allocator_set_large(). The cell size is then the smallest size of its cells.
     bool is_large() const { return m_large; }
@@ -86,6 +91,7 @@ private:
     size_t m_index { 0 };
     TraceThread m_trace_thread { TraceThread::OwnerThreadOnly };
     bool m_movable { false };
+    bool m_conditional_finalize { false };
     bool m_large { false };
 };
 
@@ -163,6 +169,7 @@ public:
     // How many bytes the blocks take, which a large cell counts all of its blocks for.
     size_t block_bytes() const;
     bool is_large() const { return m_descriptor.is_large(); }
+    bool is_conditional_finalize() const { return m_descriptor.is_conditional_finalize(); }
     bool is_local_block(HeapBlock const&) const;
     bool has_blocks_pending_sweep() const;
 

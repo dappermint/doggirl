@@ -79,8 +79,11 @@ pub struct BlockDescriptor {
     pub run_blocks: u32,
     /// For a later block of a large cell, how many blocks after the first one it is. Read atomically, as is the kind.
     pub head_distance: u32,
+    /// Whether any cell in the block has asked to run a finalizer before it dies, for allocators with conditional
+    /// finalization.
+    pub has_cells_needing_finalization: bool,
     /// Rounds the descriptor up to 256 bytes, four whole cache lines in the table.
-    pub reserved2: [u8; 24],
+    pub reserved2: [u8; 23],
 }
 
 /// The kinds of block, see BlockDescriptor::kind. A block of cells of one size, or no block at all.

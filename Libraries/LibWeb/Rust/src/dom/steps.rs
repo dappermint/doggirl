@@ -44,12 +44,15 @@
 //!   animations of elements the style engine tracked, which are connected.
 
 use super::element_core::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION;
+use super::element_core::ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR;
+use super::element_core::ELEMENT_EXTRA_HAS_NAME;
 use super::element_core::ELEMENT_HAS_CONTENT_EDITABLE_STATE;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
 use super::element_core::ELEMENT_IS_INERT;
 use super::element_core::ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
+use super::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use super::hooks::ConnectedInsertionFacts;
 use super::hooks::IsSubtreeRoot;
 use super::hooks::RemovalFacts;
@@ -62,8 +65,13 @@ use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNDEFINED;
+use super::prefix::CharacterDataPrefix;
 use super::prefix::ElementPrefix;
+use super::prefix::HTMLElementPrefix;
+use super::prefix::NodePrefix;
+use super::prefix::POPOVER_VISIBILITY_STATE_HIDDEN;
 use super::prefix::prefix_of;
+use super::strings::units_are_empty;
 
 /// Whether the node's class has no insertion or removing steps beyond those of every node, which is so for the nodes
 /// that are no element, document, DocumentFragment or Attr.
@@ -221,6 +229,40 @@ fn shadow_including_subtree_has_style_node(node: NodeRef) -> bool {
     false
 }
 
+#[inline(always)]
+fn is_non_empty_text(node: NodeRef) -> bool {
+    if node.node_type() != NodeType::TEXT_NODE {
+        return false;
+    }
+    // SAFETY: Every TEXT_NODE starts with CharacterDataPrefix and its data string is initialized and not concurrently mutated.
+    !units_are_empty(unsafe { prefix_of::<CharacterDataPrefix, _>(node.cell()).core.data().units() })
+}
+
+#[inline(always)]
+fn has_nearby_non_empty_text_sibling(node: NodeRef) -> bool {
+    let mut prev = node.previous_sibling();
+    for _ in 0..4 {
+        let Some(sibling) = prev else {
+            break;
+        };
+        if is_non_empty_text(sibling) {
+            return true;
+        }
+        prev = sibling.previous_sibling();
+    }
+    let mut next = node.next_sibling();
+    for _ in 0..4 {
+        let Some(sibling) = next else {
+            break;
+        };
+        if is_non_empty_text(sibling) {
+            return true;
+        }
+        next = sibling.next_sibling();
+    }
+    false
+}
+
 /// Whether the insertion steps with `node`, which has just connected under an arrival-tracked subtree, and the custom
 /// element steps 3.1-3.3 in run_insertion_steps, have nothing to do. If so, updates `editable` to false and answers true.
 pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &ConnectedInsertionFacts) -> bool {
@@ -240,26 +282,48 @@ pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &Connec
         return false;
     }
     if is_character_data_or_doctype(node) {
-        if node.node_type() == NodeType::TEXT_NODE && facts.document_has_auto_directionality {
-            return false;
-        }
-        // NB: Text and Comment nodes connected directly under an element with a style identity can flip `:empty`.
-        if parent.core().style_node_id().is_some()
-            && matches!(node.node_type(), NodeType::TEXT_NODE | NodeType::COMMENT_NODE)
-        {
-            return false;
+        if node.node_type() == NodeType::TEXT_NODE {
+            if facts.document_has_auto_directionality {
+                return false;
+            }
+            // NB: Non-empty Text nodes under an element with a style identity can flip `:empty` unless a sibling already is non-empty Text.
+            if parent.core().style_node_id().is_some()
+                && is_non_empty_text(node)
+                && !has_nearby_non_empty_text_sibling(node)
+            {
+                return false;
+            }
         }
         node.core().set_in_editable_subtree(false);
         return true;
     }
-    if !node.class_id().is_a(NodeClassId::HTMLElement) {
+    let class_id = node.class_id();
+    if !class_id.is_a(NodeClassId::HTMLElement) || class_id == NodeClassId::HTMLSlotElement {
         return false;
     }
     let Some(core) = node.element_core() else {
         return false;
     };
-    if node.class_id().steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS) != 0 {
-        return false;
+    if class_id.steps() & (NODE_CLASS_HAS_INSERTION_STEPS | NODE_CLASS_HAS_POST_CONNECTION_STEPS) != 0 {
+        if facts.document_has_form_or_fieldset_element {
+            return false;
+        }
+        match class_id {
+            NodeClassId::HTMLButtonElement => {
+                if crate::html::form_owner::has_form_owner_or_association(node) {
+                    return false;
+                }
+            }
+            NodeClassId::HTMLInputElement => {
+                if core.class_state() == INPUT_TYPE_STATE_RADIO_BUTTON
+                    || crate::html::form_owner::has_form_owner_or_association(node)
+                    || crate::html::radio_button_group::has_registered_scope(node)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
     }
     let flags = core.flags();
     if flags
@@ -273,14 +337,16 @@ pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &Connec
         return false;
     }
     // SAFETY: `node` is a live element whose prefix is not mutated concurrently by C++.
-    let custom_element_state = unsafe { prefix_of::<ElementPrefix, _>(node.cell()).custom_element_state() };
-    if custom_element_state == CUSTOM_ELEMENT_STATE_UNDEFINED {
+    let element_prefix = unsafe { prefix_of::<ElementPrefix, _>(node.cell()) };
+    if element_prefix.custom_element_state() == CUSTOM_ELEMENT_STATE_UNDEFINED
+        || unsafe { element_prefix.has_animations() }
+    {
         return false;
     }
     if core.shadow_root().is_some()
         || core.id().is_some()
         || core.style_attribute_is_dirty()
-        || (core.subtree_name_filter() & facts.disallowed_attr_bits) != 0
+        || core.extra_flags() & (ELEMENT_EXTRA_HAS_NAME | ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR) != 0
         || facts.parent_in_inert_html_subtree
         || core.qualified_name().local_name().raw_identity() == facts.bdi_local_name_raw
     {
@@ -291,12 +357,90 @@ pub(super) fn connected_insertion_steps_do_nothing(node: NodeRef, facts: &Connec
 }
 
 /// Whether the removing steps for connected `node` have nothing to do in C++.
-/// Currently skips Text, Comment, and Doctype nodes when the document has no dir=auto elements and `node` does not hold
-/// the focused area.
 #[inline(always)]
-pub(super) fn connected_removing_steps_do_nothing(node: NodeRef, fast_skip_text: bool) -> bool {
-    if !fast_skip_text || !is_character_data_or_doctype(node) {
+pub(super) fn connected_removing_steps_do_nothing(node: NodeRef, facts: &RemovalFacts) -> bool {
+    if !facts.was_connected || facts.subtree_holds_focused_area {
         return false;
+    }
+    if is_character_data_or_doctype(node) {
+        if node.node_type() == NodeType::TEXT_NODE && facts.document_has_auto_directionality {
+            return false;
+        }
+        node.core().set_in_editable_subtree(false);
+        return true;
+    }
+    let class_id = node.class_id();
+    if !class_id.is_a(NodeClassId::HTMLElement)
+        || class_id == NodeClassId::HTMLSlotElement
+        || node.core().style_node_id().is_some()
+    {
+        return false;
+    }
+    let Some(core) = node.element_core() else {
+        return false;
+    };
+    if class_id.steps() & NODE_CLASS_HAS_REMOVING_STEPS != 0 {
+        if facts.document_has_form_or_fieldset_element {
+            return false;
+        }
+        match class_id {
+            NodeClassId::HTMLButtonElement => {
+                if crate::html::form_owner::has_form_owner_or_association(node) {
+                    return false;
+                }
+            }
+            NodeClassId::HTMLInputElement => {
+                if core.class_state() == INPUT_TYPE_STATE_RADIO_BUTTON
+                    || crate::html::form_owner::has_form_owner_or_association(node)
+                    || crate::html::radio_button_group::has_registered_scope(node)
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if facts.document_has_render_blocking_elements
+        || facts.document_has_top_layer_elements
+        || facts.parent_in_inert_html_subtree
+        || core.id().is_some()
+        || core.shadow_root().is_some()
+        || core.extra_flags() & ELEMENT_EXTRA_HAS_NAME != 0
+        || core.flags()
+            & (ELEMENT_IS_CUSTOM | ELEMENT_IS_FORM_ASSOCIATED_CUSTOM | ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS)
+            != 0
+    {
+        return false;
+    }
+    // SAFETY: `node` is a live HTMLElement whose prefix is not mutated concurrently by C++.
+    let (node_prefix, element_prefix, html_prefix) = unsafe {
+        (
+            prefix_of::<NodePrefix, _>(node.cell()),
+            prefix_of::<ElementPrefix, _>(node.cell()),
+            prefix_of::<HTMLElementPrefix, _>(node.cell()),
+        )
+    };
+    if node_prefix.has_rare_data()
+        || unsafe { element_prefix.has_animations() }
+        || html_prefix.popover_visibility_state.get() != POPOVER_VISIBILITY_STATE_HIDDEN
+    {
+        return false;
+    }
+    // SAFETY: `installed_style_ptr` returns the owned Arc pointer from Element::m_installed_style, or null.
+    let installed_style = unsafe { element_prefix.installed_style_ptr() };
+    if !installed_style.is_null() {
+        if facts.document_accessibility_interested {
+            return false;
+        }
+        // SAFETY: `installed_style` is a live `Arc<Record>` whose reference count is >= 1 while stored in the element.
+        if unsafe { (&*installed_style).has_anchor_names_or_timelines() } {
+            return false;
+        }
+        // SAFETY: This node bypasses C++ removed_from(), so Rust releases its owned m_installed_style reference now.
+        unsafe {
+            element_prefix.clear_installed_style();
+            drop(std::sync::Arc::from_raw(installed_style));
+        }
     }
     node.core().set_in_editable_subtree(false);
     true
@@ -567,7 +711,7 @@ mod tests {
             was_connected: false,
             was_tracked_by_style_engine: false,
             holds_a_propagating_state_source: false,
-            fast_skip_text_removing_steps: false,
+            ..RemovalFacts::default()
         };
         let subtree = html_element(&main_thread);
         let text = node(&main_thread, NodeType::TEXT_NODE);

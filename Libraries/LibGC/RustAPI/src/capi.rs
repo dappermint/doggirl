@@ -143,6 +143,7 @@ unsafe extern "C" {
     pub fn gc_heap_enqueue_post_gc_task(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
     pub fn gc_heap_enqueue_post_move_task(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
     pub fn gc_heap_register_sweep_callback(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
+    pub fn gc_heap_register_destroy_callback(heap: *mut GCHeap, callback: GCCallback, context: *mut c_void);
     pub safe fn gc_heap_did_allocate_external_memory(heap: &GCHeap, size: usize);
     pub safe fn gc_heap_did_free_external_memory(heap: &GCHeap, size: usize);
 
@@ -155,6 +156,8 @@ unsafe extern "C" {
     pub fn gc_allocator_destroy(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_traced_on_owner_thread_only(allocator: *mut GCAllocator);
     pub fn gc_allocator_set_movable(allocator: *mut GCAllocator);
+    pub fn gc_allocator_set_conditional_finalize(allocator: *mut GCAllocator);
+    pub fn gc_cell_mark_needs_finalization(cell: *const c_void);
     pub fn gc_allocator_set_large(allocator: *mut GCAllocator);
     pub safe fn gc_large_cell_capacity(size: usize) -> usize;
     pub fn gc_heap_allocate_large_storage_cell(

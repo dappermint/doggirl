@@ -136,6 +136,17 @@ impl<T: Copy + PartialEq, const N: usize> OpaqueCxx<T, N> {
         // SAFETY: As in holds().
         unsafe { (*self.0.get()).assume_init_read() }
     }
+
+    /// Overwrites what the slot holds.
+    ///
+    /// # Safety
+    ///
+    /// No C++ reference may alias the slot and the new `units` must match the C++ slot invariant.
+    #[inline(always)]
+    pub(super) unsafe fn write(&self, units: [T; N]) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { *self.0.get() = MaybeUninit::new(units) };
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +441,12 @@ impl NodePrefix {
                 || !self.rare_data.is_null()
         }
     }
+
+    /// Whether the node has rare data, which C++ keeps.
+    #[inline(always)]
+    pub(super) fn has_rare_data(&self) -> bool {
+        !self.rare_data.is_null()
+    }
 }
 
 impl ParentNodePrefix {
@@ -534,6 +551,40 @@ impl ElementPrefix {
             let [record] = self.installed_style.read();
             core::ptr::with_exposed_provenance::<Record>(record as usize).as_ref()
         }
+    }
+
+    /// The record DOM::Element::m_installed_style holds, or none while it holds none.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a live element, whose installed style C++ does not replace meanwhile.
+    #[inline(always)]
+    pub(super) unsafe fn installed_style_ptr(&self) -> *const crate::css::style::pipeline::Record {
+        // SAFETY: Guaranteed by the caller.
+        let [record] = unsafe { self.installed_style.read() };
+        core::ptr::with_exposed_provenance(record as usize)
+    }
+
+    /// Clears DOM::Element::m_installed_style to null, returning nothing (the caller drops any prior Arc reference).
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be that of a live element, and no C++ code holds a reference to the slot.
+    #[inline(always)]
+    pub(super) unsafe fn clear_installed_style(&self) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.installed_style.write([0]) };
+    }
+
+    /// Whether the element has an animations object in its prefix, which C++ keeps.
+    ///
+    /// # Safety
+    ///
+    /// As for has_cxx_edges().
+    #[inline(always)]
+    pub(super) unsafe fn has_animations(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { !self.animations.holds([0]) }
     }
 
     /// The custom element state of the element, see CUSTOM_ELEMENT_STATE_*.
@@ -852,31 +903,31 @@ const _: () = assert!(
         && offset_of!(DocumentPrefix, core) == 120
 );
 const _: () = assert!(
-    size_of::<ElementPrefix>() == 296
+    size_of::<ElementPrefix>() == 344
         && offset_of!(ElementPrefix, slottable_mixin_vtable) == 112
         && offset_of!(ElementPrefix, aria_mixin_vtable) == 120
         && offset_of!(ElementPrefix, animatable_vtable) == 128
         && offset_of!(ElementPrefix, animations) == 136
         && offset_of!(ElementPrefix, core) == 144
-        && offset_of!(ElementPrefix, inline_declarations) == 224
-        && offset_of!(ElementPrefix, installed_style) == 232
-        && offset_of!(ElementPrefix, animation_style_generation) == 240
-        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 248
-        && offset_of!(ElementPrefix, published_presentational_hint_properties) == 256
-        && offset_of!(ElementPrefix, style_flags) == 280
-        && offset_of!(ElementPrefix, custom_element_state) == 282
-        && offset_of!(ElementPrefix, inline_style) == 284
-        && offset_of!(ElementPrefix, lang_value) == 288
+        && offset_of!(ElementPrefix, inline_declarations) == 272
+        && offset_of!(ElementPrefix, installed_style) == 280
+        && offset_of!(ElementPrefix, animation_style_generation) == 288
+        && offset_of!(ElementPrefix, animation_subtree_style_generation) == 296
+        && offset_of!(ElementPrefix, published_presentational_hint_properties) == 304
+        && offset_of!(ElementPrefix, style_flags) == 328
+        && offset_of!(ElementPrefix, custom_element_state) == 330
+        && offset_of!(ElementPrefix, inline_style) == 332
+        && offset_of!(ElementPrefix, lang_value) == 336
 );
 const _: () = assert!(
-    size_of::<HTMLElementPrefix>() == 320
-        && offset_of!(HTMLElementPrefix, global_event_handlers_vtable) == 296
-        && offset_of!(HTMLElementPrefix, form_associated_element_vtable) == 304
-        && offset_of!(HTMLElementPrefix, content_editable_state) == 312
-        && offset_of!(HTMLElementPrefix, click_in_progress) == 313
-        && offset_of!(HTMLElementPrefix, popover_visibility_state) == 314
-        && offset_of!(HTMLElementPrefix, popover_showing_or_hiding) == 315
+    size_of::<HTMLElementPrefix>() == 368
+        && offset_of!(HTMLElementPrefix, global_event_handlers_vtable) == 344
+        && offset_of!(HTMLElementPrefix, form_associated_element_vtable) == 352
+        && offset_of!(HTMLElementPrefix, content_editable_state) == 360
+        && offset_of!(HTMLElementPrefix, click_in_progress) == 361
+        && offset_of!(HTMLElementPrefix, popover_visibility_state) == 362
+        && offset_of!(HTMLElementPrefix, popover_showing_or_hiding) == 363
 );
 const _: () = assert!(
-    size_of::<MathMLElementPrefix>() == 304 && offset_of!(MathMLElementPrefix, global_event_handlers_vtable) == 296
+    size_of::<MathMLElementPrefix>() == 352 && offset_of!(MathMLElementPrefix, global_event_handlers_vtable) == 344
 );

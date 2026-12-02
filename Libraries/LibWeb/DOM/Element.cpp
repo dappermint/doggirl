@@ -181,7 +181,7 @@
 namespace Web::DOM {
 
 #if ARCH(X86_64) && !defined(AK_OS_WINDOWS)
-static_assert(sizeof(Element) == 296);
+static_assert(sizeof(Element) == 344);
 #endif
 
 Element::RareData::~RareData() = default;
@@ -477,7 +477,7 @@ size_t Element::external_memory_size() const
     auto size = Base::external_memory_size();
     if (m_inline_declarations)
         size = JS::saturating_add_external_memory_size(size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(m_inline_declarations));
-    if (!m_element_core.attributes.memory())
+    if (m_element_core.attributes.is_empty())
         return size;
 
     size = JS::saturating_add_external_memory_size(size, m_element_core.attributes.allocation_size());
@@ -5794,9 +5794,12 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
     } else if (local_name == HTML::AttributeNames::name) {
         m_has_name = !value_or_empty.is_empty();
         if (m_has_name) {
+            m_element_core.extra_flags |= RustFFI::ELEMENT_EXTRA_HAS_NAME;
             ensure_element_rare_data().name = Utf16FlyString::from_utf16(value_or_empty);
-        } else if (auto* rare_data = element_rare_data()) {
-            rare_data->name = {};
+        } else {
+            m_element_core.extra_flags &= ~RustFFI::ELEMENT_EXTRA_HAS_NAME;
+            if (auto* rare_data = element_rare_data())
+                rare_data->name = {};
         }
 
         if (is_connected())
@@ -5827,6 +5830,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             bool quirks = document().in_quirks_mode();
             if (!text.is_empty()) {
                 if (auto* shared = inline_style_blocks.find(text, quirks)) {
+                    GC::mark_cell_needs_finalization(this);
                     CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, shared));
                     return;
                 }
@@ -5838,6 +5842,7 @@ void Element::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16
             auto* declarations = parse_css_property_declaration_block(parsing_params, text, &parsed_cleanly).leak_handle();
             if (parsed_cleanly && !text.is_empty())
                 inline_style_blocks.insert(text, quirks, *declarations);
+            GC::mark_cell_needs_finalization(this);
             CSS::Parser::ValueParserFFI::rust_declaration_block_destroy(exchange(m_inline_declarations, declarations));
         };
         // https://html.spec.whatwg.org/multipage/dom.html#the-style-attribute

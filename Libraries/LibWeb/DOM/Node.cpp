@@ -1401,9 +1401,13 @@ void Node::inserted()
 {
     // NB: libweb_rust sets the connected flag of a whole subtree before its insertion steps run, see
     //     Rust/src/dom/insert.rs.
-    if (is_connected())
+    if (is_connected() && document().page().keyboard_scroll_tracks_document(document()))
         document().page().keyboard_scroll_dom_tree_changed(*this);
-    recompute_editable_subtree_flag();
+    if (in_editable_subtree()
+        || (parent_node() && parent_node()->in_editable_subtree())
+        || (is<HTML::HTMLElement>(*this) && static_cast<HTML::HTMLElement const&>(*this).content_editable_state() != HTML::ContentEditableState::Inherit)) {
+        recompute_editable_subtree_flag();
+    }
     derive_inside_blocking_wheel_event_handler_state_after_tree_change(*this);
 
     auto* insertion_scope = document().subtree_insertion_scope();
@@ -1448,7 +1452,8 @@ void Node::inserted()
     // holds what its new place gives it.
     // NB: An element or text node takes its identity only as it arrives in the style engine, which publishes this and
     //     the focused text control state below again under that identity.
-    publish_dom_paint_facts();
+    if (style_node_id() != 0)
+        publish_dom_paint_facts();
 
     // A node can also arrive in the shadow tree of a text control that is already focused, which is the one other
     // inherited state a row is built with. Only the nodes of the focused control's own shadow tree hold it.
@@ -2979,19 +2984,13 @@ public:
         SubtreeInsertionScope subtree_insertion_scope { *parent, node, subtree_arrival_recorded };
 
         auto& document = parent->document();
-        static u64 const disallowed_attr_bits = Element::name_filter_bit(HTML::AttributeNames::nonce)
-            | Element::name_filter_bit(HTML::AttributeNames::autofocus)
-            | Element::name_filter_bit(HTML::AttributeNames::dir)
-            | Element::name_filter_bit(HTML::AttributeNames::style)
-            | Element::name_filter_bit(HTML::AttributeNames::name)
-            | Element::name_filter_bit(HTML::AttributeNames::inert);
         RustFFI::ConnectedInsertionFacts facts {};
-        facts.disallowed_attr_bits = disallowed_attr_bits;
         facts.bdi_local_name_raw = HTML::TagNames::bdi.raw_identity();
         facts.document_has_auto_directionality = document.has_element_with_auto_directionality();
+        facts.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
         facts.eligible = subtree_arrival_recorded
             && !is<ShadowRoot>(parent->root())
-            && !document.page().keyboard_scroll_state_is_current()
+            && !document.page().keyboard_scroll_tracks_document(document)
             && !ContentBlocker::the().has_cosmetic_rules();
 
         // 7. For each shadow-including inclusive descendant inclusiveDescendant of node, in shadow-including tree order:
@@ -3130,10 +3129,14 @@ public:
 
         RustFFI::ChildrenRemoval children_removal {};
         children_removal.a_child_holds_a_propagating_state_source = CSS::Invalidation::descendants_hold_a_propagating_state_source(*parent);
-        children_removal.fast_skip_removing_steps = !document.has_element_with_auto_directionality()
-            && (!document.focused_area()
-                || document.focused_area().ptr() == parent
-                || !parent->is_shadow_including_inclusive_ancestor_of(*document.focused_area()));
+        children_removal.document_has_auto_directionality = document.has_element_with_auto_directionality();
+        children_removal.document_has_render_blocking_elements = document.has_render_blocking_elements();
+        children_removal.document_has_top_layer_elements = document.has_top_layer_elements();
+        children_removal.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
+        children_removal.document_accessibility_interested = document.page().accessibility_interested();
+        children_removal.subtree_holds_focused_area = document.focused_area()
+            && document.focused_area().ptr() != parent
+            && parent->is_shadow_including_inclusive_ancestor_of(*document.focused_area());
         if (parent->is_tracked_by_style_engine()) {
             for (auto* child = parent->first_child(); child; child = child->next_sibling())
                 child->update_layout_tree_for_removal(*parent);
@@ -3179,20 +3182,31 @@ public:
         }
         RustFFI::RemovalFacts facts {};
         facts.was_connected = node->is_connected();
-        if (facts.was_connected && document.page().keyboard_scroll_state_is_current())
+        if (facts.was_connected && document.page().keyboard_scroll_tracks_document(document))
             document.page().keyboard_scroll_dom_tree_changed(*node);
 
         if (!children_removal) {
             facts.was_tracked_by_style_engine = node->is_tracked_by_style_engine();
-            facts.fast_skip_text_removing_steps = !document.has_element_with_auto_directionality()
-                && (!document.focused_area() || !node->is_shadow_including_inclusive_ancestor_of(*document.focused_area()));
+            facts.document_has_auto_directionality = document.has_element_with_auto_directionality();
+            facts.document_has_render_blocking_elements = document.has_render_blocking_elements();
+            facts.document_has_top_layer_elements = document.has_top_layer_elements();
+            facts.document_has_form_or_fieldset_element = document.has_form_or_fieldset_element();
+            facts.document_accessibility_interested = document.page().accessibility_interested();
+            facts.subtree_holds_focused_area = document.focused_area()
+                && node->is_shadow_including_inclusive_ancestor_of(*document.focused_area());
             node->schedule_list_item_renumber_for_removal();
             facts.holds_a_propagating_state_source = CSS::Invalidation::holds_a_propagating_state_source(*node);
         } else {
             facts.was_tracked_by_style_engine = children_removal->children_style_and_layout_detached
                 ? children_removal->was_tracked_by_style_engine
                 : node->is_tracked_by_style_engine();
-            facts.fast_skip_text_removing_steps = children_removal->fast_skip_removing_steps;
+            facts.document_has_auto_directionality = children_removal->document_has_auto_directionality;
+            facts.document_has_render_blocking_elements = children_removal->document_has_render_blocking_elements;
+            facts.document_has_top_layer_elements = children_removal->document_has_top_layer_elements;
+            facts.document_has_form_or_fieldset_element = children_removal->document_has_form_or_fieldset_element;
+            facts.document_accessibility_interested = children_removal->document_accessibility_interested;
+            facts.parent_in_inert_html_subtree = children_removal->parent_in_inert_html_subtree;
+            facts.subtree_holds_focused_area = children_removal->subtree_holds_focused_area;
             // NB: Every child has the same list owner, so the first child that renumbers it answers for all of them.
             if (!children_removal->list_owner_renumber_scheduled)
                 children_removal->list_owner_renumber_scheduled = node->schedule_list_item_renumber_for_removal();

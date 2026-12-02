@@ -78,6 +78,8 @@ TEST_CASE(freeing_large_allocation_decommits_storage)
     *data = 0xaa;
 
     storage.free(handle);
+    // Large allocations up to 1 MiB are pooled for reuse until released.
+    storage.release_pooled_large_ranges();
 
     auto child = fork();
     ASSUME(child >= 0);

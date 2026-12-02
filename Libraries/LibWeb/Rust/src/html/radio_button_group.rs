@@ -120,6 +120,12 @@ fn membership<'a>(input: NodeRef) -> &'a RadioButtonGroupMembership {
     }
 }
 
+/// Whether `input` (an HTMLInputElement) is registered with a radio button group scope.
+#[inline(always)]
+pub(crate) fn has_registered_scope(input: NodeRef) -> bool {
+    membership(input).scope.get().is_some()
+}
+
 /// The scope `input` is registered with, if any.
 #[inline(always)]
 fn registered_scope(input: NodeRef) -> Option<NodeRef> {

@@ -257,6 +257,17 @@ static bool ascii_bytes_contain_whitespace(ReadonlyBytes bytes)
     return false;
 }
 
+static ReadonlyBytes trim_ascii_whitespace(ReadonlyBytes bytes)
+{
+    size_t start = 0;
+    while (start < bytes.size() && bytes[start] <= ' ' && Infra::is_ascii_whitespace(bytes[start]))
+        ++start;
+    size_t end = bytes.size();
+    while (end > start && bytes[end - 1] <= ' ' && Infra::is_ascii_whitespace(bytes[end - 1]))
+        --end;
+    return bytes.slice(start, end - start);
+}
+
 // OPTIMIZATION: Repeated ASCII attribute values (such as UUIDs, "checkbox", "completed", or repeated class names in
 //               list markup) share a single immutable string buffer and, for single-token class values, a pre-interned
 //               Utf16FlyString so detached element parsing skips both whitespace scanning and fly-string table lookups.
@@ -278,9 +289,13 @@ static Utf16String cached_ascii_attribute_value(Array<CachedAsciiAttributeValueE
             if (prefer_fly_string) {
                 if (!entry.checked_for_single_class) {
                     entry.checked_for_single_class = true;
-                    if (!ascii_bytes_contain_whitespace(cached_bytes)) {
-                        Utf16FlyString fly { entry.value };
-                        entry.value = fly.to_utf16_string();
+                    auto trimmed = trim_ascii_whitespace(cached_bytes);
+                    if (!trimmed.is_empty() && !ascii_bytes_contain_whitespace(trimmed)) {
+                        Utf16FlyString fly = trimmed.size() == cached_bytes.size()
+                            ? Utf16FlyString { entry.value }
+                            : Utf16FlyString::from_utf8_without_validation(StringView { trimmed });
+                        if (trimmed.size() == cached_bytes.size())
+                            entry.value = fly.to_utf16_string();
                         entry.single_class_filter_bit = DOM::Element::name_filter_bit(fly);
                         entry.single_class_token = move(fly);
                     }
@@ -300,9 +315,14 @@ static Utf16String cached_ascii_attribute_value(Array<CachedAsciiAttributeValueE
     bool checked_for_single_class = false;
     if (prefer_fly_string) {
         checked_for_single_class = true;
-        if (!ascii_bytes_contain_whitespace(value.utf16_view().latin1_span())) {
-            Utf16FlyString fly { value };
-            value = fly.to_utf16_string();
+        auto bytes = value.utf16_view().latin1_span();
+        auto trimmed = trim_ascii_whitespace(bytes);
+        if (!trimmed.is_empty() && !ascii_bytes_contain_whitespace(trimmed)) {
+            Utf16FlyString fly = trimmed.size() == bytes.size()
+                ? Utf16FlyString { value }
+                : Utf16FlyString::from_utf8_without_validation(StringView { trimmed });
+            if (trimmed.size() == bytes.size())
+                value = fly.to_utf16_string();
             single_class_filter_bit = DOM::Element::name_filter_bit(fly);
             single_class_token = move(fly);
         }
@@ -1567,7 +1587,8 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
         element->set_custom_element_registry(registry);
 
     // 17. For each attribute of token's attributes:
-    element->ensure_attribute_capacity(attributes.size());
+    if (attributes.size() > DOM::AttributeList::inline_capacity)
+        element->ensure_attribute_capacity(attributes.size());
     for (auto const& attribute : attributes) {
         auto attribute_local_name = Utf16FlyString::from_raw(attribute.local_name);
         auto attribute_namespace = attribute_namespace_from_html_parser_ffi(attribute.namespace_);
@@ -1874,7 +1895,7 @@ private:
             case RustFfiHtmlFragmentOperationKind::OpenElement:
             case RustFfiHtmlFragmentOperationKind::AppendVoidElement: {
                 auto element = DOM::create_builtin_html_element_for_fragment(document, to_underlying(operation.tag_kind), uses_document_global_registry, registry);
-                if (operation.length > 0)
+                if (operation.length > DOM::AttributeList::inline_capacity)
                     element->ensure_attribute_capacity(operation.length);
                 bool const is_input = operation.tag_kind == RustFfiHtmlFragmentTag::Input;
                 bool input_needs_reset = false;

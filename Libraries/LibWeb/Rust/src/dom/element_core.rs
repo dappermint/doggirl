@@ -293,6 +293,9 @@ const _: () = assert!(offset_of!(AttributeListHeader, capacity) == 4);
 /// The bit of an attribute list's capacity that says an [`AttributeListPrefix`] comes before its header.
 pub const ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP: u32 = 1 << 31;
 
+/// The number of attributes stored inline inside [`AttributeListField`] before allocating an outline buffer.
+pub const ATTRIBUTE_LIST_INLINE_CAPACITY: usize = 3;
+
 /// The size of an [`AttributeListPrefix`], which comes this many bytes before the header of a list that has one.
 pub const ATTRIBUTE_LIST_PREFIX_SIZE: usize = 8;
 
@@ -310,50 +313,67 @@ const _: () = assert!(size_of::<AttributeListPrefix>() == ATTRIBUTE_LIST_PREFIX_
 const _: () = assert!(offset_of!(AttributeListPrefix, attribute_map) == 0);
 
 /// A field that holds the attributes of an element, laid out as C++'s DOM::AttributeList, which is what C++ sees it as:
-/// a pointer to the list's header, in an allocation Rust makes, grows and frees, or null for an element that never had
-/// an attribute. C++ only reads the list.
-#[repr(transparent)]
-pub struct AttributeListField(UnsafeCell<*mut AttributeListHeader>);
+/// up to [`ATTRIBUTE_LIST_INLINE_CAPACITY`] attributes in place (when `header_or_inline_size` encodes count `0..=3`
+/// without provenance, `null` for 0), or a pointer to the list's header in an outline allocation Rust makes, grows
+/// and frees. C++ only reads the list.
+#[repr(C)]
+pub struct AttributeListField {
+    header_or_inline_size: UnsafeCell<*mut AttributeListHeader>,
+    inline_attributes: UnsafeCell<core::mem::MaybeUninit<[Attribute; ATTRIBUTE_LIST_INLINE_CAPACITY]>>,
+}
 
 impl AttributeListField {
     /// A field that holds no list, as DOM::AttributeList's default constructor makes it.
     #[inline(always)]
     pub(super) fn new() -> Self {
-        Self(UnsafeCell::new(core::ptr::null_mut()))
+        Self {
+            header_or_inline_size: UnsafeCell::new(core::ptr::null_mut()),
+            inline_attributes: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    #[inline(always)]
+    fn header_or_inline_size(&self) -> *mut AttributeListHeader {
+        // SAFETY: Nothing writes the field while Rust reads it.
+        unsafe { *self.header_or_inline_size.get() }
+    }
+
+    #[inline(always)]
+    fn is_inline(&self) -> bool {
+        self.header_or_inline_size().addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY
     }
 
     /// The attributes, in order.
     #[inline(always)]
     pub fn as_slice(&self) -> &[Attribute] {
-        // SAFETY: Nothing writes the list while Rust borrows it. The size counts the attributes that follow the list's
-        //         header.
+        // SAFETY: Nothing writes the list while Rust borrows it. When inline, `header_or_inline_size` holds the count
+        //         of initialized attributes in `inline_attributes`; otherwise it points to an outline header.
         unsafe {
-            let list = *self.0.get();
-            if list.is_null() {
-                return &[];
+            let raw = *self.header_or_inline_size.get();
+            if raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+                ak::slice_from_raw_parts(
+                    (*self.inline_attributes.get()).as_ptr().cast::<Attribute>(),
+                    raw.addr(),
+                )
+            } else {
+                ak::slice_from_raw_parts(raw.add(1).cast::<Attribute>(), *(*raw).size.get() as usize)
             }
-            ak::slice_from_raw_parts(list.add(1).cast::<Attribute>(), *(*list).size.get() as usize)
         }
-    }
-
-    #[inline(always)]
-    fn header(&self) -> *mut AttributeListHeader {
-        // SAFETY: Nothing writes the field while Rust reads it.
-        unsafe { *self.0.get() }
     }
 
     /// The size of the memory outside the heap that the list holds, as DOM::Element::external_memory_size() measures
-    /// it: the list's allocation, and the storage of each attribute's value.
+    /// it: any outline allocation, and the storage of each attribute's value.
     pub(super) fn external_memory_size(&self) -> usize {
-        if self.header().is_null() {
-            return 0;
-        }
-        let allocation_size = if self.has_prefix() {
-            ATTRIBUTE_LIST_PREFIX_SIZE
-        } else {
+        let allocation_size = if self.is_inline() {
             0
-        } + size_of::<AttributeListHeader>()
-            + self.capacity() * size_of::<Attribute>();
+        } else {
+            let prefix_size = if self.has_prefix() {
+                ATTRIBUTE_LIST_PREFIX_SIZE
+            } else {
+                0
+            };
+            prefix_size + size_of::<AttributeListHeader>() + self.capacity() * size_of::<Attribute>()
+        };
         self.as_slice().iter().fold(allocation_size, |size, attribute| {
             size.saturating_add(attribute.value.external_memory_size())
         })
@@ -362,20 +382,21 @@ impl AttributeListField {
     /// The number of attributes the list has room for.
     #[inline(always)]
     fn capacity(&self) -> usize {
-        let list = self.header();
-        if list.is_null() {
-            return 0;
+        let raw = self.header_or_inline_size();
+        if raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+            return ATTRIBUTE_LIST_INLINE_CAPACITY;
         }
-        // SAFETY: The list is live.
-        (unsafe { *(*list).capacity.get() } & !ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP) as usize
+        // SAFETY: The outline list is live.
+        (unsafe { *(*raw).capacity.get() } & !ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP) as usize
     }
 
-    /// Whether an AttributeListPrefix comes before the list's header.
+    /// Whether an AttributeListPrefix comes before the outline list's header.
     #[inline(always)]
     fn has_prefix(&self) -> bool {
-        let list = self.header();
-        // SAFETY: The list is live.
-        !list.is_null() && unsafe { *(*list).capacity.get() } & ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP != 0
+        let raw = self.header_or_inline_size();
+        // SAFETY: An outline list is live.
+        raw.addr() > ATTRIBUTE_LIST_INLINE_CAPACITY
+            && unsafe { *(*raw).capacity.get() } & ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP != 0
     }
 
     /// The layout of a list with room for `capacity` attributes, with a prefix where `has_prefix` says so, and the
@@ -393,10 +414,11 @@ impl AttributeListField {
         )
     }
 
-    /// Moves the list into an allocation with room for `capacity` attributes, at least as many as it holds, with a
-    /// prefix where `has_prefix` says so, which keeps the element's map where the list had one.
+    /// Moves the list into an outline allocation with room for `capacity` attributes, at least as many as it holds,
+    /// with a prefix where `has_prefix` says so, which keeps the element's map where the list had one.
     fn reallocate(&self, capacity: usize, has_prefix: bool) {
-        let old_list = self.header();
+        let old_raw = self.header_or_inline_size();
+        let old_is_inline = old_raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY;
         let size = self.as_slice().len();
         assert!(capacity >= size);
         let capacity_u32 = u32::try_from(capacity)
@@ -411,12 +433,12 @@ impl AttributeListField {
             std::alloc::handle_alloc_error(new_layout);
         }
         // SAFETY: The new allocation has room for the header and `capacity` attributes after `new_header_offset`
-        //         bytes, and the old one, if any, holds `size` attributes after its header, which move with their bytes,
-        //         as an attribute is a qualified name and a string that each are a word holding a reference.
+        //         bytes, and the existing list (inline or outline) holds `size` attributes, which move with their
+        //         bytes, as an attribute is a qualified name and a string that each are a word holding a reference.
         unsafe {
             let new_list = allocation.add(new_header_offset).cast::<AttributeListHeader>();
             let attribute_map = match old_has_prefix {
-                true => (*old_list
+                true => (*old_raw
                     .byte_sub(ATTRIBUTE_LIST_PREFIX_SIZE)
                     .cast::<AttributeListPrefix>())
                 .attribute_map
@@ -438,15 +460,19 @@ impl AttributeListField {
                     false => capacity_u32,
                 }),
             });
-            if !old_list.is_null() {
-                core::ptr::copy_nonoverlapping(
-                    old_list.add(1).cast::<Attribute>(),
-                    new_list.add(1).cast::<Attribute>(),
-                    size,
-                );
-                Self::deallocate(old_list, self.capacity(), old_has_prefix);
+            if size > 0 {
+                let source = if old_is_inline {
+                    (*self.inline_attributes.get()).as_ptr().cast::<Attribute>()
+                } else {
+                    old_raw.add(1).cast::<Attribute>()
+                };
+                core::ptr::copy_nonoverlapping(source, new_list.add(1).cast::<Attribute>(), size);
             }
-            *self.0.get() = new_list;
+            if !old_is_inline {
+                let old_capacity = self.capacity();
+                Self::deallocate(old_raw, old_capacity, old_has_prefix);
+            }
+            *self.header_or_inline_size.get() = new_list;
         }
     }
 
@@ -455,7 +481,7 @@ impl AttributeListField {
     ///
     /// # Safety
     ///
-    /// `list` must be a list this field allocated with that capacity and prefix, which is not read again.
+    /// `list` must be an outline list this field allocated with that capacity and prefix, which is not read again.
     unsafe fn deallocate(list: *mut AttributeListHeader, capacity: usize, has_prefix: bool) {
         let (layout, header_offset) = Self::layout(capacity, has_prefix);
         // SAFETY: Guaranteed by the caller.
@@ -494,26 +520,31 @@ impl AttributeListField {
         if size == self.capacity() {
             self.grow();
         }
-        let list = self.header();
+        let raw = self.header_or_inline_size();
         // SAFETY: Guaranteed by the caller. The list has room for one more attribute, a qualified name and a string,
         //         each a word that holds a reference, which moves into the slot after the last attribute.
         unsafe {
-            let attribute = list.add(1).cast::<Attribute>().add(size);
-            attribute.cast::<NonNull<QualifiedNameImpl>>().write(name);
-            attribute.cast::<usize>().add(1).write(value.into_raw());
-            *(*list).size.get() += 1;
+            if raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+                let attribute = (*self.inline_attributes.get())
+                    .as_mut_ptr()
+                    .cast::<Attribute>()
+                    .add(size);
+                attribute.cast::<NonNull<QualifiedNameImpl>>().write(name);
+                attribute.cast::<usize>().add(1).write(value.into_raw());
+                *self.header_or_inline_size.get() = core::ptr::without_provenance_mut(size + 1);
+            } else {
+                let attribute = raw.add(1).cast::<Attribute>().add(size);
+                attribute.cast::<NonNull<QualifiedNameImpl>>().write(name);
+                attribute.cast::<usize>().add(1).write(value.into_raw());
+                *(*raw).size.get() += 1;
+            }
         }
     }
 
-    /// Moves the list into one with room for more attributes: one for a list that never had any, and twice as many
-    /// as it holds, and at least four, after that.
+    /// Moves the list into an outline allocation with twice its capacity (and at least four).
     #[inline(never)]
     fn grow(&self) {
-        let capacity = self.capacity();
-        let new_capacity = match self.header().is_null() {
-            true => 1,
-            false => (capacity * 2).max(4),
-        };
+        let new_capacity = (self.capacity() * 2).max(4);
         self.reallocate(new_capacity, self.has_prefix());
     }
 
@@ -524,20 +555,31 @@ impl AttributeListField {
     ///
     /// Nothing may borrow an attribute of the list.
     pub(super) unsafe fn take(&self, index: usize) -> (NonNull<QualifiedNameImpl>, ak::Utf16String) {
-        let list = self.header();
-        assert!(index < self.as_slice().len());
-        // SAFETY: Guaranteed by the caller: nothing borrows the list, whose size counts the attributes that follow its
-        //         header. An attribute is a qualified name and a string, each a word that holds a reference, which
-        //         moves with the word.
+        let count = self.as_slice().len();
+        assert!(index < count);
+        let raw = self.header_or_inline_size();
+        // SAFETY: Guaranteed by the caller: nothing borrows the list, whose count covers the attributes in either the
+        //         inline storage or after the outline header. An attribute moves bitwise with its word references.
         unsafe {
-            let size = (*list).size.get();
-            let count = *size as usize;
-            let attribute = list.add(1).cast::<Attribute>().add(index);
-            let name = attribute.cast::<NonNull<QualifiedNameImpl>>().read();
-            let value = attribute.cast::<usize>().add(1).read();
-            core::ptr::copy(attribute.add(1), attribute, count - index - 1);
-            *size -= 1;
-            (name, ak::Utf16String::from_raw_owned(value))
+            if raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+                let attribute = (*self.inline_attributes.get())
+                    .as_mut_ptr()
+                    .cast::<Attribute>()
+                    .add(index);
+                let name = attribute.cast::<NonNull<QualifiedNameImpl>>().read();
+                let value = attribute.cast::<usize>().add(1).read();
+                core::ptr::copy(attribute.add(1), attribute, count - index - 1);
+                *self.header_or_inline_size.get() = core::ptr::without_provenance_mut(count - 1);
+                (name, ak::Utf16String::from_raw_owned(value))
+            } else {
+                let size = (*raw).size.get();
+                let attribute = raw.add(1).cast::<Attribute>().add(index);
+                let name = attribute.cast::<NonNull<QualifiedNameImpl>>().read();
+                let value = attribute.cast::<usize>().add(1).read();
+                core::ptr::copy(attribute.add(1), attribute, count - index - 1);
+                *size -= 1;
+                (name, ak::Utf16String::from_raw_owned(value))
+            }
         }
     }
 
@@ -553,11 +595,17 @@ impl AttributeListField {
         name: NonNull<QualifiedNameImpl>,
         value: ak::Utf16String,
     ) -> (NonNull<QualifiedNameImpl>, ak::Utf16String) {
-        let list = self.header();
-        assert!(index < self.as_slice().len());
+        let count = self.as_slice().len();
+        assert!(index < count);
+        let raw = self.header_or_inline_size();
         // SAFETY: As for take(), and the attribute at `index` takes over the references of `name` and `value`.
         unsafe {
-            let attribute = list.add(1).cast::<Attribute>().add(index);
+            let attributes = if raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+                (*self.inline_attributes.get()).as_mut_ptr().cast::<Attribute>()
+            } else {
+                raw.add(1).cast::<Attribute>()
+            };
+            let attribute = attributes.add(index);
             let old_name = attribute.cast::<NonNull<QualifiedNameImpl>>().replace(name);
             let old_value = attribute.cast::<usize>().add(1).replace(value.into_raw());
             (old_name, ak::Utf16String::from_raw_owned(old_value))
@@ -573,7 +621,7 @@ impl AttributeListField {
         // SAFETY: A list with a prefix keeps it just before its header, in its allocation.
         Some(unsafe {
             &(*self
-                .header()
+                .header_or_inline_size()
                 .byte_sub(ATTRIBUTE_LIST_PREFIX_SIZE)
                 .cast::<AttributeListPrefix>())
             .attribute_map
@@ -588,30 +636,39 @@ impl AttributeListField {
         self.attribute_map().expect("the list has a prefix")
     }
 
-    /// Drops every attribute and frees the list, which leaves the field null.
+    /// Drops every attribute and frees any outline list, leaving the field null.
     ///
     /// # Safety
     ///
     /// Nothing may borrow an attribute of the list.
     unsafe fn destroy(&self, main_thread: &mut MainThread<'_>) {
-        let list = self.header();
-        if list.is_null() {
+        let raw = self.header_or_inline_size();
+        if raw.is_null() {
             return;
         }
-        let (capacity, has_prefix) = (self.capacity(), self.has_prefix());
+        let is_inline = raw.addr() <= ATTRIBUTE_LIST_INLINE_CAPACITY;
+        let size = self.as_slice().len();
         // SAFETY: Guaranteed by the caller. The list holds a reference to the name and value of each of its attributes,
         //         and is not read again once the field is null.
         unsafe {
-            let size = *(*list).size.get() as usize;
-            let attributes = list.add(1).cast::<Attribute>();
+            let attributes = if is_inline {
+                (*self.inline_attributes.get()).as_mut_ptr().cast::<Attribute>()
+            } else {
+                raw.add(1).cast::<Attribute>()
+            };
             for index in 0..size {
                 let attribute = attributes.add(index);
                 let name = attribute.cast::<NonNull<QualifiedNameImpl>>().read();
                 drop(ak::Utf16String::from_raw_owned(attribute.cast::<usize>().add(1).read()));
                 qualified_name::release(main_thread, name);
             }
-            *self.0.get() = core::ptr::null_mut();
-            Self::deallocate(list, capacity, has_prefix);
+            if !is_inline {
+                let (capacity, has_prefix) = (self.capacity(), self.has_prefix());
+                *self.header_or_inline_size.get() = core::ptr::null_mut();
+                Self::deallocate(raw, capacity, has_prefix);
+            } else {
+                *self.header_or_inline_size.get() = core::ptr::null_mut();
+            }
         }
     }
 }
@@ -631,7 +688,12 @@ pub unsafe extern "C" fn rust_dom_attribute_list_destroy(list: &AttributeListFie
     unsafe { list.destroy(&mut main_thread) }
 }
 
-const _: () = assert!(size_of::<AttributeListField>() == 8 && align_of::<AttributeListField>() == 8);
+const _: () = assert!(
+    size_of::<AttributeListField>() == 56
+        && align_of::<AttributeListField>() == 8
+        && offset_of!(AttributeListField, header_or_inline_size) == 0
+        && offset_of!(AttributeListField, inline_attributes) == 8
+);
 
 // The flags of an element's core, a bit each in its flags byte, which C++ sets where the state they stand for changes.
 
@@ -683,6 +745,11 @@ pub const ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER: u8 = 1 << 3;
 pub const ELEMENT_EXTRA_FULLSCREEN: u8 = 1 << 4;
 /// Whether the element was last made fullscreen through the prefixed API, which Rust keeps, see fullscreen.rs.
 pub const ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST: u8 = 1 << 5;
+/// Whether the element has a non-empty `name` attribute, mirrored from C++ `m_has_name`.
+pub const ELEMENT_EXTRA_HAS_NAME: u8 = 1 << 6;
+/// Whether the element ever gained an attribute whose presence affects connected insertion steps
+/// (`nonce`, `autofocus`, `dir`, `style`, `inert`, `form`, or `name` before C++ handles it).
+pub const ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR: u8 = 1 << 7;
 
 /// The type attribute states of an input element that Rust tells apart, as the class state of the element, numbered
 /// as C++'s HTML::HTMLInputElement::TypeAttributeState numbers them.
@@ -840,7 +907,7 @@ impl ElementCore {
         } && self.classes.inline_class.raw_identity() == FlyStringField::empty().raw_identity();
         self.id.get().is_none()
             && classes_are_new
-            && self.attributes.header().is_null()
+            && self.attributes.header_or_inline_size().is_null()
             && self.subtree_name_filter.get() == 0
             && !self.style_attribute_is_dirty.get()
             && self.flags.get() == 0
@@ -1002,7 +1069,7 @@ impl ElementCore {
             qualified_name,
             id: OptionalFlyStringField::for_test(None),
             classes: ClassNamesField::for_test(&[]),
-            attributes: AttributeListField(UnsafeCell::new(core::ptr::null_mut())),
+            attributes: AttributeListField::new(),
             subtree_name_filter: Cell::new(0),
             style_attribute_is_dirty: Cell::new(false),
             flags: Cell::new(0),
@@ -1028,9 +1095,29 @@ impl ElementCore {
         self.assigned_slot.set_for_test(slot);
     }
 
-    /// The core with the attributes `attributes`, in a list the test leaks.
+    /// The core with the attributes `attributes`, stored inline when up to [`ATTRIBUTE_LIST_INLINE_CAPACITY`] or in a list the test leaks.
     pub(crate) fn with_attributes_for_test(mut self, attributes: Vec<(QualifiedNameField, &str)>) -> Self {
         let count = attributes.len();
+        if count == 0 {
+            self.attributes = AttributeListField::new();
+            return self;
+        }
+        if count <= ATTRIBUTE_LIST_INLINE_CAPACITY {
+            let field = AttributeListField::new();
+            // SAFETY: `field` is uniquely owned and `count <= ATTRIBUTE_LIST_INLINE_CAPACITY`.
+            unsafe {
+                let target = (*field.inline_attributes.get()).as_mut_ptr().cast::<Attribute>();
+                for (index, (name, value)) in attributes.into_iter().enumerate() {
+                    target.add(index).write(Attribute {
+                        name,
+                        value: StringField::for_test(value),
+                    });
+                }
+                *field.header_or_inline_size.get() = core::ptr::without_provenance_mut(count);
+            }
+            self.attributes = field;
+            return self;
+        }
         let words = Vec::leak(vec![0u64; 1 + count * size_of::<Attribute>() / size_of::<u64>()]);
         let list = words.as_mut_ptr().cast::<AttributeListHeader>();
         // SAFETY: The words hold the header and the attributes that follow it, and are aligned for both.
@@ -1046,7 +1133,10 @@ impl ElementCore {
                 });
             }
         }
-        self.attributes = AttributeListField(UnsafeCell::new(list));
+        self.attributes = AttributeListField {
+            header_or_inline_size: UnsafeCell::new(list),
+            inline_attributes: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        };
         self
     }
 
@@ -1125,6 +1215,20 @@ mod tests {
         assert!(matches!(
             attributes[1].value().units(),
             ak::Utf16StringUnits::Ascii(b"")
+        ));
+
+        let outline_core =
+            ElementCore::for_test(QualifiedNameField::for_test("input", None)).with_attributes_for_test(vec![
+                (QualifiedNameField::for_test("type", None), "text"),
+                (QualifiedNameField::for_test("name", None), "item"),
+                (QualifiedNameField::for_test("value", None), "abc"),
+                (QualifiedNameField::for_test("placeholder", None), "todo"),
+            ]);
+        let outline_attributes = outline_core.attributes();
+        assert_eq!(outline_attributes.len(), 4);
+        assert!(matches!(
+            outline_attributes[3].value().units(),
+            ak::Utf16StringUnits::Ascii(b"todo")
         ));
     }
 

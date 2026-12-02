@@ -336,10 +336,34 @@ fn run_insertion_steps_for_subtree<I: Inserter>(
     //     run, since those can ask about nodes that come later in the subtree.
     let connects = node.parent().is_some_and(|parent| parent.is_connected());
     if connects {
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            inclusive_descendant.core().set_connected_by_insertion();
-            id_map::element_connected(main_thread, inclusive_descendant);
-        });
+        let mut all_fast = connected_facts.is_some();
+        let mut current = Some(node);
+        while let Some(descendant) = current {
+            descendant.core().set_connected_by_insertion();
+            id_map::element_connected(main_thread, descendant);
+            if let Some(shadow_root) = descendant.shadow_root() {
+                all_fast = false;
+                for_each_shadow_including_inclusive_descendant(shadow_root, &mut |sr_descendant| {
+                    sr_descendant.core().set_connected_by_insertion();
+                    id_map::element_connected(main_thread, sr_descendant);
+                });
+            } else if all_fast && let Some(facts) = connected_facts {
+                let has_post_connection_steps =
+                    descendant.class_id().steps() & NODE_CLASS_HAS_POST_CONNECTION_STEPS != 0;
+                if !has_post_connection_steps
+                    && descendant.core().awaits_connection_steps()
+                    && connected_insertion_steps_do_nothing(descendant, facts)
+                {
+                    descendant.core().take_awaits_connection_steps();
+                } else {
+                    all_fast = false;
+                }
+            }
+            current = descendant.next_in_subtree(node);
+        }
+        if all_fast {
+            return;
+        }
     }
     for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
         let has_post_connection_steps =

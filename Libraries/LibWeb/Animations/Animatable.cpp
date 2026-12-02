@@ -148,6 +148,7 @@ RustFFI::ElementAnimations& Animatable::ensure_animations()
     if (!m_animations) {
         m_animations = RustFFI::animations_element_animations_create();
         if (auto* element = as_if<DOM::Element>(*this)) {
+            GC::mark_cell_needs_finalization(element);
             auto& registry = animated_elements_registry();
             auto& heap = element->heap();
             auto it = registry.elements_by_heap.find(&heap);

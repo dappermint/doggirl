@@ -34,10 +34,13 @@ public:
         Utf16String value;
     };
 
+    static constexpr size_t inline_capacity = 3;
+
     AttributeList() = default;
     ~AttributeList();
 
-    size_t size() const { return m_list ? m_list->size : 0; }
+    bool is_inline() const { return reinterpret_cast<uintptr_t>(m_list) <= inline_capacity; }
+    size_t size() const { return is_inline() ? reinterpret_cast<uintptr_t>(m_list) : m_list->size; }
     bool is_empty() const { return size() == 0; }
     size_t capacity() const;
 
@@ -49,12 +52,12 @@ public:
 
     ReadonlySpan<Attribute> span() const
     {
-        if (!m_list)
-            return {};
-        return { attributes(), m_list->size };
+        if (is_inline())
+            return { inline_attributes(), reinterpret_cast<uintptr_t>(m_list) };
+        return { reinterpret_cast<Attribute const*>(m_list + 1), m_list->size };
     }
 
-    void const* memory() const { return m_list; }
+    void const* memory() const { return is_inline() ? nullptr : m_list; }
     size_t allocation_size() const;
 
     // The field of the element's NamedNodeMap, which the list has once script asked for the map, or null.
@@ -66,10 +69,13 @@ private:
         u32 capacity;
     };
 
-    // The attributes follow the list's header in its allocation.
-    Attribute const* attributes() const { return reinterpret_cast<Attribute const*>(m_list + 1); }
+    Attribute const* inline_attributes() const { return reinterpret_cast<Attribute const*>(m_inline_attributes); }
+
+    // The attributes are stored inline for up to inline_capacity entries, or follow the list's header otherwise.
+    Attribute const* attributes() const { return is_inline() ? inline_attributes() : reinterpret_cast<Attribute const*>(m_list + 1); }
 
     Header* m_list { nullptr };
+    alignas(Attribute) u8 m_inline_attributes[inline_capacity * sizeof(Attribute)];
 };
 
 }

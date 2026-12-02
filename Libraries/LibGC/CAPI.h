@@ -155,6 +155,8 @@ GC_API void gc_heap_enqueue_post_move_task(GCHeap*, GCCallback, void* context);
 // drop the cells that did not survive. There is no way to unregister a sweep callback, and it also runs when the heap
 // is destroyed.
 GC_API void gc_heap_register_sweep_callback(GCHeap*, GCCallback, void* context);
+// Runs when the heap is destroyed, after all cells have been finalized and collected and before allocators are torn down.
+GC_API void gc_heap_register_destroy_callback(GCHeap*, GCCallback, void* context);
 GC_API void gc_heap_did_allocate_external_memory(GCHeap*, size_t);
 GC_API void gc_heap_did_free_external_memory(GCHeap*, size_t);
 
@@ -179,6 +181,10 @@ GC_API void gc_allocator_set_traced_on_owner_thread_only(GCAllocator*);
 // may only be movable if everything that keeps its address without visiting it as a slot either pins it or forgets it
 // (see gc_cell_will_move()). It must be called before the allocator allocates a cell.
 GC_API void gc_allocator_set_movable(GCAllocator*);
+// Lets post-mark finalization skip blocks of the allocator where no cell has been marked with
+// gc_cell_mark_needs_finalization(). Must be called before the allocator allocates a cell.
+GC_API void gc_allocator_set_conditional_finalize(GCAllocator*);
+GC_API void gc_cell_mark_needs_finalization(GCCell const*);
 // Makes the allocator hand out large cells, each of its own size, through gc_heap_allocate_large_storage_cell() only.
 // The cell size of its type info is then the smallest size of its cells. Each large cell takes blocks of its own, which
 // go back to the pool of the allocator's type once it dies, and never moves. It must be called before the allocator

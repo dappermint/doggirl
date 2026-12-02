@@ -1875,7 +1875,7 @@ static void republish_assigned_slots_of(ReadonlySpan<GC::Ref<DOM::Node>> nodes)
         record_slot_assignment_changed(slot);
 }
 
-static void record_element_disconnecting(DOM::Element& element, StyleEngine::PreviousSiblings previous_siblings)
+static void record_element_disconnecting_with(DOM::Element& element, StyleEngine::PreviousSiblings previous_siblings, Vector<StyleNodeID, 64>* departing_elements)
 {
     auto* style_engine = style_engine_for_identified(element);
     if (!style_engine)
@@ -1903,7 +1903,10 @@ static void record_element_disconnecting(DOM::Element& element, StyleEngine::Pre
     style_engine->record_element_departure(element, previous_siblings, assigned_slot_identity_of(element));
 
     // Dropping the identity is what makes a second removal a no-op rather than a double retirement.
-    element.document().style_computer().unregister_style_node(node);
+    if (departing_elements)
+        departing_elements->append(node);
+    else
+        element.document().style_computer().unregister_style_node(node);
     element.set_style_node_id(no_style_node);
 }
 
@@ -2147,6 +2150,18 @@ void record_shadow_root_disconnecting(DOM::ShadowRoot& shadow_root)
     shadow_root.set_style_node_id(no_style_node);
 }
 
+static DOM::Node* next_in_light_dom_subtree(DOM::Node* node, DOM::Node& root)
+{
+    if (auto* first_child = node->first_child())
+        return first_child;
+    while (node != &root) {
+        if (auto* next = node->next_sibling())
+            return next;
+        node = node->parent();
+    }
+    return nullptr;
+}
+
 void record_subtree_disconnecting(DOM::Node& root)
 {
     auto* style_engine = style_engine_for(root);
@@ -2162,23 +2177,41 @@ void record_subtree_disconnecting(DOM::Node& root)
     //     element in that tree departs.
     auto root_tree_scope = tree_scope_of(root.root());
     GC::RootVector<GC::Ref<DOM::ShadowRoot>> shadow_roots;
+    Vector<StyleNodeID, 64> departing_elements;
     Vector<StyleNodeID, 64> departing_texts;
-    auto disconnect_element = [&](DOM::Node& node, TreeScopeID) {
+    auto& batch_document = root.document();
+    auto disconnect_node = [&](DOM::Node& node, TreeScopeID) {
         if (auto* element = as_if<DOM::Element>(node)) {
             // Children that waited leave with the element, which takes them in again as a whole wherever it arrives.
             element->set_child_style_arrivals_wait(false);
-            record_element_disconnecting(*element, &node == &root ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed);
+            auto* batch = style_engine && &element->document() == &batch_document ? &departing_elements : nullptr;
+            record_element_disconnecting_with(*element, &node == &root ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed, batch);
         } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
             shadow_roots.append(*shadow_root);
         } else if (auto* text = as_if<DOM::Text>(node); text && style_engine && text->style_node_id() != no_style_node) {
-            departing_texts.append(text->style_node_id());
-            text->document().style_computer().unregister_style_node(text->style_node_id());
+            auto text_style_node = text->style_node_id();
+            departing_texts.append(text_style_node);
+            if (&text->document() != &batch_document)
+                text->document().style_computer().unregister_style_node(text_style_node);
             text->set_style_node_id(no_style_node);
         }
     };
-    for_each_shadow_including_inclusive_descendant_with_scope(root, root_tree_scope, disconnect_element);
-    if (!departing_texts.is_empty())
-        StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
+    for (DOM::Node* node = &root; node; node = next_in_light_dom_subtree(node, root)) {
+        disconnect_node(*node, root_tree_scope);
+        if (auto* element = as_if<DOM::Element>(*node); element && element->shadow_root()) {
+            auto& shadow_root = *element->shadow_root();
+            for_each_shadow_including_inclusive_descendant_with_scope(shadow_root, tree_scope_of(shadow_root), disconnect_node);
+        }
+    }
+    if (style_engine) {
+        auto& style_computer = batch_document.style_computer();
+        if (!departing_elements.is_empty())
+            style_computer.unregister_element_style_nodes(departing_elements.span());
+        if (!departing_texts.is_empty()) {
+            style_computer.unregister_text_style_nodes(departing_texts.span());
+            StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
+        }
+    }
 
     // Only once no element still names a shadow root as its parent can the root give up its own
     // identity.
@@ -2207,26 +2240,44 @@ void record_all_children_disconnecting(DOM::Node& parent)
     auto parent_id = parent.style_node_id();
     auto root_tree_scope = tree_scope_of(parent.root());
     GC::RootVector<GC::Ref<DOM::ShadowRoot>> shadow_roots;
+    Vector<StyleNodeID, 64> departing_elements;
     Vector<StyleNodeID, 64> departing_texts;
+    auto& batch_document = parent.document();
     for (auto* child = parent.first_child(); child; child = child->next_sibling()) {
         if (auto identity = child->style_node_id(); style_engine && identity != no_style_node && !child->is_shadow_root())
             StyleEngineFFI::style_engine_unlink_style_node_from_dom_order(style_engine->host(), identity, parent_id);
-        auto disconnect_element = [&](DOM::Node& node, TreeScopeID) {
+        auto disconnect_node = [&](DOM::Node& node, TreeScopeID) {
             if (auto* element = as_if<DOM::Element>(node)) {
                 element->set_child_style_arrivals_wait(false);
-                record_element_disconnecting(*element, &node == child ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed);
+                auto* batch = style_engine && &element->document() == &batch_document ? &departing_elements : nullptr;
+                record_element_disconnecting_with(*element, &node == child ? StyleEngine::PreviousSiblings::Arrived : StyleEngine::PreviousSiblings::Departed, batch);
             } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
                 shadow_roots.append(*shadow_root);
             } else if (auto* text = as_if<DOM::Text>(node); text && style_engine && text->style_node_id() != no_style_node) {
-                departing_texts.append(text->style_node_id());
-                text->document().style_computer().unregister_style_node(text->style_node_id());
+                auto text_style_node = text->style_node_id();
+                departing_texts.append(text_style_node);
+                if (&text->document() != &batch_document)
+                    text->document().style_computer().unregister_style_node(text_style_node);
                 text->set_style_node_id(no_style_node);
             }
         };
-        for_each_shadow_including_inclusive_descendant_with_scope(*child, root_tree_scope, disconnect_element);
+        for (DOM::Node* node = child; node; node = next_in_light_dom_subtree(node, *child)) {
+            disconnect_node(*node, root_tree_scope);
+            if (auto* element = as_if<DOM::Element>(*node); element && element->shadow_root()) {
+                auto& shadow_root = *element->shadow_root();
+                for_each_shadow_including_inclusive_descendant_with_scope(shadow_root, tree_scope_of(shadow_root), disconnect_node);
+            }
+        }
     }
-    if (!departing_texts.is_empty())
-        StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
+    if (style_engine) {
+        auto& style_computer = batch_document.style_computer();
+        if (!departing_elements.is_empty())
+            style_computer.unregister_element_style_nodes(departing_elements.span());
+        if (!departing_texts.is_empty()) {
+            style_computer.unregister_text_style_nodes(departing_texts.span());
+            StyleEngineFFI::style_engine_retire_text_style_nodes(style_engine->host(), departing_texts.span());
+        }
+    }
     for (auto const& shadow_root : shadow_roots)
         record_shadow_root_disconnecting(shadow_root);
 }

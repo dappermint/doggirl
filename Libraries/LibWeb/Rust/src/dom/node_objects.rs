@@ -21,12 +21,13 @@
 //! The objects are allocated with the cell size and alignment C++ gave the classes, in blocks of their own for each
 //! class, and traced on the main thread only, as C++ cells are, since what C++ visits of them is not all their own.
 
+use core::cell::Cell;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
-use libgc_api::capi::{self, CellTypeInfo, GCVisitor};
+use libgc_api::capi::{self, CellTypeInfo, GCHeap, GCVisitor};
 use libgc_api::cell::{self, Allocator, RustCell};
 use libgc_api::{Trace, Visitor};
 
@@ -99,18 +100,71 @@ pub struct NodeObjectHooks {
     pub destroy: unsafe extern "C" fn(node: &NodeCell),
 }
 
+const DISABLED_LOCAL_FREE_LIST: *mut *mut c_void = core::ptr::without_provenance_mut(1);
+
+/// An allocator paired with a cached pointer into the inline-allocation `LocalFreeCells` head in the main heap.
+pub(super) struct CachedAllocator {
+    allocator: Allocator,
+    local_free_list: Cell<*mut *mut c_void>,
+}
+
+impl CachedAllocator {
+    #[inline(always)]
+    pub(super) const fn new(allocator: Allocator) -> Self {
+        Self {
+            allocator,
+            local_free_list: Cell::new(core::ptr::null_mut()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_local_free_list(&self) {
+        self.local_free_list.set(core::ptr::null_mut());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineAllocationInfo {
+    allocated_bytes_since_last_gc: *mut usize,
+    gc_bytes_threshold: *const usize,
+    total_allocated_bytes: *mut usize,
+    free_cell_next_offset: usize,
+    free_cell_link_mask: usize,
+    local_cursor_offset: usize,
+    local_end_offset: usize,
+    local_cell_size_offset: usize,
+}
+
+impl InlineAllocationInfo {
+    const fn empty() -> Self {
+        Self {
+            allocated_bytes_since_last_gc: core::ptr::null_mut(),
+            gc_bytes_threshold: core::ptr::null(),
+            total_allocated_bytes: core::ptr::null_mut(),
+            free_cell_next_offset: 0,
+            free_cell_link_mask: 0,
+            local_cursor_offset: 0,
+            local_end_offset: 0,
+            local_cell_size_offset: 0,
+        }
+    }
+}
+
 /// The hooks C++ registers, and an allocator for each class, which live for the rest of the process.
 struct NodeObjects {
     hooks: &'static NodeObjectHooks,
     null_weak_impl: u64,
-    text: Allocator,
-    cdata_section: Allocator,
-    comment: Allocator,
-    processing_instruction: Allocator,
-    document_type: Allocator,
-    attr: Allocator,
-    document_fragment: Allocator,
-    shadow_root: Allocator,
+    inline_heap: Cell<*mut GCHeap>,
+    inline_document: Cell<*const NodeCell>,
+    inline_info: Cell<InlineAllocationInfo>,
+    text: CachedAllocator,
+    cdata_section: CachedAllocator,
+    comment: CachedAllocator,
+    processing_instruction: CachedAllocator,
+    document_type: CachedAllocator,
+    attr: CachedAllocator,
+    document_fragment: CachedAllocator,
+    shadow_root: CachedAllocator,
     document: Allocator,
     html_document: Allocator,
     xml_document: Allocator,
@@ -157,6 +211,7 @@ unsafe fn allocator_of<T: NodeObject>() -> Allocator {
     unsafe {
         let allocator = Allocator::new(T::TYPE_INFO, T::NAME, core::ptr::from_ref(T::TYPE_INFO).cast());
         capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw());
+        capi::gc_allocator_set_conditional_finalize(allocator.as_raw());
         allocator
     }
 }
@@ -175,14 +230,17 @@ pub unsafe extern "C" fn rust_dom_register_node_objects(hooks: &'static NodeObje
         *NODE_OBJECTS.0.get() = Some(NodeObjects {
             hooks,
             null_weak_impl,
-            text: allocator_of::<TextObject>(),
-            cdata_section: allocator_of::<CDATASectionObject>(),
-            comment: allocator_of::<CommentObject>(),
-            processing_instruction: allocator_of::<ProcessingInstructionObject>(),
-            document_type: allocator_of::<DocumentTypeObject>(),
-            attr: allocator_of::<AttrObject>(),
-            document_fragment: allocator_of::<DocumentFragmentObject>(),
-            shadow_root: payload_allocator_of::<ShadowRootObject>(0),
+            inline_heap: Cell::new(core::ptr::null_mut()),
+            inline_document: Cell::new(core::ptr::null()),
+            inline_info: Cell::new(InlineAllocationInfo::empty()),
+            text: CachedAllocator::new(allocator_of::<TextObject>()),
+            cdata_section: CachedAllocator::new(allocator_of::<CDATASectionObject>()),
+            comment: CachedAllocator::new(allocator_of::<CommentObject>()),
+            processing_instruction: CachedAllocator::new(allocator_of::<ProcessingInstructionObject>()),
+            document_type: CachedAllocator::new(allocator_of::<DocumentTypeObject>()),
+            attr: CachedAllocator::new(allocator_of::<AttrObject>()),
+            document_fragment: CachedAllocator::new(allocator_of::<DocumentFragmentObject>()),
+            shadow_root: CachedAllocator::new(payload_allocator_of::<ShadowRootObject>(0)),
             document: payload_allocator_of::<DocumentObject>(1),
             html_document: payload_allocator_of::<DocumentObject>(2),
             xml_document: payload_allocator_of::<DocumentObject>(3),
@@ -448,27 +506,186 @@ unsafe fn destroy_slots<T: NodeObject>(object: &T) {
     }
 }
 
-/// Allocates a node of `T` in the heap of `document`, whose value `make` makes from its node pointer, with `allocator`,
-/// which must be one of objects of `T`. Can collect garbage, which `make` cannot.
+unsafe extern "C" fn on_heap_sweep(context: *mut c_void) {
+    // SAFETY: `context` points to the static `NodeObjects` inside `NODE_OBJECTS`.
+    let objects = unsafe { &*context.cast::<NodeObjects>() };
+    objects.inline_document.set(core::ptr::null());
+}
+
+unsafe extern "C" fn on_heap_destroy(context: *mut c_void) {
+    // SAFETY: `context` points to the static `NodeObjects` inside `NODE_OBJECTS`.
+    let objects = unsafe { &*context.cast::<NodeObjects>() };
+    objects.inline_heap.set(core::ptr::null_mut());
+    objects.inline_document.set(core::ptr::null());
+    objects.text.clear_local_free_list();
+    objects.cdata_section.clear_local_free_list();
+    objects.comment.clear_local_free_list();
+    objects.processing_instruction.clear_local_free_list();
+    objects.document_type.clear_local_free_list();
+    objects.attr.clear_local_free_list();
+    objects.document_fragment.clear_local_free_list();
+    objects.shadow_root.clear_local_free_list();
+    super::element_objects::clear_local_free_lists();
+}
+
+#[cold]
+#[inline(never)]
+fn bind_inline_heap(objects: &NodeObjects, heap: *mut GCHeap) {
+    let mut layout = capi::GCLayout::default();
+    capi::gc_get_layout(&mut layout, size_of::<capi::GCLayout>());
+    // SAFETY: `heap` is live and `layout` offsets describe `size_t` fields within `GC::Heap`.
+    let info = unsafe {
+        let base = heap.cast::<u8>();
+        InlineAllocationInfo {
+            allocated_bytes_since_last_gc: base.add(layout.heap_allocated_bytes_since_last_gc_offset as usize).cast(),
+            gc_bytes_threshold: base.add(layout.heap_gc_bytes_threshold_offset as usize).cast(),
+            total_allocated_bytes: base.add(layout.heap_total_allocated_bytes_offset as usize).cast(),
+            free_cell_next_offset: layout.free_cell_next_offset as usize,
+            free_cell_link_mask: layout.free_cell_link_mask as usize,
+            local_cursor_offset: layout.local_cursor_offset as usize,
+            local_end_offset: layout.local_end_offset as usize,
+            local_cell_size_offset: layout.local_cell_size_offset as usize,
+        }
+    };
+    objects.inline_info.set(info);
+    objects.inline_heap.set(heap);
+    let context = core::ptr::from_ref(objects).cast_mut().cast();
+    // SAFETY: `heap` and `objects` stay valid until `on_heap_destroy` clears the cache on heap teardown.
+    unsafe {
+        capi::gc_heap_register_sweep_callback(heap, on_heap_sweep, context);
+        capi::gc_heap_register_destroy_callback(heap, on_heap_destroy, context);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_local_free_list(heap: *mut GCHeap, cached: &CachedAllocator) -> *mut *mut c_void {
+    // SAFETY: `heap` and `cached.allocator` are live on the main thread.
+    let list = unsafe { capi::gc_heap_allocator_local_free_list(heap, cached.allocator.as_raw()) };
+    let cached_ptr = if list.is_null() {
+        DISABLED_LOCAL_FREE_LIST
+    } else {
+        list
+    };
+    cached.local_free_list.set(cached_ptr);
+    cached_ptr
+}
+
 #[inline(always)]
-pub(super) fn allocate<T: RustCell>(
-    _main_thread: &mut MainThread<'_>,
+unsafe fn take_from_local_free_list(
+    local_free_list: *mut *mut c_void,
+    info: &InlineAllocationInfo,
+) -> Option<NonNull<c_void>> {
+    let link_mask = info.free_cell_link_mask;
+    // SAFETY: `local_free_list` and `info` point into a live `GC::Heap` whose `LocalFreeCells` words remain valid while
+    //         `heap` lives, and every cell on the list holds its link word at `free_cell_next_offset`.
+    unsafe {
+        let cursor = local_free_list.byte_add(info.local_cursor_offset).cast::<*mut c_void>();
+        let head = local_free_list.read();
+        let from_list = head.addr() & link_mask != 0;
+        let cell = if from_list {
+            head
+        } else {
+            let cursor_cell = cursor.read();
+            let end = local_free_list.byte_add(info.local_end_offset).cast::<usize>().read();
+            if cursor_cell.addr() >= end {
+                return None;
+            }
+            cursor_cell
+        };
+        let cell = NonNull::new_unchecked(cell);
+        let cell_size = local_free_list.byte_add(info.local_cell_size_offset).cast::<usize>().read();
+        let allocated_bytes = info.allocated_bytes_since_last_gc.read() + cell_size;
+        if allocated_bytes > info.gc_bytes_threshold.read() {
+            return None;
+        }
+        info.allocated_bytes_since_last_gc.write(allocated_bytes);
+        info.total_allocated_bytes
+            .write(info.total_allocated_bytes.read() + cell_size);
+        if from_list {
+            let link = cell.byte_add(info.free_cell_next_offset).cast::<usize>().read();
+            local_free_list.write(
+                cell.as_ptr()
+                    .map_addr(|address| (address & !link_mask) | (link & link_mask)),
+            );
+        } else {
+            cursor.write(cell.as_ptr().byte_add(cell_size));
+        }
+        Some(cell)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn allocate_cold<T: RustCell>(
     document: NodeRef,
-    allocator: &Allocator,
+    cached: &CachedAllocator,
     make: impl FnOnce(NodePointer) -> T,
 ) -> NodeRef {
-    // SAFETY: The document is live, and its heap is that of the main thread, whose token the caller holds.
+    // SAFETY: The document is live, and its heap is that of the main thread.
     let heap = unsafe { cell::heap_of(NonNull::from(document.cell())) };
+    let objects = node_objects();
+    if objects.inline_heap.get().is_null() {
+        bind_inline_heap(objects, heap);
+    }
+    if core::ptr::eq(heap, objects.inline_heap.get()) {
+        objects.inline_document.set(document.cell());
+        let mut local = cached.local_free_list.get();
+        if local.is_null() {
+            local = resolve_local_free_list(heap, cached);
+        }
+        if local != DISABLED_LOCAL_FREE_LIST
+            && let Some(cell) = unsafe { take_from_local_free_list(local, &objects.inline_info.get()) }
+        {
+            let cell = cell.cast::<T>();
+            // SAFETY: A NodeCell has no size, so uninitialized cell storage serves for `compress`.
+            let value = make(compress(unsafe { cell.cast::<NodeCell>().as_ref() }));
+            // SAFETY: `cell` is uninitialized storage large enough for `T`, written before any collection can occur.
+            unsafe { cell.write(value) };
+            // SAFETY: The new node is live, and the caller holds it on the stack.
+            return unsafe { NodeRef::from_cell_unchecked(cell.cast()) };
+        }
+    }
     // SAFETY: The allocator is one of objects of T. The document, which the caller holds on the stack, outlives a
     //         collection the allocation runs, and `make` neither allocates nor reads the cell.
     let object = unsafe {
-        cell::allocate_with(heap, allocator, |cell: NonNull<T>| {
+        cell::allocate_with(heap, &cached.allocator, |cell: NonNull<T>| {
             // SAFETY: A NodeCell has no size, so the uninitialized storage is one.
             make(compress(cell.cast::<NodeCell>().as_ref()))
         })
     };
     // SAFETY: The new node is live, and the caller holds it on the stack.
     unsafe { NodeRef::from_cell_unchecked(object.cast()) }
+}
+
+/// Allocates a node of `T` in the heap of `document`, whose value `make` makes from its node pointer, with `cached`,
+/// which must be one of objects of `T`. Can collect garbage, which `make` cannot.
+#[inline(always)]
+pub(super) fn allocate<T: RustCell>(
+    _main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    cached: &CachedAllocator,
+    make: impl FnOnce(NodePointer) -> T,
+) -> NodeRef {
+    let objects = node_objects();
+    if core::ptr::eq(document.cell(), objects.inline_document.get()) {
+        let mut local = cached.local_free_list.get();
+        if local.is_null() {
+            local = resolve_local_free_list(objects.inline_heap.get(), cached);
+        }
+        if local != DISABLED_LOCAL_FREE_LIST
+            && let Some(cell) = unsafe { take_from_local_free_list(local, &objects.inline_info.get()) }
+        {
+            let cell = cell.cast::<T>();
+            // SAFETY: A NodeCell has no size, so uninitialized cell storage serves for `compress`.
+            let value = make(compress(unsafe { cell.cast::<NodeCell>().as_ref() }));
+            // SAFETY: `cell` is uninitialized storage large enough for `T`, written before any collection can occur.
+            unsafe { cell.write(value) };
+            // SAFETY: The new node is live, and the caller holds it on the stack.
+            return unsafe { NodeRef::from_cell_unchecked(cell.cast()) };
+        }
+    }
+    allocate_cold(document, cached, make)
 }
 
 /// Implements what every object type has alike: its Trace, which traces its fields and then has C++ visit the slots,

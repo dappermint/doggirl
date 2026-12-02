@@ -30,6 +30,7 @@ pub fn clear(bits: &mut CellBits, index: usize) {
     bits[index / 64] &= !bit(index);
 }
 
+#[cfg(test)]
 pub fn count(bits: &CellBits) -> usize {
     bits.iter().map(|word| word.count_ones() as usize).sum()
 }

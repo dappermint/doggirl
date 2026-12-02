@@ -213,6 +213,18 @@ static bool store_resized_primitive_storage(PrimitiveStorage const& storage, Err
     return true;
 }
 
+namespace GC {
+
+void mark_cell_needs_finalization(Cell const* cell)
+{
+    static_assert(offsetof(FFI::BlockDescriptor, has_cells_needing_finalization) == 232);
+    auto& descriptor = block_descriptor_for(cell);
+    if (!descriptor.has_cells_needing_finalization)
+        descriptor.has_cells_needing_finalization = true;
+}
+
+}
+
 extern "C" {
 
 // Where a heap keeps the identity hashes of the cells that moved, for LibGC's Rust core.
@@ -350,6 +362,11 @@ void gc_heap_register_sweep_callback(GCHeap* heap, GCCallback callback, void* co
     as_heap(heap).register_sweep_callback([callback, context] { callback(context); });
 }
 
+void gc_heap_register_destroy_callback(GCHeap* heap, GCCallback callback, void* context)
+{
+    as_heap(heap).register_destroy_callback([callback, context] { callback(context); });
+}
+
 void gc_heap_did_allocate_external_memory(GCHeap* heap, size_t size)
 {
     as_heap(heap).did_allocate_external_memory(size);
@@ -385,6 +402,16 @@ void gc_allocator_set_movable(GCAllocator* allocator)
 {
     VERIFY(!reinterpret_cast<CAPICellAllocator*>(allocator)->is_large());
     reinterpret_cast<CAPICellAllocator*>(allocator)->set_movable();
+}
+
+void gc_allocator_set_conditional_finalize(GCAllocator* allocator)
+{
+    reinterpret_cast<CAPICellAllocator*>(allocator)->set_conditional_finalize();
+}
+
+void gc_cell_mark_needs_finalization(GCCell const* cell)
+{
+    GC::mark_cell_needs_finalization(reinterpret_cast<Cell const*>(cell));
 }
 
 void gc_allocator_set_large(GCAllocator* allocator)

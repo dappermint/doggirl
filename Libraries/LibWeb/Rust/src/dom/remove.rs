@@ -42,7 +42,7 @@ pub(crate) fn remove(main_thread: &mut MainThread<'_>, node: NodeRef, suppress_o
 
     // NB: The callback does what the removal does for the editing history, the page, list numbering, slots, layout and
     //     the style engine while the subtree still stands where it did, see hooks::prepare_removal().
-    let facts = hooks::prepare_removal(main_thread, node, parent, None);
+    let mut facts = hooks::prepare_removal(main_thread, node, parent, None);
 
     // 3. Run the live range pre-remove steps, given node.
     live_range_pre_remove_steps(main_thread, node);
@@ -70,14 +70,8 @@ pub(crate) fn remove(main_thread: &mut MainThread<'_>, node: NodeRef, suppress_o
     //     2. Run assign slottables for a tree with node.
     assign_slots_and_finish_unlinking(main_thread, node, parent, parent_root, facts);
 
-    run_removing_steps_for_subtree(
-        main_thread,
-        node,
-        parent,
-        parent_root,
-        facts.was_tracked_by_style_engine,
-        facts.fast_skip_text_removing_steps,
-    );
+    facts.parent_in_inert_html_subtree = crate::dom::steps::nearest_html_element_is_inert(parent);
+    run_removing_steps_for_subtree(main_thread, node, parent, parent_root, facts);
 
     // 15. Add transient registered observers given node and parent.
     add_transient_registered_observers(main_thread, node, parent);
@@ -118,6 +112,7 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
     // NB: The callback tells the editing history and consumes the deferred style change events, once for all of the
     //     children.
     let mut children_removal = hooks::begin_removing_all_children(main_thread, parent);
+    children_removal.parent_in_inert_html_subtree = crate::dom::steps::nearest_html_element_is_inert(parent);
     let parent_root = parent.root();
 
     // 3. Run the live range pre-remove steps, given node.
@@ -161,14 +156,7 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
         //     node, callback name "disconnectedCallback", and « ».
         // 13. Run the removing steps with node, true, and parent.
         // 14. For each shadow-including descendant descendant of node, in shadow-including tree order: ...
-        run_removing_steps_for_subtree(
-            main_thread,
-            node,
-            parent,
-            parent_root,
-            facts.was_tracked_by_style_engine,
-            facts.fast_skip_text_removing_steps,
-        );
+        run_removing_steps_for_subtree(main_thread, node, parent, parent_root, facts);
 
         // 15. Add transient registered observers given node and parent.
         add_transient_registered_observers(main_thread, node, parent);
@@ -241,8 +229,7 @@ fn run_removing_steps_for_subtree(
     node: NodeRef,
     parent: NodeRef,
     parent_root: NodeRef,
-    was_tracked_by_style_engine: bool,
-    fast_skip_text_removing_steps: bool,
+    facts: RemovalFacts,
 ) {
     // 11. Let isParentConnected be parent’s connected.
     // 12. If node is custom and isParentConnected is true, then enqueue a custom element callback reaction with node,
@@ -252,20 +239,35 @@ fn run_removing_steps_for_subtree(
     //         same goes for each descendant below, whose removing steps run before its reaction is enqueued.
     // OPTIMIZATION: The cores tell which nodes of a subtree the style engine did not track the removing steps have
     //               nothing to do for, see steps.rs. Neither is such a node custom with a connected parent.
-    let steps_may_do_something = |node| {
-        if connected_removing_steps_do_nothing(node, fast_skip_text_removing_steps) {
+    let steps_may_do_something = |n| {
+        if connected_removing_steps_do_nothing(n, &facts) {
             return false;
         }
-        was_tracked_by_style_engine || !removing_steps_do_nothing(node, parent, parent_root)
+        facts.was_tracked_by_style_engine || !removing_steps_do_nothing(n, parent, parent_root)
     };
     // NB: A subtree that leaves a connected tree becomes disconnected as a whole, and the elements with IDs in it
     //     leave the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any removing
     //     steps run, since those can ask about nodes that come later in the subtree.
     if parent_root.is_connected() {
-        for_each_shadow_including_inclusive_descendant(node, &mut |inclusive_descendant| {
-            inclusive_descendant.core().set_is_connected(false);
-            id_map::element_disconnected(main_thread, inclusive_descendant, parent_root);
-        });
+        let mut any_needs_cxx = false;
+        let mut current = Some(node);
+        while let Some(descendant) = current {
+            descendant.core().set_is_connected(false);
+            id_map::element_disconnected(main_thread, descendant, parent_root);
+            if let Some(shadow_root) = descendant.shadow_root() {
+                any_needs_cxx = true;
+                for_each_shadow_including_inclusive_descendant(shadow_root, &mut |sr_descendant| {
+                    sr_descendant.core().set_is_connected(false);
+                    id_map::element_disconnected(main_thread, sr_descendant, parent_root);
+                });
+            } else if !connected_removing_steps_do_nothing(descendant, &facts) {
+                any_needs_cxx = true;
+            }
+            current = descendant.next_in_subtree(node);
+        }
+        if !any_needs_cxx {
+            return;
+        }
     }
     if steps_may_do_something(node) {
         hooks::run_removing_steps(
@@ -274,7 +276,7 @@ fn run_removing_steps_for_subtree(
             IsSubtreeRoot::Yes,
             parent,
             parent_root,
-            was_tracked_by_style_engine,
+            facts.was_tracked_by_style_engine,
             false,
         );
     }
@@ -294,7 +296,7 @@ fn run_removing_steps_for_subtree(
             IsSubtreeRoot::No,
             parent,
             parent_root,
-            was_tracked_by_style_engine,
+            facts.was_tracked_by_style_engine,
             is_parent_connected,
         );
     });

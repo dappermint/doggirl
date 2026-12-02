@@ -13,7 +13,8 @@ namespace Web::DOM {
 AttributeList::~AttributeList()
 {
     // NB: libweb_rust defines this layout (see Rust/src/dom/element_core.rs), which it asserts too.
-    static_assert(sizeof(AttributeList) == 8 && alignof(AttributeList) == 8);
+    static_assert(sizeof(AttributeList) == 56 && alignof(AttributeList) == 8);
+    static_assert(inline_capacity == RustFFI::ATTRIBUTE_LIST_INLINE_CAPACITY);
     static_assert(sizeof(Header) == 8 && alignof(Header) == 4);
     static_assert(offsetof(Header, size) == 0);
     static_assert(offsetof(Header, capacity) == 4);
@@ -28,19 +29,19 @@ AttributeList::~AttributeList()
 
 size_t AttributeList::capacity() const
 {
-    return m_list ? (m_list->capacity & ~RustFFI::ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP) : 0;
+    return is_inline() ? inline_capacity : (m_list->capacity & ~RustFFI::ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP);
 }
 
 size_t AttributeList::allocation_size() const
 {
-    if (!m_list)
+    if (is_inline())
         return 0;
     return (attribute_map_slot() ? RustFFI::ATTRIBUTE_LIST_PREFIX_SIZE : 0) + sizeof(Header) + capacity() * sizeof(Attribute);
 }
 
 GC::Member<NamedNodeMap>* AttributeList::attribute_map_slot() const
 {
-    if (!m_list || !(m_list->capacity & RustFFI::ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP))
+    if (is_inline() || !(m_list->capacity & RustFFI::ATTRIBUTE_LIST_HAS_ATTRIBUTE_MAP))
         return nullptr;
     // NB: The list keeps the field just before its header.
     return reinterpret_cast<GC::Member<NamedNodeMap>*>(reinterpret_cast<u8*>(m_list) - RustFFI::ATTRIBUTE_LIST_PREFIX_SIZE);

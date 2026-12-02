@@ -539,6 +539,10 @@ Heap::~Heap()
     // A root that outlives its heap would reach into freed memory when it goes.
     VERIFY(m_roots.is_empty());
 
+    for (auto& callback : m_destroy_callbacks)
+        callback();
+    m_destroy_callbacks.clear();
+
     FFI::rust_gc_identity_hashes_destroy(m_identity_hashes);
     m_identity_hashes = nullptr;
 
@@ -1491,6 +1495,8 @@ void Heap::evacuate()
         for (auto& cell_move : moves) {
             cell_move.to = allocate_destination_for_moved_cell(allocator);
             set_marked(cell_move.to);
+            if (block_descriptor_for(cell_move.from).has_cells_needing_finalization)
+                block_descriptor_for(cell_move.to).has_cells_needing_finalization = true;
             stats.moved.add(cell_size);
         }
         FFI::rust_gc_evacuation_forward_cells(m_evacuation, moves.data(), moves.size(), cell_size);
@@ -1804,6 +1810,11 @@ void Heap::enqueue_post_move_task(AK::Function<void()> task)
 void Heap::register_sweep_callback(AK::Function<void()> callback)
 {
     m_sweep_callbacks.append(move(callback));
+}
+
+void Heap::register_destroy_callback(AK::Function<void()> callback)
+{
+    m_destroy_callbacks.append(move(callback));
 }
 
 void Heap::gather_roots(ConservativeScanOrigin const& origin, HashMap<Cell*, HeapRoot>& roots, Vector<StackFrameInfo>* out_stack_frames, IncludeIncomingCrossHeapMembers include_incoming_cross_heap_members)
@@ -2157,17 +2168,29 @@ void Heap::mark_cell_allocated_during_incremental_sweep(Cell& cell)
 
 void Heap::finalize_unmarked_cells()
 {
-    for_each_block([&](auto& block) {
-        auto* finalize = block.type_info().finalize;
+    for (auto& allocator : m_all_cell_allocators) {
+        auto* finalize = allocator.type_info().finalize;
         if (!finalize)
+            continue;
+        bool const conditional = allocator.is_conditional_finalize();
+        allocator.for_each_block([&](auto& block) {
+            auto& descriptor = block_descriptor_for(&block);
+            if (conditional && !descriptor.has_cells_needing_finalization)
+                return IterationDecision::Continue;
+            auto first_cell = bit_cast<FlatPtr>(&block) + HeapBlock::cells_offset();
+            size_t const word_count = (descriptor.first_cell_index + descriptor.cell_count + 63) / 64;
+            VERIFY(word_count <= FFI::CELL_BITMAP_WORDS);
+            for (size_t word = 0; word < word_count; ++word) {
+                u64 dead = descriptor.allocated[word] & ~__atomic_load_n(&descriptor.marked[word], __ATOMIC_RELAXED);
+                while (dead) {
+                    size_t index = word * 64 + count_trailing_zeroes(dead);
+                    dead &= dead - 1;
+                    finalize(bit_cast<Cell*>(first_cell + (index - descriptor.first_cell_index) * descriptor.cell_size));
+                }
+            }
             return IterationDecision::Continue;
-        auto& descriptor = block_descriptor_for(&block);
-        for_each_allocated_cell(block, [&](Cell* cell) {
-            if (!is_marked(descriptor, cell))
-                finalize(cell);
         });
-        return IterationDecision::Continue;
-    });
+    }
 }
 
 void Heap::sweep_weak_blocks()

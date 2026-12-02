@@ -24,6 +24,7 @@ use core::ptr::NonNull;
 use super::attr;
 use super::collection::collection_attributes_changed;
 use super::element_core::ELEMENT_EXTRA_HAS_CLASS_LIST;
+use super::element_core::ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
 use super::element_steps;
@@ -333,14 +334,31 @@ fn append_an_attribute_named(
     handle_attribute_changes(main_thread, element, name, None, Some(new_value.raw_identity()));
 }
 
+#[inline(always)]
+fn mark_insertion_relevant_attr_if_needed(core: &super::element_core::ElementCore, local_name: &super::strings::FlyStringField) {
+    let ak::Utf16StringUnits::Ascii(bytes) = local_name.units() else {
+        return;
+    };
+    if matches!(
+        bytes,
+        b"nonce" | b"autofocus" | b"dir" | b"style" | b"inert" | b"form" | b"name"
+    ) {
+        core.set_extra_flags(core.extra_flags() | ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR);
+    }
+}
+
 /// Appends an attribute named `name` whose value is `value`, whose references pass to the list, to `element`'s attribute
 /// list, and adds its local name to the subtree name filters.
 pub(super) fn append_to_attribute_list(element: NodeRef, name: NonNull<QualifiedNameImpl>, value: ak::Utf16String) {
     // SAFETY: The list's reference keeps the name's parts, and so its local name, alive.
-    add_to_subtree_name_filter(element, unsafe {
-        name_filter_bit(name.as_ref().local_name().raw_identity())
-    });
-    let core = element.element_core().expect("only an element has attributes");
+    let (filter_bit, core) = unsafe {
+        let local_name = name.as_ref().local_name();
+        let bit = name_filter_bit(local_name.raw_identity());
+        let core = element.element_core().expect("only an element has attributes");
+        mark_insertion_relevant_attr_if_needed(core, local_name);
+        (bit, core)
+    };
+    add_to_subtree_name_filter(element, filter_bit);
     // SAFETY: Nothing borrows an attribute of the list.
     unsafe { core.attribute_list().append(name, value) };
 }
@@ -1101,6 +1119,8 @@ pub unsafe extern "C" fn rust_dom_append_detached_attribute_raw(
     // SAFETY: The caller keeps the name's parts alive for the call.
     let name = hold_qualified_name(unsafe { name.as_ref() });
     let core = element.element_core().expect("only an element has attributes");
+    // SAFETY: `name` stays live for the call.
+    mark_insertion_relevant_attr_if_needed(core, unsafe { name.as_ref().local_name() });
     core.subtree_name_filter_cell()
         .set(core.subtree_name_filter() | name_filter_bit);
     // SAFETY: Nothing borrows an attribute of the list.

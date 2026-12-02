@@ -66,6 +66,8 @@ TEST_CASE(blocks_stay_out_of_the_region_guards)
 
 TEST_CASE(decommitted_block_can_be_reused)
 {
+    auto cold_block_age = GC::BlockAllocator::set_cold_block_age_for_testing(AK::Duration::from_milliseconds(10));
+    ScopeGuard restore_cold_block_age = [&] { GC::BlockAllocator::set_cold_block_age_for_testing(cold_block_age); };
     GC::BlockAllocator allocator;
 
     auto* block = static_cast<u8*>(allocator.allocate_block("decommit"));

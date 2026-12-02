@@ -239,7 +239,12 @@ private:
     void set_main_world_wrapper_is_preserved(bool value) { set_preservation_flag(MainWorldWrapperIsPreserved, value); }
     bool has_non_main_world_preserved_wrappers() const { return embedder_flags() & HasNonMainWorldPreservedWrappers; }
     void set_has_non_main_world_preserved_wrappers(bool value) { set_preservation_flag(HasNonMainWorldPreservedWrappers, value); }
-    void set_preservation_flag(PreservationFlag flag, bool value) { set_embedder_flags(static_cast<u8>(value ? (embedder_flags() | flag) : (embedder_flags() & ~flag))); }
+    void set_preservation_flag(PreservationFlag flag, bool value)
+    {
+        set_embedder_flags(static_cast<u8>(value ? (embedder_flags() | flag) : (embedder_flags() & ~flag)));
+        if (value && flag == HasNonMainWorldPreservedWrappers)
+            GC::mark_cell_needs_finalization(this);
+    }
     void clear_preserved_wrappers(WrapperWorld const&);
 };
 

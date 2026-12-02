@@ -100,6 +100,8 @@ fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
     slot.generation = (slot.generation % MAX_GENERATION) + 1;
     slot.node = Some(NonNull::from(node.cell()));
     node_slot.set(index);
+    // SAFETY: The node is live, and the node directory slot must be released on finalization.
+    unsafe { libgc_api::capi::gc_cell_mark_needs_finalization(core::ptr::from_ref(node.cell()).cast()) };
     unique_id_of_slot(directory, index)
 }
 

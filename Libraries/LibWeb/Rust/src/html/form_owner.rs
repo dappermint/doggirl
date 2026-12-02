@@ -188,6 +188,12 @@ fn association<'a>(element: NodeRef) -> Option<&'a FormAssociation> {
     rare_extras(element).map(|extras| &extras.form_association)
 }
 
+/// Whether `element` currently has a `FormAssociation` in rare extras.
+#[inline(always)]
+pub(crate) fn has_form_owner_or_association(element: NodeRef) -> bool {
+    association(element).is_some()
+}
+
 /// The form owner of `element`, a form-associated element.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
 #[inline(always)]

@@ -54,6 +54,7 @@ use super::node_class::RUST_OWNED_ELEMENT_CLASS_INDICES;
 use super::node_class::RUST_OWNED_ELEMENT_CLASSES;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
+use super::node_objects::CachedAllocator;
 use super::node_objects::allocate;
 use super::node_ref::NodeRef;
 use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
@@ -129,9 +130,19 @@ pub struct ElementObjectHooks {
 /// if any, and its creation steps, if any.
 struct ElementClass {
     vtables: ElementClassVtables,
-    allocator: Allocator,
+    allocator: CachedAllocator,
     payload: Option<&'static PayloadClass>,
     creation_steps: Option<CreationStep>,
+}
+
+pub(super) fn clear_local_free_lists() {
+    // SAFETY: Called only on the main thread when tearing down the cached `GC::Heap`.
+    let Some(objects) = (unsafe { (*ELEMENT_OBJECTS.0.get()).as_ref() }) else {
+        return;
+    };
+    for class in &objects.classes {
+        class.allocator.clear_local_free_list();
+    }
 }
 
 /// The hooks C++ registers, and the classes, which live for the rest of the process.
@@ -312,7 +323,7 @@ impl<P: RustPayload> HTMLElementObjectWithPayload<P> {
 /// A class of HTML elements whose payload Rust defines: the type info of its elements, and how to allocate one.
 pub(crate) struct PayloadClass {
     type_info: CellTypeInfo,
-    allocate: fn(&mut MainThread<'_>, NodeRef, &Allocator, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
+    allocate: fn(&mut MainThread<'_>, NodeRef, &CachedAllocator, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
 }
 
 /// The class of the HTML elements whose payload is `P`.
@@ -332,7 +343,7 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
 fn allocate_with_payload<P: RustPayload>(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
-    allocator: &Allocator,
+    allocator: &CachedAllocator,
     html_element: &dyn Fn(NodePointer) -> HTMLElementPrefix,
 ) -> NodeRef {
     allocate(main_thread, document, allocator, |node| HTMLElementObjectWithPayload {
@@ -554,7 +565,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             );
         }
         // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
-        let allocator = unsafe { allocator_of_class(&type_infos[index], name, flags) };
+        let allocator = CachedAllocator::new(unsafe { allocator_of_class(&type_infos[index], name, flags) });
         ElementClass {
             vtables,
             allocator,
@@ -587,6 +598,10 @@ unsafe fn allocator_of_class(type_info: &'static CellTypeInfo, name: &'static st
     if flags & (NODE_OBJECT_PAYLOAD_HAS_EDGES | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY) != 0 {
         // SAFETY: The allocator is live, and no heap allocated from it yet.
         unsafe { capi::gc_allocator_set_traced_on_owner_thread_only(allocator.as_raw()) };
+    }
+    if flags & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE == 0 {
+        // SAFETY: Classes without a C++ payload finalizer only finalize when C++ or node directory slots opt in.
+        unsafe { capi::gc_allocator_set_conditional_finalize(allocator.as_raw()) };
     }
     allocator
 }
@@ -832,6 +847,6 @@ pub unsafe extern "C" fn rust_dom_create_element_with_state(
 }
 
 // NB: The C++ layout classes assert that they have the sizes and alignments of these.
-const _: () = assert!(size_of::<ElementObject>() == 296 && align_of::<ElementObject>() == 8);
-const _: () = assert!(size_of::<HTMLElementObject>() == 320 && align_of::<HTMLElementObject>() == 8);
-const _: () = assert!(size_of::<MathMLElementObject>() == 304 && align_of::<MathMLElementObject>() == 8);
+const _: () = assert!(size_of::<ElementObject>() == 344 && align_of::<ElementObject>() == 8);
+const _: () = assert!(size_of::<HTMLElementObject>() == 368 && align_of::<HTMLElementObject>() == 8);
+const _: () = assert!(size_of::<MathMLElementObject>() == 352 && align_of::<MathMLElementObject>() == 8);

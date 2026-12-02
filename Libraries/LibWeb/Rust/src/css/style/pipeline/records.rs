@@ -2389,6 +2389,24 @@ impl Record {
             dependency_flags: self.facts().publication_dependency_flags(),
         }
     }
+
+    /// Whether this record names any CSS anchors or animation timelines (checked before bypassing C++ `removed_from`).
+    #[inline(always)]
+    pub(crate) fn has_anchor_names_or_timelines(&self) -> bool {
+        // SAFETY: `self.payloads` holds live references to the record's style group payloads.
+        unsafe {
+            let anchor = &*self.payloads[group_index::ANCHOR]
+                .as_ptr()
+                .cast::<crate::css::computed_value_types::AnchorValues>();
+            if !anchor.anchor_names.as_slice().is_empty() {
+                return true;
+            }
+            let animation = &*self.payloads[group_index::ANIMATION]
+                .as_ptr()
+                .cast::<crate::css::computed_value_types::AnimationValues>();
+            crate::css::style_compute::rust_animation_values_declare_timelines(animation)
+        }
+    }
 }
 
 impl<'a> Records<'a> {
