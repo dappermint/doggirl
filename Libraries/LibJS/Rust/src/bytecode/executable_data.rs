@@ -729,17 +729,6 @@ impl ExecutableData {
     }
 
     #[cfg(all(not(test), feature = "jit"))]
-    pub(crate) fn shared_has_unexpected_value_exit(&self, pc: u32) -> bool {
-        let Some(mutex) = self.shared_jit_learning() else {
-            return false;
-        };
-        let learning = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        learning
-            .exit_sites
-            .contains(&(pc, libjs_jit::code::ExitKind::UnexpectedValue))
-    }
-
-    #[cfg(all(not(test), feature = "jit"))]
     pub(crate) fn cached_captured_binding_accesses(&self) -> Option<Arc<crate::jit::code::CapturedBindingAccesses>> {
         let mutex = self.shared_jit_learning()?;
         let learning = mutex.lock().unwrap_or_else(PoisonError::into_inner);

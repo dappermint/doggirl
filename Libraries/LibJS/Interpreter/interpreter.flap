@@ -3356,7 +3356,11 @@ handler GetById(
         goto_handler(pc);
     };
 
-    let invoke_accessor = |accessor_value: Value, receiver_object: Object, property_cache: PropertyLookupCache| @cold {
+    let invoke_accessor = |accessor_value: Value, receiver_object: Object, property_cache: PropertyLookupCache, is_polymorphic: u64| @cold {
+        let accessor_slow = || @cold {
+            guard is_polymorphic == 0 else try_cache;
+            goto invoke_accessor_slow();
+        };
         let accessor: Accessor = unbox_object(accessor_value);
         let getter = accessor.getter;
         guard getter != 0 else {
@@ -3367,16 +3371,16 @@ handler GetById(
         };
         let function: Object = alias(getter);
         let flags = function.flags;
-        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else invoke_accessor_slow;
+        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else accessor_slow;
 
         if flags has OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION {
             if property_cache.getter == getter {
-                guard let result = load_direct_getter_value(function, receiver_object) else invoke_accessor_slow;
+                guard let result = load_direct_getter_value(function, receiver_object) else accessor_slow;
                 record_cache_value_feedback(cache, result);
                 store(dst, result);
                 dispatch_next;
             }
-            goto invoke_accessor_slow();
+            goto accessor_slow();
         }
 
         let raw_native_function: RawNativeFunction = alias(function);
@@ -3393,11 +3397,11 @@ handler GetById(
         let native_frame: ExecutionContext = alias(frame_base);
         let native_frame_end: u64 = frame_base + SIZEOF_EXECUTION_CONTEXT;
         assert(native_frame_end >= frame_base);
-        guard native_frame_end <= native_stack_limit else invoke_accessor_slow;
+        guard native_frame_end <= native_stack_limit else accessor_slow;
         let native_limit_vm = current_vm();
         let machine_stack_limit: u64 = native_limit_vm.stack_base + VM_STACK_SPACE_LIMIT;
         assert(machine_stack_limit >= native_limit_vm.stack_base);
-        guard machine_stack_limit <= fp else invoke_accessor_slow;
+        guard machine_stack_limit <= fp else accessor_slow;
         let native_stack_update_vm = current_vm();
         native_stack_update_vm.interpreter_stack_top = native_frame_end;
         # RawNativeFunction is the zero-valued native function table type.
@@ -3502,14 +3506,14 @@ handler GetById(
             let entry_prototype_chain_validity = entry.prototype_chain_validity;
             guard entry_prototype_chain_validity != 0 else try_cache;
             guard entry_prototype_chain_validity.valid != 0 else try_cache;
-            goto load_polymorphic_value(entry_prototype, entry);
+            goto load_polymorphic_value(entry_prototype, object, entry);
         };
-        goto load_polymorphic_value(object, entry);
+        goto load_polymorphic_value(object, object, entry);
     };
 
-    let load_polymorphic_value = |holder: Object, entry: PropertyLookupCache| {
+    let load_polymorphic_value = |holder: Object, object: Object, entry: PropertyLookupCache| {
         let polymorphic_value = holder.named_properties[entry.property_offset];
-        guard polymorphic_value is not Value<Accessor> else try_cache;
+        guard polymorphic_value is not Value<Accessor> else invoke_accessor(polymorphic_value, object, entry, 1);
         record_cache_value_feedback(cache, polymorphic_value);
         store(dst, polymorphic_value);
         dispatch_next;
@@ -3529,7 +3533,7 @@ handler GetById(
     let load_cached_value = |holder: Object, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
         guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let value = holder.named_properties[property_cache.property_offset];
-        guard value is not Value<Accessor> else invoke_accessor(value, object, property_cache);
+        guard value is not Value<Accessor> else invoke_accessor(value, object, property_cache, 0);
         record_cache_value_feedback(cache, value);
         store(dst, value);
         dispatch_next;
@@ -3913,16 +3917,45 @@ handler GetLength(
 
     record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_OTHER_ELEMENTS);
     let shape = object.shape;
+    let load_length_value = |holder: Object, entry: PropertyLookupCache| {
+        let value = holder.named_properties[entry.property_offset];
+        guard value is not Value<Accessor> else slow;
+        record_cache_value_feedback(cache, value);
+        store(dst, value);
+        dispatch_next;
+    };
+    let use_length_entry = |entry_object: Object, entry: PropertyLookupCache, entry_shape: Shape| {
+        guard entry.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else slow;
+        guard entry.shape_dictionary_generation == entry_shape.dictionary_generation else slow;
+        let entry_prototype = entry.prototype;
+        guard entry_prototype == 0 else @cold {
+            let entry_prototype_chain_validity = entry.prototype_chain_validity;
+            guard entry_prototype_chain_validity != 0 else slow;
+            guard entry_prototype_chain_validity.valid != 0 else slow;
+            goto load_length_value(entry_prototype, entry);
+        };
+        goto load_length_value(entry_object, entry);
+    };
+    let try_polymorphic_entries = |poly_object: Object, poly_shape: Shape| {
+        let polymorphic_executable = exec_ctx.executable;
+        let tagged_cache: u64 = alias(polymorphic_executable.property_lookup_caches[load(cache)]);
+        let cache_tag = tagged_cache & PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK;
+        guard cache_tag == PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG else slow;
+        let first_entry: u64 = tagged_cache & PROPERTY_LOOKUP_CACHE_DATA_POINTER_MASK;
+        let second_entry_address: u64 = first_entry + PROPERTY_LOOKUP_CACHE_ENTRY_SIZE;
+        let second_entry: PropertyLookupCache = alias(second_entry_address);
+        guard second_entry.shape != poly_shape else use_length_entry(poly_object, second_entry, poly_shape);
+        let third_entry_address: u64 = second_entry_address + PROPERTY_LOOKUP_CACHE_ENTRY_SIZE;
+        let third_entry: PropertyLookupCache = alias(third_entry_address);
+        guard third_entry.shape != poly_shape else use_length_entry(poly_object, third_entry, poly_shape);
+        let fourth_entry_address: u64 = third_entry_address + PROPERTY_LOOKUP_CACHE_ENTRY_SIZE;
+        let fourth_entry: PropertyLookupCache = alias(fourth_entry_address);
+        guard fourth_entry.shape != poly_shape else use_length_entry(poly_object, fourth_entry, poly_shape);
+        goto slow();
+    };
     guard let property_cache = load_property_lookup_cache(cache) else slow;
-    guard property_cache.shape == shape else slow;
-    guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else slow;
-    guard property_cache.prototype == 0 else slow;
-    guard property_cache.shape_dictionary_generation == shape.dictionary_generation else slow;
-    let value = object.named_properties[property_cache.property_offset];
-    guard value is not Value<Accessor> else slow;
-    record_cache_value_feedback(cache, value);
-    store(dst, value);
-    dispatch_next;
+    guard property_cache.shape == shape else try_polymorphic_entries(object, shape);
+    goto use_length_entry(object, property_cache, shape);
 }
 
 handler GetLengthWithThis(

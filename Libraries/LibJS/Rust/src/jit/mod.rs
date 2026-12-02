@@ -553,10 +553,14 @@ impl JitState {
                 let allocator = Rc::new(RefCell::new(CodeAllocator::default()));
                 #[cfg(not(windows))]
                 let allocator = Rc::clone(&self.code_allocator);
-                let memory =
-                    ExecutableMemory::allocate(&allocator, &[&code[..]], &["entry trampoline"], self.options.perf_map)
-                        .pop()
-                        .expect("one code was allocated");
+                let memory = ExecutableMemory::allocate(
+                    &allocator,
+                    &[executable_memory::CodeBlock::all(&code[..])],
+                    &["entry trampoline"],
+                    self.options.perf_map,
+                )
+                .pop()
+                .expect("one code was allocated");
                 // SAFETY: The code is the entry trampoline, with its calling convention.
                 let trampoline = unsafe { core::mem::transmute::<*const u8, EntryTrampoline>(memory.address()) };
                 (memory, trampoline)
@@ -572,7 +576,7 @@ impl JitState {
                     .expect("the call stub compiles")?;
                 ExecutableMemory::allocate(
                     &self.code_allocator,
-                    &[&code[..]],
+                    &[executable_memory::CodeBlock::all(&code[..])],
                     &["call stub"],
                     self.options.perf_map,
                 )
@@ -591,7 +595,7 @@ impl JitState {
                         .expect("the call forwarding stub compiles")?;
                 ExecutableMemory::allocate(
                     &self.code_allocator,
-                    &[&code[..]],
+                    &[executable_memory::CodeBlock::all(&code[..])],
                     &["call forwarding stub"],
                     self.options.perf_map,
                 )
@@ -610,7 +614,7 @@ impl JitState {
                         .expect("the get_by_id accessor stub compiles")?;
                 ExecutableMemory::allocate(
                     &self.code_allocator,
-                    &[&code[..]],
+                    &[executable_memory::CodeBlock::all(&code[..])],
                     &["get_by_id accessor stub"],
                     self.options.perf_map,
                 )
@@ -629,7 +633,7 @@ impl JitState {
                         .expect("the put_by_value setter stub compiles")?;
                 ExecutableMemory::allocate(
                     &self.code_allocator,
-                    &[&code[..]],
+                    &[executable_memory::CodeBlock::all(&code[..])],
                     &["put_by_value setter stub"],
                     self.options.perf_map,
                 )
@@ -647,7 +651,7 @@ impl JitState {
                     .expect("the construct stub compiles")?;
                 ExecutableMemory::allocate(
                     &self.code_allocator,
-                    &[&code[..]],
+                    &[executable_memory::CodeBlock::all(&code[..])],
                     &["construct stub"],
                     self.options.perf_map,
                 )

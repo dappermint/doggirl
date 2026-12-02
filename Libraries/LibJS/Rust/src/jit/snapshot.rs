@@ -112,6 +112,8 @@ pub(crate) struct SnapshotScratch {
     shared_call_flags: Vec<u8>,
     shared_call_value: Vec<u16>,
     shared_max_cache_sizes: Vec<u8>,
+    shared_exit_sites: Vec<(u32, ExitKind)>,
+    shared_shape_exit_sizes: Vec<(u32, u8)>,
     changed_captured_bindings: Vec<EnvironmentCoordinate>,
 }
 
@@ -126,6 +128,8 @@ impl SnapshotScratch {
         self.shared_call_flags.clear();
         self.shared_call_value.clear();
         self.shared_max_cache_sizes.clear();
+        self.shared_exit_sites.clear();
+        self.shared_shape_exit_sizes.clear();
         self.changed_captured_bindings.clear();
     }
 
@@ -1636,6 +1640,8 @@ impl SnapshotBuilder<'_> {
         self.scratch.shared_call_flags.clear();
         self.scratch.shared_call_value.clear();
         self.scratch.shared_max_cache_sizes.clear();
+        self.scratch.shared_exit_sites.clear();
+        self.scratch.shared_shape_exit_sizes.clear();
         let caches_slice = executable.property_lookup_caches();
 
         // NB: Value feedback is only up to date once the values the interpreter recorded since the last update are
@@ -1657,6 +1663,14 @@ impl SnapshotBuilder<'_> {
                         self.scratch
                             .shared_max_cache_sizes
                             .extend_from_slice(&learning.max_property_cache_sizes);
+                    }
+                    if !learning.exit_sites.is_empty() {
+                        self.scratch.shared_exit_sites.extend_from_slice(&learning.exit_sites);
+                    }
+                    if !learning.shape_exit_cache_sizes.is_empty() {
+                        self.scratch
+                            .shared_shape_exit_sizes
+                            .extend_from_slice(&learning.shape_exit_cache_sizes);
                     }
                     if learning.has_feedback {
                         if had_prior_feedback || local_feedback.is_none() {
@@ -1880,8 +1894,11 @@ impl SnapshotBuilder<'_> {
                     List::empty()
                 }
             } else {
-                self.snapshot
-                    .add(&executable.jit_exit_sites_for_recompile_with_shared(self.use_shared_learning))
+                let sites = executable.jit_exit_sites_for_recompile_with_shared_slices(
+                    &self.scratch.shared_exit_sites,
+                    &self.scratch.shared_shape_exit_sizes,
+                );
+                self.snapshot.add(&sites)
             },
             builtin_exit_sites: if entry.function.is_none() {
                 let sites = executable.map_jit_builtin_exit_sites(|builtin, pc, kind| (self.cell(builtin), pc, kind));
@@ -1991,7 +2008,7 @@ impl SnapshotBuilder<'_> {
             return List::empty();
         }
         let has_local_exits = executable.jit_exit_site_count() != 0;
-        let has_shared_exits = self.use_shared_learning && executable.code().shared_jit_learning().is_some();
+        let has_shared_exits = !self.scratch.shared_exit_sites.is_empty();
         self.scratch.changed_captured_bindings.clear();
         if has_local_exits || has_shared_exits {
             let exit_sites = if has_local_exits {
@@ -1999,12 +2016,13 @@ impl SnapshotBuilder<'_> {
             } else {
                 Vec::new()
             };
+            let shared_exit_sites = &self.scratch.shared_exit_sites;
             self.scratch.changed_captured_bindings.extend(
                 loads
                     .iter()
                     .filter(|&&(_, pc)| {
                         exit_sites.contains(&(pc, ExitKind::UnexpectedValue))
-                            || (has_shared_exits && executable.code().shared_has_unexpected_value_exit(pc))
+                            || shared_exit_sites.contains(&(pc, ExitKind::UnexpectedValue))
                     })
                     .map(|&(coordinate, _)| coordinate),
             );

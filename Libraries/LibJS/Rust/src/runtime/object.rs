@@ -1545,7 +1545,7 @@ impl Object {
             && assign_copy.identical_layout
         {
             let count = from_shape.property_count() as usize;
-            if count > 0 {
+            if count > 0 && !assign_copy.all_writable {
                 assert!(count <= from.named_storage_capacity() as usize);
                 // SAFETY: `count` is within `from`'s named property storage.
                 let source_values = unsafe { ak::slice_from_raw_parts(from.named_properties.get(), count) };
@@ -1594,6 +1594,7 @@ impl Object {
         // Only data properties are read without running code.
         let mut has_accessors_or_symbols = false;
         let mut identical_layout = true;
+        let mut all_writable = true;
         let mut expected_offset = 0u32;
         from_shape.for_each_property_in_insertion_order(|property_key, metadata| {
             if !property_key.is_string()
@@ -1603,6 +1604,7 @@ impl Object {
                 return ControlFlow::Break(());
             }
             if metadata.attributes.is_enumerable() {
+                all_writable &= metadata.attributes.is_writable();
                 if metadata.offset != expected_offset {
                     identical_layout = false;
                 }
@@ -1653,6 +1655,7 @@ impl Object {
                         prototype_validity,
                         copy_shape,
                         identical_layout,
+                        all_writable,
                     },
                 );
                 copy_shape
@@ -3173,16 +3176,17 @@ impl Object {
         }
 
         let metadata = self.shape().lookup(property_key)?;
-
+        let mut value = self.get_direct(metadata.offset);
         if self.has_intrinsic_accessors()
+            && value.is_undefined()
             && let Some(accessor) = find_intrinsic_accessor(vm, self, property_key)
         {
-            let value = accessor.compute_value(vm, self.shape().realm());
+            value = accessor.compute_value(vm, self.shape().realm());
             self.initialize_direct(metadata.offset, value);
         }
 
         Some(ValueAndAttributes {
-            value: self.get_direct(metadata.offset),
+            value,
             attributes: metadata.attributes,
             property_offset: Some(metadata.offset),
         })
@@ -4166,9 +4170,12 @@ impl Object {
         if needed <= old_capacity {
             return;
         }
-        // NB: Grow by at least 50% so named property storage uses ValueStorage's 1.5x intermediate size classes (6, 12,
-        //     24, ...).
-        let new_capacity = needed.max(old_capacity.saturating_add(old_capacity / 2));
+        let grown = if old_capacity < 16 {
+            old_capacity.saturating_mul(2).max(4)
+        } else {
+            old_capacity.saturating_add(old_capacity / 2)
+        };
+        let new_capacity = needed.max(grown);
         self.move_named_storage_out_of_line(old_capacity, new_capacity);
     }
 
@@ -4353,20 +4360,23 @@ impl Object {
     }
 
     fn grow_indexed_elements(&self, needed_capacity: u32) {
-        // Grow by at least 50% to reduce copying during dense fills.
         let old_capacity = self.indexed_elements_capacity();
-        let new_capacity = needed_capacity
-            .max(old_capacity.saturating_add(old_capacity / 2))
-            .max(2);
-
-        let new_elements = self.allocate_indexed_elements(new_capacity);
+        let grown = if old_capacity < 16 {
+            old_capacity.saturating_mul(2).max(4)
+        } else {
+            old_capacity.saturating_add(old_capacity / 2)
+        };
+        let new_capacity = needed_capacity.max(grown);
 
         let old_elements = self.indexed_elements.get();
-        if !old_elements.is_null() {
-            let copy_count = old_capacity.min(needed_capacity);
-            // SAFETY: Both buffers hold at least copy_count elements, and they do not overlap.
-            unsafe { core::ptr::copy_nonoverlapping(old_elements, new_elements, copy_count as usize) };
-        }
+        let new_elements = if !old_elements.is_null() {
+            let copy_count = old_capacity.min(needed_capacity) as usize;
+            // SAFETY: `old_elements` holds at least `copy_count` valid elements.
+            let old_values = unsafe { ak::slice_from_raw_parts(old_elements, copy_count) };
+            value_storage::allocate_from_slice_with_capacity(self.vm().heap(), old_values, new_capacity, Value::EMPTY)
+        } else {
+            self.allocate_indexed_elements(new_capacity)
+        };
 
         self.indexed_elements.set(new_elements);
     }

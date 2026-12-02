@@ -13,7 +13,7 @@ use super::allocation::SampleSlots;
 use super::code::{CompileState, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL, JitCode, SnapshotExecutables};
 use super::compile_queue::{CompileResult, Compiled};
 use super::data_memory::DataMemory;
-use super::executable_memory::ExecutableMemory;
+use super::executable_memory::{CodeBlock, ExecutableMemory};
 use super::snapshot::{CapturedSnapshot, capture_snapshot};
 use super::{CompileJob, JitState};
 use crate::bytecode::executable::Executable;
@@ -23,7 +23,8 @@ use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
 use crate::jit::options::Options;
 use crate::layout::cell::{CellHeader, Gc};
-use crate::layout::execution_context::ScriptOrModule;
+use crate::layout::executable::ExecutableHead;
+use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
@@ -393,6 +394,7 @@ fn install(
     memory: ExecutableMemory,
     snapshot: SnapshotExecutables,
     sample_slots: SampleSlots,
+    live_interpreted_frames: Option<&[(*const ExecutionContext, Gc<ExecutableHead>)]>,
     defer_gc: &DeferGc<'_>,
 ) {
     let artifact = compiled.artifact();
@@ -421,13 +423,23 @@ fn install(
     vm.jit.dependents.register(vm, executable, id, artifact.dependencies());
     // NB: A callee's tier-up check may install the code while its caller still runs in the interpreter, possibly
     //     past the loop the code has an on-stack replacement entry at.
-    let executable_head = Some(Executable::head(executable));
-    vm.for_each_live_execution_context(|frame| {
-        if !frame.runs_jit_code.get() && frame.executable.get() == executable_head {
-            code.note_interpreted_frame(vm, frame, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL);
+    let executable_head = Executable::head(executable);
+    if let Some(frames) = live_interpreted_frames {
+        for &(frame, head) in frames {
+            if head == executable_head {
+                // SAFETY: The caller collected live frames while GC is deferred and no JS ran in between.
+                code.note_interpreted_frame(vm, unsafe { &*frame }, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL);
+            }
         }
-        ControlFlow::Continue(())
-    });
+    } else {
+        let executable_head = Some(executable_head);
+        vm.for_each_live_execution_context(|frame| {
+            if !frame.runs_jit_code.get() && frame.executable.get() == executable_head {
+                code.note_interpreted_frame(vm, frame, FRUITLESS_LOOP_CHECKS_AFTER_INSTALL);
+            }
+            ControlFlow::Continue(())
+        });
+    }
     // NB: Code may be installed while frames of the executable loop in the interpreter, because the compile was
     //     queued (from the tier-up check of another executable, like a callee's), or because they exited from the
     //     code before. Those frames keep counting, so that they continue in the code at its on-stack replacement
@@ -436,6 +448,7 @@ fn install(
 }
 
 /// Finishes a compile whose code, if it should be installed, is in `memory`.
+#[allow(clippy::too_many_arguments)]
 fn finish_compile(
     vm: &Vm,
     executable: Gc<Executable>,
@@ -443,6 +456,7 @@ fn finish_compile(
     memory: Option<ExecutableMemory>,
     snapshot_executables: SnapshotExecutables,
     sample_slots: SampleSlots,
+    live_interpreted_frames: Option<&[(*const ExecutionContext, Gc<ExecutableHead>)]>,
     defer_gc: &DeferGc<'_>,
 ) {
     assert_eq!(executable.jit_compile_state(), CompileState::Queued);
@@ -480,6 +494,7 @@ fn finish_compile(
             memory,
             snapshot_executables,
             sample_slots,
+            live_interpreted_frames,
             defer_gc,
         );
     }
@@ -534,12 +549,16 @@ fn compile(
         let result = super::compile_queue::compile(&snapshot);
         super::compile_queue::give_back_snapshot(snapshot, bytecode_owners);
         let memory = should_install(vm, &result).then(|| {
-            let code = &result.as_ref().expect("the compile succeeded").code;
+            let compiled = result.as_ref().expect("the compile succeeded");
+            let block = CodeBlock {
+                bytes: &compiled.code[..],
+                executable_len: compiled.data_offset as usize,
+            };
             let perf_map = vm.jit.options.perf_map;
             let name = perf_map.then(|| super::describe_executable(&executable));
             let name_str = name.as_deref().unwrap_or("");
             let name_views: &[&str] = if perf_map { &[name_str] } else { &[] };
-            ExecutableMemory::allocate(vm.jit.code_allocator(), &[&code[..]], name_views, perf_map)
+            ExecutableMemory::allocate(vm.jit.code_allocator(), &[block], name_views, perf_map)
                 .pop()
                 .expect("one code was allocated")
         });
@@ -550,6 +569,7 @@ fn compile(
             memory,
             snapshot_executables.into_inner(),
             sample_slots.into_inner(),
+            None,
             &defer_gc,
         );
         drop(defer_gc);
@@ -659,12 +679,16 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
     if finished.len() == 1 {
         let (job, result) = finished.pop().expect("finished has one job");
         let memory = should_install(vm, &result).then(|| {
-            let code = &result.as_ref().expect("the compile succeeded").code;
+            let compiled = result.as_ref().expect("the compile succeeded");
+            let block = CodeBlock {
+                bytes: &compiled.code[..],
+                executable_len: compiled.data_offset as usize,
+            };
             let perf_map = vm.jit.options.perf_map;
             let name = perf_map.then(|| super::describe_executable(&job.executable));
             let name_str = name.as_deref().unwrap_or("");
             let name_views: &[&str] = if perf_map { &[name_str] } else { &[] };
-            ExecutableMemory::allocate(vm.jit.code_allocator(), &[&code[..]], name_views, perf_map)
+            ExecutableMemory::allocate(vm.jit.code_allocator(), &[block], name_views, perf_map)
                 .pop()
                 .expect("one code was allocated")
         });
@@ -675,6 +699,7 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
             memory,
             job.snapshot_executables,
             job.sample_slots,
+            None,
             defer_gc,
         );
         return;
@@ -690,8 +715,14 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
             .filter(|(_, install)| **install)
             .map(|(compile, _)| compile)
     };
-    let codes: Vec<&[u8]> = installed()
-        .map(|(_, result)| &result.as_ref().expect("the compile succeeded").code[..])
+    let codes: Vec<CodeBlock<'_>> = installed()
+        .map(|(_, result)| {
+            let compiled = result.as_ref().expect("the compile succeeded");
+            CodeBlock {
+                bytes: &compiled.code[..],
+                executable_len: compiled.data_offset as usize,
+            }
+        })
         .collect();
     let perf_map = vm.jit.options.perf_map;
     let names: Vec<String> = if perf_map {
@@ -704,6 +735,18 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
     let name_views: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut memories = ExecutableMemory::allocate(vm.jit.code_allocator(), &codes, &name_views, perf_map).into_iter();
 
+    let mut live_interpreted_frames: Vec<(*const ExecutionContext, Gc<ExecutableHead>)> = Vec::new();
+    if !codes.is_empty() {
+        vm.for_each_live_execution_context(|frame| {
+            if !frame.runs_jit_code.get()
+                && let Some(head) = frame.executable.get()
+            {
+                live_interpreted_frames.push((core::ptr::from_ref(frame), head));
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
     for ((job, result), install) in finished.into_iter().zip(verdicts) {
         let memory = install.then(|| memories.next().expect("there is memory for each installed code"));
         finish_compile(
@@ -713,6 +756,7 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
             memory,
             job.snapshot_executables,
             job.sample_slots,
+            Some(&live_interpreted_frames),
             defer_gc,
         );
     }

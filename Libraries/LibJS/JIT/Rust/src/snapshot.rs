@@ -1553,6 +1553,16 @@ pub struct DynamicCallLayout {
     pub apply_function_address: u64,
     /// `FunctionPrototype::call` raw native function pointer, or 0 if the call stub does not forward it.
     pub call_function_address: u64,
+    /// `Realm::global_environment` (pointer to `GlobalEnvironment`) and `GlobalEnvironment::global_this_value`
+    /// (pointer to `Object`), for resolving nullish `this` in sloppy callees inline in call stubs.
+    pub realm_global_environment: u32,
+    pub global_environment_global_this: u32,
+    /// `Object::class_bits` tag for a `BoundFunction` with zero bound arguments, or 0 if call stubs do not unwrap it.
+    pub bound_function_no_args_class_bits: u8,
+    /// `BoundFunction::bound_target_function` (compressed `Member<FunctionObject>`).
+    pub bound_function_target: u32,
+    /// `BoundFunction::bound_this` (boxed `Value`).
+    pub bound_function_this: u32,
     /// The address of the call stub (see `codegen::generate_call_stub()`),
     /// or 0 if JIT code makes every call it does not make directly through
     /// `RuntimeInfo::jit_call`.

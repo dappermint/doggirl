@@ -143,6 +143,11 @@ pub mod ecmascript_function_flags {
     pub const HAS_CUSTOM_NAME: u8 = 1 << 4;
 }
 
+/// Set in `Object::class_bits` on a `BoundFunction` with zero bound arguments, so JIT call stubs can unwrap it inline.
+/// Shares bit 7 with `ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION` (which keeps `FunctionObject::builtin()`
+/// returning `None`); callers distinguish ECMAScript functions via `object_flag::IS_ECMASCRIPT_FUNCTION_OBJECT`.
+pub const BOUND_FUNCTION_NO_ARGS_CLASS_BITS: u8 = ecmascript_function_flags::IS_ECMASCRIPT_FUNCTION;
+
 /// Bits of SharedFunctionInstanceData::asm_call_metadata above the formal parameter count in its low 32 bits. The first
 /// four are what the interpreter and JIT code decide calls by, and the rest is what else there is to know about the
 /// function in few bits.

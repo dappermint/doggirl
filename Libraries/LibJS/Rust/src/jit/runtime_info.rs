@@ -40,12 +40,12 @@ use crate::layout::accessor::Accessor;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{
     BINDING_FLAG_MUTABLE, DeclarativeEnvironment, DeclarativeEnvironmentRareData, Environment, EnvironmentShape,
-    GlobalDeclarativeEnvironment, PrivateEnvironment,
+    GlobalDeclarativeEnvironment, GlobalEnvironment, PrivateEnvironment,
 };
 use crate::layout::executable::ExecutableHead;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::{
-    CallEnvironmentTemplate, ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT_OFFSET,
+    BOUND_FUNCTION_NO_ARGS_CLASS_BITS, CallEnvironmentTemplate, ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT_OFFSET,
     ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA_OFFSET, EcmascriptFunctionObjectWithRareData, FUNCTION_ENVIRONMENT_WORDS,
     NATIVE_FUNCTION_TABLE_INDEX_MASK, NativeFunction, NativeFunctionTableEntry, SharedFunctionInstanceData,
     asm_call_metadata, ecmascript_function_flags,
@@ -679,6 +679,14 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
         function_environment_this_value: offset(FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET),
         apply_function_address: crate::runtime::function_prototype::APPLY_FUNCTION.map_or(0, |f| f as usize as u64),
         call_function_address: crate::runtime::function_prototype::CALL_FUNCTION.map_or(0, |f| f as usize as u64),
+        realm_global_environment: offset(offset_of!(Realm, global_environment)),
+        global_environment_global_this: offset(offset_of!(GlobalEnvironment, global_this_value)),
+        bound_function_no_args_class_bits: BOUND_FUNCTION_NO_ARGS_CLASS_BITS,
+        bound_function_target: offset(offset_of!(
+            crate::runtime::bound_function::BoundFunction,
+            bound_target_function
+        )),
+        bound_function_this: offset(offset_of!(crate::runtime::bound_function::BoundFunction, bound_this)),
         call_stub: 0,
         call_forwarding_stub: 0,
         get_by_id_accessor_stub: 0,

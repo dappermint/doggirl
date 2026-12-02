@@ -327,7 +327,30 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let strict = self.masm.new_label();
         self.masm
             .branch_test64(Condition::NonZero, metadata, layout.metadata_strict, strict);
-        self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, from_runtime);
+        if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
+            let not_object = self.masm.new_label();
+            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, not_object);
+            self.masm.jump(strict);
+            self.masm.bind(not_object);
+            self.masm.shr64_imm(cell, scratch, 48);
+            self.masm.or32_imm(cell, cell, 1);
+            self.masm
+                .branch32_imm(Condition::NotEqual, cell, i32::from(value::NULL_TAG), from_runtime);
+            self.emit_load_compressed_cell(
+                cell,
+                &Address::new(function, self.runtime.offsets.object_shape as i32),
+            );
+            self.emit_load_compressed_cell(cell, &Address::new(cell, layout.shape_realm as i32));
+            self.masm
+                .load64(cell, &Address::new(cell, layout.realm_global_environment as i32));
+            self.masm.branch_test64(Condition::Zero, cell, u64::MAX, from_runtime);
+            self.masm
+                .load64(cell, &Address::new(cell, layout.global_environment_global_this as i32));
+            self.masm.branch_test64(Condition::Zero, cell, u64::MAX, from_runtime);
+            self.box_cell_with_tag(scratch, cell, value::OBJECT_TAG);
+        } else {
+            self.branch_on_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, cell, from_runtime);
+        }
         self.masm.bind(strict);
         self.masm.store64(&prepared_this, scratch);
         self.masm.bind(bound);
@@ -533,28 +556,35 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
 
         // Raw native functions use a lightweight frame. The call stub can forward `Function.prototype.call` and
-        // `Function.prototype.apply` with nullish or packed Array argArray straight to their targets.
+        // `Function.prototype.apply` with nullish or packed Array argArray straight to their targets, and unwrap
+        // zero-bound-arg `BoundFunction`s straight to their targets.
         let ecmascript_function = self.masm.new_label();
         let native_function_without_forwarding = self.masm.new_label();
-        let can_forward = kind == StubKind::Call
-            && layout.object_flag_is_raw_native_function != 0
-            && runtime.raw_native_exception != 0;
+        let has_raw_native_fast_path =
+            !construct && layout.object_flag_is_raw_native_function != 0 && runtime.raw_native_exception != 0;
+        let can_forward = kind == StubKind::Call && has_raw_native_fast_path;
         let apply_unwrap =
             (can_forward && layout.apply_function_address != 0 && runtime.layout.object_indexed_elements != 0)
                 .then(|| self.masm.new_label());
         let call_unwrap = (can_forward && layout.call_function_address != 0).then(|| self.masm.new_label());
+        let bound_unwrap = (can_forward
+            && layout.bound_function_no_args_class_bits != 0
+            && offsets.object_class_bits != 0
+            && runtime.object_flag_is_function != 0)
+            .then(|| self.masm.new_label());
         self.masm.branch_test32(
             Condition::NonZero,
             temp,
             u32::from(layout.object_flag_is_ecmascript_function),
             ecmascript_function,
         );
-        if !construct && layout.object_flag_is_raw_native_function != 0 && runtime.raw_native_exception != 0 {
+        if has_raw_native_fast_path {
+            let not_raw_native = bound_unwrap.unwrap_or(slow);
             self.masm.branch_test32(
                 Condition::Zero,
                 temp,
                 u32::from(layout.object_flag_is_raw_native_function),
-                slow,
+                not_raw_native,
             );
             if apply_unwrap.is_some() || call_unwrap.is_some() {
                 self.masm.load32(
@@ -587,6 +617,53 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
             self.masm.bind(native_function_without_forwarding);
             self.emit_stub_native_call(kind, slow, leave)?;
+            if let Some(bound_unwrap) = bound_unwrap {
+                self.masm.bind(bound_unwrap);
+                let this_local = self.stub_local(local::THIS);
+                let callee_local = self.stub_local(local::CALLEE);
+                self.masm.branch_test32(
+                    Condition::Zero,
+                    temp,
+                    u32::from(runtime.object_flag_is_function),
+                    slow,
+                );
+                self.masm.load8(
+                    scratch,
+                    &Address::new(function_register, offsets.object_class_bits as i32),
+                );
+                self.masm.branch32_imm(
+                    Condition::NotEqual,
+                    scratch,
+                    i32::from(layout.bound_function_no_args_class_bits),
+                    slow,
+                );
+                self.masm.load64(
+                    other,
+                    &Address::new(function_register, layout.bound_function_this as i32),
+                );
+                self.emit_load_compressed_cell(
+                    function_register,
+                    &Address::new(function_register, layout.bound_function_target as i32),
+                );
+                self.box_cell_with_tag(scratch, function_register, value::OBJECT_TAG);
+                self.masm.store64(&callee_local, scratch);
+                self.masm.store64(&this_local, other);
+                self.masm
+                    .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
+                self.masm.branch_test32(
+                    Condition::NonZero,
+                    temp,
+                    u32::from(layout.object_flag_is_ecmascript_function),
+                    ecmascript_function,
+                );
+                self.masm.branch_test32(
+                    Condition::NonZero,
+                    temp,
+                    u32::from(layout.object_flag_is_raw_native_function),
+                    native_function_without_forwarding,
+                );
+                self.masm.jump(slow);
+            }
             if apply_unwrap.is_some() || call_unwrap.is_some() {
                 let this_local = self.stub_local(local::THIS);
                 let argument_count_local = self.stub_local(local::ARGUMENT_COUNT);
@@ -707,7 +784,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     u32::from(layout.object_flag_is_raw_native_function),
                     native_function_without_forwarding,
                 );
-                self.masm.jump(slow);
+                self.masm.jump(bound_unwrap.unwrap_or(slow));
             }
         } else {
             self.masm.jump(slow);
@@ -888,7 +965,30 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 .branch_test64(Condition::NonZero, receiver, layout.metadata_strict, strict);
             let this_local = self.stub_local(local::THIS);
             self.masm.load64(receiver, &this_local);
-            self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, slow);
+            if layout.realm_global_environment != 0 && layout.global_environment_global_this != 0 {
+                let not_object = self.masm.new_label();
+                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, not_object);
+                self.masm.jump(have_receiver);
+                self.masm.bind(not_object);
+                self.masm.shr64_imm(temp, receiver, 48);
+                self.masm.or32_imm(temp, temp, 1);
+                self.masm
+                    .branch32_imm(Condition::NotEqual, temp, i32::from(value::NULL_TAG), slow);
+                self.emit_load_compressed_cell(
+                    temp,
+                    &Address::new(function_register, offsets.object_shape as i32),
+                );
+                self.emit_load_compressed_cell(temp, &Address::new(temp, layout.shape_realm as i32));
+                self.masm
+                    .load64(temp, &Address::new(temp, layout.realm_global_environment as i32));
+                self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
+                self.masm
+                    .load64(temp, &Address::new(temp, layout.global_environment_global_this as i32));
+                self.masm.branch_test64(Condition::Zero, temp, u64::MAX, slow);
+                self.box_cell_with_tag(receiver, temp, value::OBJECT_TAG);
+            } else {
+                self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, temp, slow);
+            }
             self.masm.jump(have_receiver);
             self.masm.bind(strict);
             self.masm.load64(receiver, &this_local);

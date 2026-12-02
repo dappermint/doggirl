@@ -24,7 +24,7 @@ use libjs_jit::artifact::Patch;
 #[cfg(windows)]
 use ak::windows_code_memory;
 
-const CHUNK_SIZE: usize = 1024 * 1024;
+const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const ALLOCATION_ALIGNMENT: usize = 64;
 
 /// How much of the start of a chunk holds no code.
@@ -238,9 +238,27 @@ impl Drop for Chunk {
     }
 }
 
+/// A compiled code buffer to copy into executable memory, together with how many leading bytes hold executable
+/// instructions (the remainder being read-only constant data that needs no instruction-cache invalidation).
+#[derive(Clone, Copy)]
+pub struct CodeBlock<'a> {
+    pub bytes: &'a [u8],
+    pub executable_len: usize,
+}
+
+impl<'a> CodeBlock<'a> {
+    pub const fn all(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            executable_len: bytes.len(),
+        }
+    }
+}
+
 struct CodeWrite<'a> {
     destination: *mut u8,
     code: &'a [u8],
+    executable_len: usize,
 }
 
 /// Copies each code to its destination, which all lie in one chunk, making the pages writable (and not executable)
@@ -282,8 +300,12 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
         let mut range_start = 0usize;
         let mut range_end = 0usize;
         for write in writes {
+            let executable_len = write.executable_len.min(write.code.len());
+            if executable_len == 0 {
+                continue;
+            }
             let start = write.destination as usize;
-            let end = start + write.code.len();
+            let end = start + executable_len;
             if range_end == 0 {
                 range_start = start;
                 range_end = end;
@@ -523,7 +545,7 @@ impl ExecutableMemory {
     /// writable only once. The names describe the codes in /tmp/perf-<pid>.map when `perf_map` is set.
     pub fn allocate(
         allocator: &Rc<RefCell<CodeAllocator>>,
-        codes: &[&[u8]],
+        codes: &[CodeBlock<'_>],
         names: &[&str],
         perf_map: bool,
     ) -> Vec<ExecutableMemory> {
@@ -534,7 +556,8 @@ impl ExecutableMemory {
             return Vec::new();
         }
         if codes.len() == 1 {
-            let code = codes[0];
+            let block = codes[0];
+            let code = block.bytes;
             assert!(!code.is_empty());
             let (address, chunk) = {
                 let mut alloc = allocator.borrow_mut();
@@ -550,6 +573,7 @@ impl ExecutableMemory {
             let write = CodeWrite {
                 destination: address,
                 code,
+                executable_len: block.executable_len,
             };
             write_codes_in_chunk(&allocator.borrow().chunks[chunk], core::slice::from_ref(&write));
             if perf_map {
@@ -559,9 +583,9 @@ impl ExecutableMemory {
         }
         let total_aligned_size: usize = codes
             .iter()
-            .map(|code| {
-                assert!(!code.is_empty());
-                align_up(code.len(), ALLOCATION_ALIGNMENT)
+            .map(|block| {
+                assert!(!block.bytes.is_empty());
+                align_up(block.bytes.len(), ALLOCATION_ALIGNMENT)
             })
             .sum();
         let contiguous = allocator.borrow_mut().allocate_contiguous(total_aligned_size);
@@ -569,7 +593,8 @@ impl ExecutableMemory {
             let mut memories = Vec::with_capacity(codes.len());
             let mut chunk_writes = Vec::with_capacity(codes.len());
             let mut offset = 0usize;
-            for &code in codes {
+            for &block in codes {
+                let code = block.bytes;
                 let address = base.wrapping_add(offset);
                 offset += align_up(code.len(), ALLOCATION_ALIGNMENT);
                 memories.push(ExecutableMemory {
@@ -580,6 +605,7 @@ impl ExecutableMemory {
                 chunk_writes.push(CodeWrite {
                     destination: address,
                     code,
+                    executable_len: block.executable_len,
                 });
             }
             write_codes_in_chunk(&allocator.borrow().chunks[chunk], &chunk_writes);
@@ -592,11 +618,11 @@ impl ExecutableMemory {
         }
         let memories: Vec<ExecutableMemory> = codes
             .iter()
-            .map(|code| {
-                assert!(!code.is_empty());
+            .map(|block| {
+                assert!(!block.bytes.is_empty());
                 ExecutableMemory {
-                    address: allocator.borrow_mut().allocate(code.len()),
-                    size: code.len(),
+                    address: allocator.borrow_mut().allocate(block.bytes.len()),
+                    size: block.bytes.len(),
                     allocator: Rc::clone(allocator),
                 }
             })
@@ -607,13 +633,14 @@ impl ExecutableMemory {
         let mut writes: Vec<(usize, CodeWrite<'_>)> = memories
             .iter()
             .zip(codes)
-            .map(|(memory, code)| {
+            .map(|(memory, block)| {
                 let chunk = allocator.borrow().chunk_index_of(memory.address);
                 (
                     chunk,
                     CodeWrite {
                         destination: memory.address,
-                        code,
+                        code: block.bytes,
+                        executable_len: block.executable_len,
                     },
                 )
             })
@@ -628,6 +655,7 @@ impl ExecutableMemory {
                 .map(|(_, write)| CodeWrite {
                     destination: write.destination,
                     code: write.code,
+                    executable_len: write.executable_len,
                 })
                 .collect();
             write_codes_in_chunk(&allocator.borrow().chunks[chunk], &chunk_writes);
@@ -659,6 +687,7 @@ impl ExecutableMemory {
                     // NB: The offset is within the memory, as asserted.
                     destination: self.address.wrapping_add(patch.offset as usize),
                     code: patch.bytes(),
+                    executable_len: patch.bytes().len(),
                 }
             })
             .collect();

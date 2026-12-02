@@ -23,8 +23,10 @@ namespace Web::HTML {
 struct WEB_API CompiledScriptFingerprint {
     static CompiledScriptFingerprint of(Utf16String const& source_text);
 
-    Array<u8, 32> sha256_digest {};
+    u64 hash_low { 0 };
+    u64 hash_high { 0 };
     size_t length_in_code_units { 0 };
+    bool is_wide { false };
 
     bool operator==(CompiledScriptFingerprint const&) const = default;
 };
@@ -44,7 +46,8 @@ struct CompiledScriptCacheKey {
 // The compiled scripts of this agent, which a script that loads again links into its own realm instead of being
 // parsed and compiled again. Entries are found after a fetch completed, by the decoded source text the fetch came up
 // with, so they answer nothing that the checks of a fetch decide, and can not stand in for different source text.
-// Entries hold a SHA-256 digest of the text and not the text itself, so that the text goes once LibJS parks it.
+// Entries hold a keyed 128-bit digest, length, and storage width instead of the text itself, so that the text goes
+// once LibJS parks it.
 //
 // The size limit is for the programs that only the cache keeps alive. A program that a live document runs stays in
 // memory with or without its entry, so it counts for nothing until no document runs it anymore, and an entry that the

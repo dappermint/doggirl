@@ -84,6 +84,18 @@ impl<T> GcRefCell<T> {
         };
         value
     }
+
+    /// Reads the value without mutating the `RefCell` borrow counter.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `f` does not mutably borrow, replace, or trigger GC on this cell.
+    #[inline]
+    pub(crate) unsafe fn with_unguarded_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        // SAFETY: Caller guarantees no mutable borrow occurs during `f`; `try_borrow_unguarded` verifies none is active.
+        let value = unsafe { self.0.try_borrow_unguarded() }.expect("GcRefCell is mutably borrowed");
+        f(value)
+    }
 }
 
 /// The value of `cell`, for a trace() that visits the slots in it: like GcRefCell::borrow_for_trace(), for a RefCell

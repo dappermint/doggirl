@@ -152,6 +152,8 @@ pub struct AssignCopy {
     /// True when every property in the source shape is an enumerable string key at contiguous offsets `0..count`,
     /// allowing direct named-storage validation and bulk copy without walking the descriptor array.
     pub identical_layout: bool,
+    /// True when every enumerable property is writable, guaranteeing no slot can hold an accessor.
+    pub all_writable: bool,
 }
 
 /// A shape and its dictionary generation, which changes when a dictionary shape changes its properties in place. Shapes
@@ -525,7 +527,7 @@ impl Default for PrototypeTransitionCache {
 }
 
 pub const ASSIGN_PLAN_MAX_PROPERTIES: usize = 32;
-const ASSIGN_PLAN_CACHE_INDEX_BITS: u32 = 7;
+const ASSIGN_PLAN_CACHE_INDEX_BITS: u32 = 9;
 
 /// A cached plan for `Object.assign(target, source)` from an ordinary non-dictionary `source_shape`
 /// onto an ordinary non-dictionary `target_shape`, where every enumerable property of `source_shape`
@@ -540,10 +542,10 @@ pub struct AssignPlan {
     /// (`result_shape != target_shape`).
     pub prototype_validity: Option<Gc<WatchpointSet>>,
     /// Number of properties on `target_shape` before applying the plan. Any `dst_offset < target_property_count`
-    /// overwrites an existing slot and must be checked for accessors before mutating; any
-    /// `dst_offset >= target_property_count` initializes a newly appended slot.
+    /// overwrites an existing slot; any `dst_offset >= target_property_count` initializes a newly appended slot.
     pub target_property_count: u16,
     pub copy_count: u8,
+    pub source_all_writable: bool,
     pub copies: [(u16, u16); ASSIGN_PLAN_MAX_PROPERTIES],
 }
 
@@ -556,6 +558,7 @@ impl Default for AssignPlan {
             prototype_validity: None,
             target_property_count: 0,
             copy_count: 0,
+            source_all_writable: false,
             copies: [(0, 0); ASSIGN_PLAN_MAX_PROPERTIES],
         }
     }

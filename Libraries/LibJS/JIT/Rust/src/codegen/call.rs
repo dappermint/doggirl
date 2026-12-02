@@ -1216,7 +1216,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         };
 
         let site = self.inlined_call_site(node);
+        let call_stub = runtime.dynamic_calls.call_stub;
+        let callee_is_constant = self.callee_is_target_constant(Some(node), target.function);
+        let use_call_stub = call_stub != 0 && !callee_is_constant;
         let slow = self.masm.new_label();
+        let dynamic_call = if use_call_stub {
+            self.masm.new_label()
+        } else {
+            slow
+        };
         let check = self.masm.new_label();
         let done = self.masm.new_label();
 
@@ -1226,8 +1234,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .store_imm32(&program_counter, site.as_ref().map_or(pc, |site| site.outer_pc));
 
-        // The callee must be the target; otherwise this is a generic call.
-        if !self.callee_is_target_constant(Some(node), target.function) {
+        // The callee must be the target; otherwise use the call stub (or generic call).
+        if !callee_is_constant {
             let callee_register = match callee_operand {
                 CallOperand::Register(register) => register,
                 _ => {
@@ -1239,7 +1247,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 Condition::NotEqual,
                 callee_register,
                 self.boxed_object(target.function),
-                slow,
+                dynamic_call,
             );
         }
 
@@ -1254,6 +1262,28 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             Some(slow),
             [check, done],
         )?;
+
+        if use_call_stub {
+            self.masm.bind(dynamic_call);
+            if let Some(site) = &site {
+                self.emit_push_inlined_call_frames(site, &inputs);
+            }
+            let operands = [callee, this_value].into_iter().chain(arguments.iter().copied());
+            for (operand, source) in operands.zip(inputs.iter().copied()) {
+                let address = self.slot_address(operand.raw())?;
+                self.masm.store64(&address, source);
+            }
+            self.emit_call_stub_call(
+                callee_operand,
+                this_operand,
+                &argument_operands,
+                pc,
+                next_pc,
+                dst.raw(),
+                call_stub,
+            )?;
+            self.masm.jump(check);
+        }
         self.spare_call_operands = argument_operands;
 
         // The generic call reads its operands from the frame.

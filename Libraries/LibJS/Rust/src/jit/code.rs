@@ -197,7 +197,7 @@ pub struct JitCode {
     /// in them, and how many more tier-up checks each may make at back edges from where it reaches no on-stack
     /// replacement entry before the code is discarded, by frame id (see Vm::frame_id_of()). Unlike frame addresses,
     /// ids are never reused by later frames.
-    interpreted_frames: RefCell<HashMap<u64, u32, RandomState>>,
+    interpreted_frames: RefCell<Option<Box<HashMap<u64, u32, RandomState>>>>,
     /// How many frames `interpreted_frames` holds before forget_inactive_interpreted_frames() looks for returned ones.
     interpreted_frame_count_to_forget_at: Cell<usize>,
     memory: ExecutableMemory,
@@ -288,7 +288,7 @@ impl JitCode {
             split_function_cells_with_relocations(embedded_cells, defer_gc);
         Self {
             exit_count: Cell::new(0),
-            interpreted_frames: RefCell::new(HashMap::default()),
+            interpreted_frames: RefCell::new(None),
             interpreted_frame_count_to_forget_at: Cell::new(MIN_INTERPRETED_FRAME_COUNT_TO_FORGET_AT),
             memory,
             entry,
@@ -573,6 +573,7 @@ impl JitCode {
     pub fn note_interpreted_frame(&self, vm: &Vm, frame: &ExecutionContext, checks: u32) {
         self.interpreted_frames
             .borrow_mut()
+            .get_or_insert_with(|| Box::new(HashMap::default()))
             .insert(vm.frame_id_of(frame), checks);
     }
 
@@ -581,7 +582,10 @@ impl JitCode {
     /// only happens once the code remembers twice as many frames as were live the last time: unwinding a deep
     /// recursion exits in every frame, and a walk at each exit made that quadratic in the depth.
     pub fn forget_inactive_interpreted_frames(&self, vm: &Vm) {
-        let mut frames = self.interpreted_frames.borrow_mut();
+        let mut frames_opt = self.interpreted_frames.borrow_mut();
+        let Some(frames) = frames_opt.as_mut() else {
+            return;
+        };
         if frames.len() < self.interpreted_frame_count_to_forget_at.get() {
             return;
         }
@@ -596,7 +600,7 @@ impl JitCode {
                 ControlFlow::Continue(())
             }
         });
-        *frames = live_frames;
+        **frames = live_frames;
         self.interpreted_frame_count_to_forget_at
             .set((frames.len() * 2).max(MIN_INTERPRETED_FRAME_COUNT_TO_FORGET_AT));
     }
@@ -604,13 +608,21 @@ impl JitCode {
     /// Whether any execution of this code has exited to the interpreter or still has interpreter frames tracked.
     #[inline]
     pub fn has_exited_or_interpreted_frames(&self) -> bool {
-        self.exit_count.get() != 0 || !self.interpreted_frames.borrow().is_empty()
+        self.exit_count.get() != 0
+            || self
+                .interpreted_frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|frames| !frames.is_empty())
     }
 
     /// Counts a tier-up check of `frame` at a back edge from where it reaches no on-stack replacement entry, and
     /// returns whether the frame made all it may. Other frames that run in the interpreter finish there like before.
     pub fn count_fruitless_loop_check(&self, frame: &ExecutionContext) -> bool {
-        let mut frames = self.interpreted_frames.borrow_mut();
+        let mut frames_opt = self.interpreted_frames.borrow_mut();
+        let Some(frames) = frames_opt.as_mut() else {
+            return false;
+        };
         // NB: Frames without an id were never noted.
         let Some(left) = frames.get_mut(&frame.frame_id.get()) else {
             return false;
@@ -1106,12 +1118,6 @@ impl Executable {
     /// When `use_shared` is true, also includes exit sites learned by earlier realms linking the same `ExecutableData`
     /// without mutating this executable's local `exit_sites`.
     pub fn jit_exit_sites_for_recompile_with_shared(&self, use_shared: bool) -> Vec<(u32, ExitKind)> {
-        let local_state = self.jit_state_if_created();
-        let local_sites_guard = local_state.map(|state| state.exit_sites.borrow());
-        let local_sizes_guard = local_state.map(|state| state.shape_exit_cache_sizes.borrow());
-        let local_sites: &[(u32, ExitKind)] = local_sites_guard.as_deref().map_or(&[], Vec::as_slice);
-        let local_sizes: &[(u32, u8)] = local_sizes_guard.as_deref().map_or(&[], Vec::as_slice);
-
         let shared_guard = use_shared
             .then(|| self.code().shared_jit_learning())
             .flatten()
@@ -1120,6 +1126,21 @@ impl Executable {
         let shared_sizes = shared_guard
             .as_deref()
             .map_or(&[][..], |learning| &learning.shape_exit_cache_sizes);
+        self.jit_exit_sites_for_recompile_with_shared_slices(shared_sites, shared_sizes)
+    }
+
+    /// Like `jit_exit_sites_for_recompile_with_shared()`, using pre-snapshotted shared exit slices so callers that
+    /// already locked `SharedJitLearning` do not re-lock it.
+    pub fn jit_exit_sites_for_recompile_with_shared_slices(
+        &self,
+        shared_sites: &[(u32, ExitKind)],
+        shared_sizes: &[(u32, u8)],
+    ) -> Vec<(u32, ExitKind)> {
+        let local_state = self.jit_state_if_created();
+        let local_sites_guard = local_state.map(|state| state.exit_sites.borrow());
+        let local_sizes_guard = local_state.map(|state| state.shape_exit_cache_sizes.borrow());
+        let local_sites: &[(u32, ExitKind)] = local_sites_guard.as_deref().map_or(&[], Vec::as_slice);
+        let local_sizes: &[(u32, u8)] = local_sizes_guard.as_deref().map_or(&[], Vec::as_slice);
 
         if local_sites.is_empty() && shared_sites.is_empty() {
             return Vec::new();

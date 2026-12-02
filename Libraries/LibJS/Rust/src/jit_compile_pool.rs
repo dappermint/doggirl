@@ -110,8 +110,9 @@ impl CompilePool {
     fn enqueue(self: &Arc<Self>, client: u64, task: Task) {
         let mut state = self.lock_state();
         state.enqueue(client, task);
-        let should_notify =
-            state.idle_thread_count > state.waking_thread_count && state.queued_task_count > state.waking_thread_count;
+        // Only signal one sleeping worker from the caller thread per burst; waking workers cascade signals off-thread
+        // in `next_task()` when additional queued tasks and idle workers remain.
+        let should_notify = state.waking_thread_count == 0 && state.idle_thread_count > 0;
         if should_notify {
             state.waking_thread_count += 1;
         }
@@ -157,6 +158,15 @@ impl CompilePool {
         let mut state = self.lock_state();
         loop {
             if let Some(task) = state.take_next_task() {
+                let should_cascade = state.queued_task_count > state.waking_thread_count
+                    && state.idle_thread_count > state.waking_thread_count;
+                if should_cascade {
+                    state.waking_thread_count += 1;
+                }
+                drop(state);
+                if should_cascade {
+                    self.task_available.notify_one();
+                }
                 return Some(task);
             }
             state.idle_thread_count += 1;

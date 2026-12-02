@@ -15,7 +15,7 @@ use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
-use crate::layout::function_object::FUNCTION_LENGTH_AND_NAME_SLOTS;
+use crate::layout::function_object::{BOUND_FUNCTION_NO_ARGS_CLASS_BITS, FUNCTION_LENGTH_AND_NAME_SLOTS};
 use crate::layout::member::Member;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
@@ -32,8 +32,8 @@ pub struct BoundFunction {
     /// OPTIMIZATION: The named properties of bound functions are "length" and "name".
     #[gc(untraced = "the object traces its inline named storage")]
     inline_named_storage: [Cell<Value>; FUNCTION_LENGTH_AND_NAME_SLOTS],
-    bound_target_function: Member<FunctionObject>, // [[BoundTargetFunction]]
-    bound_this: Cell<Value>,                       // [[BoundThis]]
+    pub(crate) bound_target_function: Member<FunctionObject>, // [[BoundTargetFunction]]
+    pub(crate) bound_this: Cell<Value>,                       // [[BoundThis]]
     bound_arguments: BoundArguments,               // [[BoundArguments]]
 }
 
@@ -153,6 +153,9 @@ impl BoundFunction {
         // 8. Set obj.[[BoundThis]] to boundThis.
         // 9. Set obj.[[BoundArguments]] to boundArgs.
         base.inline_named_capacity.set(FUNCTION_LENGTH_AND_NAME_SLOTS as u8);
+        if bound_arguments.is_empty() {
+            base.class_bits.set(BOUND_FUNCTION_NO_ARGS_CLASS_BITS);
+        }
         let object = allocate_object(vm, |_| BoundFunction {
             base,
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; FUNCTION_LENGTH_AND_NAME_SLOTS],

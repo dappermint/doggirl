@@ -850,13 +850,11 @@ fn try_apply_assign_plan(
         }
     }
     let count = plan.copy_count as usize;
-    let existing_count = plan.target_property_count;
-    for &(src_off, dst_off) in &plan.copies[..count] {
-        if source.get_direct(u32::from(src_off)).is_accessor() {
-            return false;
-        }
-        if dst_off < existing_count && target.get_direct(u32::from(dst_off)).is_accessor() {
-            return false;
+    if !plan.source_all_writable {
+        for &(src_off, _) in &plan.copies[..count] {
+            if source.get_direct(u32::from(src_off)).is_accessor() {
+                return false;
+            }
         }
     }
     if adds_properties {
@@ -935,8 +933,6 @@ pub(crate) fn object_assign_running_no_code(
         && target.eligible_for_own_property_enumeration_fast_path()
         && !target.may_interfere_with_indexed_property_access()
         && !target.requires_slow_add_own_property();
-    let initial_property_count = initial_shape.property_count();
-    let initial_target_ptr = target.named_properties_ptr();
     let mut plan_entries: Option<core::cell::Ref<'_, [AssignPlan]>> = None;
 
     let mut steps: [Option<Step>; 3] = [None; 3];
@@ -961,10 +957,11 @@ pub(crate) fn object_assign_running_no_code(
             && !assign_copy.copy_shape.is_prototype_shape()
         {
             let count = source_shape.property_count() as usize;
-            if source
-                .named_properties_prefix(count)
-                .iter()
-                .any(|value| value.is_accessor())
+            if !assign_copy.all_writable
+                && source
+                    .named_properties_prefix(count)
+                    .iter()
+                    .any(|value| value.is_accessor())
             {
                 return None;
             }
@@ -993,17 +990,11 @@ pub(crate) fn object_assign_running_no_code(
             }
         }
         let count = plan.copy_count as usize;
-        let src_ptr = source.named_properties_ptr();
-        for &(src_off, dst_off) in &plan.copies[..count] {
-            // SAFETY: `src_off` is a valid own property offset of `source_shape`.
-            if unsafe { *src_ptr.add(usize::from(src_off)) }.is_accessor() {
-                return None;
-            }
-            // Only slots that existed on `target` before this call could hold accessors;
-            // slots added by earlier steps in this call came from verified non-accessor values.
-            if u32::from(dst_off) < initial_property_count {
-                // SAFETY: `dst_off < initial_property_count <= target.named_storage_capacity()`.
-                if unsafe { *initial_target_ptr.add(usize::from(dst_off)) }.is_accessor() {
+        if !plan.source_all_writable {
+            let src_ptr = source.named_properties_ptr();
+            for &(src_off, _) in &plan.copies[..count] {
+                // SAFETY: `src_off` is a valid own property offset of `source_shape`.
+                if unsafe { *src_ptr.add(usize::from(src_off)) }.is_accessor() {
                     return None;
                 }
             }
@@ -1112,6 +1103,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                         prototype_validity: None,
                         target_property_count: target_shape.property_count() as u16,
                         copy_count: copy_count as u8,
+                        source_all_writable: true,
                         copies,
                     });
                 }
@@ -1150,6 +1142,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
             let mut next_new_offset = target_property_count;
             let mut fast_ok = true;
             let mut can_cache_plan = true;
+            let mut source_all_writable = true;
 
             source_shape.for_each_property_in_insertion_order(|property_key, metadata| {
                 if !property_key.is_string() || metadata.offset > u16::MAX as u32 {
@@ -1163,6 +1156,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                     fast_ok = false;
                     return ControlFlow::Break(());
                 }
+                source_all_writable &= metadata.attributes.is_writable();
                 if let Some(target_metadata) = target_shape.lookup(property_key) {
                     if !target_metadata.attributes.is_writable()
                         || target_metadata.offset > u16::MAX as u32
@@ -1195,6 +1189,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                         prototype_validity: None,
                         target_property_count: target_property_count as u16,
                         copy_count: copy_count as u8,
+                        source_all_writable,
                         copies,
                     };
                     vm.assign_plan_cache().set(plan);
@@ -1231,6 +1226,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                                     prototype_validity,
                                     target_property_count: target_property_count as u16,
                                     copy_count: copy_count as u8,
+                                    source_all_writable,
                                     copies,
                                 };
                                 vm.assign_plan_cache().set(plan);

@@ -6,33 +6,97 @@
 
 #include <AK/NeverDestroyed.h>
 #include <AK/NumericLimits.h>
-#include <LibCrypto/Hash/Hash.h>
+#include <AK/Random.h>
 #include <LibWeb/HTML/Scripting/CompiledScriptCache.h>
+#include <string.h>
 
 namespace Web::HTML {
 
 static constexpr size_t compiled_script_cache_size_limit = 128 * MiB;
 
+static ALWAYS_INLINE u64 wymix(u64 a, u64 b)
+{
+    unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
+    return static_cast<u64>(product) ^ static_cast<u64>(product >> 64);
+}
+
+static ALWAYS_INLINE u64 read_u64_unaligned(u8 const* ptr)
+{
+    u64 value;
+    memcpy(&value, ptr, sizeof(value));
+    return value;
+}
+
 CompiledScriptFingerprint CompiledScriptFingerprint::of(Utf16String const& source_text)
 {
+    static Array<u64, 4> const secret = [] {
+        Array<u64, 4> s;
+        AK::fill_with_random({ s.data(), sizeof(s) });
+        s[0] |= 1;
+        s[1] |= 1;
+        s[2] |= 1;
+        s[3] |= 1;
+        return s;
+    }();
+
     // NB: The storage width is part of what is hashed, so the same text in another width only misses the cache.
     auto view = source_text.utf16_view();
-    u8 is_wide = view.has_latin1_storage() ? 0 : 1;
-    Crypto::Hash::Hasher hasher { Crypto::Hash::HashKind::SHA256 };
-    hasher.update(ReadonlyBytes { &is_wide, sizeof(is_wide) });
+    bool is_wide = !view.has_latin1_storage();
+    u8 const* data = nullptr;
+    size_t byte_len = 0;
     if (is_wide) {
         auto units = view.utf16_span();
-        hasher.update(ReadonlyBytes { reinterpret_cast<u8 const*>(units.data()), units.size() * sizeof(char16_t) });
+        data = reinterpret_cast<u8 const*>(units.data());
+        byte_len = units.size() * sizeof(char16_t);
     } else {
-        hasher.update(view.latin1_span());
+        auto bytes = view.latin1_span();
+        data = bytes.data();
+        byte_len = bytes.size();
     }
-    auto digest = hasher.finish();
 
-    CompiledScriptFingerprint fingerprint;
-    VERIFY(digest.size == fingerprint.sha256_digest.size());
-    digest.bytes().copy_to(fingerprint.sha256_digest);
-    fingerprint.length_in_code_units = source_text.length_in_code_units();
-    return fingerprint;
+    u64 lane0 = secret[0] ^ (is_wide ? 0x9e3779b97f4a7c15ULL : 0ULL);
+    u64 lane1 = secret[1] ^ static_cast<u64>(byte_len);
+    u64 lane2 = secret[2];
+    u64 lane3 = secret[3];
+
+    u8 const* ptr = data;
+    size_t remaining = byte_len;
+    while (remaining >= 64) {
+        lane0 = wymix(read_u64_unaligned(ptr) ^ secret[0], read_u64_unaligned(ptr + 8) ^ lane0);
+        lane1 = wymix(read_u64_unaligned(ptr + 16) ^ secret[1], read_u64_unaligned(ptr + 24) ^ lane1);
+        lane2 = wymix(read_u64_unaligned(ptr + 32) ^ secret[2], read_u64_unaligned(ptr + 40) ^ lane2);
+        lane3 = wymix(read_u64_unaligned(ptr + 48) ^ secret[3], read_u64_unaligned(ptr + 56) ^ lane3);
+        ptr += 64;
+        remaining -= 64;
+    }
+    while (remaining >= 16) {
+        lane0 = wymix(read_u64_unaligned(ptr) ^ secret[0], read_u64_unaligned(ptr + 8) ^ lane0);
+        lane1 = wymix(read_u64_unaligned(ptr + 8) ^ secret[1], lane1);
+        ptr += 16;
+        remaining -= 16;
+    }
+    if (remaining >= 8) {
+        lane2 = wymix(read_u64_unaligned(ptr) ^ secret[2], lane2);
+        ptr += 8;
+        remaining -= 8;
+    }
+    if (remaining > 0) {
+        u64 tail = 0;
+        memcpy(&tail, ptr, remaining);
+        lane3 = wymix(tail ^ secret[3], lane3);
+    }
+
+    u64 mixed_even = lane0 ^ lane2;
+    u64 mixed_odd = lane1 ^ lane3;
+    u64 hash_low = wymix(mixed_even ^ static_cast<u64>(byte_len), mixed_odd ^ secret[0]);
+    u64 hash_high = wymix(mixed_odd ^ (is_wide ? 0xbf58476d1ce4e5b9ULL : 0x94d049bb133111ebULL), hash_low ^ secret[3]);
+
+    return CompiledScriptFingerprint {
+        .hash_low = hash_low,
+        .hash_high = hash_high,
+        .length_in_code_units = source_text.length_in_code_units(),
+        .is_wide = is_wide,
+    };
 }
 
 CompiledScriptCache& CompiledScriptCache::the()

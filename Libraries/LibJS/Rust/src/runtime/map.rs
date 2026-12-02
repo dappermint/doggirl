@@ -375,15 +375,12 @@ impl<V: StoredValue> Storage<V> {
 
                 // Most keys are found by identity. Only strings and BigInts can be the same value with different
                 // bits: every NaN is the canonical NaN.
-                if let Some(index) = self.entries.iter().position(|entry| entry.key.0 == key.0.0) {
-                    return Some(index);
-                }
                 if !(key.0.is_string() || key.0.is_bigint()) {
-                    return None;
+                    return self.entries.iter().position(|entry| entry.key.0 == key.0.0);
                 }
                 self.entries
                     .iter()
-                    .position(|entry| !entry.is_removed() && ValueTraitsKey(entry.key) == key)
+                    .position(|entry| entry.key.0 == key.0.0 || (!entry.is_removed() && ValueTraitsKey(entry.key) == key))
             }
         }
     }
@@ -604,12 +601,14 @@ impl Map {
 
     // 24.1.3.6 Map.prototype.get ( key ), https://tc39.es/ecma262/#sec-map.prototype.get
     pub fn map_get(&self, key: Value) -> Option<Value> {
-        self.storage.borrow().get(key)
+        // SAFETY: `Storage::get` cannot allocate, run JS, or mutably borrow `self.storage`.
+        unsafe { self.storage.with_unguarded_read(|storage| storage.get(key)) }
     }
 
     // 24.1.3.7 Map.prototype.has ( key ), https://tc39.es/ecma262/#sec-map.prototype.has
     pub fn map_has(&self, key: Value) -> bool {
-        self.storage.borrow().contains(key)
+        // SAFETY: `Storage::contains` cannot allocate, run JS, or mutably borrow `self.storage`.
+        unsafe { self.storage.with_unguarded_read(|storage| storage.contains(key)) }
     }
 
     // 24.1.3.9 Map.prototype.set ( key, value ), https://tc39.es/ecma262/#sec-map.prototype.set
@@ -618,7 +617,8 @@ impl Map {
     }
 
     pub fn map_size(&self) -> usize {
-        self.storage.borrow().len()
+        // SAFETY: `Storage::len` cannot allocate, run JS, or mutably borrow `self.storage`.
+        unsafe { self.storage.with_unguarded_read(Storage::len) }
     }
 
     /// Calls the callback with the key and value of every entry, in insertion order.
