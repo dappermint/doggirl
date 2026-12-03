@@ -216,23 +216,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.jump(fail);
         self.masm.bind(found);
 
-        // The cell, off the size class's local free list.
-        self.emit_pop_free_list_of(scratch, cell, storage, fail);
-        // NB: Storage cells count towards the next collection without checking for it, since storage never collects.
-        self.masm.move32(object, capacity);
-        self.masm.shl64_imm(object, object, 3);
-        self.masm
-            .add64_imm(object, object, i64::from(info.storage_values_offset));
-        self.masm.move_imm64(scratch, objects.heap);
-        for offset in [
-            objects.heap_allocated_bytes_offset,
-            objects.heap_total_allocated_bytes_offset,
-        ] {
-            let counter = at(scratch, offset);
-            self.masm.load64(storage, &counter);
-            self.masm.add64(storage, storage, object);
-            self.masm.store64(&counter, storage);
-        }
+        // The cell, off the size class's local bump run.
+        self.emit_pop_free_list_of(scratch, cell, storage, None, fail);
 
         // The header, then the values: undefined beyond the old ones.
         for (index, word) in snapshot[info.storage_template].iter().enumerate() {

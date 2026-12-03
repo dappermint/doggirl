@@ -125,11 +125,6 @@ impl CachedAllocator {
 
 #[derive(Clone, Copy)]
 struct InlineAllocationInfo {
-    allocated_bytes_since_last_gc: *mut usize,
-    gc_bytes_threshold: *const usize,
-    total_allocated_bytes: *mut usize,
-    free_cell_next_offset: usize,
-    free_cell_link_mask: usize,
     local_cursor_offset: usize,
     local_end_offset: usize,
     local_cell_size_offset: usize,
@@ -138,11 +133,6 @@ struct InlineAllocationInfo {
 impl InlineAllocationInfo {
     const fn empty() -> Self {
         Self {
-            allocated_bytes_since_last_gc: core::ptr::null_mut(),
-            gc_bytes_threshold: core::ptr::null(),
-            total_allocated_bytes: core::ptr::null_mut(),
-            free_cell_next_offset: 0,
-            free_cell_link_mask: 0,
             local_cursor_offset: 0,
             local_end_offset: 0,
             local_cell_size_offset: 0,
@@ -543,19 +533,11 @@ unsafe extern "C" fn on_heap_destroy(context: *mut c_void) {
 fn bind_inline_heap(objects: &NodeObjects, heap: *mut GCHeap) {
     let mut layout = capi::GCLayout::default();
     capi::gc_get_layout(&mut layout, size_of::<capi::GCLayout>());
-    // SAFETY: `heap` is live and `layout` offsets describe `size_t` fields within `GC::Heap`.
-    let info = unsafe {
-        let base = heap.cast::<u8>();
-        InlineAllocationInfo {
-            allocated_bytes_since_last_gc: base.add(layout.heap_allocated_bytes_since_last_gc_offset as usize).cast(),
-            gc_bytes_threshold: base.add(layout.heap_gc_bytes_threshold_offset as usize).cast(),
-            total_allocated_bytes: base.add(layout.heap_total_allocated_bytes_offset as usize).cast(),
-            free_cell_next_offset: layout.free_cell_next_offset as usize,
-            free_cell_link_mask: layout.free_cell_link_mask as usize,
-            local_cursor_offset: layout.local_cursor_offset as usize,
-            local_end_offset: layout.local_end_offset as usize,
-            local_cell_size_offset: layout.local_cell_size_offset as usize,
-        }
+    // SAFETY: `heap` is live and `layout` describes `LocalFreeCells` field offsets.
+    let info = InlineAllocationInfo {
+        local_cursor_offset: layout.local_cursor_offset as usize,
+        local_end_offset: layout.local_end_offset as usize,
+        local_cell_size_offset: layout.local_cell_size_offset as usize,
     };
     objects.inline_info.set(info);
     objects.inline_heap.set(heap);
@@ -586,42 +568,18 @@ unsafe fn take_from_local_free_list(
     local_free_list: *mut *mut c_void,
     info: &InlineAllocationInfo,
 ) -> Option<NonNull<c_void>> {
-    let link_mask = info.free_cell_link_mask;
-    // SAFETY: `local_free_list` and `info` point into a live `GC::Heap` whose `LocalFreeCells` words remain valid while
-    //         `heap` lives, and every cell on the list holds its link word at `free_cell_next_offset`.
+    // SAFETY: `local_free_list` points into a live `GC::Heap` whose `LocalFreeCells` words remain valid while
+    //         `heap` lives and are already accounted against GC thresholds at refill time.
     unsafe {
-        let cursor = local_free_list.byte_add(info.local_cursor_offset).cast::<*mut c_void>();
-        let head = local_free_list.read();
-        let from_list = head.addr() & link_mask != 0;
-        let cell = if from_list {
-            head
-        } else {
-            let cursor_cell = cursor.read();
-            let end = local_free_list.byte_add(info.local_end_offset).cast::<usize>().read();
-            if cursor_cell.addr() >= end {
-                return None;
-            }
-            cursor_cell
-        };
-        let cell = NonNull::new_unchecked(cell);
-        let cell_size = local_free_list.byte_add(info.local_cell_size_offset).cast::<usize>().read();
-        let allocated_bytes = info.allocated_bytes_since_last_gc.read() + cell_size;
-        if allocated_bytes > info.gc_bytes_threshold.read() {
+        let cursor_ptr = local_free_list.byte_add(info.local_cursor_offset).cast::<usize>();
+        let cursor = cursor_ptr.read();
+        let end = local_free_list.byte_add(info.local_end_offset).cast::<usize>().read();
+        if cursor >= end {
             return None;
         }
-        info.allocated_bytes_since_last_gc.write(allocated_bytes);
-        info.total_allocated_bytes
-            .write(info.total_allocated_bytes.read() + cell_size);
-        if from_list {
-            let link = cell.byte_add(info.free_cell_next_offset).cast::<usize>().read();
-            local_free_list.write(
-                cell.as_ptr()
-                    .map_addr(|address| (address & !link_mask) | (link & link_mask)),
-            );
-        } else {
-            cursor.write(cell.as_ptr().byte_add(cell_size));
-        }
-        Some(cell)
+        let cell_size = local_free_list.byte_add(info.local_cell_size_offset).cast::<usize>().read();
+        cursor_ptr.write(cursor + cell_size);
+        Some(NonNull::new_unchecked(cursor as *mut c_void))
     }
 }
 

@@ -552,7 +552,7 @@ pub(crate) fn build_cached_runtime_info(vm: &Vm) -> RuntimeInfo {
             has_property: jit_function_address!(super::intrinsics::libjs_jit_has_property),
         },
         create_arguments: jit_function_address!(super::entry_exit::libjs_jit_create_arguments),
-        // NB: `call_stub` and `construct_stub` inspect `object_allocation`'s VM-constant heap fields.
+        // NB: `call_stub` and `construct_stub` inspect `object_allocation`'s local bump-run offsets.
         object_allocation: cached_alloc.object,
         array_allocation: cached_alloc.array,
         rope_allocation: cached_alloc.rope,

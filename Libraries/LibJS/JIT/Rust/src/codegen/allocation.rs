@@ -125,7 +125,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let info = &self.runtime.object_allocation;
         let (entry, resume) = self.defer_allocation(node, AllocationCall::Object(shape, reserve));
         // NB: The fallback to the runtime call takes no temps, but the lowering declares them for the fast path.
-        let (heap, next) = (self.temp(node, 0), self.temp(node, 1));
+        let next = self.temp(node, 1);
         // NB: The cell's fields up to the inline storage come from the
         //     template, patched with the shape and the inline capacity.
         let template_bytes = 8 * info.template.len() as u64;
@@ -148,9 +148,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let info = self.runtime.object_allocation;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
-        self.emit_check_heap_threshold(size_class.cell_size, cell, heap, entry);
-        self.emit_pop_free_list(size_class.allocator, cell, next, entry);
-        self.emit_count_allocation(size_class.cell_size, size_class.cell_size, heap, true);
+        self.emit_pop_free_list(size_class.allocator, cell, next, size_class.cell_size, entry);
 
         // The template, with the shape, the inline capacity and every inline
         // value undefined. The pointer to the inline storage is stored last.
@@ -312,103 +310,52 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         Ok(())
     }
 
-    /// Branches to `slow` if taking a cell of `cell_size` bytes would take
-    /// the heap past its threshold for the next collection, which the slow
-    /// path starts. Clobbers `temp` and `heap`.
-    pub(super) fn emit_check_heap_threshold(&mut self, cell_size: u32, temp: Gpr, heap: Gpr, slow: Label) {
-        let info = &self.runtime.object_allocation;
-        let (heap_address, allocated, threshold) = (
-            info.heap,
-            info.heap_allocated_bytes_offset as i32,
-            info.heap_threshold_offset as i32,
-        );
-        self.masm.move_imm64(heap, heap_address);
-        self.masm.load64(temp, &Address::new(heap, threshold));
-        self.masm.sub64_imm(temp, temp, i64::from(cell_size));
-        // NB: Both counts are far below 2^63.
-        self.masm
-            .branch64_memory(Condition::GreaterThan, &Address::new(heap, allocated), temp, slow);
-    }
-
-    /// Counts cells taken from local free lists: `collected_bytes` towards
-    /// the next collection, and `total_bytes` in the heap's total. `heap`
-    /// holds the heap if `emit_check_heap_threshold()` left it there, and
-    /// is clobbered otherwise.
-    pub(super) fn emit_count_allocation(
-        &mut self,
-        collected_bytes: u32,
-        total_bytes: u32,
-        heap: Gpr,
-        heap_loaded: bool,
-    ) {
-        let info = &self.runtime.object_allocation;
-        let (heap_address, allocated, total) = (
-            info.heap,
-            info.heap_allocated_bytes_offset as i32,
-            info.heap_total_allocated_bytes_offset as i32,
-        );
-        let byte_count = |bytes: u32| i32::try_from(bytes).expect("cells are smaller than 2 GiB");
-        if !heap_loaded {
-            self.masm.move_imm64(heap, heap_address);
-        }
-        self.masm
-            .add64_to_memory_imm(&Address::new(heap, allocated), byte_count(collected_bytes));
-        self.masm
-            .add64_to_memory_imm(&Address::new(heap, total), byte_count(total_bytes));
-    }
-
-    /// Takes a local free cell of `allocator` into `cell`, or branches to
-    /// `slow` if there is none. Clobbers `temp` and the scratch register.
-    pub(super) fn emit_pop_free_list(&mut self, allocator: u64, cell: Gpr, temp: Gpr, slow: Label) {
+    /// Takes a cell from `allocator`'s local bump run into `cell`, or branches to `slow` if exhausted.
+    /// `cell_size` avoids loading the size field from the allocator when known at compile time. Clobbers `temp` and `scratch`.
+    pub(super) fn emit_pop_free_list(&mut self, allocator: u64, cell: Gpr, temp: Gpr, cell_size: u32, slow: Label) {
         let scratch = self.pinned.scratch;
         self.masm.move_imm64(scratch, allocator);
-        self.emit_pop_free_list_of(scratch, cell, temp, slow);
+        self.emit_pop_free_list_of(scratch, cell, temp, Some(cell_size), slow);
     }
 
-    /// Takes a local free cell of the allocator in `allocator` into `cell`:
-    /// the head of its local free list, or else its next never-allocated
-    /// cell, or branches to `slow` if there is neither. Clobbers `temp`.
-    pub(super) fn emit_pop_free_list_of(&mut self, allocator: Gpr, cell: Gpr, temp: Gpr, slow: Label) {
+    /// Loads `[cursor, end)` from the bump allocator in `allocator` into `(cell, temp)`.
+    fn emit_load_cursor_and_end(&mut self, allocator: Gpr, cell: Gpr, temp: Gpr) {
         let info = &self.runtime.object_allocation;
-        let head = Address::new(allocator, info.local_free_list_offset as i32);
-        let (next, link_mask) = (info.freelist_next_offset as i32, u64::from(info.freelist_link_mask));
         let cursor = Address::new(allocator, info.local_cursor_offset as i32);
-        let end = Address::new(allocator, info.local_end_offset as i32);
-        let cell_size = Address::new(allocator, info.local_cell_size_offset as i32);
-        let (bump, done) = (self.masm.new_label(), self.masm.new_label());
-        self.masm.load64(cell, &head);
-        self.masm.branch_test64(Condition::Zero, cell, link_mask, bump);
-        // NB: The next cell is the cell's address with the link's bits under
-        //     the mask, so it is in the cell's block whatever the link is.
-        self.masm.load64(temp, &Address::new(cell, next));
-        self.masm.xor64(temp, temp, cell);
-        self.masm.and64_imm(temp, temp, link_mask);
-        self.masm.xor64(temp, temp, cell);
-        self.masm.store64(&head, temp);
-        self.masm.jump(done);
-        self.masm.bind(bump);
-        self.masm.load64(cell, &cursor);
-        self.masm.branch64_memory(Condition::BelowOrEqual, &end, cell, slow);
-        self.masm.load64(temp, &cell_size);
-        self.masm.add64(temp, temp, cell);
+        if info.local_end_offset == info.local_cursor_offset + 8 {
+            // AArch64 encodes adjacent `cursor` + `end` as a single `ldp` pair load.
+            self.masm.load_pair64(cell, temp, &cursor);
+        } else {
+            self.masm.load64(cell, &cursor);
+            self.masm
+                .load64(temp, &Address::new(allocator, info.local_end_offset as i32));
+        }
+    }
+
+    /// Takes a cell from the bump allocator in `allocator` into `cell`, or branches to `slow` if exhausted.
+    /// `allocator`, `cell`, and `temp` must be distinct registers. Clobbers `temp`.
+    pub(super) fn emit_pop_free_list_of(
+        &mut self,
+        allocator: Gpr,
+        cell: Gpr,
+        temp: Gpr,
+        cell_size: Option<u32>,
+        slow: Label,
+    ) {
+        debug_assert!(cell != temp && cell != allocator && temp != allocator);
+        let info = &self.runtime.object_allocation;
+        let cursor = Address::new(allocator, info.local_cursor_offset as i32);
+        self.emit_load_cursor_and_end(allocator, cell, temp);
+        self.masm.branch64(Condition::AboveOrEqual, cell, temp, slow);
+        match cell_size {
+            Some(size) => self.masm.add64_imm(temp, cell, i64::from(size)),
+            None => {
+                self.masm
+                    .load64(temp, &Address::new(allocator, info.local_cell_size_offset as i32));
+                self.masm.add64(temp, cell, temp);
+            }
+        }
         self.masm.store64(&cursor, temp);
-        self.masm.bind(done);
-    }
-
-    /// Branches to `slow` unless the allocator in `allocator` has a local
-    /// free cell. Clobbers `temp`.
-    fn emit_branch_if_no_local_free_cell(&mut self, allocator: Gpr, temp: Gpr, slow: Label) {
-        let info = &self.runtime.object_allocation;
-        let head = Address::new(allocator, info.local_free_list_offset as i32);
-        let cursor = Address::new(allocator, info.local_cursor_offset as i32);
-        let end = Address::new(allocator, info.local_end_offset as i32);
-        let has_cell = self.masm.new_label();
-        self.masm.load64(temp, &head);
-        self.masm
-            .branch_test64(Condition::NonZero, temp, u64::from(info.freelist_link_mask), has_cell);
-        self.masm.load64(temp, &cursor);
-        self.masm.branch64_memory(Condition::BelowOrEqual, &end, temp, slow);
-        self.masm.bind(has_cell);
     }
 
     /// The array of `count` packed elements, all undefined (see
@@ -455,24 +402,37 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
-        // NB: Both allocators must have a free cell before either gives one.
+        // NB: Both allocators must have a free cell in their bump run before either cursor advances.
         let storage_size_class = storage_size_class.filter(|_| count != 0);
-        let storage_cell_size = storage_size_class.map_or(0, |size_class| size_class.cell_size);
-        self.emit_check_heap_threshold(info.cell_size + storage_cell_size, array, temp, entry);
         if let Some(size_class) = storage_size_class {
+            debug_assert!(
+                array != storage
+                    && array != temp
+                    && storage != temp
+                    && array != scratch
+                    && storage != scratch
+                    && temp != scratch
+            );
+            let cursor = Address::new(scratch, objects.local_cursor_offset as i32);
+            self.masm.move_imm64(scratch, info.allocator);
+            self.emit_load_cursor_and_end(scratch, array, temp);
+            self.masm.branch64(Condition::AboveOrEqual, array, temp, entry);
+
             self.masm.move_imm64(scratch, size_class.allocator);
-            self.emit_branch_if_no_local_free_cell(scratch, temp, entry);
+            self.emit_load_cursor_and_end(scratch, storage, temp);
+            self.masm.branch64(Condition::AboveOrEqual, storage, temp, entry);
+
+            // Advance the storage allocator first while `scratch` already holds its address.
+            self.masm
+                .add64_imm(temp, storage, i64::from(size_class.cell_size));
+            self.masm.store64(&cursor, temp);
+
+            self.masm.move_imm64(scratch, info.allocator);
+            self.masm.add64_imm(temp, array, i64::from(info.cell_size));
+            self.masm.store64(&cursor, temp);
+        } else {
+            self.emit_pop_free_list(info.allocator, array, temp, info.cell_size, entry);
         }
-        self.emit_pop_free_list(info.allocator, array, temp, entry);
-        if let Some(size_class) = storage_size_class {
-            self.emit_pop_free_list(size_class.allocator, storage, temp, entry);
-        }
-        self.emit_count_allocation(
-            info.cell_size + storage_cell_size,
-            info.cell_size + storage_cell_size,
-            temp,
-            false,
-        );
 
         // The array, with its packed elements if it has any.
         let mut fields = self.spare_fields.take();
@@ -573,9 +533,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let parent = self.input(node, 0);
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
-        self.emit_check_heap_threshold(template.cell_size, environment, temp, entry);
-        self.emit_pop_free_list(template.allocator, environment, temp, entry);
-        self.emit_count_allocation(template.cell_size, template.cell_size, temp, false);
+        self.emit_pop_free_list(template.allocator, environment, temp, template.cell_size, entry);
 
         let mut fields = self.spare_fields.take();
         template_fields(
@@ -651,9 +609,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: Functions with a private environment have rare data, unlike the template.
         self.masm
             .branch_test64(Condition::NonZero, private_environment, u64::MAX, entry);
-        self.emit_check_heap_threshold(info.cell_size, function, temp, entry);
-        self.emit_pop_free_list(info.allocator, function, temp, entry);
-        self.emit_count_allocation(info.cell_size, info.cell_size, temp, false);
+        self.emit_pop_free_list(info.allocator, function, temp, info.cell_size, entry);
 
         let mut fields = self.spare_fields.take();
         template_fields(

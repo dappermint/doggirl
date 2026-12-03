@@ -145,9 +145,8 @@ struct CAPI {
     static_assert(sizeof(Heap::m_gc_bytes_threshold) == sizeof(size_t));
     static_assert(sizeof(Heap::m_total_allocated_bytes) == sizeof(size_t));
 
-    // Foreign code reads and writes the head of the list, the cursor and the end as plain pointers.
-    static_assert(sizeof(Ptr<Cell>) == sizeof(Cell*));
-    static_assert(offsetof(CellAllocator::LocalFreeCells, free_list) == 0);
+    // Foreign code reads and writes the cursor, end and cell_size of LocalFreeCells.
+    static_assert(offsetof(CellAllocator::LocalFreeCells, cursor) == 0);
     static_assert(sizeof(FlatPtr) == sizeof(void*));
     static CellAllocator::LocalFreeCells* local_free_cells(Heap& heap, CellAllocatorDescriptorBase& descriptor) { return heap.cell_allocator_for(descriptor).local_free_cells({}); }
     static void set_foreign_context(Heap& heap, void* context) { heap.m_foreign_context = context; }

@@ -303,7 +303,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             cell,
         } = registers;
         let layout = self.runtime.dynamic_calls;
-        let heap_info = self.runtime.object_allocation;
         let scratch = self.pinned.scratch;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
         let environment_local = self.stub_local(local::ENVIRONMENT);
@@ -356,19 +355,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store64(&prepared_this, scratch);
         self.masm.bind(bound);
 
-        // Room before the next collection, and a cell from the local free list.
-        let heap = shared_data;
-        self.masm.move_imm64(heap, heap_info.heap);
-        self.masm
-            .load64(cell, &at(template, layout.call_environment_template_cell_size));
-        self.masm.load64(scratch, &at(heap, heap_info.heap_threshold_offset));
-        self.masm.sub64(scratch, scratch, cell);
-        self.masm.branch64_memory(
-            Condition::GreaterThan,
-            &at(heap, heap_info.heap_allocated_bytes_offset),
-            scratch,
-            from_runtime,
-        );
+        // Bump-allocate the environment from its size class's local run.
         self.masm
             .load64(scratch, &at(template, layout.call_environment_template_size_class));
         self.masm
@@ -376,7 +363,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move_imm64(cell, layout.function_environment_free_lists);
         self.masm
             .load64(scratch, &Address::indexed(cell, scratch, Scale::Eight, 0));
-        self.emit_pop_free_list_of(scratch, cell, heap, from_runtime);
+        self.emit_pop_free_list_of(scratch, cell, shared_data, None, from_runtime);
 
         // The environment, from the template's words and the call.
         for index in 0..layout.declarative_environment_words {
@@ -432,19 +419,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(no_this);
         self.masm.bind(no_function_fields);
         self.masm.store64(&environment_local, cell);
-
-        // Count the cell like the heap does.
-        self.masm
-            .load64(template, &at(template, layout.call_environment_template_cell_size));
-        self.masm.move_imm64(heap, heap_info.heap);
-        for offset in [
-            heap_info.heap_allocated_bytes_offset,
-            heap_info.heap_total_allocated_bytes_offset,
-        ] {
-            self.masm.load64(scratch, &at(heap, offset));
-            self.masm.add64(scratch, scratch, template);
-            self.masm.store64(&at(heap, offset), scratch);
-        }
     }
 
     fn stub_local(&self, offset: u32) -> Address {
@@ -885,7 +859,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     layout.metadata_needs_environment_or_this_value_resolution,
                     resume,
                 );
-                if layout.shared_data_call_environment_template != 0 && runtime.object_allocation.heap != 0 {
+                if layout.shared_data_call_environment_template != 0 && layout.function_environment_free_lists != 0 {
                     let from_runtime = self.masm.new_label();
                     self.emit_stub_call_environment(
                         StubCallEnvironmentRegisters {

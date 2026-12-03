@@ -24,6 +24,7 @@
 #include <LibGC/CrossHeapMember.h>
 #include <LibGC/Forward.h>
 #include <LibGC/FunctionTable.h>
+#include <LibGC/HeapAccess.h>
 #include <LibGC/HeapRoot.h>
 #include <LibGC/IdleCollectionPolicy.h>
 #include <LibGC/Root.h>
@@ -306,7 +307,7 @@ private:
     template<typename T>
     Cell* allocate_cell()
     {
-        static_assert(requires { cell_allocator_for(T::cell_allocator).allocate_cell(*this); }, "GC cell type must declare its own allocator using GC_DECLARE_ALLOCATOR(ClassName)");
+        static_assert(requires { cell_allocator_for(T::cell_allocator).try_allocate_cell_fast(); }, "GC cell type must declare its own allocator using GC_DECLARE_ALLOCATOR(ClassName)");
         static_assert(IsSame<T, typename decltype(T::cell_allocator)::CellType>,
             "GC cell allocator type mismatch");
 
@@ -320,12 +321,16 @@ private:
         No,
         Yes,
     };
-    Cell* allocate_cell(CellAllocatorDescriptorBase& descriptor, TriggersCollection triggers_collection = TriggersCollection::Yes)
+    ALWAYS_INLINE Cell* allocate_cell(CellAllocatorDescriptorBase& descriptor, TriggersCollection triggers_collection = TriggersCollection::Yes)
     {
+        ASSERT(!heap_access_is_forbidden_on_this_thread());
+        ASSERT(is_on_owner_thread());
         VERIFY(!m_collecting_garbage);
         VERIFY(!descriptor.is_large());
-        will_allocate(descriptor.cell_size(), triggers_collection);
-        return cell_allocator_for(descriptor).allocate_cell(*this);
+        auto& allocator = cell_allocator_for(descriptor);
+        if (auto* cell = allocator.try_allocate_cell_fast()) [[likely]]
+            return cell;
+        return allocate_cell_slow(allocator, triggers_collection);
     }
 
     Cell* allocate_large_cell(CellAllocatorDescriptorBase& descriptor, size_t size, TriggersCollection triggers_collection = TriggersCollection::Yes)
@@ -350,6 +355,8 @@ private:
     // pending sweep, whose destructors may take new local free lists.
     void give_back_local_free_lists();
 
+    Cell* allocate_cell_slow(CellAllocator&, TriggersCollection);
+    size_t total_unused_local_bytes() const;
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
     void update_allocation_rate();
     double next_growth_factor(size_t live_cell_bytes);

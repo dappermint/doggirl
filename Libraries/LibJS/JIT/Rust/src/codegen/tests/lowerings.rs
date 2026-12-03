@@ -4709,17 +4709,15 @@ const ROPE_FROM_RUNTIME: u64 = 0x7654_3210;
 
 #[test]
 fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
-    // A fake heap (allocated, threshold and total bytes), and a block whose
-    // one cell is the only never-allocated cell, if `free`.
-    let concatenate = |lhs: u64, rhs: u64, threshold: u64, free: bool| {
-        let mut heap = vec![100u64, threshold, 1000];
+    // A block whose one cell is in the local bump run if `free`.
+    let concatenate = |lhs: u64, rhs: u64, free: bool| {
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
-        // NB: The head of the free list, then the cursor, the end and the cell size of the never-allocated cells.
+        // NB: [cursor, end, cell_size] of the local bump run.
         let mut free_list = if free {
-            vec![0, address, address + 64, 64]
+            vec![address, address + 64, 64]
         } else {
-            vec![0, 0, 0, 64]
+            vec![0, 0, 64]
         };
         let program = assemble(|_| {
             vec![
@@ -4749,16 +4747,9 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
                     slow_path: fake_create_rope_string as *const () as u64,
                 };
                 let allocation = &mut snapshot.runtime.object_allocation;
-                allocation.heap = heap.as_mut_ptr() as u64;
-                allocation.heap_allocated_bytes_offset = 0;
-                allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
-                allocation.local_free_list_offset = 0;
-                allocation.freelist_next_offset = 0;
-                allocation.freelist_link_mask = FakeBlock::LINK_MASK;
-                allocation.local_cursor_offset = 8;
-                allocation.local_end_offset = 16;
-                allocation.local_cell_size_offset = 24;
+                allocation.local_cursor_offset = 0;
+                allocation.local_end_offset = 8;
+                allocation.local_cell_size_offset = 16;
                 // ArithFeedback::String.
                 snapshot.executables[0].feedback.arith = snapshot.add(&[1 << 3]);
             },
@@ -4772,8 +4763,8 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
     let string = |pointer: u64| u64::from(STRING_TAG) << 48 | pointer;
     let (lhs, rhs) = (fake_string_of_length(5, 0), fake_string_of_length(4, 0));
 
-    // A local free cell becomes the rope string.
-    let (result, strings, cell, address) = concatenate(lhs, rhs, 10_000, true);
+    // A local bump cell becomes the rope string.
+    let (result, strings, cell, address) = concatenate(lhs, rhs, true);
     assert_eq!((result, strings), (string(address), [0, 0]));
     // NB: The halves are compressed, and the heap region base is 0 here.
     let compressed = |string: u64| (pointer(string) >> 3) & u64::from(u32::MAX);
@@ -4789,13 +4780,10 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
         ]
     );
 
-    // Without one, or without room before the next collection, the runtime
-    // makes it.
-    for (threshold, free) in [(10_000, false), (150, true)] {
-        let (result, strings, _, _) = concatenate(lhs, rhs, threshold, free);
-        assert_eq!(result, string(ROPE_FROM_RUNTIME));
-        assert_eq!(strings, [pointer(lhs), pointer(rhs)]);
-    }
+    // Without one, the runtime makes it.
+    let (result, strings, _, _) = concatenate(lhs, rhs, false);
+    assert_eq!(result, string(ROPE_FROM_RUNTIME));
+    assert_eq!(strings, [pointer(lhs), pointer(rhs)]);
 }
 
 #[test]
@@ -4807,10 +4795,9 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
     // A concatenation, which is the key of a keyed access if `key`, with a
     // local free cell for a rope string.
     let concatenate = |cache: &[u64], lhs: u64, rhs: u64, key: bool| {
-        let mut heap = vec![100u64, 10_000, 1000];
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
-        let mut free_list = vec![0, address, address + 64, 64];
+        let mut free_list = vec![address, address + 64, 64];
         let program = assemble(|_| {
             let mut instructions = vec![
                 Instruction::Enter,
@@ -4855,16 +4842,9 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
                 snapshot.runtime.layout.key_concatenation_cache_rhs = 8;
                 snapshot.runtime.layout.key_concatenation_cache_string = 16;
                 let allocation = &mut snapshot.runtime.object_allocation;
-                allocation.heap = heap.as_mut_ptr() as u64;
-                allocation.heap_allocated_bytes_offset = 0;
-                allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
-                allocation.local_free_list_offset = 0;
-                allocation.freelist_next_offset = 0;
-                allocation.freelist_link_mask = FakeBlock::LINK_MASK;
-                allocation.local_cursor_offset = 8;
-                allocation.local_end_offset = 16;
-                allocation.local_cell_size_offset = 24;
+                allocation.local_cursor_offset = 0;
+                allocation.local_end_offset = 8;
+                allocation.local_cell_size_offset = 16;
                 // ArithFeedback::String.
                 snapshot.executables[0].feedback.arith = snapshot.add(&[1 << 3]);
             },

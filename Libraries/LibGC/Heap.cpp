@@ -583,8 +583,11 @@ void Heap::enable_stats()
 void Heap::add_stats(AK::JsonObject& values) const
 {
     VERIFY(m_stats);
-    values.set("gc.allocated_bytes_total"sv, m_total_allocated_bytes);
-    values.set("gc.allocated_bytes_since_gc"sv, m_allocated_bytes_since_last_gc);
+    auto unused = total_unused_local_bytes();
+    auto total_allocated = m_total_allocated_bytes > unused ? m_total_allocated_bytes - unused : 0;
+    auto allocated_since_gc = m_allocated_bytes_since_last_gc > unused ? m_allocated_bytes_since_last_gc - unused : 0;
+    values.set("gc.allocated_bytes_total"sv, total_allocated);
+    values.set("gc.allocated_bytes_since_gc"sv, allocated_since_gc);
     values.set("gc.heap_blocks"sv, block_count());
     values.set("gc.heap_block_bytes"sv, block_bytes());
     values.set("gc.cell_allocators"sv, m_all_cell_allocators.size_slow());
@@ -616,6 +619,55 @@ void Heap::finish_stats_collection()
         data.set("live_external_bytes"sv, stats.live_external_bytes);
         log->event("gc"sv, move(data));
     }
+}
+
+size_t Heap::total_unused_local_bytes() const
+{
+    size_t bytes = 0;
+    for (auto const& allocator : m_all_cell_allocators)
+        bytes += allocator.unused_local_bytes();
+    return bytes;
+}
+
+Cell* Heap::allocate_cell_slow(CellAllocator& allocator, TriggersCollection triggers_collection)
+{
+    ASSERT(!heap_access_is_forbidden_on_this_thread());
+    ASSERT(is_on_owner_thread());
+    // NB: Mirror will_allocate() for collection triggering on refill.
+    if (m_block_sweeps_in_progress == 0 && triggers_collection == TriggersCollection::Yes) {
+        if (should_collect_on_every_allocation() || m_allocated_bytes_since_last_gc + allocator.cell_size() > m_gc_bytes_threshold) {
+            m_allocated_bytes_since_last_gc = 0;
+            m_reducing_memory = false;
+            m_compacted_since_activity = false;
+            m_should_compact = false;
+            TemporaryChange trigger { g_collection_trigger, CollectionTrigger::Allocation };
+            collect_garbage();
+        }
+    }
+
+    size_t max_run_cells = NumericLimits<size_t>::max();
+    if (should_collect_on_every_allocation()) {
+        max_run_cells = 1;
+    } else if (m_block_sweeps_in_progress > 0 && triggers_collection == TriggersCollection::Yes
+        && m_allocated_bytes_since_last_gc + allocator.cell_size() > m_gc_bytes_threshold) {
+        max_run_cells = 1;
+    } else if (m_allocated_bytes_since_last_gc < m_gc_bytes_threshold) {
+        max_run_cells = max<size_t>(1, (m_gc_bytes_threshold - m_allocated_bytes_since_last_gc) / allocator.cell_size());
+    }
+
+    size_t run_bytes = 0;
+    auto* cell = allocator.allocate_cell_slow({}, *this, max_run_cells, run_bytes);
+    if (run_bytes > 0) {
+        m_allocated_bytes_since_last_gc += run_bytes;
+        m_total_allocated_bytes += run_bytes;
+    }
+
+    if (m_block_sweeps_in_progress == 0 && triggers_collection == TriggersCollection::Yes)
+        sweep_in_step_with_allocation();
+
+    if (!m_idle_gc_timer || !m_idle_gc_timer->is_active())
+        start_idle_gc_timer();
+    return cell;
 }
 
 void Heap::will_allocate(size_t size, TriggersCollection triggers_collection)
@@ -1206,7 +1258,10 @@ void Heap::run_collection(ReadonlySpan<FlatPtr> callee_saved_registers, Collecti
         }
 
         if (report) {
-            print_gc_report(collection_measurement_timer.elapsed_time().to_microseconds(), block_bytes(), scan_stack, m_marked_cell_bytes, m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection, *m_compaction_stats);
+            auto allocated_since_last = m_total_allocated_bytes > m_total_allocated_bytes_at_last_collection
+                ? m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection
+                : 0;
+            print_gc_report(collection_measurement_timer.elapsed_time().to_microseconds(), block_bytes(), scan_stack, m_marked_cell_bytes, allocated_since_last, *m_compaction_stats);
             if (dump_allocators_too)
                 dump_allocators();
         }
@@ -1595,8 +1650,14 @@ void Heap::schedule_collection_that_moves_cells()
 void Heap::update_allocation_rate()
 {
     auto now_ns = MonotonicTime::now().nanoseconds();
-    if (now_ns > m_last_collection_end_ns)
-        m_allocation_bytes_per_second = static_cast<double>(m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection) * 1e9 / static_cast<double>(now_ns - m_last_collection_end_ns);
+    if (now_ns > m_last_collection_end_ns) {
+        auto unused = total_unused_local_bytes();
+        auto effective_total = m_total_allocated_bytes > unused ? m_total_allocated_bytes - unused : 0;
+        auto delta = effective_total > m_total_allocated_bytes_at_last_collection
+            ? effective_total - m_total_allocated_bytes_at_last_collection
+            : 0;
+        m_allocation_bytes_per_second = static_cast<double>(delta) * 1e9 / static_cast<double>(now_ns - m_last_collection_end_ns);
+    }
 }
 
 void Heap::set_should_collect_on_every_allocation(bool should_collect)
@@ -1609,8 +1670,11 @@ void Heap::set_should_collect_on_every_allocation(bool should_collect)
 
 void Heap::give_back_local_free_lists()
 {
+    size_t returned_bytes = 0;
     for (auto& allocator : m_all_cell_allocators)
-        allocator.give_back_local_free_list({});
+        returned_bytes += allocator.give_back_local_free_list({});
+    m_allocated_bytes_since_last_gc = m_allocated_bytes_since_last_gc > returned_bytes ? m_allocated_bytes_since_last_gc - returned_bytes : 0;
+    m_total_allocated_bytes = m_total_allocated_bytes > returned_bytes ? m_total_allocated_bytes - returned_bytes : 0;
 }
 
 void Heap::run_post_gc_tasks()
@@ -2384,7 +2448,10 @@ void Heap::sweep_in_step_with_allocation()
     static_assert(GC_MIN_GROWTH_FACTOR == 2.0);
     auto smallest_threshold = max(m_marked_cell_bytes * 2, GC_MIN_BYTES_THRESHOLD);
     auto allowance = max(smallest_threshold / GC_SWEEP_ALLOCATION_SHARE_DENOMINATOR, static_cast<size_t>(1));
-    auto allocated = min(static_cast<size_t>(m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection), allowance);
+    auto allocated_since_last = m_total_allocated_bytes > m_total_allocated_bytes_at_last_collection
+        ? m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection
+        : 0;
+    auto allocated = min(static_cast<size_t>(allocated_since_last), allowance);
     auto blocks_due = static_cast<size_t>((static_cast<unsigned __int128>(m_blocks_to_sweep) * allocated) / allowance);
     // NB: Once every block is due, the sweep goes on until it finds nothing left to sweep, which finishes it.
     if (m_blocks_swept >= blocks_due && blocks_due < m_blocks_to_sweep)
@@ -2517,7 +2584,10 @@ void Heap::idle_gc_on_timer()
         .ns_since_last_collection = MonotonicTime::now().nanoseconds() - m_last_collection_end_ns,
         .min_ns_between_collections = static_cast<i64>(static_cast<double>(m_mark_duration_ns) * (1 - GC_STEADY_TIME_FRACTION) / GC_STEADY_TIME_FRACTION),
     };
-    auto decision = m_idle_collection_policy.evaluate(m_total_allocated_bytes, m_allocated_bytes_since_last_gc, m_gc_bytes_threshold, steady_budget);
+    auto unused = total_unused_local_bytes();
+    auto effective_total = m_total_allocated_bytes > unused ? m_total_allocated_bytes - unused : 0;
+    auto effective_since_gc = m_allocated_bytes_since_last_gc > unused ? m_allocated_bytes_since_last_gc - unused : 0;
+    auto decision = m_idle_collection_policy.evaluate(effective_total, effective_since_gc, m_gc_bytes_threshold, steady_budget);
     switch (decision) {
     case IdleCollectionPolicy::Decision::KeepWaiting:
         // NB: A heap that went quiet with little garbage still has the holes that its last sweep left, which

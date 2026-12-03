@@ -30,11 +30,9 @@ use crate::identity_hash::{forget_identity_hash, has_cells_moved_since_hashed, h
 use crate::rust_panic::abort_on_panic;
 
 /// The free cells that code allocates from without calling into the allocator, which C++ `CellAllocator` keeps and
-/// which `gc_get_layout` describes to LibJS's Rust code and the JIT. The allocator only ever hands out runs, so the free
-/// list is always empty: null, which ends a free list as an address at the start of a block does.
+/// which `gc_get_layout` describes to LibJS's Rust code and the JIT. The allocator hands out runs to bump through.
 #[repr(C)]
 pub struct LocalFreeCells {
-    pub free_list: *mut c_void,
     pub cursor: usize,
     pub end: usize,
     pub cell_size: usize,
@@ -278,6 +276,7 @@ impl Allocator {
             (*descriptor).usable = false;
             (*descriptor).has_cells_needing_finalization = false;
             (*descriptor).has_cells_needing_destruction = false;
+            (*descriptor).generation = u8::from(self.config.large);
             AtomicPtr::from_ptr(&raw mut (*descriptor).evacuation).store(core::ptr::null_mut(), Ordering::Relaxed);
             (*descriptor).allocated = [0; CELL_BITMAP_WORDS];
         }
@@ -357,6 +356,7 @@ impl Allocator {
             debug_assert!(!(*descriptor).usable && !(*descriptor).pending_sweep);
             (*descriptor).has_cells_needing_finalization = false;
             (*descriptor).has_cells_needing_destruction = false;
+            (*descriptor).generation = u8::from(self.config.large);
             AtomicPtr::from_ptr(&raw mut (*descriptor).heap).store(core::ptr::null_mut(), Ordering::Release);
         }
         let blocks = self.release_tails(block);
@@ -372,14 +372,15 @@ impl Allocator {
         unsafe { &mut *self.config.local }
     }
 
-    /// Hands out a cell once the local free cells ran out: a cell of a new run, or a single cell if `single_cell` is
-    /// set, or if the free cells left are in blocks that the incremental sweep has yet to sweep and `can_sweep` is not.
-    fn allocate(&self, can_sweep: bool, single_cell: bool, stats: &mut SweepStats) -> usize {
+    /// Hands out a cell once the local free cells ran out: a cell of a new run (clamped to `max_run_cells`), or a
+    /// single cell if `max_run_cells <= 1` or if free cells left are in blocks pending sweep and `can_sweep` is false.
+    /// Returns `(cell, run_bytes)`, where `run_bytes` is the total byte size of newly taken cells (0 if a sweep
+    /// destructor re-entrantly refilled the local run).
+    fn allocate(&self, can_sweep: bool, max_run_cells: usize, stats: &mut SweepStats) -> (usize, usize) {
         {
             let local = self.local();
             debug_assert!(local.cursor == local.end);
             *local = LocalFreeCells {
-                free_list: core::ptr::null_mut(),
                 cursor: 0,
                 end: 0,
                 cell_size: self.config.cell_size as usize,
@@ -387,13 +388,13 @@ impl Allocator {
             self.lists.borrow_mut().local_block = 0;
         }
         loop {
-            // NB: A destructor that a sweep below ran may have allocated a cell of this type, which took a new run.
-            //     Its cells count as allocated, so they have to be handed out rather than dropped.
+            // NB: A destructor that a sweep below ran may have allocated a cell of this type, which already refilled the
+            //     local run and charged its run bytes. Hand out one cell without double-charging `run_bytes`.
             let local = self.local();
             if local.cursor < local.end {
                 let cell = local.cursor;
                 local.cursor += local.cell_size;
-                return cell;
+                return (cell, 0);
             }
             let next = {
                 let mut lists = self.lists.borrow_mut();
@@ -417,12 +418,12 @@ impl Allocator {
                 }
                 // NB: The sweep keeps a cell allocated in a block it has yet to sweep if it is marked, which the
                 //     caller sees to, see Heap::mark_if_allocated_during_incremental_sweep().
-                Next::TakeOneFromPending(block) => return self.take_one(block),
+                Next::TakeOneFromPending(block) => return (self.take_one(block), self.config.cell_size as usize),
                 Next::Take(block) => {
-                    if single_cell {
-                        return self.take_one(block);
+                    if max_run_cells <= 1 {
+                        return (self.take_one(block), self.config.cell_size as usize);
                     }
-                    return self.take_run(block);
+                    return self.take_run(block, max_run_cells);
                 }
             }
         }
@@ -476,14 +477,15 @@ impl Allocator {
         self.cell_address(block, index)
     }
 
-    fn take_run(&self, block: usize) -> usize {
+    fn take_run(&self, block: usize, max_run_cells: usize) -> (usize, usize) {
         let (begin, end) = self.cells();
         let descriptor = self.descriptor(block);
         // SAFETY: Only the owner thread accesses `next_free_word` and `allocated`.
         let scan_begin = begin.max(usize::from(unsafe { (*descriptor).next_free_word }) * 64);
         let allocated = self.allocated(block);
-        let (first, run_end) =
+        let (first, raw_run_end) =
             bitmap::first_clear_run(allocated, scan_begin, end).expect("the block has a free cell");
+        let run_end = raw_run_end.min(first.saturating_add(max_run_cells.max(1)));
         bitmap::set_range(allocated, first, run_end);
         if let Some(next_clear) = bitmap::first_clear(allocated, run_end, end) {
             // SAFETY: As above.
@@ -495,32 +497,35 @@ impl Allocator {
         }
         let cell = self.cell_address(block, first);
         let cell_size = self.config.cell_size as usize;
+        let run_cells = run_end - first;
         let local = self.local();
         local.cursor = cell + cell_size;
-        local.end = cell + (run_end - first) * cell_size;
+        local.end = cell + run_cells * cell_size;
         self.lists.borrow_mut().local_block = block;
-        cell
+        (cell, run_cells * cell_size)
     }
 
-    /// Gives the cells of the local run that were not handed out back to their block.
-    fn give_back_local_free_cells(&self) {
+    /// Gives the cells of the local run that were not handed out back to their block and returns the unused byte count.
+    fn give_back_local_free_cells(&self) -> usize {
         let block = core::mem::take(&mut self.lists.borrow_mut().local_block);
         let local = self.local();
         let (cursor, end) = (local.cursor, local.end);
         local.cursor = 0;
         local.end = 0;
-        if block == 0 || cursor == end {
-            return;
+        let unused_bytes = end.saturating_sub(cursor);
+        if block == 0 || unused_bytes == 0 {
+            return 0;
         }
         let cell_size = self.config.cell_size as usize;
         let first = self.cell_index(cursor);
-        bitmap::clear_range(self.allocated(block), first, first + (end - cursor) / cell_size);
+        bitmap::clear_range(self.allocated(block), first, first + unused_bytes / cell_size);
         let descriptor = self.descriptor(block);
         // SAFETY: Only the owner thread accesses `next_free_word`.
         unsafe {
             (*descriptor).next_free_word = (*descriptor).next_free_word.min((first / 64) as u8);
         }
         self.make_usable(block);
+        unused_bytes
     }
 
     /// Makes every block pending sweep, after a collection marked them.
@@ -1037,21 +1042,29 @@ unsafe fn allocator_from<'a>(allocator: *const Allocator) -> &'a Allocator {
     unsafe { &*allocator }
 }
 
-/// Hands out a cell once the local free cells ran out, see Allocator::allocate(). What the blocks it swept for that
-/// did is added to `stats`.
+/// Hands out a cell once the local free cells ran out, see Allocator::allocate(). Writes the run's byte count into
+/// `out_run_bytes` (when non-null), and adds swept-block stats to `stats`.
 ///
 /// # Safety
 ///
-/// As for allocator_from().
+/// As for allocator_from(), and `out_run_bytes` must be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_gc_allocator_allocate(
     allocator: *const Allocator,
     can_sweep: bool,
-    single_cell: bool,
+    max_run_cells: usize,
+    out_run_bytes: *mut usize,
     stats: &mut SweepStats,
 ) -> *mut c_void {
-    // SAFETY: Forwarded from the caller.
-    abort_on_panic(|| unsafe { allocator_from(allocator) }.allocate(can_sweep, single_cell, stats) as *mut c_void)
+    abort_on_panic(|| {
+        // SAFETY: Forwarded from the caller.
+        let (cell, run_bytes) = unsafe { allocator_from(allocator) }.allocate(can_sweep, max_run_cells, stats);
+        if !out_run_bytes.is_null() {
+            // SAFETY: Caller passes a valid pointer when non-null.
+            unsafe { *out_run_bytes = run_bytes };
+        }
+        cell as *mut c_void
+    })
 }
 
 /// Hands out a large cell of `size` bytes, see Allocator::allocate_large().
@@ -1080,9 +1093,9 @@ pub unsafe extern "C" fn rust_gc_allocator_block_bytes(allocator: *const Allocat
 ///
 /// As for allocator_from().
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_gc_allocator_give_back_local_free_cells(allocator: *const Allocator) {
+pub unsafe extern "C" fn rust_gc_allocator_give_back_local_free_cells(allocator: *const Allocator) -> usize {
     // SAFETY: Forwarded from the caller.
-    abort_on_panic(|| unsafe { allocator_from(allocator) }.give_back_local_free_cells());
+    abort_on_panic(|| unsafe { allocator_from(allocator) }.give_back_local_free_cells())
 }
 
 /// Makes every block of the allocator pending sweep, and returns how many there are.
@@ -1314,7 +1327,6 @@ mod tests {
             let mut heap = Box::new(TestHeap {
                 allocator: core::ptr::null_mut(),
                 local: Box::new(UnsafeCell::new(LocalFreeCells {
-                    free_list: core::ptr::null_mut(),
                     cursor: 0,
                     end: 0,
                     cell_size: cell_size as usize,
@@ -1375,7 +1387,9 @@ mod tests {
                     return cell;
                 }
             }
-            self.allocator().allocate(true, false, &mut SweepStats::default())
+            self.allocator()
+                .allocate(true, usize::MAX, &mut SweepStats::default())
+                .0
         }
 
         fn mark(&self, cell: usize) {
@@ -1514,9 +1528,26 @@ mod tests {
     fn gives_back_what_is_left_of_the_local_run() {
         let heap = TestHeap::new(64);
         heap.allocate();
-        heap.allocator().give_back_local_free_cells();
+        let expected_unused = heap.local().end - heap.local().cursor;
+        assert!(expected_unused > 0);
+        let returned = heap.allocator().give_back_local_free_cells();
+        assert_eq!(returned, expected_unused);
         assert_eq!(heap.allocated_count(), 1);
         assert_eq!(heap.local().cursor, heap.local().end);
+        assert_eq!(heap.allocator().give_back_local_free_cells(), 0);
+    }
+
+    #[test]
+    fn take_run_clamps_to_max_run_cells() {
+        let heap = TestHeap::new(64);
+        let (cell, run_bytes) = heap.allocator().allocate(true, 3, &mut SweepStats::default());
+        assert_ne!(cell, 0);
+        assert_eq!(run_bytes, 3 * 64);
+        assert_eq!(heap.local().end - heap.local().cursor, 2 * 64);
+        assert_eq!(heap.allocated_count(), 3);
+        let returned = heap.allocator().give_back_local_free_cells();
+        assert_eq!(returned, 2 * 64);
+        assert_eq!(heap.allocated_count(), 1);
     }
 
     #[test]
@@ -1716,7 +1747,6 @@ mod tests {
         let mut heap = Box::new(TestHeap {
             allocator: core::ptr::null_mut(),
             local: Box::new(UnsafeCell::new(LocalFreeCells {
-                free_list: core::ptr::null_mut(),
                 cursor: 0,
                 end: 0,
                 cell_size: 64,

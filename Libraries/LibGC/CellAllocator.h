@@ -135,19 +135,15 @@ public:
     // - The local block is never pending incremental sweep: they come from
     //   swept or new blocks only, and are handed back to their block whenever
     //   a collection starts. So cells from them never need marking.
-    // - The list is always empty, which its head being null says. It is only
-    //   there for code that allocates from it itself, which still checks it,
-    //   see gc_heap_allocator_local_free_list().
     // - The cells from the cursor up to the end are cell_size apart. There
     //   are none when the cursor is at the end.
     struct LocalFreeCells {
-        Ptr<Cell> free_list;
         FlatPtr cursor { 0 };
         FlatPtr end { 0 };
         FlatPtr cell_size { 0 };
     };
 
-    ALWAYS_INLINE Cell* allocate_cell(Heap& heap)
+    ALWAYS_INLINE Cell* try_allocate_cell_fast()
     {
         if (m_local.cursor < m_local.end) [[likely]] {
             auto* cell = bit_cast<Cell*>(m_local.cursor);
@@ -155,14 +151,21 @@ public:
             ASAN_UNPOISON_MEMORY_REGION(cell, cell_size());
             return cell;
         }
-        return allocate_cell_slow(heap);
+        return nullptr;
     }
+
+    ALWAYS_INLINE size_t unused_local_bytes() const
+    {
+        return m_local.end > m_local.cursor ? m_local.end - m_local.cursor : 0;
+    }
+
+    Cell* allocate_cell_slow(Badge<Heap>, Heap&, size_t max_run_cells, size_t& out_run_bytes);
 
     // A large cell of `size` bytes, from an allocator of large cells.
     Cell* allocate_large_cell(Heap&, size_t size);
 
-    // Hands the local free cells back to the local block.
-    void give_back_local_free_list(Badge<Heap>);
+    // Hands the local free cells back to the local block and returns the unused byte count.
+    size_t give_back_local_free_list(Badge<Heap>);
 
     // For code that allocates from the local free cells itself, see gc_heap_allocator_local_free_list().
     LocalFreeCells* local_free_cells(Badge<CAPI>) { return &m_local; }
@@ -199,7 +202,6 @@ private:
     friend class HeapBlock;
 
     HeapBlock* block_at(size_t index) const;
-    Cell* allocate_cell_slow(Heap&);
     static void initialize_block(void* context, void* block);
     static void free_cell(void* context, void* cell, bool destroy);
 

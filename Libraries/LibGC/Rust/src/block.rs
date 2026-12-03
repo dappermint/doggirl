@@ -86,8 +86,10 @@ pub struct BlockDescriptor {
     /// Whether any cell in the block has asked to run its destructor when freed, for allocators with
     /// conditional destructors.
     pub has_cells_needing_destruction: bool,
+    /// Which collection generation the block belongs to (`0` = young, `1` = old).
+    pub generation: u8,
     /// Rounds the descriptor up to 256 bytes, four whole cache lines in the table.
-    pub reserved2: [u8; 22],
+    pub reserved2: [u8; 21],
 }
 
 /// The kinds of block, see BlockDescriptor::kind. A block of cells of one size, or no block at all.

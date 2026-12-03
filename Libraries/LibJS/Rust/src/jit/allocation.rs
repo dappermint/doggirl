@@ -184,20 +184,9 @@ pub(crate) struct CachedAllocationInfo {
 pub(crate) fn build_cached_allocation_info(vm: &Vm) -> CachedAllocationInfo {
     let heap = vm.heap();
     let inline = heap.inline_allocation_info();
-    let heap_address = heap.raw() as u64;
-    let heap_offset = |field: NonNull<usize>| {
-        u32::try_from(field.as_ptr() as u64 - heap_address).expect("the counters are fields of the heap")
-    };
 
     let object = ObjectAllocationInfo {
         empty_object_inline_capacity: u32::from(EMPTY_PLAIN_OBJECT_INLINE_CAPACITY),
-        heap: heap_address,
-        heap_allocated_bytes_offset: heap_offset(inline.allocated_bytes_since_last_gc),
-        heap_threshold_offset: heap_offset(inline.gc_bytes_threshold),
-        heap_total_allocated_bytes_offset: heap_offset(inline.total_allocated_bytes),
-        local_free_list_offset: 0,
-        freelist_next_offset: offset(inline.free_cell_next_offset),
-        freelist_link_mask: u32::try_from(inline.free_cell_link_mask).expect("links are offsets within a block"),
         local_cursor_offset: offset(inline.local_cursor_offset),
         local_end_offset: offset(inline.local_end_offset),
         local_cell_size_offset: offset(inline.local_cell_size_offset),
@@ -481,9 +470,9 @@ const DECLARATIVE_CALL_ENVIRONMENT_SIZE_CLASSES: usize = FUNCTION_ENVIRONMENT_FR
 const _: () = assert!(FUNCTION_ENVIRONMENT_CELL_SIZES.len() < DECLARATIVE_CALL_ENVIRONMENT_SIZE_CLASSES);
 const _: () = assert!(DECLARATIVE_ENVIRONMENT_CELL_SIZES.len() < DECLARATIVE_CALL_ENVIRONMENT_SIZE_CLASSES);
 
-/// A list that is always empty, for the size classes whose free lists JIT code does not pop. It is never written: JIT
-/// code only pops lists that are not empty.
-static EMPTY_FREE_LIST: u64 = 0;
+/// An empty `LocalFreeCells` (`[cursor, end, cell_size]`), for size classes whose free runs JIT code does not pop.
+/// It is never written: JIT code only reads `cursor` (offset 0) and `end` (offset 8) and branches slow when equal.
+static EMPTY_FREE_LIST: [u64; 3] = [0; 3];
 
 /// The addresses of the local free lists of the function environment size classes (see
 /// `function_environment_size_class()`), which call stubs pop the environments of calls from, by the size class of
@@ -493,7 +482,7 @@ pub struct FunctionEnvironmentFreeLists(Box<[core::cell::Cell<u64>; FUNCTION_ENV
 
 impl Default for FunctionEnvironmentFreeLists {
     fn default() -> Self {
-        let empty = core::ptr::from_ref(&EMPTY_FREE_LIST) as u64;
+        let empty = EMPTY_FREE_LIST.as_ptr() as u64;
         Self(Box::new(core::array::from_fn(|_| core::cell::Cell::new(empty))))
     }
 }

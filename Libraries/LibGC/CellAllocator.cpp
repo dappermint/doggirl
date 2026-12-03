@@ -157,24 +157,24 @@ CellAllocator::~CellAllocator()
 // NB: LibGC's Rust core reads whether a type has a destructor from here, see TYPE_INFO_DESTROY_OFFSET.
 static_assert(__builtin_offsetof(CellTypeInfo, destroy) == 32);
 static_assert(sizeof(CellAllocator::LocalFreeCells) == sizeof(FFI::LocalFreeCells));
+static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, cursor) == 0);
 static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, cursor) == __builtin_offsetof(FFI::LocalFreeCells, cursor));
 static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, end) == __builtin_offsetof(FFI::LocalFreeCells, end));
 static_assert(__builtin_offsetof(CellAllocator::LocalFreeCells, cell_size) == __builtin_offsetof(FFI::LocalFreeCells, cell_size));
 
-Cell* CellAllocator::allocate_cell_slow(Heap& heap)
+Cell* CellAllocator::allocate_cell_slow(Badge<Heap>, Heap& heap, size_t max_run_cells, size_t& out_run_bytes)
 {
     if (!m_list_node.is_in_list())
         heap.register_cell_allocator({}, *this);
 
-    // NB: A heap that collects on every allocation hands out single cells, as code that bumps through runs itself
-    //     would take cells from them without collecting.
     bool can_sweep = heap.is_incremental_sweep_active() && !heap.is_gc_deferred();
     FFI::SweepStats stats {};
     // NB: The time spent sweeping goes into how far the heap grows before the next collection, see
     //     Heap::next_growth_factor(). Only sample the clock when allocation will actually sweep a pending block.
     bool will_sweep = can_sweep && FFI::rust_gc_allocator_will_sweep_on_allocate(m_allocator);
     auto start_ns = will_sweep ? Heap::sweep_clock_now_ns() : 0;
-    auto* cell = static_cast<Cell*>(FFI::rust_gc_allocator_allocate(m_allocator, can_sweep, heap.should_collect_on_every_allocation(), &stats));
+    out_run_bytes = 0;
+    auto* cell = static_cast<Cell*>(FFI::rust_gc_allocator_allocate(m_allocator, can_sweep, max_run_cells, &out_run_bytes, &stats));
     if (stats.swept_blocks)
         heap.did_sweep_blocks_for_allocation({}, stats.swept_blocks, will_sweep ? Heap::sweep_clock_now_ns() - start_ns : 0);
     ASAN_UNPOISON_MEMORY_REGION(cell, cell_size());
@@ -196,9 +196,9 @@ size_t CellAllocator::block_bytes() const
     return FFI::rust_gc_allocator_block_bytes(m_allocator);
 }
 
-void CellAllocator::give_back_local_free_list(Badge<Heap>)
+size_t CellAllocator::give_back_local_free_list(Badge<Heap>)
 {
-    FFI::rust_gc_allocator_give_back_local_free_cells(m_allocator);
+    return FFI::rust_gc_allocator_give_back_local_free_cells(m_allocator);
 }
 
 size_t CellAllocator::block_count() const

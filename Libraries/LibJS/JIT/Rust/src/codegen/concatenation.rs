@@ -191,9 +191,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test64(Condition::NonZero, scratch, u64::MAX, slow);
 
         // The cell, per the allocation contract.
-        self.emit_check_heap_threshold(rope.cell_size, cell, other, no_free_cell);
-        self.emit_pop_free_list(rope.allocator, cell, other, no_free_cell);
-        self.emit_count_allocation(rope.cell_size, rope.cell_size, other, false);
+        self.emit_pop_free_list(rope.allocator, cell, other, rope.cell_size, no_free_cell);
 
         let mut fields = self.spare_fields.take();
         template_fields(
