@@ -64,6 +64,13 @@ unsafe impl Trace for DescriptorArray {
 
 pub const MAX_DESCRIPTOR_COUNT: u32 = u16::MAX as u32 + 1;
 
+#[inline(always)]
+fn hash_slot(key_bits: usize, cap: usize) -> usize {
+    let mask = cap - 1;
+    let shift = 64 - cap.trailing_zeros();
+    ((key_bits as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize & mask
+}
+
 // PropertyKey equality is raw bit equality and Symbol is not movable, so raw_bits() stays invariant
 // for the lifetime of an entry and avoids hashing during binary search.
 #[inline]
@@ -71,9 +78,17 @@ fn find(entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) ->
     let key_bits = property_key.raw_bits();
     let len = entries.len();
     if len <= 12 {
-        return entries.iter().position(|entry| {
-            entry.property_key.raw_bits() == key_bits && u32::from(entry.enum_index) < descriptor_count
-        });
+        for (index, entry) in entries.iter().enumerate() {
+            let entry_bits = entry.property_key.raw_bits();
+            if entry_bits == key_bits {
+                if u32::from(entry.enum_index) < descriptor_count {
+                    return Some(index);
+                }
+            } else if entry_bits > key_bits {
+                return None;
+            }
+        }
+        return None;
     }
 
     // Branchless lower-bound binary search to avoid branch mispredictions in hot Shape::lookup calls.
@@ -109,7 +124,7 @@ fn set_entry(
     property_key: &PropertyKey,
     metadata: PropertyMetadata,
     enum_index: u32,
-) {
+) -> Option<usize> {
     assert!(enum_index < MAX_DESCRIPTOR_COUNT);
     let key_bits = property_key.raw_bits();
     let mut insertion_index = entries.partition_point(|entry| entry.property_key.raw_bits() < key_bits);
@@ -118,7 +133,7 @@ fn set_entry(
             let entry = &mut entries[insertion_index];
             entry.offset = metadata.offset;
             entry.attributes = u16::from(metadata.attributes.bits());
-            return;
+            return None;
         }
         insertion_index += 1;
     }
@@ -140,6 +155,7 @@ fn set_entry(
         },
     );
     entry_indices_by_enum_index.push(insertion_index_u32);
+    Some(insertion_index)
 }
 
 fn copy_prefix_parts(other_entries: &[Entry], other_indices: &[u32], descriptor_count: u32) -> (Vec<Entry>, Vec<u32>) {
@@ -220,11 +236,9 @@ impl DescriptorArray {
         }
         let cap = (entries.len() * 2).next_power_of_two().max(32);
         let mask = cap - 1;
-        let shift = 64 - cap.trailing_zeros();
         table.resize(cap, u16::MAX);
         for (i, entry) in entries.iter().enumerate() {
-            let mut slot =
-                ((entry.property_key.raw_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize & mask;
+            let mut slot = hash_slot(entry.property_key.raw_bits(), cap);
             while table[slot] != u16::MAX {
                 slot = (slot + 1) & mask;
             }
@@ -234,15 +248,16 @@ impl DescriptorArray {
 
     #[inline]
     fn find_hashed(&self, entries: &[Entry], property_key: &PropertyKey, descriptor_count: u32) -> Option<usize> {
-        // SAFETY: Mutations only happen in set()/remove(), which clear hash_index and never re-enter lookup().
+        // SAFETY: Mutations only happen in set()/remove(), which clear or incrementally maintain hash_index and never
+        // re-enter lookup().
         if unsafe { &*self.hash_index.as_ptr() }.is_empty() {
             self.build_hash_index(entries);
         }
         let table = unsafe { &*self.hash_index.as_ptr() };
         let key_bits = property_key.raw_bits();
-        let mask = table.len() - 1;
-        let shift = 64 - table.len().trailing_zeros();
-        let mut slot = ((key_bits as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize & mask;
+        let cap = table.len();
+        let mask = cap - 1;
+        let mut slot = hash_slot(key_bits, cap);
         loop {
             // SAFETY: `slot <= mask < table.len()`.
             let entry_idx = unsafe { *table.get_unchecked(slot) };
@@ -334,14 +349,36 @@ impl DescriptorArray {
     }
 
     pub fn set(&self, vm: &Vm, property_key: &PropertyKey, metadata: PropertyMetadata, enum_index: u32) {
-        self.hash_index.borrow_mut().clear();
-        set_entry(
-            &mut self.entries.borrow_mut(vm),
-            &mut self.entry_indices_by_enum_index.borrow_mut(),
-            property_key,
-            metadata,
-            enum_index,
-        );
+        let (inserted, new_len) = {
+            let mut entries = self.entries.borrow_mut(vm);
+            let mut entry_indices = self.entry_indices_by_enum_index.borrow_mut();
+            let inserted = set_entry(&mut entries, &mut entry_indices, property_key, metadata, enum_index);
+            (inserted, entries.len())
+        };
+        let Some(insertion_index) = inserted else {
+            return;
+        };
+        let mut table = self.hash_index.borrow_mut();
+        if table.is_empty() {
+            return;
+        }
+        if new_len * 2 > table.len() || new_len >= u16::MAX as usize {
+            table.clear();
+            return;
+        }
+        let insertion_index_u16 = insertion_index as u16;
+        for slot in &mut *table {
+            if *slot != u16::MAX && *slot >= insertion_index_u16 {
+                *slot += 1;
+            }
+        }
+        let cap = table.len();
+        let mask = cap - 1;
+        let mut slot = hash_slot(property_key.raw_bits(), cap);
+        while table[slot] != u16::MAX {
+            slot = (slot + 1) & mask;
+        }
+        table[slot] = insertion_index_u16;
     }
 
     pub fn set_attributes(

@@ -67,7 +67,7 @@ impl<'a> GraphBuilder<'a, '_> {
         else {
             return Ok(None);
         };
-        if arguments.len() < 2
+        if arguments.is_empty()
             || arguments.len() > 2 + MAX_INLINE_SPLICED_VALUES
             || self.runtime.array_splice == 0
             || self.peek_intrinsic_callee(*call_feedback) != Some(Intrinsic::ArrayPrototypeSplice)
@@ -101,6 +101,9 @@ impl<'a> GraphBuilder<'a, '_> {
             } else {
                 value
             });
+        }
+        if arguments.len() == 1 {
+            inputs.push(self.int32_constant(i32::MAX));
         }
         let result = self.emit(Op::CallArraySplice, &inputs, Some(Repr::Tagged));
         self.release_node_list(inputs);

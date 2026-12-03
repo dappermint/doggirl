@@ -863,6 +863,9 @@ extern "C" fn object_to_string(vm: &Vm, this_value: u64) -> u64 {
         ))
         .0;
     }
+    if let Some(string) = crate::runtime::object_prototype::primitive_object_to_string(vm, value) {
+        return Value::from_string(string).0;
+    }
     Value::EMPTY.0
 }
 

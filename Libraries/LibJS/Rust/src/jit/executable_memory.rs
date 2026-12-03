@@ -261,9 +261,12 @@ struct CodeWrite<'a> {
     executable_len: usize,
 }
 
+const ALLOCATE_ICACHE_COALESCE_GAP: usize = 16384;
+const PATCH_ICACHE_COALESCE_GAP: usize = 128;
+
 /// Copies each code to its destination, which all lie in one chunk, making the pages writable (and not executable)
 /// for the duration of the copies, once for all of them.
-fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
+fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>], max_coalesce_gap: usize) {
     let copy_all = || {
         for write in writes {
             // SAFETY: The destination was allocated for the code in a chunk that is writable during this copy.
@@ -280,6 +283,7 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
         return;
     }
     let _ = chunk.has_protection_key;
+    let _ = max_coalesce_gap;
 
     #[cfg(target_os = "macos")]
     {
@@ -296,7 +300,6 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
                 .all(|pair| (pair[0].destination as usize) <= (pair[1].destination as usize)),
             "writes must be sorted by destination before coalescing icache invalidation"
         );
-        const MAX_COALESCE_GAP: usize = 16384;
         let mut range_start = 0usize;
         let mut range_end = 0usize;
         for write in writes {
@@ -309,7 +312,7 @@ fn write_codes_in_chunk(chunk: &Chunk, writes: &[CodeWrite<'_>]) {
             if range_end == 0 {
                 range_start = start;
                 range_end = end;
-            } else if start >= range_start && start <= range_end.saturating_add(MAX_COALESCE_GAP) {
+            } else if start >= range_start && start <= range_end.saturating_add(max_coalesce_gap) {
                 range_end = range_end.max(end);
             } else {
                 // SAFETY: The range lies within this mapped chunk and covers the written code.
@@ -575,7 +578,11 @@ impl ExecutableMemory {
                 code,
                 executable_len: block.executable_len,
             };
-            write_codes_in_chunk(&allocator.borrow().chunks[chunk], core::slice::from_ref(&write));
+            write_codes_in_chunk(
+                &allocator.borrow().chunks[chunk],
+                core::slice::from_ref(&write),
+                ALLOCATE_ICACHE_COALESCE_GAP,
+            );
             if perf_map {
                 write_perf_map_entry(memory.address, memory.size, names[0]);
             }
@@ -608,7 +615,11 @@ impl ExecutableMemory {
                     executable_len: block.executable_len,
                 });
             }
-            write_codes_in_chunk(&allocator.borrow().chunks[chunk], &chunk_writes);
+            write_codes_in_chunk(
+                &allocator.borrow().chunks[chunk],
+                &chunk_writes,
+                ALLOCATE_ICACHE_COALESCE_GAP,
+            );
             if perf_map {
                 for (memory, name) in memories.iter().zip(names) {
                     write_perf_map_entry(memory.address, memory.size, name);
@@ -658,7 +669,11 @@ impl ExecutableMemory {
                     executable_len: write.executable_len,
                 })
                 .collect();
-            write_codes_in_chunk(&allocator.borrow().chunks[chunk], &chunk_writes);
+            write_codes_in_chunk(
+                &allocator.borrow().chunks[chunk],
+                &chunk_writes,
+                ALLOCATE_ICACHE_COALESCE_GAP,
+            );
             start = end;
         }
 
@@ -672,6 +687,42 @@ impl ExecutableMemory {
 
     pub fn address(&self) -> *const u8 {
         self.address
+    }
+
+    /// Patches a batch of relocated code bytes across chunks, taking write protection once per chunk.
+    pub fn patch_batch(allocator: &Rc<RefCell<CodeAllocator>>, patches: &[(*mut u8, [u8; 8], usize)]) {
+        if patches.is_empty() {
+            return;
+        }
+        let allocator = allocator.borrow();
+        let mut writes: Vec<(usize, CodeWrite<'_>)> = patches
+            .iter()
+            .map(|&(destination, ref bytes, len)| {
+                (
+                    allocator.chunk_index_of(destination),
+                    CodeWrite {
+                        destination,
+                        code: &bytes[..len],
+                        executable_len: len,
+                    },
+                )
+            })
+            .collect();
+        writes.sort_unstable_by_key(|(chunk, write)| (*chunk, write.destination as usize));
+        let mut chunk_writes: Vec<CodeWrite<'_>> = Vec::new();
+        let mut start = 0;
+        while start < writes.len() {
+            let chunk = writes[start].0;
+            let end = start + writes[start..].iter().take_while(|(other, _)| *other == chunk).count();
+            chunk_writes.clear();
+            chunk_writes.extend(writes[start..end].iter().map(|(_, write)| CodeWrite {
+                destination: write.destination,
+                code: write.code,
+                executable_len: write.executable_len,
+            }));
+            write_codes_in_chunk(&allocator.chunks[chunk], &chunk_writes, PATCH_ICACHE_COALESCE_GAP);
+            start = end;
+        }
     }
 
     /// Overwrites the code at the offset of each patch with its bytes, which the code is not running at the time.
@@ -694,7 +745,7 @@ impl ExecutableMemory {
         writes.sort_unstable_by_key(|write| write.destination as usize);
         let allocator = self.allocator.borrow();
         let chunk = allocator.chunk_index_of(self.address);
-        write_codes_in_chunk(&allocator.chunks[chunk], &writes);
+        write_codes_in_chunk(&allocator.chunks[chunk], &writes, PATCH_ICACHE_COALESCE_GAP);
     }
 
     pub fn size(&self) -> usize {

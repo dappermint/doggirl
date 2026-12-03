@@ -444,9 +444,8 @@ impl JitCode {
         }
     }
 
-    /// Patches the code and its tables where they hold cells that a collection moved, once it is over. No frame runs
-    /// code whose cells moved: the VM keeps the cells of the code that frames run where they are.
-    pub fn relocate(&self, encoding: CellEncoding) {
+    /// Collects code relocation patches for cells moved by a collection into `out` and records the updated held pointers.
+    pub fn collect_relocations(&self, encoding: CellEncoding, out: &mut Vec<(*mut u8, [u8; 8], usize)>) {
         let current = |slot: CellSlot| match slot {
             CellSlot::Embedded(index) => self.embedded_cells[index as usize],
             CellSlot::Function(index) => self.function_cells[index as usize].1,
@@ -459,7 +458,6 @@ impl JitCode {
             return;
         }
         let artifact = self.artifact();
-        let mut patches = Vec::new();
         for relocation in artifact.relocations() {
             let cell = &self.relocated_cells[relocation.cell as usize];
             let address = current(cell.slot).as_ptr() as u64;
@@ -478,9 +476,14 @@ impl JitCode {
                 );
             }
             let bytes = relocation::relocated_bytes(relocation.kind, &bytes, address, encoding);
-            patches.push(Patch::new(relocation.offset, &bytes[..size]));
+            assert!(relocation.offset as usize + size <= self.memory.size());
+            let destination = self
+                .memory
+                .address()
+                .wrapping_add(relocation.offset as usize)
+                .cast_mut();
+            out.push((destination, bytes, size));
         }
-        self.memory.patch(&patches);
         // NB: The tables name the cells they hold by index (see `libjs_jit::code::EmbeddedCell`), so only the code
         //     holds addresses.
         for cell in &self.relocated_cells {

@@ -572,11 +572,13 @@ pub(crate) fn build_cached_runtime_info(vm: &Vm) -> RuntimeInfo {
         layout,
         dynamic_calls: dynamic_call_layout(vm),
     };
-    info.dynamic_calls.call_stub = vm.jit.call_stub(&info);
-    info.dynamic_calls.call_forwarding_stub = vm.jit.call_forwarding_stub(&info);
-    info.dynamic_calls.get_by_id_accessor_stub = vm.jit.get_by_id_accessor_stub(&info);
-    info.dynamic_calls.put_by_value_setter_stub = vm.jit.put_by_value_setter_stub(&info);
-    info.construct_stub = vm.jit.construct_stub(&info);
+    let (call_stub, call_forwarding_stub, get_by_id_accessor_stub, put_by_value_setter_stub, construct_stub) =
+        vm.jit.install_runtime_stubs(&info);
+    info.dynamic_calls.call_stub = call_stub;
+    info.dynamic_calls.call_forwarding_stub = call_forwarding_stub;
+    info.dynamic_calls.get_by_id_accessor_stub = get_by_id_accessor_stub;
+    info.dynamic_calls.put_by_value_setter_stub = put_by_value_setter_stub;
+    info.construct_stub = construct_stub;
     info
 }
 

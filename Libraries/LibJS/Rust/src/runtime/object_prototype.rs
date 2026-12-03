@@ -273,6 +273,10 @@ impl ObjectPrototype {
             )));
         }
 
+        if let Some(string) = primitive_object_to_string(vm, this_value) {
+            return Ok(Value::from_string(string));
+        }
+
         // 3. Let O be ! ToObject(this value).
         let object = this_value.to_object(vm).must();
 
@@ -501,4 +505,53 @@ impl ObjectPrototype {
         // d. If O is null, return undefined.
         Ok(Value::UNDEFINED)
     }
+}
+
+fn object_has_ordinary_symbol_lookup(object: &Object) -> bool {
+    if object.has_ordinary_named_property_lookup() {
+        return true;
+    }
+    if object.has_unimplemented_properties() {
+        return false;
+    }
+    let methods = object.methods();
+    core::ptr::fn_addr_eq(
+        methods.internal_get_own_property,
+        crate::runtime::string_object::STRING_OBJECT_METHODS.internal_get_own_property,
+    ) && core::ptr::fn_addr_eq(methods.internal_get, ORDINARY_OBJECT_METHODS.internal_get)
+        && methods.internal_get_prototype_of.is_none()
+}
+
+fn primitive_has_no_to_string_tag(vm: &Vm, prototype: Gc<Object>) -> bool {
+    let key = PropertyKey::from(vm.well_known_symbols().to_string_tag);
+    let mut current = Some(prototype);
+    while let Some(object) = current {
+        if !object_has_ordinary_symbol_lookup(&object) || object.shape().lookup(&key).is_some() {
+            return false;
+        }
+        current = object.shape().prototype();
+    }
+    true
+}
+
+/// Fast path for `Object.prototype.toString` on primitive string, number, and boolean receivers when no
+/// `@@toStringTag` property exists along the primitive prototype chain, avoiding transient wrapper allocation.
+pub(crate) fn primitive_object_to_string(vm: &Vm, value: Value) -> Option<Gc<PrimitiveString>> {
+    let realm = vm.current_realm()?;
+    let (prototype, tag) = if value.is_string() {
+        (realm.string_prototype(vm), "[object String]")
+    } else if value.is_number() {
+        (realm.number_prototype(vm), "[object Number]")
+    } else if value.is_boolean() {
+        (realm.boolean_prototype(vm), "[object Boolean]")
+    } else {
+        return None;
+    };
+    if !primitive_has_no_to_string_tag(vm, prototype) {
+        return None;
+    }
+    Some(PrimitiveString::create_from_fly_string(
+        vm,
+        &Utf16FlyString::from_utf8(tag),
+    ))
 }

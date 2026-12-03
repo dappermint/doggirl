@@ -21,6 +21,10 @@ pub struct Shape {
     pub header: CellHeaderTail,
     pub flags: Cell<u8>,
     pub property_count: Cell<u32>,
+    /// 64-bit 2-bit bloom filter over PropertyKey::raw_bits() of properties in this shape (superset after deletes).
+    pub key_bloom: Cell<u64>,
+    /// The descriptor array, or the DictionaryPropertyTable of a dictionary shape.
+    pub property_storage: NullableMember<DescriptorArray>,
     pub prototype_chain_validity: NullableMember<WatchpointSet>,
     /// The shape this one transitioned from, unless it changed the prototype. Transition caches only hold their
     /// targets weakly, so every shape keeps its parent alive: as long as any object has a shape, the whole chain that
@@ -28,11 +32,7 @@ pub struct Shape {
     /// collection.
     pub previous: NullableMember<Shape>,
     pub dictionary_generation: Cell<u32>,
-    /// The descriptor array, or the DictionaryPropertyTable of a dictionary shape.
-    pub property_storage: NullableMember<DescriptorArray>,
     pub storage: ShapeStorage,
-    /// 64-bit 2-bit bloom filter over PropertyKey::raw_bits() of properties in this shape (superset after deletes).
-    pub key_bloom: Cell<u64>,
 }
 
 /// Something the runtime and JIT code may rely on until it stops holding, when the set fires once and stays invalid.

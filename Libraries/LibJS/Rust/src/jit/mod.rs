@@ -569,97 +569,61 @@ impl JitState {
             .1
     }
 
-    /// The address of the call stub for code with this runtime info (whose call stub address is not set yet), or 0.
-    pub(crate) fn call_stub(&self, runtime: &libjs_jit::snapshot::RuntimeInfo) -> u64 {
-        self.call_stub
-            .get_or_init(|| {
-                let code = libjs_jit::codegen::generate_call_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                    .expect("the call stub compiles")?;
-                ExecutableMemory::allocate(
-                    &self.code_allocator,
-                    &[executable_memory::CodeBlock::all(&code[..])],
-                    &["call stub"],
-                    self.options.perf_map,
-                )
-                .pop()
-            })
-            .as_ref()
-            .map_or(0, |memory| memory.address() as u64)
-    }
-
-    /// The address of the call forwarding stub for `Op::CallForwardingArguments`, or 0.
-    pub(crate) fn call_forwarding_stub(&self, runtime: &libjs_jit::snapshot::RuntimeInfo) -> u64 {
-        self.call_forwarding_stub
-            .get_or_init(|| {
-                let code =
-                    libjs_jit::codegen::generate_call_forwarding_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                        .expect("the call forwarding stub compiles")?;
-                ExecutableMemory::allocate(
-                    &self.code_allocator,
-                    &[executable_memory::CodeBlock::all(&code[..])],
-                    &["call forwarding stub"],
-                    self.options.perf_map,
-                )
-                .pop()
-            })
-            .as_ref()
-            .map_or(0, |memory| memory.address() as u64)
-    }
-
-    /// The address of the accessor get stub for `CallSlowPath(GetById)`, or 0.
-    pub(crate) fn get_by_id_accessor_stub(&self, runtime: &libjs_jit::snapshot::RuntimeInfo) -> u64 {
-        self.get_by_id_accessor_stub
-            .get_or_init(|| {
-                let code =
-                    libjs_jit::codegen::generate_get_by_id_accessor_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                        .expect("the get_by_id accessor stub compiles")?;
-                ExecutableMemory::allocate(
-                    &self.code_allocator,
-                    &[executable_memory::CodeBlock::all(&code[..])],
-                    &["get_by_id accessor stub"],
-                    self.options.perf_map,
-                )
-                .pop()
-            })
-            .as_ref()
-            .map_or(0, |memory| memory.address() as u64)
-    }
-
-    /// The address of the prototype setter stub for `CallSlowPath(PutByValue)`, or 0.
-    pub(crate) fn put_by_value_setter_stub(&self, runtime: &libjs_jit::snapshot::RuntimeInfo) -> u64 {
-        self.put_by_value_setter_stub
-            .get_or_init(|| {
-                let code =
-                    libjs_jit::codegen::generate_put_by_value_setter_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                        .expect("the put_by_value setter stub compiles")?;
-                ExecutableMemory::allocate(
-                    &self.code_allocator,
-                    &[executable_memory::CodeBlock::all(&code[..])],
-                    &["put_by_value setter stub"],
-                    self.options.perf_map,
-                )
-                .pop()
-            })
-            .as_ref()
-            .map_or(0, |memory| memory.address() as u64)
-    }
-
-    /// The address of the construct stub for code with this runtime info, or 0.
-    pub(crate) fn construct_stub(&self, runtime: &libjs_jit::snapshot::RuntimeInfo) -> u64 {
-        self.construct_stub
-            .get_or_init(|| {
-                let code = libjs_jit::codegen::generate_construct_stub::<libjs_jit::asm::MacroAssembler>(runtime)
-                    .expect("the construct stub compiles")?;
-                ExecutableMemory::allocate(
-                    &self.code_allocator,
-                    &[executable_memory::CodeBlock::all(&code[..])],
-                    &["construct stub"],
-                    self.options.perf_map,
-                )
-                .pop()
-            })
-            .as_ref()
-            .map_or(0, |memory| memory.address() as u64)
+    /// Installs the five shared call/accessor/construct runtime stubs in one executable-memory allocation batch.
+    pub(crate) fn install_runtime_stubs(
+        &self,
+        runtime: &libjs_jit::snapshot::RuntimeInfo,
+    ) -> (u64, u64, u64, u64, u64) {
+        let addr = |cell: &OnceCell<Option<ExecutableMemory>>| {
+            cell.get().and_then(Option::as_ref).map_or(0, |m| m.address() as u64)
+        };
+        if self.call_stub.get().is_some() {
+            return (
+                addr(&self.call_stub),
+                addr(&self.call_forwarding_stub),
+                addr(&self.get_by_id_accessor_stub),
+                addr(&self.put_by_value_setter_stub),
+                addr(&self.construct_stub),
+            );
+        }
+        let codes = [
+            libjs_jit::codegen::generate_call_stub::<libjs_jit::asm::MacroAssembler>(runtime)
+                .expect("the call stub compiles"),
+            libjs_jit::codegen::generate_call_forwarding_stub::<libjs_jit::asm::MacroAssembler>(runtime)
+                .expect("the call forwarding stub compiles"),
+            libjs_jit::codegen::generate_get_by_id_accessor_stub::<libjs_jit::asm::MacroAssembler>(runtime)
+                .expect("the get_by_id accessor stub compiles"),
+            libjs_jit::codegen::generate_put_by_value_setter_stub::<libjs_jit::asm::MacroAssembler>(runtime)
+                .expect("the put_by_value setter stub compiles"),
+            libjs_jit::codegen::generate_construct_stub::<libjs_jit::asm::MacroAssembler>(runtime)
+                .expect("the construct stub compiles"),
+        ];
+        let cells_and_names = [
+            (&self.call_stub, "call stub"),
+            (&self.call_forwarding_stub, "call forwarding stub"),
+            (&self.get_by_id_accessor_stub, "get_by_id accessor stub"),
+            (&self.put_by_value_setter_stub, "put_by_value setter stub"),
+            (&self.construct_stub, "construct stub"),
+        ];
+        let mut blocks = Vec::with_capacity(5);
+        let mut names = Vec::with_capacity(5);
+        for (code, &(_, name)) in codes.iter().zip(&cells_and_names) {
+            if let Some(code) = code.as_ref() {
+                blocks.push(executable_memory::CodeBlock::all(&code[..]));
+                names.push(name);
+            }
+        }
+        let memories = ExecutableMemory::allocate(&self.code_allocator, &blocks, &names, self.options.perf_map);
+        let mut mem_iter = memories.into_iter();
+        let mut addrs = [0u64; 5];
+        for (idx, (code, &(cell, _))) in codes.iter().zip(&cells_and_names).enumerate() {
+            let mem = if code.is_some() { mem_iter.next() } else { None };
+            if let Some(m) = mem.as_ref() {
+                addrs[idx] = m.address() as u64;
+            }
+            let _ = cell.set(mem);
+        }
+        (addrs[0], addrs[1], addrs[2], addrs[3], addrs[4])
     }
 
     pub(crate) fn runtime_function_addresses(&self) -> &runtime_info::RuntimeFunctionAddresses {
@@ -750,11 +714,13 @@ unsafe extern "C" fn relocate_code(context: *mut c_void) {
     vm.jit.relocates_code.set(false);
     vm.jit.dependents.rekey();
     let encoding = cell_encoding(vm);
+    let mut patches = Vec::new();
     vm.for_each_executable(|executable| {
         if let Some(code) = executable.jit_code(vm) {
-            code.relocate(encoding);
+            code.collect_relocations(encoding, &mut patches);
         }
     });
+    executable_memory::ExecutableMemory::patch_batch(&vm.jit.code_allocator, &patches);
 }
 
 unsafe extern "C" fn drop_codes_detached_in_collection(context: *mut c_void) {

@@ -334,8 +334,10 @@ impl PrimitiveString {
         if length > INLINE_STRING_CAPACITY {
             return None;
         }
-        let (Some(lhs_characters), Some(rhs_characters)) = (lhs.flat_ascii_characters(), rhs.flat_ascii_characters())
-        else {
+        let (Some(lhs_characters), Some(rhs_characters)) = (
+            lhs.inline_concat_ascii_characters(),
+            rhs.inline_concat_ascii_characters(),
+        ) else {
             return None;
         };
         let mut characters = [0; INLINE_STRING_CAPACITY];
@@ -765,6 +767,23 @@ impl PrimitiveString {
         }
     }
 
+    /// The characters of a string that is inline, resolved ASCII, or a substring of one.
+    #[inline(always)]
+    fn inline_concat_ascii_characters(&self) -> Option<&[u8]> {
+        match self.deferred_kind() {
+            DeferredKind::Inline | DeferredKind::None => self.flat_ascii_characters(),
+            DeferredKind::Substring => {
+                let substring = self.as_substring();
+                // SAFETY: `substring` traces its `source_string`, keeping it alive while `&self` is borrowed.
+                let source_string = unsafe { substring.source_string().as_non_null().as_ref() };
+                let source_chars = source_string.flat_ascii_characters()?;
+                let offset = substring.code_unit_offset();
+                source_chars.get(offset..offset + self.length_in_utf16_code_units())
+            }
+            DeferredKind::Rope => None,
+        }
+    }
+
     #[inline]
     fn as_inline_string(&self) -> &InlineString {
         debug_assert!(self.header_class().is_subclass_of(InlineString::CLASS));
@@ -911,6 +930,82 @@ impl RopeString {
         }
     }
 
+    /// Flattens a short rope whose non-empty leaves are all ASCII or Latin-1 onto stack storage, returning `None` if
+    /// the rope exceeds the stack budget, has non-Latin-1 code units, or is not shorter than a machine word.
+    fn try_concatenate_short_ascii_or_latin1(&self, total_len: usize) -> Option<Utf16String> {
+        if total_len >= size_of::<usize>() {
+            return None;
+        }
+        let mut buffer = [0u8; 8];
+        let mut cursor = 0usize;
+        let mut is_ascii = true;
+        let mut stack: [*const PrimitiveString; 16] = [core::ptr::null(); 16];
+        let mut stack_len = 0usize;
+        let mut current: *const PrimitiveString = &raw const self.base;
+
+        loop {
+            // SAFETY: Every pointer on the stack comes from a traced cell inside this rope tree.
+            let node = unsafe { &*current };
+            if node.deferred_kind() == DeferredKind::Rope {
+                let rope = node.as_rope_string();
+                let lhs = rope.lhs();
+                let rhs = rope.rhs();
+                if lhs.is_empty() {
+                    if !rhs.is_empty() {
+                        current = rhs.as_non_null().as_ptr();
+                        continue;
+                    }
+                } else {
+                    if !rhs.is_empty() {
+                        if stack_len == stack.len() {
+                            return None;
+                        }
+                        stack[stack_len] = rhs.as_non_null().as_ptr();
+                        stack_len += 1;
+                    }
+                    current = lhs.as_non_null().as_ptr();
+                    continue;
+                }
+            } else if !node.is_empty() {
+                match node.utf16_string_view() {
+                    Utf16View::Ascii(bytes) => {
+                        let end = cursor + bytes.len();
+                        if end > total_len {
+                            return None;
+                        }
+                        buffer[cursor..end].copy_from_slice(bytes);
+                        cursor = end;
+                    }
+                    Utf16View::Latin1(bytes) => {
+                        let end = cursor + bytes.len();
+                        if end > total_len {
+                            return None;
+                        }
+                        buffer[cursor..end].copy_from_slice(bytes);
+                        cursor = end;
+                        is_ascii = false;
+                    }
+                    Utf16View::Utf16(_) => return None,
+                }
+            }
+            if stack_len == 0 {
+                break;
+            }
+            stack_len -= 1;
+            current = stack[stack_len];
+        }
+
+        if cursor != total_len {
+            return None;
+        }
+        let slice = &buffer[..total_len];
+        Some(if is_ascii {
+            Utf16String::from_ascii(slice)
+        } else {
+            Utf16String::from_latin1(slice)
+        })
+    }
+
     fn concatenate_pieces(&self) -> Utf16String {
         // OPTIMIZATION: Flatten the rope in a single DFS pass directly into an uninitialized Latin-1/ASCII buffer
         //               of the already-known length, keeping up to 64 right-hand branches on the native stack
@@ -947,6 +1042,9 @@ impl RopeString {
         let (lhs_ref, rhs_ref) = unsafe { (&*lhs_ptr, &*rhs_ptr) };
         if lhs_ref.deferred_kind() != DeferredKind::Rope && rhs_ref.deferred_kind() != DeferredKind::Rope {
             if total_len < size_of::<usize>() {
+                if let Some(short) = self.try_concatenate_short_ascii_or_latin1(total_len) {
+                    return short;
+                }
                 return concatenate(&[lhs_ref.utf16_string_view(), rhs_ref.utf16_string_view()]);
             }
             // Check for UTF-16 leaves before allocating a Latin-1 buffer so we never waste a Latin-1 allocation.
@@ -993,6 +1091,9 @@ impl RopeString {
         }
 
         if total_len < size_of::<usize>() {
+            if let Some(short) = self.try_concatenate_short_ascii_or_latin1(total_len) {
+                return short;
+            }
             return self.concatenate_many_pieces();
         }
 
