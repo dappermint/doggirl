@@ -10,18 +10,18 @@ use libjs_rust::api::Vm;
 
 use ak::Utf16String;
 use libcompositing_rust::display_list::commands::DisplayListGlyph;
+use libgfx_rust::font::FontHandle;
 use libgfx_rust::path::Path;
-use libgfx_rust::text_layout::glyph_run_ink_bounding_box;
 use libgfx_rust::{CompositingAndBlendingOperator, FloatPoint};
 
-use super::text_metrics::{TextMeasurements, TextMetrics};
+use super::text_metrics::{PendingActualBoundingBox, TextMeasurements, TextMetrics};
 use crate::bindings::interface::Ref;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::canvas_2d::context::{CanvasKind, ContextState, RenderingContext2D, paint_of};
 use crate::canvas_2d::float;
 use crate::canvas_2d::text::{
-    baseline_offset, em_square_ascent_and_descent, horizontal_alignment_offset, path_of_runs, replace_ascii_whitespace,
-    shape_text, text_transform,
+    baseline_offset, em_square_ascent_and_descent, horizontal_alignment_offset, path_of_runs, shape_text,
+    text_transform, with_prepared_text_utf16,
 };
 use crate::html::canvas_rendering_context2d::CanvasTextBaseline;
 
@@ -83,23 +83,31 @@ impl<K: CanvasKind> RenderingContext2D<K> {
 
         // https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
         // 2. Replace all ASCII whitespace in text with U+0020 SPACE characters.
-        let text = replace_ascii_whitespace(&text.to_utf16());
-
         let font = self.current_font(cx.vm());
         let letter_spacing = self.resolved_letter_spacing();
         let word_spacing = self.resolved_word_spacing();
-        let runs = shape_text(
-            &font.cascade,
-            &text,
-            FloatPoint { x: 0.0, y: 0.0 },
-            letter_spacing,
-            word_spacing,
-        );
+        let runs = with_prepared_text_utf16(&text, |prepared| {
+            shape_text(
+                &font.cascade,
+                prepared,
+                FloatPoint { x: 0.0, y: 0.0 },
+                letter_spacing,
+                word_spacing,
+            )
+        });
 
         // NB: The glyphs are not filled as outlines, since the glyphs of a color font can have none. All runs are a
         //     single draw, so that the fallback fonts of the text share one shadow and one composite.
-        let mut glyphs = Vec::new();
-        let mut glyph_runs = Vec::with_capacity(runs.len());
+        let total_glyphs: usize = runs
+            .iter()
+            .filter(|run| !run.font.is_invisible())
+            .map(|run| run.glyphs.len())
+            .sum();
+        let mut glyphs = Vec::with_capacity(total_glyphs);
+        let first_font = font.cascade.first();
+        let mut stack_runs: [(&FontHandle, usize); 4] = [(first_font, 0); 4];
+        let mut stack_len = 0;
+        let mut heap_runs = Vec::new();
         let mut text_width = 0.0;
         for run in &runs {
             text_width += run.width;
@@ -114,17 +122,30 @@ impl<K: CanvasKind> RenderingContext2D<K> {
                     .map(DisplayListGlyph::from),
             );
             if glyphs.len() > first_glyph {
-                glyph_runs.push((&run.font, glyphs.len() - first_glyph));
+                let entry = (&run.font, glyphs.len() - first_glyph);
+                if heap_runs.is_empty() && stack_len < stack_runs.len() {
+                    stack_runs[stack_len] = entry;
+                    stack_len += 1;
+                } else {
+                    if heap_runs.is_empty() {
+                        heap_runs.extend_from_slice(&stack_runs[..stack_len]);
+                    }
+                    heap_runs.push(entry);
+                }
             }
         }
-        let first_font = font.cascade.first();
+        let glyph_runs: &[(&FontHandle, usize)] = if heap_runs.is_empty() {
+            &stack_runs[..stack_len]
+        } else {
+            &heap_runs
+        };
         let state = self.drawing_state();
         let transform = text_transform(&state, self.direction_is_rtl(), first_font, x, text_width, max_width);
         let translation = transform.map_point(FloatPoint { x, y });
         let horizontal_scale = transform.a();
         self.record_draw(&state, |recorder, compositing| {
             let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
-            recorder.draw_glyph_runs(&glyph_runs, &glyphs, translation, horizontal_scale, &paint, compositing);
+            recorder.draw_glyph_runs(glyph_runs, &glyphs, translation, horizontal_scale, &paint, compositing);
         });
         drop(state);
         self.did_draw();
@@ -146,8 +167,8 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         }
         // https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
         // 2. Replace all ASCII whitespace in text with U+0020 SPACE characters.
-        let text = replace_ascii_whitespace(&text.to_utf16());
-        self.stroke_internal(&self.text_path(cx.vm(), &text, x, y, max_width));
+        let path = with_prepared_text_utf16(&text, |prepared| self.text_path(cx.vm(), prepared, x, y, max_width));
+        self.stroke_internal(&path);
         Ok(())
     }
 
@@ -160,19 +181,19 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         // https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
         // 1. If maxWidth was provided but is less than or equal to zero or equal to NaN, then return an empty array.
         // 2. Replace all ASCII whitespace in text with U+0020 SPACE characters.
-        let replaced_text = replace_ascii_whitespace(&text.to_utf16());
-
         // 3. Let font be the current font of target, as given by that object's font attribute.
         let font = self.current_font(cx.vm());
         let letter_spacing = self.resolved_letter_spacing();
         let word_spacing = self.resolved_word_spacing();
-        let runs = shape_text(
-            &font.cascade,
-            &replaced_text,
-            FloatPoint { x: 0.0, y: 0.0 },
-            letter_spacing,
-            word_spacing,
-        );
+        let runs = with_prepared_text_utf16(&text, |prepared| {
+            shape_text(
+                &font.cascade,
+                prepared,
+                FloatPoint { x: 0.0, y: 0.0 },
+                letter_spacing,
+                word_spacing,
+            )
+        });
 
         // FIXME: 4. Let language be the target's language.
         // FIXME: 5. If language is "inherit": ...
@@ -214,31 +235,11 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         let baseline_offset = baseline_offset(text_baseline, first_font);
         let (em_ascent, em_descent) = em_square_ascent_and_descent(first_font);
 
-        // NB: The bounding rectangle of the given text is that of the ink of its glyphs, which is relative to the
-        //     alphabetic baseline at the start of the inline box. Text without ink has that of the inline box.
-        let ink_bounds = runs
-            .iter()
-            .filter(|run| !run.font.is_invisible())
-            .map(|run| glyph_run_ink_bounding_box(&run.font, &run.glyphs, 1.0))
-            .filter(|[_, _, width, height]| *width > 0.0 && *height > 0.0)
-            .map(|[x, y, width, height]| (x, x + width, y, y + height))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)));
-        let (text_left, text_right, text_top, text_bottom) = match ink_bounds {
-            Some((left, right, top, bottom)) => (alignment_offset + left, alignment_offset + right, top, bottom),
-            None => (box_left, box_right, -ascent, descent),
-        };
-
+        // NB: The ink bounding box (actualBoundingBox*) is resolved lazily on first access so width-only calls avoid
+        //     scanning glyph ink bounds.
         let measurements = TextMeasurements {
             // width attribute: The width of that inline box, in CSS pixels. (The text's advance width.)
             width: f64::from(width),
-            // actualBoundingBoxLeft attribute: The distance parallel to the baseline from the alignment point given by
-            // the textAlign attribute to the left side of the bounding rectangle of the given text, in CSS pixels;
-            // positive numbers indicating a distance going left from the given alignment point.
-            actual_bounding_box_left: f64::from(-text_left),
-            // actualBoundingBoxRight attribute: The distance parallel to the baseline from the alignment point given
-            // by the textAlign attribute to the right side of the bounding rectangle of the given text, in CSS pixels;
-            // positive numbers indicating a distance going right from the given alignment point.
-            actual_bounding_box_right: f64::from(text_right),
             // fontBoundingBoxAscent attribute: The distance from the horizontal line indicated by the textBaseline
             // attribute to the ascent metric of the first available font, in CSS pixels; positive numbers indicating
             // a distance going up from the given baseline.
@@ -247,14 +248,6 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             // attribute to the descent metric of the first available font, in CSS pixels; positive numbers indicating
             // a distance going down from the given baseline.
             font_bounding_box_descent: f64::from(descent + baseline_offset),
-            // actualBoundingBoxAscent attribute: The distance from the horizontal line indicated by the textBaseline
-            // attribute to the top of the bounding rectangle of the given text, in CSS pixels; positive numbers
-            // indicating a distance going up from the given baseline.
-            actual_bounding_box_ascent: f64::from(-text_top - baseline_offset),
-            // actualBoundingBoxDescent attribute: The distance from the horizontal line indicated by the textBaseline
-            // attribute to the bottom of the bounding rectangle of the given text, in CSS pixels; positive numbers
-            // indicating a distance going down from the given baseline.
-            actual_bounding_box_descent: f64::from(text_bottom + baseline_offset),
             // emHeightAscent attribute: The distance from the horizontal line indicated by the textBaseline attribute
             // to the highest top of the em squares in the inline box, in CSS pixels; positive numbers indicating that
             // the given baseline is below the top of that em square (so this value will usually be positive). Zero if
@@ -280,6 +273,15 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             // indicating that the given baseline is below the ideographic-under baseline. (Zero if the given baseline
             // is the ideographic-under baseline.)
             ideographic_baseline: f64::from(-descent - baseline_offset),
+            pending_actual_bounding_box: PendingActualBoundingBox {
+                runs,
+                alignment_offset,
+                box_left,
+                box_right,
+                ascent,
+                descent,
+                baseline_offset,
+            },
         };
 
         Ok(TextMetrics::create(cx.vm(), measurements))

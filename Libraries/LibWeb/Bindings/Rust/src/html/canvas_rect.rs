@@ -6,7 +6,7 @@
 
 //! https://html.spec.whatwg.org/multipage/canvas.html#canvasrect
 
-use libgfx_rust::{FloatRect, WindingRule};
+use libgfx_rust::FloatRect;
 
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::canvas_2d::context::{CanvasKind, RenderingContext2D};
@@ -23,7 +23,11 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         }
 
         let color = self.clear_color();
-        if self.record_if_ready(|recorder| recorder.clear_rect(FloatRect::new(x, y, w, h), color)) {
+        let transform = self.drawing_state().transform;
+        if self.record_if_ready(|recorder| {
+            self.flush_pending_transform(recorder, transform);
+            recorder.clear_rect(FloatRect::new(x, y, w, h), color);
+        }) {
             self.did_draw();
         }
         Ok(())
@@ -31,7 +35,14 @@ impl<K: CanvasKind> RenderingContext2D<K> {
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-fillrect
     pub(crate) fn fill_rect(&self, _: &mut CallContext, x: f64, y: f64, w: f64, h: f64) -> WebIdlResult<()> {
-        self.fill_rect_internal(float(x), float(y), float(w), float(h), WindingRule::EvenOdd);
+        let (x, y, w, h) = (float(x), float(y), float(w), float(h));
+
+        // 1. If any of the arguments are infinite or NaN, then return.
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return Ok(());
+        }
+
+        self.fill_rect_internal(x, y, w, h);
         Ok(())
     }
 

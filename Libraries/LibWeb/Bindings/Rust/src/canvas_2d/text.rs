@@ -7,6 +7,7 @@
 //! The text of a 2D context: shaping it across the fonts of the cascade of the font of the context, laying it out
 //! as the text preparation algorithm does, and its outlines.
 
+use ak::{Utf16String, Utf16StringUnits};
 use libgfx_rust::font::{
     EmojiPresentation, FontHandle, FrozenFontList, code_point_ends_emoji_zwj_element,
     code_point_extends_emoji_sequence, emoji_presentation_for_code_point,
@@ -88,6 +89,13 @@ pub(crate) fn shape_text(
             width,
         });
     };
+
+    if let Some((first_font, ascii_mask)) = fonts.first_font_and_ascii_code_points_it_resolves_in_text_presentation()
+        && text.iter().all(|&cu| cu < 128 && (ascii_mask & (1u128 << cu)) != 0)
+    {
+        add_run(text, first_font);
+        return runs;
+    }
 
     let (first_code_point, first_length) = code_point_at(text, 0);
     let mut last_font = fonts
@@ -247,19 +255,43 @@ pub(crate) fn text_transform(
 }
 
 /// https://infra.spec.whatwg.org/#ascii-whitespace
-fn is_ascii_whitespace(code_unit: u16) -> bool {
+fn is_ascii_whitespace_u16(code_unit: u16) -> bool {
     matches!(code_unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
-/// The text with every ASCII whitespace replaced by a U+0020 SPACE, step 2 of the text preparation algorithm.
-pub(crate) fn replace_ascii_whitespace(text: &[u16]) -> Vec<u16> {
-    text.iter()
-        .map(|&code_unit| {
-            if is_ascii_whitespace(code_unit) {
-                0x20
-            } else {
-                code_unit
+fn replace_ascii_whitespace_byte(byte: u8) -> u16 {
+    if matches!(byte, b'\t' | b'\n' | 0x0C | b'\r') {
+        0x20
+    } else {
+        u16::from(byte)
+    }
+}
+
+/// Calls `f` with the UTF-16 code units of `text` with every ASCII whitespace replaced by U+0020 SPACE, avoiding heap
+/// allocation for common short ASCII/Latin1 strings and whitespace-free UTF-16 strings.
+pub(crate) fn with_prepared_text_utf16<R>(text: &Utf16String, f: impl FnOnce(&[u16]) -> R) -> R {
+    const STACK_LEN: usize = 128;
+    match text.as_units() {
+        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => {
+            if bytes.len() <= STACK_LEN {
+                let mut stack = [0u16; STACK_LEN];
+                for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes) {
+                    *dst = replace_ascii_whitespace_byte(src);
+                }
+                return f(&stack[..bytes.len()]);
             }
-        })
-        .collect()
+            let buf: Vec<u16> = bytes.iter().map(|&b| replace_ascii_whitespace_byte(b)).collect();
+            f(&buf)
+        }
+        Utf16StringUnits::Utf16(units) => {
+            if !units.iter().any(|&cu| is_ascii_whitespace_u16(cu) && cu != 0x20) {
+                return f(units);
+            }
+            let buf: Vec<u16> = units
+                .iter()
+                .map(|&cu| if is_ascii_whitespace_u16(cu) { 0x20 } else { cu })
+                .collect();
+            f(&buf)
+        }
+    }
 }

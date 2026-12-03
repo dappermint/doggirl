@@ -288,6 +288,14 @@ impl Transport for CompositorTransport {
         self.stream.borrow().pending_command_count()
     }
 
+    fn pending_image_frame_count(&self) -> usize {
+        self.stream.borrow().pending_image_frame_count()
+    }
+
+    fn pending_tape_bytes(&self) -> usize {
+        self.stream.borrow().pending_tape_bytes()
+    }
+
     fn flush(&self) {
         flush(&self.stream, self.connection);
     }

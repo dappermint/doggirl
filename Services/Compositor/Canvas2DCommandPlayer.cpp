@@ -395,8 +395,44 @@ static SkPath prune_path_for_stroking(SkPath const& path)
         return true;
     };
 
-    SkPathBuilder builder(path.getFillType());
+    bool saw_move = false;
     bool subpath_has_lines = false;
+    bool needs_pruning = false;
+    auto scan = path.iter();
+    while (auto record = scan.next()) {
+        switch (record->fVerb) {
+        case SkPathVerb::kMove:
+            if (saw_move && !subpath_has_lines)
+                needs_pruning = true;
+            saw_move = true;
+            subpath_has_lines = false;
+            break;
+        case SkPathVerb::kClose:
+            if (!subpath_has_lines)
+                needs_pruning = true;
+            saw_move = false;
+            subpath_has_lines = false;
+            break;
+        case SkPathVerb::kLine:
+        case SkPathVerb::kQuad:
+        case SkPathVerb::kConic:
+        case SkPathVerb::kCubic:
+            if (is_zero_length(record->fPoints))
+                needs_pruning = true;
+            else
+                subpath_has_lines = true;
+            break;
+        }
+        if (needs_pruning)
+            break;
+    }
+    if (saw_move && !subpath_has_lines)
+        needs_pruning = true;
+    if (!needs_pruning)
+        return path;
+
+    SkPathBuilder builder(path.getFillType());
+    subpath_has_lines = false;
     auto iterator = path.iter();
     while (auto record = iterator.next()) {
         auto points = record->fPoints;
@@ -462,7 +498,6 @@ void Canvas2DCommandPlayer::play_command(Canvas2DStrokePath const& command)
         return;
 
     auto path = prune_path_for_stroking(path_from(command.path_data));
-    auto dash_array = inline_objects<float>(inline_data(command.dash_array));
     auto paint = paint_from(command.paint, command.compositing);
     if (!paint.has_value())
         return;
@@ -472,9 +507,49 @@ void Canvas2DCommandPlayer::play_command(Canvas2DStrokePath const& command)
     paint->setStrokeCap(Gfx::to_skia_cap(command.cap_style));
     paint->setStrokeJoin(Gfx::to_skia_join(command.join_style));
     paint->setStrokeMiter(command.miter_limit);
-    paint->setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
+    if (command.dash_array.size > 0) {
+        auto dash_array = inline_objects<float>(inline_data(command.dash_array));
+        paint->setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
+    }
     draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = path.getBounds(), .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
         canvas.drawPath(path, paint);
+    });
+}
+
+void Canvas2DCommandPlayer::play_command(Canvas2DFillRect const& command)
+{
+    auto paint = paint_from(command.paint, command.compositing);
+    if (!paint.has_value())
+        return;
+    paint->setAntiAlias(true);
+    auto rect = Gfx::to_skia_rect(command.rect).makeSorted();
+    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = rect, .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
+        canvas.drawRect(rect, paint);
+    });
+}
+
+void Canvas2DCommandPlayer::play_command(Canvas2DStrokeRect const& command)
+{
+    // Skia treats zero thickness as a special case and will draw a hairline, while we want to draw nothing.
+    if (command.thickness <= 0)
+        return;
+
+    auto paint = paint_from(command.paint, command.compositing);
+    if (!paint.has_value())
+        return;
+    paint->setAntiAlias(true);
+    paint->setStyle(SkPaint::Style::kStroke_Style);
+    paint->setStrokeWidth(command.thickness);
+    paint->setStrokeCap(Gfx::to_skia_cap(command.cap_style));
+    paint->setStrokeJoin(Gfx::to_skia_join(command.join_style));
+    paint->setStrokeMiter(command.miter_limit);
+    if (command.dash_array.size > 0) {
+        auto dash_array = inline_objects<float>(inline_data(command.dash_array));
+        paint->setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
+    }
+    auto rect = Gfx::to_skia_rect(command.rect).makeSorted();
+    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = rect, .is_one_path = true }, [&](SkCanvas& canvas, SkPaint const& paint) {
+        canvas.drawRect(rect, paint);
     });
 }
 

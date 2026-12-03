@@ -203,14 +203,7 @@ bool CanvasHost::try_present_2d_context(Compositing::CanvasId canvas_id)
 
 bool CanvasHost::describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> const& fonts, Compositing::RegisteredTypefaces const& registered_typefaces)
 {
-    if (!m_described_canvas_2d_fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces))
-        return false;
-    Vector<u64> described_font_ids;
-    described_font_ids.ensure_capacity(fonts.size());
-    for (auto const& font : fonts)
-        described_font_ids.unchecked_append(font.id.value());
-    (void)m_described_canvas_2d_fonts.retain_only(described_font_ids);
-    return true;
+    return m_described_canvas_2d_fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces);
 }
 
 Canvas2DCommandPlayer& CanvasHost::begin_2d_painting(Compositing::CanvasId canvas_id, Compositing::RegisteredImageFrames const& registered_image_frames)

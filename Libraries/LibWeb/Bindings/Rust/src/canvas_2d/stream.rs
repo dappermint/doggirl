@@ -7,7 +7,7 @@
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use libcompositing_rust::display_list::commands::{CanvasId, FontResourceId, ImageFrameResourceId};
@@ -22,6 +22,8 @@ use crate::compositor_connection::CompositorConnection;
 #[derive(Default)]
 pub(crate) struct Canvas2DStream {
     pending: Batch,
+    described_fonts_connection_serial: u64,
+    described_font_ids: HashSet<u64>,
 }
 
 struct PendingSegment {
@@ -33,6 +35,7 @@ struct PendingSegment {
 struct Batch {
     segments: Vec<PendingSegment>,
     command_count: usize,
+    tape_bytes: usize,
     fonts: HashMap<u64, FontHandle>,
     image_frames: HashMap<u64, ImageFrameHandle>,
     video_frame_holds: Vec<VideoFrameHold>,
@@ -43,6 +46,7 @@ impl Batch {
         let later = std::mem::take(self);
         earlier.segments.extend(later.segments);
         earlier.command_count += later.command_count;
+        earlier.tape_bytes += later.tape_bytes;
         earlier.fonts.extend(later.fonts);
         earlier.image_frames.extend(later.image_frames);
         earlier.video_frame_holds.extend(later.video_frame_holds);
@@ -77,14 +81,16 @@ impl Canvas2DStream {
                     connection_serial,
                     segment: Compositing_Canvas2DCommandStreamSegment {
                         canvas_id,
-                        tape: Vec::with_capacity(512),
+                        tape: Vec::with_capacity(4096),
                         present: false,
                     },
                 });
                 &mut segments.last_mut().expect("segment was just pushed").segment.tape
             }
         };
+        let len_before = tape.len();
         write(tape);
+        self.pending.tape_bytes += tape.len() - len_before;
         self.pending.command_count += 1;
     }
 
@@ -132,6 +138,14 @@ impl Canvas2DStream {
     pub(crate) fn pending_command_count(&self) -> usize {
         self.pending.command_count
     }
+
+    pub(crate) fn pending_image_frame_count(&self) -> usize {
+        self.pending.image_frames.len()
+    }
+
+    pub(crate) fn pending_tape_bytes(&self) -> usize {
+        self.pending.tape_bytes
+    }
 }
 
 /// Posts what `stream` holds to the Compositor through `connection`. While the Compositor cannot be reached through
@@ -164,11 +178,31 @@ pub(crate) fn flush(stream: &RefCell<Canvas2DStream>, connection: CompositorConn
     if batch.segments.is_empty() {
         return;
     }
-    let fonts: Vec<&FontHandle> = batch.fonts.values().collect();
+    let (new_fonts, new_font_ids): (Vec<&FontHandle>, Vec<u64>) = {
+        let mut s = stream.borrow_mut();
+        if s.described_fonts_connection_serial != connection_serial {
+            s.described_font_ids.clear();
+            s.described_fonts_connection_serial = connection_serial;
+        }
+        batch
+            .fonts
+            .iter()
+            .filter(|(id, _)| !s.described_font_ids.contains(id))
+            .map(|(id, font)| (font, *id))
+            .unzip()
+    };
     let image_frames: Vec<&ImageFrameHandle> = batch.image_frames.values().collect();
-    if !connection.post_stream_batch_fonts_and_image_frames(&fonts, &image_frames) {
-        stream.borrow_mut().pending.put_back_ahead(batch);
-        return;
+    if !new_fonts.is_empty() || !image_frames.is_empty() {
+        if !connection.post_stream_batch_fonts_and_image_frames(&new_fonts, &image_frames) {
+            stream.borrow_mut().pending.put_back_ahead(batch);
+            return;
+        }
+        if !new_font_ids.is_empty() {
+            let mut s = stream.borrow_mut();
+            if s.described_fonts_connection_serial == connection_serial {
+                s.described_font_ids.extend(new_font_ids);
+            }
+        }
     }
     let message = UpdateCanvas2dStream {
         segments: std::mem::take(&mut batch.segments)

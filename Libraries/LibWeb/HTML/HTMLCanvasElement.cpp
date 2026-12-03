@@ -208,6 +208,7 @@ void HTMLCanvasElement::notify_capture_sources_about_changed_content()
 
 void HTMLCanvasElement::did_change_canvas_content()
 {
+    bool was_dirty = m_canvas_content_dirty;
     set_canvas_content_dirty();
     notify_capture_sources_about_changed_content();
 
@@ -218,6 +219,9 @@ void HTMLCanvasElement::did_change_canvas_content()
         set_needs_repaint(InvalidateDisplayList::PaintCommands);
         return;
     }
+
+    if (was_dirty)
+        return;
 
     // NB: Don't request a display list recording here: the new content reaches the compositor through the canvas
     // surface registry when the canvas is presented.

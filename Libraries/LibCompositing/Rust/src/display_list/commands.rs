@@ -55,6 +55,8 @@ pub enum DisplayListCommandType {
     CompositorNestedContextWheelRegion,
     Canvas2DFillPath,
     Canvas2DStrokePath,
+    Canvas2DFillRect,
+    Canvas2DStrokeRect,
     Canvas2DDrawGlyphRuns,
     Canvas2DClearRect,
     Canvas2DDrawImageFrame,
@@ -539,6 +541,8 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::CompositorNestedContextWheelRegion => visitor.visit::<CompositorNestedContextWheelRegion>(),
         T::Canvas2DFillPath => visitor.visit::<Canvas2DFillPath>(),
         T::Canvas2DStrokePath => visitor.visit::<Canvas2DStrokePath>(),
+        T::Canvas2DFillRect => visitor.visit::<Canvas2DFillRect>(),
+        T::Canvas2DStrokeRect => visitor.visit::<Canvas2DStrokeRect>(),
         T::Canvas2DDrawGlyphRuns => visitor.visit::<Canvas2DDrawGlyphRuns>(),
         T::Canvas2DClearRect => visitor.visit::<Canvas2DClearRect>(),
         T::Canvas2DDrawImageFrame => visitor.visit::<Canvas2DDrawImageFrame>(),
@@ -1678,6 +1682,46 @@ display_list_record_fields!(Canvas2DStrokePath {
     compositing
 });
 display_list_command_drawing_no_known_rect!(Canvas2DStrokePath);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DFillRect {
+    pub rect: FloatRect,
+    pub paint: Canvas2DPaint,
+    pub compositing: Canvas2DCompositing,
+}
+display_list_record_fields!(Canvas2DFillRect {
+    rect,
+    paint,
+    compositing
+});
+display_list_command_drawing_no_known_rect!(Canvas2DFillRect);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DStrokeRect {
+    pub rect: FloatRect,
+    pub paint: Canvas2DPaint,
+    pub thickness: f32,
+    pub cap_style: CapStyle,
+    pub join_style: JoinStyle,
+    pub miter_limit: f32,
+    pub dash_array: DisplayListDataSpan,
+    pub dash_offset: f32,
+    pub compositing: Canvas2DCompositing,
+}
+display_list_record_fields!(Canvas2DStrokeRect {
+    rect,
+    paint,
+    thickness,
+    cap_style,
+    join_style,
+    miter_limit,
+    dash_array,
+    dash_offset,
+    compositing
+});
+display_list_command_drawing_no_known_rect!(Canvas2DStrokeRect);
 
 // A font and how many of the next glyphs of a Canvas2DDrawGlyphRuns it draws.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -287,6 +287,14 @@ impl<'a> TapeAppender<'a> {
         });
     }
 
+    pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
+        self.append_with_inline(|inline_data| Canvas2DFillRect {
+            rect,
+            paint: inline_data.append_paint(paint),
+            compositing: inline_data.append_compositing(compositing),
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fill_rect_path(
         &mut self,
@@ -324,6 +332,20 @@ impl<'a> TapeAppender<'a> {
     pub fn stroke_path_geometry(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
         self.append_with_inline(|inline_data| Canvas2DStrokePath {
             path_data: inline_data.append_path_geometry(path),
+            paint: inline_data.append_paint(paint),
+            thickness: stroke.thickness,
+            cap_style: stroke.cap_style,
+            join_style: stroke.join_style,
+            miter_limit: stroke.miter_limit,
+            dash_array: inline_data.append_objects(stroke.dash_array),
+            dash_offset: stroke.dash_offset,
+            compositing: inline_data.append_compositing(compositing),
+        });
+    }
+
+    pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
+        self.append_with_inline(|inline_data| Canvas2DStrokeRect {
+            rect,
             paint: inline_data.append_paint(paint),
             thickness: stroke.thickness,
             cap_style: stroke.cap_style,
@@ -502,6 +524,14 @@ impl TapeWriter {
     /// `path` is a serialized `libgfx_rust::path::Path`.
     pub fn stroke_path(&mut self, path: &[u8], paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
         self.appender().stroke_path(path, paint, stroke, compositing);
+    }
+
+    pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
+        self.appender().fill_rect(rect, paint, compositing);
+    }
+
+    pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
+        self.appender().stroke_rect(rect, paint, stroke, compositing);
     }
 
     pub fn draw_glyph_runs(
@@ -940,5 +970,44 @@ mod tests {
             validate_canvas_2d_tape(&tape),
             Err("Display list command has an invalid enum value")
         );
+    }
+
+    #[test]
+    fn fill_and_stroke_rect_commands_round_trip() {
+        let mut writer = TapeWriter::default();
+        let rect = FloatRect::new(10.0, 20.0, 30.0, 40.0);
+        writer.fill_rect(rect, &Paint::Color(Color(0xff11_2233)), &Compositing::default());
+        writer.stroke_rect(
+            rect,
+            &Paint::Color(Color(0xff44_5566)),
+            &Stroke {
+                thickness: 2.5,
+                cap_style: CapStyle::Square,
+                join_style: JoinStyle::Round,
+                miter_limit: 8.0,
+                dash_array: &[3.0, 1.5],
+                dash_offset: 0.5,
+            },
+            &Compositing {
+                global_alpha: 0.75,
+                ..Compositing::default()
+            },
+        );
+        assert_eq!(validate_canvas_2d_tape(writer.bytes()), Ok(()));
+        let recs = records(writer.bytes());
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].0, DisplayListCommandType::Canvas2DFillRect);
+        let fill = read_command::<Canvas2DFillRect>(&recs[0].1);
+        assert_eq!(fill.rect, rect);
+        assert_eq!(fill.paint.color, Color(0xff11_2233));
+
+        assert_eq!(recs[1].0, DisplayListCommandType::Canvas2DStrokeRect);
+        let stroke = read_command::<Canvas2DStrokeRect>(&recs[1].1);
+        assert_eq!(stroke.rect, rect);
+        assert_eq!(stroke.thickness, 2.5);
+        assert_eq!(stroke.cap_style, CapStyle::Square);
+        assert_eq!(stroke.join_style, JoinStyle::Round);
+        assert_eq!(stroke.dash_array.size, 8);
+        assert_eq!(stroke.compositing.global_alpha, 0.75);
     }
 }

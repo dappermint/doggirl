@@ -119,7 +119,7 @@ struct ColorCacheEntry {
     resolved_color: Option<CanvasColor>,
 }
 
-const MAX_COLOR_CACHE_SIZE: usize = 8;
+const MAX_COLOR_CACHE_SIZE: usize = 64;
 const MAX_COLOR_CACHE_INPUT_LENGTH: usize = 128;
 
 /// A context-independent font string resolved against the canvas's font environment and text drawing styles.
@@ -129,7 +129,7 @@ struct FontCacheEntry {
     resolved: ResolvedFont,
 }
 
-const MAX_FONT_CACHE_SIZE: usize = 8;
+const MAX_FONT_CACHE_SIZE: usize = 32;
 const MAX_FONT_CACHE_INPUT_LENGTH: usize = 256;
 
 /// What a context is created with.
@@ -175,6 +175,10 @@ pub(crate) struct ContextState {
     color_cache: RefCell<Vec<ColorCacheEntry>>,
     #[gc(untraced)]
     font_cache: RefCell<Vec<FontCacheEntry>>,
+    #[gc(untraced)]
+    flushed_transform: Cell<Option<AffineTransform>>,
+    #[gc(untraced)]
+    compositor_save_depths: RefCell<Vec<usize>>,
 }
 
 fn empty_path() -> Path {
@@ -219,6 +223,8 @@ impl ContextState {
             cached_readback: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
             font_cache: RefCell::new(Vec::new()),
+            flushed_transform: Cell::new(None),
+            compositor_save_depths: RefCell::new(Vec::new()),
         }
     }
 
@@ -270,13 +276,25 @@ impl ContextState {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-restore
-    pub(crate) fn pop_drawing_state(&self, vm: &Vm) -> bool {
+    pub(crate) fn pop_drawing_state(&self, vm: &Vm) -> (bool, bool) {
         let mut states = self.states.borrow_mut(vm);
         if states.len() == 1 {
-            return false;
+            return (false, false);
         }
+        let popped_depth = states.len() - 1;
         states.pop();
-        true
+        let mut depths = self.compositor_save_depths.borrow_mut();
+        let had_compositor_save = if depths.last() == Some(&popped_depth) {
+            depths.pop();
+            true
+        } else {
+            false
+        };
+        (true, had_compositor_save)
+    }
+
+    pub(crate) fn clear_flushed_transform(&self) {
+        self.flushed_transform.set(None);
     }
 
     /// The current default path, which nothing may change while the borrow lasts.
@@ -302,10 +320,12 @@ impl ContextState {
         self.path_transform.set(transform);
     }
 
-    /// Transforms every point of the current default path.
+    /// Transforms every point of the current default path in place when non-empty.
     pub(crate) fn transform_path(&self, transform: AffineTransform) {
-        let transformed = self.path.borrow().copy_transformed(transform.values);
-        self.path.replace(transformed);
+        let mut path = self.path.borrow_mut();
+        if !path.is_empty() {
+            path.transform(transform.values);
+        }
     }
 
     fn external_memory_size(&self) -> usize {
@@ -370,6 +390,8 @@ impl ContextState {
         ) {
             return false;
         }
+        self.compositor_save_depths.borrow_mut().clear();
+        self.flushed_transform.set(Some(AffineTransform::identity()));
         self.backing_storage.replace(Some(BackingStorage { recorder }));
         true
     }
@@ -387,6 +409,8 @@ impl ContextState {
 
     pub(crate) fn discard_backing_storage(&self) {
         self.cached_readback.replace(None);
+        self.compositor_save_depths.borrow_mut().clear();
+        self.flushed_transform.set(None);
         let backing_storage = self.backing_storage.take();
         drop(backing_storage);
     }
@@ -526,6 +550,9 @@ impl ContextState {
         // 4. Reset everything that drawing state consists of to their initial values.
         self.states.replace(vec![DrawingState::default()]);
         self.path_transform.set(AffineTransform::identity());
+        self.compositor_save_depths.borrow_mut().clear();
+        self.flushed_transform
+            .set(has_recorder.then_some(AffineTransform::identity()));
 
         if has_recorder {
             self.did_draw();
@@ -553,10 +580,17 @@ impl ContextState {
         }
     }
 
-    /// Sets the transformation matrix of the recorder to the current one.
-    pub(crate) fn flush_transform(&self) {
-        let transform = self.drawing_state().transform;
-        self.record_if_ready(|recorder| recorder.set_transform(transform));
+    /// Flushes `transform` to the recorder only when it differs from the last transform flushed to the compositor.
+    pub(crate) fn flush_pending_transform(&self, recorder: &mut CanvasRecorder, transform: AffineTransform) {
+        if self
+            .flushed_transform
+            .get()
+            .is_some_and(|flushed| flushed.values == transform.values)
+        {
+            return;
+        }
+        recorder.set_transform(transform);
+        self.flushed_transform.set(Some(transform));
     }
 
     /// What the font of the current drawing state is resolved with, for the CSS values that are resolved against the
@@ -575,10 +609,15 @@ impl ContextState {
         let mut cached = None;
         if input_is_cacheable {
             let mut color_cache = self.color_cache.borrow_mut();
-            if let Some(index) = color_cache.iter().position(|entry| entry.input == *value) {
-                let entry = color_cache.remove(index);
-                cached = Some((entry.parsed_value.clone(), entry.resolved_color));
-                color_cache.push(entry);
+            if let Some(index) = color_cache.iter().rposition(|entry| entry.input == *value) {
+                if index + 1 == color_cache.len() {
+                    let entry = &color_cache[index];
+                    cached = Some((entry.parsed_value.clone(), entry.resolved_color));
+                } else {
+                    let entry = color_cache.remove(index);
+                    cached = Some((entry.parsed_value.clone(), entry.resolved_color));
+                    color_cache.push(entry);
+                }
             }
         }
 
@@ -587,9 +626,19 @@ impl ContextState {
             None => {
                 let resolved_color = match value.as_units() {
                     ak::Utf16StringUnits::Ascii(units) => libweb_rust::parse_simple_color_ascii(units),
-                    ak::Utf16StringUnits::Latin1(units) => libweb_rust::parse_simple_color_utf16(
-                        &units.iter().map(|&unit| u16::from(unit)).collect::<Vec<_>>(),
-                    ),
+                    ak::Utf16StringUnits::Latin1(units) => {
+                        let mut stack = [0u16; 128];
+                        if units.len() <= stack.len() {
+                            for (dst, &unit) in stack[..units.len()].iter_mut().zip(units) {
+                                *dst = u16::from(unit);
+                            }
+                            libweb_rust::parse_simple_color_utf16(&stack[..units.len()])
+                        } else {
+                            libweb_rust::parse_simple_color_utf16(
+                                &units.iter().map(|&unit| u16::from(unit)).collect::<Vec<_>>(),
+                            )
+                        }
+                    }
                     ak::Utf16StringUnits::Utf16(units) => libweb_rust::parse_simple_color_utf16(units),
                 }
                 .map(|srgb| {
@@ -651,7 +700,7 @@ impl ContextState {
             let mut font_cache = self.font_cache.borrow_mut();
             if let Some(index) = font_cache
                 .iter()
-                .position(|entry| entry.font_selection == font_selection && entry.input == *font)
+                .rposition(|entry| entry.font_selection == font_selection && entry.input == *font)
             {
                 let environment_generation = self.canvas.font_environment_generation();
                 if font_cache[index].resolved.environment_generation == environment_generation {
@@ -762,7 +811,10 @@ impl ContextState {
     /// Resolves referenced filters and retains their image frames in the draw's command batch.
     pub(crate) fn record_draw(&self, state: &DrawingState, draw: impl FnOnce(&mut CanvasRecorder, &Compositing<'_>)) {
         let Some(operations) = &state.filter_operations else {
-            self.record(|recorder| draw(recorder, &Self::compositing(state)));
+            self.record(|recorder| {
+                self.flush_pending_transform(recorder, state.transform);
+                draw(recorder, &Self::compositing(state));
+            });
             return;
         };
 
@@ -778,6 +830,7 @@ impl ContextState {
             self.set_origin_clean(false);
         }
         self.record(|recorder| {
+            self.flush_pending_transform(recorder, state.transform);
             if let Some(filter) = &resolved {
                 for frame in &filter.image_frames {
                     recorder.add_image_frame(frame);
@@ -847,7 +900,7 @@ impl ContextState {
         self.did_draw();
     }
 
-    pub(crate) fn fill_rect_internal(&self, x: f32, y: f32, width: f32, height: f32, winding_rule: WindingRule) {
+    pub(crate) fn fill_rect_internal(&self, x: f32, y: f32, width: f32, height: f32) {
         if !self.recorder_is_ready() {
             return;
         }
@@ -858,7 +911,7 @@ impl ContextState {
             }
             self.record_draw(&state, |recorder, compositing| {
                 let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
-                recorder.fill_rect_path(x, y, width, height, &paint, winding_rule, compositing);
+                recorder.fill_rect(FloatRect::new(x, y, width, height), &paint, compositing);
             });
         }
         self.did_draw();
@@ -926,7 +979,11 @@ impl ContextState {
                 return;
             }
             self.record_stroke_with_state(&state, |recorder, paint, stroke, compositing| {
-                recorder.stroke_rect_path(x, y, width, height, paint, stroke, compositing);
+                if width > 0.0 && height > 0.0 {
+                    recorder.stroke_rect(FloatRect::new(x, y, width, height), paint, stroke, compositing);
+                } else {
+                    recorder.stroke_rect_path(x, y, width, height, paint, stroke, compositing);
+                }
             });
         }
         self.did_draw();
@@ -940,7 +997,24 @@ impl ContextState {
         if !self.recorder_is_ready() {
             return;
         }
-        self.record(|recorder| recorder.clip_path_geometry(path, winding_rule));
+        let (depth, transform) = {
+            let states = self.states.borrow();
+            (
+                states.len() - 1,
+                states.last().expect("a context has a current drawing state").transform,
+            )
+        };
+        self.record(|recorder| {
+            if depth > 0 {
+                let mut depths = self.compositor_save_depths.borrow_mut();
+                if depths.last() != Some(&depth) {
+                    recorder.save();
+                    depths.push(depth);
+                }
+            }
+            self.flush_pending_transform(recorder, transform);
+            recorder.clip_path_geometry(path, winding_rule);
+        });
     }
 
     pub(crate) fn clip_current_path(&self, winding_rule: WindingRule) {

@@ -16,9 +16,11 @@ use libgfx_rust::{
 };
 use libipc_rust::wire::{Decode, Encode};
 
-/// The number of commands that the shared stream carries to the Compositor at most in one batch. A batch holds the
-/// image frames of its commands, each a bitmap that an IPC attachment carries, so it has to stay small.
-pub const MAX_PENDING_COMMANDS: usize = 64;
+/// The number of commands that the shared stream carries to the Compositor at most in one batch, alongside caps on
+/// pending image frames (each carrying an IPC bitmap attachment) and serialized tape bytes.
+pub const MAX_PENDING_COMMANDS: usize = 4096;
+pub const MAX_PENDING_IMAGE_FRAMES: usize = 32;
+pub const MAX_PENDING_TAPE_BYTES: usize = 256 * 1024;
 
 // The values of Gfx::AlphaType.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
@@ -86,6 +88,12 @@ pub trait Transport {
     fn record_present(&self);
     /// The number of records that the shared stream holds for every canvas.
     fn pending_command_count(&self) -> usize;
+    fn pending_image_frame_count(&self) -> usize {
+        0
+    }
+    fn pending_tape_bytes(&self) -> usize {
+        0
+    }
     fn flush(&self);
 
     /// Unpremultiplied pixels come back as RGBA8888, premultiplied pixels as BGRA8888, in the color space.
@@ -150,7 +158,10 @@ impl<T: Transport> Recorder<T> {
     /// Sends the shared stream once it holds a batch. A caller does this before it adds the resources of what it
     /// records, so that they travel in the batch of the records that name them.
     pub fn prepare_to_record(&self) {
-        if self.transport.pending_command_count() >= MAX_PENDING_COMMANDS {
+        if self.transport.pending_command_count() >= MAX_PENDING_COMMANDS
+            || self.transport.pending_image_frame_count() >= MAX_PENDING_IMAGE_FRAMES
+            || self.transport.pending_tape_bytes() >= MAX_PENDING_TAPE_BYTES
+        {
             self.transport.flush();
         }
     }
@@ -181,6 +192,10 @@ impl<T: Transport> Recorder<T> {
         self.record(|tape| tape.fill_path_geometry(path, paint, winding_rule, compositing));
     }
 
+    pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
+        self.record(|tape| tape.fill_rect(rect, paint, compositing));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fill_rect_path(
         &mut self,
@@ -202,6 +217,10 @@ impl<T: Transport> Recorder<T> {
 
     pub fn stroke_path_geometry(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
         self.record(|tape| tape.stroke_path_geometry(path, paint, stroke, compositing));
+    }
+
+    pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
+        self.record(|tape| tape.stroke_rect(rect, paint, stroke, compositing));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -228,14 +247,39 @@ impl<T: Transport> Recorder<T> {
         paint: &Paint,
         compositing: &Compositing,
     ) {
-        let runs: Vec<Canvas2DGlyphRun> = runs
-            .iter()
-            .map(|(font, glyph_count)| Canvas2DGlyphRun {
-                font_id: self.transport.add_font(font),
-                glyph_count: *glyph_count as u64,
-            })
-            .collect();
-        self.record(|tape| tape.draw_glyph_runs(&runs, glyphs, translation, horizontal_scale, paint, compositing));
+        let mut stack_runs = [Canvas2DGlyphRun {
+            font_id: FontResourceId(0),
+            glyph_count: 0,
+        }; 4];
+        let heap_runs;
+        let encoded_runs: &[Canvas2DGlyphRun] = if runs.len() <= stack_runs.len() {
+            for (dst, (font, glyph_count)) in stack_runs.iter_mut().zip(runs) {
+                *dst = Canvas2DGlyphRun {
+                    font_id: self.transport.add_font(font),
+                    glyph_count: *glyph_count as u64,
+                };
+            }
+            &stack_runs[..runs.len()]
+        } else {
+            heap_runs = runs
+                .iter()
+                .map(|(font, glyph_count)| Canvas2DGlyphRun {
+                    font_id: self.transport.add_font(font),
+                    glyph_count: *glyph_count as u64,
+                })
+                .collect::<Vec<_>>();
+            &heap_runs
+        };
+        self.record(|tape| {
+            tape.draw_glyph_runs(
+                encoded_runs,
+                glyphs,
+                translation,
+                horizontal_scale,
+                paint,
+                compositing,
+            )
+        });
     }
 
     pub fn clear_rect(&mut self, rect: FloatRect, color: Color) {
@@ -355,6 +399,8 @@ mod tests {
         events: RefCell<Vec<Event>>,
         records: RefCell<Vec<Vec<u8>>>,
         pending_command_count: Cell<usize>,
+        pending_image_frame_count: Cell<usize>,
+        pending_tape_bytes: Cell<usize>,
     }
 
     impl Transport for FakeTransport {
@@ -386,6 +432,7 @@ mod tests {
             self.events.borrow_mut().push(Event::Record(command_types[0]));
             self.records.borrow_mut().push(record.to_vec());
             self.pending_command_count.set(self.pending_command_count.get() + 1);
+            self.pending_tape_bytes.set(self.pending_tape_bytes.get() + record.len());
         }
 
         fn add_font(&self, font: &u64) -> FontResourceId {
@@ -395,6 +442,8 @@ mod tests {
 
         fn add_image_frame(&self, frame: &u64) -> ImageFrameResourceId {
             self.events.borrow_mut().push(Event::AddImageFrame(*frame));
+            self.pending_image_frame_count
+                .set(self.pending_image_frame_count.get() + 1);
             ImageFrameResourceId(*frame)
         }
 
@@ -410,9 +459,19 @@ mod tests {
             self.pending_command_count.get()
         }
 
+        fn pending_image_frame_count(&self) -> usize {
+            self.pending_image_frame_count.get()
+        }
+
+        fn pending_tape_bytes(&self) -> usize {
+            self.pending_tape_bytes.get()
+        }
+
         fn flush(&self) {
             self.events.borrow_mut().push(Event::Flush);
             self.pending_command_count.set(0);
+            self.pending_image_frame_count.set(0);
+            self.pending_tape_bytes.set(0);
         }
 
         fn read_back_pixels(&self, rect: IntRect, _alpha_type: AlphaType, _color_space: ColorSpace) -> Option<u64> {
@@ -506,6 +565,53 @@ mod tests {
         recorder.prepare_to_record();
         assert_eq!(recorder.transport.events.borrow().last(), Some(&Event::Flush));
         assert_eq!(recorder.transport.pending_command_count(), 0);
+    }
+
+    #[test]
+    fn the_stream_is_sent_once_it_holds_max_image_frames() {
+        let mut recorder = Recorder::new(FakeTransport::default());
+        let dst_rect = FloatRect::new(0.0, 0.0, 8.0, 8.0);
+        let src_rect = FloatRect::new(0.0, 0.0, 4.0, 4.0);
+        for i in 0..MAX_PENDING_IMAGE_FRAMES - 1 {
+            recorder.prepare_to_record();
+            recorder.draw_image_frame(
+                &(i as u64 + 1),
+                dst_rect,
+                src_rect,
+                ScalingMode::NearestNeighbor,
+                &Compositing::default(),
+            );
+        }
+        recorder.prepare_to_record();
+        assert!(!recorder.transport.events.borrow().contains(&Event::Flush));
+        recorder.draw_image_frame(
+            &(MAX_PENDING_IMAGE_FRAMES as u64),
+            dst_rect,
+            src_rect,
+            ScalingMode::NearestNeighbor,
+            &Compositing::default(),
+        );
+        recorder.prepare_to_record();
+        assert_eq!(recorder.transport.events.borrow().last(), Some(&Event::Flush));
+        assert_eq!(recorder.transport.pending_image_frame_count(), 0);
+    }
+
+    #[test]
+    fn the_stream_is_sent_once_it_reaches_max_tape_bytes() {
+        let mut recorder = Recorder::new(FakeTransport::default());
+        let mut path = Path::new();
+        path.move_to(FloatPoint { x: 0.0, y: 0.0 });
+        for i in 1..2048 {
+            path.line_to(FloatPoint { x: i as f32, y: (i % 7) as f32 });
+        }
+        while recorder.transport.pending_tape_bytes() < MAX_PENDING_TAPE_BYTES {
+            recorder.prepare_to_record();
+            assert!(!recorder.transport.events.borrow().contains(&Event::Flush));
+            recorder.fill_path_geometry(&path, &Paint::Color(Color(0xff00_0000)), WindingRule::Nonzero, &Compositing::default());
+        }
+        recorder.prepare_to_record();
+        assert_eq!(recorder.transport.events.borrow().last(), Some(&Event::Flush));
+        assert_eq!(recorder.transport.pending_tape_bytes(), 0);
     }
 
     #[test]

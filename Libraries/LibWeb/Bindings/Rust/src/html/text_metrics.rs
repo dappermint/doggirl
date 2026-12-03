@@ -6,89 +6,183 @@
 
 //! https://html.spec.whatwg.org/multipage/canvas.html#textmetrics
 
+use core::cell::RefCell;
+
+use libgfx_rust::text_layout::glyph_run_ink_bounding_box;
 use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::canvas_2d::text::ShapedRun;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ActualBoundingBox {
+    pub(crate) left: f64,
+    pub(crate) right: f64,
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+}
+
+pub(crate) struct PendingActualBoundingBox {
+    pub(crate) runs: Vec<ShapedRun>,
+    pub(crate) alignment_offset: f32,
+    pub(crate) box_left: f32,
+    pub(crate) box_right: f32,
+    pub(crate) ascent: f32,
+    pub(crate) descent: f32,
+    pub(crate) baseline_offset: f32,
+}
+
+impl PendingActualBoundingBox {
+    fn resolve(self) -> ActualBoundingBox {
+        let ink_bounds = self
+            .runs
+            .iter()
+            .filter(|run| !run.font.is_invisible())
+            .map(|run| glyph_run_ink_bounding_box(&run.font, &run.glyphs, 1.0))
+            .filter(|[_, _, width, height]| *width > 0.0 && *height > 0.0)
+            .map(|[x, y, width, height]| (x, x + width, y, y + height))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)));
+        let (text_left, text_right, text_top, text_bottom) = match ink_bounds {
+            Some((left, right, top, bottom)) => (
+                self.alignment_offset + left,
+                self.alignment_offset + right,
+                top,
+                bottom,
+            ),
+            None => (self.box_left, self.box_right, -self.ascent, self.descent),
+        };
+        ActualBoundingBox {
+            left: f64::from(-text_left),
+            right: f64::from(text_right),
+            ascent: f64::from(-text_top - self.baseline_offset),
+            descent: f64::from(text_bottom + self.baseline_offset),
+        }
+    }
+}
+
+enum ActualBoundingBoxState {
+    Pending(PendingActualBoundingBox),
+    Resolved(ActualBoundingBox),
+}
 
 /// The measurements of a text, in CSS pixels, as the members of TextMetrics describe them.
-#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TextMeasurements {
     // x-direction
     pub(crate) width: f64,
-    pub(crate) actual_bounding_box_left: f64,
-    pub(crate) actual_bounding_box_right: f64,
 
-    // y-direction
+    // y-direction (computed eagerly in O(1))
     pub(crate) font_bounding_box_ascent: f64,
     pub(crate) font_bounding_box_descent: f64,
-    pub(crate) actual_bounding_box_ascent: f64,
-    pub(crate) actual_bounding_box_descent: f64,
     pub(crate) em_height_ascent: f64,
     pub(crate) em_height_descent: f64,
     pub(crate) hanging_baseline: f64,
     pub(crate) alphabetic_baseline: f64,
     pub(crate) ideographic_baseline: f64,
+
+    pub(crate) pending_actual_bounding_box: PendingActualBoundingBox,
 }
 
 #[derive(Trace)]
 pub(crate) struct TextMetrics {
     #[gc(untraced)]
-    measurements: TextMeasurements,
+    width: f64,
+    #[gc(untraced)]
+    font_bounding_box_ascent: f64,
+    #[gc(untraced)]
+    font_bounding_box_descent: f64,
+    #[gc(untraced)]
+    em_height_ascent: f64,
+    #[gc(untraced)]
+    em_height_descent: f64,
+    #[gc(untraced)]
+    hanging_baseline: f64,
+    #[gc(untraced)]
+    alphabetic_baseline: f64,
+    #[gc(untraced)]
+    ideographic_baseline: f64,
+    #[gc(untraced)]
+    actual_bounding_box: RefCell<ActualBoundingBoxState>,
 }
 
 impl Wrappable for TextMetrics {}
 
 impl TextMetrics {
     pub(crate) fn create(vm: &Vm, measurements: TextMeasurements) -> Ref<Self> {
-        allocate(vm, |_| Self { measurements })
+        allocate(vm, |_| Self {
+            width: measurements.width,
+            font_bounding_box_ascent: measurements.font_bounding_box_ascent,
+            font_bounding_box_descent: measurements.font_bounding_box_descent,
+            em_height_ascent: measurements.em_height_ascent,
+            em_height_descent: measurements.em_height_descent,
+            hanging_baseline: measurements.hanging_baseline,
+            alphabetic_baseline: measurements.alphabetic_baseline,
+            ideographic_baseline: measurements.ideographic_baseline,
+            actual_bounding_box: RefCell::new(ActualBoundingBoxState::Pending(
+                measurements.pending_actual_bounding_box,
+            )),
+        })
+    }
+
+    fn resolved_actual_bounding_box(&self) -> ActualBoundingBox {
+        if let ActualBoundingBoxState::Resolved(bounds) = *self.actual_bounding_box.borrow() {
+            return bounds;
+        }
+        let mut state = self.actual_bounding_box.borrow_mut();
+        let placeholder = ActualBoundingBoxState::Resolved(ActualBoundingBox::default());
+        let resolved = match std::mem::replace(&mut *state, placeholder) {
+            ActualBoundingBoxState::Pending(pending) => pending.resolve(),
+            ActualBoundingBoxState::Resolved(bounds) => bounds,
+        };
+        *state = ActualBoundingBoxState::Resolved(resolved);
+        resolved
     }
 
     pub(crate) fn width(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.width)
+        Ok(self.width)
     }
 
     pub(crate) fn actual_bounding_box_left(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.actual_bounding_box_left)
+        Ok(self.resolved_actual_bounding_box().left)
     }
 
     pub(crate) fn actual_bounding_box_right(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.actual_bounding_box_right)
+        Ok(self.resolved_actual_bounding_box().right)
     }
 
     pub(crate) fn font_bounding_box_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.font_bounding_box_ascent)
+        Ok(self.font_bounding_box_ascent)
     }
 
     pub(crate) fn font_bounding_box_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.font_bounding_box_descent)
+        Ok(self.font_bounding_box_descent)
     }
 
     pub(crate) fn actual_bounding_box_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.actual_bounding_box_ascent)
+        Ok(self.resolved_actual_bounding_box().ascent)
     }
 
     pub(crate) fn actual_bounding_box_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.actual_bounding_box_descent)
+        Ok(self.resolved_actual_bounding_box().descent)
     }
 
     pub(crate) fn em_height_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.em_height_ascent)
+        Ok(self.em_height_ascent)
     }
 
     pub(crate) fn em_height_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.em_height_descent)
+        Ok(self.em_height_descent)
     }
 
     pub(crate) fn hanging_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.hanging_baseline)
+        Ok(self.hanging_baseline)
     }
 
     pub(crate) fn alphabetic_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.alphabetic_baseline)
+        Ok(self.alphabetic_baseline)
     }
 
     pub(crate) fn ideographic_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
-        Ok(self.measurements.ideographic_baseline)
+        Ok(self.ideographic_baseline)
     }
 }

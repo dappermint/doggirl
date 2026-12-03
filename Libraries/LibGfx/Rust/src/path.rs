@@ -609,6 +609,14 @@ impl Path {
         )
     }
 
+    pub fn transform(&mut self, affine_values: [f32; 6]) {
+        if self.geometry.is_empty() {
+            return;
+        }
+        self.geometry_mut()
+            .transform(AffineTransform { values: affine_values });
+    }
+
     pub fn to_svg_string(&self) -> String {
         svg_text::to_svg_string(&self.geometry)
     }

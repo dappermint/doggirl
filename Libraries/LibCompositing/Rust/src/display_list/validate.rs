@@ -523,6 +523,17 @@ fn validate_command_fields(
             p.array_span_at::<f32>(offset_of!(Canvas2DStrokePath, dash_array))?;
             validate_canvas_2d_compositing(p, offset_of!(Canvas2DStrokePath, compositing))?;
         }
+        T::Canvas2DFillRect => {
+            validate_canvas_2d_paint(p, offset_of!(Canvas2DFillRect, paint))?;
+            validate_canvas_2d_compositing(p, offset_of!(Canvas2DFillRect, compositing))?;
+        }
+        T::Canvas2DStrokeRect => {
+            validate_canvas_2d_paint(p, offset_of!(Canvas2DStrokeRect, paint))?;
+            p.enum_at::<CapStyle>(offset_of!(Canvas2DStrokeRect, cap_style))?;
+            p.enum_at::<JoinStyle>(offset_of!(Canvas2DStrokeRect, join_style))?;
+            p.array_span_at::<f32>(offset_of!(Canvas2DStrokeRect, dash_array))?;
+            validate_canvas_2d_compositing(p, offset_of!(Canvas2DStrokeRect, compositing))?;
+        }
         T::Canvas2DDrawGlyphRuns => {
             validate_canvas_2d_glyph_runs(p)?;
             validate_canvas_2d_paint(p, offset_of!(Canvas2DDrawGlyphRuns, paint))?;
