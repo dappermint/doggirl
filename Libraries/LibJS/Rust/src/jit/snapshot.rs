@@ -52,7 +52,7 @@ use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, Type
 use crate::layout::property_lookup_cache::{GlobalVariableCache, PropertyLookupCache, PropertyLookupCacheEntryType};
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::array_constructor::ArrayConstructor;
+use crate::runtime::array_constructor::{self, ArrayConstructor};
 use crate::runtime::array_prototype;
 use crate::runtime::boolean_constructor::BooleanConstructor;
 use crate::runtime::bound_function::BoundFunction;
@@ -79,6 +79,8 @@ use crate::runtime::shared_function_instance_data::ThisMode;
 use crate::runtime::string_constructor::StringConstructor;
 use crate::runtime::string_prototype;
 use crate::runtime::typed_array_prototype;
+use crate::runtime::weak_map_prototype;
+use crate::runtime::weak_set_prototype;
 
 /// Candidates with at most this many bytecode instructions are always inlined, without counting against the inlining
 /// budget.
@@ -313,18 +315,33 @@ fn intrinsic_of(vm: &Vm, cell: Option<Gc<CellHeader>>) -> Option<Intrinsic> {
 }
 
 /// The intrinsics the compiler knows by their native functions (of any realm).
-static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 32] = [
+static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 55] = [
     (&function_prototype::APPLY_FUNCTION, Intrinsic::FunctionPrototypeApply),
     (&function_prototype::CALL_FUNCTION, Intrinsic::FunctionPrototypeCall),
+    (&array_constructor::IS_ARRAY_FUNCTION, Intrinsic::ArrayIsArray),
     (&array_prototype::PUSH_FUNCTION, Intrinsic::ArrayPrototypePush),
+    (&array_prototype::POP_FUNCTION, Intrinsic::ArrayPrototypePop),
+    (&array_prototype::SHIFT_FUNCTION, Intrinsic::ArrayPrototypeShift),
     (&array_prototype::SLICE_FUNCTION, Intrinsic::ArrayPrototypeSlice),
     (&array_prototype::SPLICE_FUNCTION, Intrinsic::ArrayPrototypeSplice),
+    (&array_prototype::INDEX_OF_FUNCTION, Intrinsic::ArrayPrototypeIndexOf),
+    (&array_prototype::INCLUDES_FUNCTION, Intrinsic::ArrayPrototypeIncludes),
+    (&array_prototype::JOIN_FUNCTION, Intrinsic::ArrayPrototypeJoin),
     (
         &object_prototype::HAS_OWN_PROPERTY_FUNCTION,
         Intrinsic::ObjectPrototypeHasOwnProperty,
     ),
+    (&object_prototype::TO_STRING_FUNCTION, Intrinsic::ObjectPrototypeToString),
     (&object_constructor::IS_FUNCTION, Intrinsic::ObjectIs),
     (&object_constructor::KEYS_FUNCTION, Intrinsic::ObjectKeys),
+    (&object_constructor::VALUES_FUNCTION, Intrinsic::ObjectValues),
+    (&object_constructor::ENTRIES_FUNCTION, Intrinsic::ObjectEntries),
+    (&object_constructor::CREATE_FUNCTION, Intrinsic::ObjectCreate),
+    (
+        &object_constructor::GET_PROTOTYPE_OF_FUNCTION,
+        Intrinsic::ObjectGetPrototypeOf,
+    ),
+    (&object_constructor::HAS_OWN_FUNCTION, Intrinsic::ObjectHasOwn),
     (&object_constructor::ASSIGN_FUNCTION, Intrinsic::ObjectAssign),
     (&reflect_object::GET_FUNCTION, Intrinsic::ReflectGet),
     (&regexp_prototype::TEST_FUNCTION, Intrinsic::RegExpPrototypeTest),
@@ -368,19 +385,30 @@ static NATIVE_INTRINSICS: [(&RawNativeFunctionPointer, Intrinsic); 32] = [
         Intrinsic::StringPrototypeTrimStart,
     ),
     (&string_prototype::TRIM_END_FUNCTION, Intrinsic::StringPrototypeTrimEnd),
+    (&string_prototype::SPLIT_FUNCTION, Intrinsic::StringPrototypeSplit),
+    (&string_prototype::REPLACE_FUNCTION, Intrinsic::StringPrototypeReplace),
     (&map_prototype::GET_FUNCTION, Intrinsic::MapPrototypeGet),
     (&map_prototype::HAS_FUNCTION, Intrinsic::MapPrototypeHas),
     (&map_prototype::SET_FUNCTION, Intrinsic::MapPrototypeSet),
+    (&map_prototype::DELETE_FUNCTION, Intrinsic::MapPrototypeDelete),
     (&set_prototype::HAS_FUNCTION, Intrinsic::SetPrototypeHas),
     (&set_prototype::ADD_FUNCTION, Intrinsic::SetPrototypeAdd),
+    (&set_prototype::DELETE_FUNCTION, Intrinsic::SetPrototypeDelete),
+    (&weak_map_prototype::GET_FUNCTION, Intrinsic::WeakMapPrototypeGet),
+    (&weak_map_prototype::HAS_FUNCTION, Intrinsic::WeakMapPrototypeHas),
+    (&weak_map_prototype::SET_FUNCTION, Intrinsic::WeakMapPrototypeSet),
+    (&weak_map_prototype::DELETE_FUNCTION, Intrinsic::WeakMapPrototypeDelete),
+    (&weak_set_prototype::HAS_FUNCTION, Intrinsic::WeakSetPrototypeHas),
+    (&weak_set_prototype::ADD_FUNCTION, Intrinsic::WeakSetPrototypeAdd),
+    (&weak_set_prototype::DELETE_FUNCTION, Intrinsic::WeakSetPrototypeDelete),
 ];
 
-const NATIVE_INTRINSIC_TABLE_SIZE: usize = 64;
+const NATIVE_INTRINSIC_TABLE_SIZE: usize = 128;
 const _: () = assert!(NATIVE_INTRINSICS.len() < NATIVE_INTRINSIC_TABLE_SIZE);
 
 #[inline(always)]
 fn native_intrinsic_slot(address: usize) -> usize {
-    ((address as u64 >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    ((address as u64 >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize
 }
 
 #[inline]
@@ -1154,6 +1182,9 @@ impl SnapshotBuilder<'_> {
             forwarding,
             target: self.cell(target),
             target_intrinsic: intrinsic_of(self.vm, Some(target)),
+            target_realm: target
+                .downcast::<RawNativeFunction>()
+                .map(|raw_native| self.cell(raw_native.realm())),
             argument_count: u32::from(call.forwarded_argument_count.get()),
             inline_executable: match bound {
                 Some(bound) if bound.bound_arguments().len() > ForwardedCallSnapshot::MAX_INLINED_BOUND_ARGUMENTS => {

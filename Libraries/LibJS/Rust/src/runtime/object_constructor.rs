@@ -39,6 +39,17 @@ use crate::utf16::utf16_formatted;
 pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
 /// %Object.keys%, which JIT code calls through a runtime helper.
 pub(crate) static KEYS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::keys);
+/// %Object.values%, which JIT code calls through a runtime helper.
+pub(crate) static VALUES_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::values);
+/// %Object.entries%, which JIT code calls through a runtime helper.
+pub(crate) static ENTRIES_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::entries);
+/// %Object.create%, which JIT code calls through a runtime helper.
+pub(crate) static CREATE_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::object_create);
+/// %Object.getPrototypeOf%, which JIT code calls through a runtime helper.
+pub(crate) static GET_PROTOTYPE_OF_FUNCTION: RawNativeFunctionPointer =
+    raw_native!(ObjectConstructor::get_prototype_of);
+/// %Object.hasOwn%, which JIT code probes directly.
+pub(crate) static HAS_OWN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::has_own);
 /// %Object.assign%, which JIT code calls through a runtime helper.
 pub(crate) static ASSIGN_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::assign);
 
@@ -114,11 +125,7 @@ impl ObjectConstructor {
             raw_native!(ObjectConstructor::get_own_property_symbols),
             1,
         );
-        define_native_function(
-            &names.getPrototypeOf,
-            raw_native!(ObjectConstructor::get_prototype_of),
-            1,
-        );
+        define_native_function(&names.getPrototypeOf, GET_PROTOTYPE_OF_FUNCTION, 1);
         define_native_function(&names.groupBy, raw_native!(ObjectConstructor::group_by), 2);
         define_native_function(
             &names.setPrototypeOf,
@@ -137,10 +144,10 @@ impl ObjectConstructor {
         define_native_function(&names.fromEntries, raw_native!(ObjectConstructor::from_entries), 1);
         define_native_function(&names.seal, raw_native!(ObjectConstructor::seal), 1);
         define_native_function(&names.keys, KEYS_FUNCTION, 1);
-        define_native_function(&names.values, raw_native!(ObjectConstructor::values), 1);
-        define_native_function(&names.entries, raw_native!(ObjectConstructor::entries), 1);
-        define_native_function(&names.create, raw_native!(ObjectConstructor::object_create), 2);
-        define_native_function(&names.hasOwn, raw_native!(ObjectConstructor::has_own), 2);
+        define_native_function(&names.values, VALUES_FUNCTION, 1);
+        define_native_function(&names.entries, ENTRIES_FUNCTION, 1);
+        define_native_function(&names.create, CREATE_FUNCTION, 2);
+        define_native_function(&names.hasOwn, HAS_OWN_FUNCTION, 2);
         define_native_function(&names.assign, ASSIGN_FUNCTION, 2);
 
         object.define_direct_property(
@@ -316,38 +323,8 @@ impl ObjectConstructor {
         // 1. Let obj be ? ToObject(O).
         let object = vm.argument(0).to_object(vm)?;
 
-        // OPTIMIZATION: An ordinary non-dictionary object whose own enumerable string properties are contiguous
-        //               non-accessor data properties needs no per-property descriptor or [[Get]] calls.
-        if object.own_property_keys_are_those_of_its_shape()
-            && !object.has_intrinsic_accessors()
-            && !object.shape().is_dictionary()
-        {
-            let shape = object.shape();
-            let count = shape.property_count() as usize;
-            if count == 0 {
-                return Ok(Value::from_object(Array::create_empty(vm, realm)));
-            }
-            let (all_enumerable_contiguous, has_accessors) =
-                shape.with_own_enumerable_string_keys(vm, |_, contiguous| {
-                    let has_accessors = contiguous
-                        && object
-                            .named_properties_prefix(count)
-                            .iter()
-                            .any(|value| value.is_accessor());
-                    (contiguous, has_accessors)
-                });
-            if all_enumerable_contiguous && !has_accessors {
-                let entry_list = MarkedVec::with_capacity(vm, count);
-                for index in 0..count {
-                    let pair = Array::create_empty(vm, realm);
-                    // Read key and value fresh after `Array::create_empty` in case GC moved cells.
-                    let key = object.shape().cached_own_enumerable_string_key_at(index);
-                    let value = object.get_direct(index as u32);
-                    pair.set_indexed_property_elements(&[key, value]);
-                    entry_list.push(Value::from_object(pair));
-                }
-                return Ok(Value::from_object(Array::create_from_list(vm, realm, &entry_list)));
-            }
+        if let Some(result) = object_entries_running_no_code(vm, realm, object) {
+            return Ok(result);
         }
 
         // 2. Let entryList be ? EnumerableOwnProperties(obj, key+value).
@@ -711,58 +688,8 @@ impl ObjectConstructor {
         // 1. Let obj be ? ToObject(O).
         let object = vm.argument(0).to_object(vm)?;
 
-        // OPTIMIZATION: An ordinary non-dictionary object with no own accessors can copy its enumerable data property
-        //               values straight from named storage without descriptor checks or intermediate MarkedVec copies.
-        if object.own_property_keys_are_those_of_its_shape()
-            && !object.has_intrinsic_accessors()
-            && !object.shape().is_dictionary()
-        {
-            let shape = object.shape();
-            let property_count = shape.property_count();
-            if property_count == 0 {
-                return Ok(Value::from_object(Array::create_empty(vm, realm)));
-            }
-            let mut has_accessors = false;
-            let mut contiguous = true;
-            let mut enumerable_count = 0u32;
-            shape.for_each_property_in_insertion_order(|property_key, metadata| {
-                if !property_key.is_string() || !metadata.attributes.is_enumerable() {
-                    contiguous = false;
-                    return ControlFlow::Continue(());
-                }
-                if object.get_direct(metadata.offset).is_accessor() {
-                    has_accessors = true;
-                    return ControlFlow::Break(());
-                }
-                if metadata.offset != enumerable_count {
-                    contiguous = false;
-                }
-                enumerable_count += 1;
-                ControlFlow::Continue(())
-            });
-            if !has_accessors {
-                let array = Array::create_empty(vm, realm);
-                if enumerable_count > 0 {
-                    if contiguous {
-                        array.set_indexed_property_elements(object.named_properties_prefix(enumerable_count as usize));
-                    } else {
-                        array.set_indexed_property_elements_with(enumerable_count, |dst| {
-                            let mut index = 0usize;
-                            object
-                                .shape()
-                                .for_each_property_in_insertion_order(|property_key, metadata| {
-                                    if property_key.is_string() && metadata.attributes.is_enumerable() {
-                                        dst[index].write(object.get_direct(metadata.offset));
-                                        index += 1;
-                                    }
-                                    ControlFlow::Continue(())
-                                });
-                            debug_assert_eq!(index, dst.len());
-                        });
-                    }
-                }
-                return Ok(Value::from_object(array));
-            }
+        if let Some(result) = object_values_running_no_code(vm, realm, object) {
+            return Ok(result);
         }
 
         // 2. Let valueList be ? EnumerableOwnProperties(obj, value).
@@ -771,6 +698,100 @@ impl ObjectConstructor {
         // 3. Return CreateArrayFromList(valueList).
         Ok(Value::from_object(Array::create_from_list(vm, realm, &name_list)))
     }
+}
+
+/// `Object.entries(object)` for an ordinary non-dictionary object with contiguous enumerable non-accessor string
+/// properties, running no JS code.
+pub(crate) fn object_entries_running_no_code(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> Option<Value> {
+    if !object.own_property_keys_are_those_of_its_shape()
+        || object.has_intrinsic_accessors()
+        || object.shape().is_dictionary()
+    {
+        return None;
+    }
+    let shape = object.shape();
+    let count = shape.property_count() as usize;
+    if count == 0 {
+        return Some(Value::from_object(Array::create_empty(vm, realm)));
+    }
+    let (all_enumerable_contiguous, has_accessors) = shape.with_own_enumerable_string_keys(vm, |_, contiguous| {
+        let has_accessors = contiguous
+            && object
+                .named_properties_prefix(count)
+                .iter()
+                .any(|value| value.is_accessor());
+        (contiguous, has_accessors)
+    });
+    if !all_enumerable_contiguous || has_accessors {
+        return None;
+    }
+    let entry_list = MarkedVec::with_capacity(vm, count);
+    for index in 0..count {
+        let pair = Array::create_empty(vm, realm);
+        // Read key and value fresh after `Array::create_empty` in case GC moved cells.
+        let key = object.shape().cached_own_enumerable_string_key_at(index);
+        let value = object.get_direct(index as u32);
+        pair.set_indexed_property_elements(&[key, value]);
+        entry_list.push(Value::from_object(pair));
+    }
+    Some(Value::from_object(Array::create_from_list(vm, realm, &entry_list)))
+}
+
+/// `Object.values(object)` for an ordinary non-dictionary object with no own accessors, running no JS code.
+pub(crate) fn object_values_running_no_code(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> Option<Value> {
+    if !object.own_property_keys_are_those_of_its_shape()
+        || object.has_intrinsic_accessors()
+        || object.shape().is_dictionary()
+    {
+        return None;
+    }
+    let shape = object.shape();
+    let property_count = shape.property_count();
+    if property_count == 0 {
+        return Some(Value::from_object(Array::create_empty(vm, realm)));
+    }
+    let mut has_accessors = false;
+    let mut contiguous = true;
+    let mut enumerable_count = 0u32;
+    shape.for_each_property_in_insertion_order(|property_key, metadata| {
+        if !property_key.is_string() || !metadata.attributes.is_enumerable() {
+            contiguous = false;
+            return ControlFlow::Continue(());
+        }
+        if object.get_direct(metadata.offset).is_accessor() {
+            has_accessors = true;
+            return ControlFlow::Break(());
+        }
+        if metadata.offset != enumerable_count {
+            contiguous = false;
+        }
+        enumerable_count += 1;
+        ControlFlow::Continue(())
+    });
+    if has_accessors {
+        return None;
+    }
+    let array = Array::create_empty(vm, realm);
+    if enumerable_count > 0 {
+        if contiguous {
+            array.set_indexed_property_elements(object.named_properties_prefix(enumerable_count as usize));
+        } else {
+            array.set_indexed_property_elements_with(enumerable_count, |dst| {
+                let mut index = 0usize;
+                object
+                    .shape()
+                    .for_each_property_in_insertion_order(|property_key, metadata| {
+                        if property_key.is_string() && metadata.attributes.is_enumerable() {
+                            dst[index].write(object.get_direct(metadata.offset));
+                            index += 1;
+                        }
+                        ControlFlow::Continue(())
+                    });
+                debug_assert_eq!(index, dst.len());
+            });
+        }
+    }
+    Some(Value::from_object(array))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -222,6 +222,8 @@ pub(crate) static SUBSTRING_FUNCTION: RawNativeFunctionPointer = raw_native!(Str
 pub(crate) static TRIM_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim);
 pub(crate) static TRIM_START_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim_start);
 pub(crate) static TRIM_END_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::trim_end);
+pub(crate) static SPLIT_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::split);
+pub(crate) static REPLACE_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::replace);
 
 /// %String.prototype.toString%, which is_to_string_function() looks for.
 static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(StringPrototype::to_string);
@@ -335,11 +337,11 @@ impl StringPrototype {
         define(&names.padEnd, raw_native!(StringPrototype::pad_end), 1, None);
         define(&names.padStart, raw_native!(StringPrototype::pad_start), 1, None);
         define(&names.repeat, raw_native!(StringPrototype::repeat), 1, None);
-        define(&names.replace, raw_native!(StringPrototype::replace), 2, None);
+        define(&names.replace, REPLACE_FUNCTION, 2, None);
         define(&names.replaceAll, raw_native!(StringPrototype::replace_all), 2, None);
         define(&names.search, raw_native!(StringPrototype::search), 1, None);
         define(&names.slice, SLICE_FUNCTION, 2, None);
-        define(&names.split, raw_native!(StringPrototype::split), 2, None);
+        define(&names.split, SPLIT_FUNCTION, 2, None);
         define(&names.startsWith, STARTS_WITH_FUNCTION, 1, None);
         define(&names.substring, SUBSTRING_FUNCTION, 2, None);
         define(
@@ -1046,29 +1048,23 @@ impl StringPrototype {
 
         // 5. Let functionalReplace be IsCallable(replaceValue).
         // 6. If functionalReplace is false, then
-        let mut replace_string = None;
-        if !replace_value.is_function() {
-            // a. Set replaceValue to ? ToString(replaceValue).
-            replace_string = Some(replace_value.to_primitive_string(vm)?);
-        }
-
-        // 7. Let searchLength be the length of searchString.
-        let search_length = search_string.length_in_utf16_code_units();
-
-        // 8. Let position be StringIndexOf(string, searchString, 0).
-        let position = string_index_of(string.utf16_string_view(), search_string.utf16_string_view(), 0);
-
-        // 9. If position = -1, return string.
-        let Some(position) = position else {
-            return Ok(Value::from_string(string));
-        };
-
-        // 10. Let preceding be the substring of string from 0 to position.
-        // 11. Let following be the substring of string from position + searchLength.
-        let following_start = position + search_length;
-
         // 12. If functionalReplace is true, then
         if replace_value.is_function() {
+            // 7. Let searchLength be the length of searchString.
+            let search_length = search_string.length_in_utf16_code_units();
+
+            // 8. Let position be StringIndexOf(string, searchString, 0).
+            let position = string_index_of(string.utf16_string_view(), search_string.utf16_string_view(), 0);
+
+            // 9. If position = -1, return string.
+            let Some(position) = position else {
+                return Ok(Value::from_string(string));
+            };
+
+            // 10. Let preceding be the substring of string from 0 to position.
+            // 11. Let following be the substring of string from position + searchLength.
+            let following_start = position + search_length;
+
             // a. Let replacement be ? ToString(? Call(replaceValue, undefined, « searchString, 𝔽(position), string »)).
             let replacement = call(
                 vm,
@@ -1094,9 +1090,35 @@ impl StringPrototype {
             ));
         }
 
+        // a. Set replaceValue to ? ToString(replaceValue).
+        let replace_string = replace_value.to_primitive_string(vm)?;
+        Ok(Self::replace_string(vm, string, search_string, replace_string))
+    }
+
+    /// `string.replace(search_string, replace_string)` for primitive strings, which runs no code.
+    pub(crate) fn replace_string(
+        vm: &Vm,
+        string: Gc<PrimitiveString>,
+        search_string: Gc<PrimitiveString>,
+        replace_string: Gc<PrimitiveString>,
+    ) -> Value {
+        // 7. Let searchLength be the length of searchString.
+        let search_length = search_string.length_in_utf16_code_units();
+
+        // 8. Let position be StringIndexOf(string, searchString, 0).
+        let position = string_index_of(string.utf16_string_view(), search_string.utf16_string_view(), 0);
+
+        // 9. If position = -1, return string.
+        let Some(position) = position else {
+            return Value::from_string(string);
+        };
+
+        // 10. Let preceding be the substring of string from 0 to position.
+        // 11. Let following be the substring of string from position + searchLength.
+        let following_start = position + search_length;
+
         // 13. Else,
         // a. Assert: replaceValue is a String.
-        let replace_string = replace_string.expect("a replacement that is not a function was converted to a string");
         let replace_view = replace_string.utf16_string_view();
         let has_dollar = match replace_view {
             Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => memchr::memchr(b'$', bytes).is_some(),
@@ -1108,7 +1130,7 @@ impl StringPrototype {
             string_view.substring_view(following_start, string_view.length_in_code_units() - following_start);
         if !has_dollar {
             // OPTIMIZATION: Without '$' in the replacement string, GetSubstitution returns it unchanged.
-            return Ok(string_value(vm, concatenate(&[preceding, replace_view, following])));
+            return string_value(vm, concatenate(&[preceding, replace_view, following]));
         }
 
         // b. Let captures be a new empty List.
@@ -1121,13 +1143,11 @@ impl StringPrototype {
             &[],
             Value::UNDEFINED,
             replace_view,
-        )?;
+        )
+        .must();
 
         // 14. Return the string-concatenation of preceding, replacement, and following.
-        Ok(string_value(
-            vm,
-            concatenate(&[preceding, Utf16View::of_string(&replacement), following]),
-        ))
+        string_value(vm, concatenate(&[preceding, Utf16View::of_string(&replacement), following]))
     }
 
     // 22.1.3.20 String.prototype.replaceAll ( searchValue, replaceValue ), https://tc39.es/ecma262/#sec-string.prototype.replaceall
@@ -1444,10 +1464,6 @@ impl StringPrototype {
         // 4. Let str be ? ToString(thisValue).
         let string = this_value.to_primitive_string(vm)?;
 
-        // 12. Let substrings be a new empty List.
-        // NB: The list is made before the steps that need it, since the ones before them return lists of their own.
-        let mut substrings = SubstringList::new(vm);
-
         // 5. If limit is undefined, let lim be 232 - 1; else let lim be ℝ(? ToUint32(limit)).
         let mut limit = u32::MAX;
         if !limit_argument.is_undefined() {
@@ -1460,17 +1476,32 @@ impl StringPrototype {
         // 7. If lim = 0, then
         if limit == 0 {
             // a. Return CreateArrayFromList(« »).
-            return Ok(substrings.into_array(vm, realm));
+            return Ok(Value::from_object(Array::create_empty(vm, realm)));
         }
-
-        let string_length = string.length_in_utf16_code_units();
 
         // 8. If separator is undefined, then
         if separator_argument.is_undefined() {
             // a. Return CreateArrayFromList(« S »).
-            substrings.push(string);
-            return Ok(substrings.into_array(vm, realm));
+            return Ok(Value::from_object(Array::create_from(vm, realm, &[Value::from_string(string)])));
         }
+
+        Ok(Self::split_string(vm, realm, string, separator, limit))
+    }
+
+    /// `string.split(separator, limit)` for primitive strings and a u32 limit, which runs no code.
+    pub(crate) fn split_string(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        string: Gc<PrimitiveString>,
+        separator: Gc<PrimitiveString>,
+        limit: u32,
+    ) -> Value {
+        if limit == 0 {
+            return Value::from_object(Array::create_empty(vm, realm));
+        }
+
+        let mut substrings = SubstringList::new(vm);
+        let string_length = string.length_in_utf16_code_units();
 
         // 9. Let separatorLength be the length of separatorStr.
         let separator_length = separator.length_in_utf16_code_units();
@@ -1487,13 +1518,13 @@ impl StringPrototype {
             for index in 0..out_length {
                 substrings.push(PrimitiveString::create_from_substring(vm, string, index, 1));
             }
-            return Ok(substrings.into_array(vm, realm));
+            return substrings.into_array(vm, realm);
         }
 
         // 11. If str is the empty String, return CreateArrayFromList(« str »).
         if string_length == 0 {
             substrings.push(string);
-            return Ok(substrings.into_array(vm, realm));
+            return substrings.into_array(vm, realm);
         }
 
         // NB: Neither view changes while substrings of the string are made, since resolved strings never change.
@@ -1519,7 +1550,7 @@ impl StringPrototype {
 
             // c. If the number of elements in substrings is lim, return CreateArrayFromList(substrings).
             if substrings.len() == limit as usize {
-                return Ok(substrings.into_array(vm, realm));
+                return substrings.into_array(vm, realm);
             }
 
             // d. Set searchStart to matchIndex + separatorLength.
@@ -1539,7 +1570,7 @@ impl StringPrototype {
         ));
 
         // 18. Return CreateArrayFromList(substrings).
-        Ok(substrings.into_array(vm, realm))
+        substrings.into_array(vm, realm)
     }
 
     // 22.1.3.24 String.prototype.startsWith ( searchString [ , position ] ), https://tc39.es/ecma262/#sec-string.prototype.startswith

@@ -9,24 +9,38 @@
 //! values as `i32`), runs no code, and returns what its `HelperResult` says, in 64 bits: the empty value where it
 //! declines, having done nothing observable.
 
+use ak::Utf16FlyString;
 use libjs_jit::snapshot::Intrinsic;
 use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use crate::bytecode::executable::PropertyLookupCacheEntryType;
 use crate::interpreter::vm::Vm;
-use crate::layout::object::IndexedStorageKind;
+use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
+use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
 use crate::runtime::array::Array;
+use crate::runtime::array_prototype::{
+    array_join_has_seen, can_use_holey_shift_fast_path, can_use_packed_or_empty_array_fast_path,
+    can_use_packed_shift_fast_path,
+};
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
 use crate::runtime::object::ORDINARY_OBJECT_METHODS;
-use crate::runtime::object_constructor::object_assign_running_no_code;
+use crate::runtime::object_constructor::{
+    object_assign_running_no_code, object_entries_running_no_code, object_values_running_no_code,
+};
+use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::proxy_object::ProxyObject;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_prototype::{regexp_builtin_exec_running_no_code, regexp_builtin_test_running_no_code};
 use crate::runtime::set::Set;
 use crate::runtime::shape::ShapeKey;
+use crate::runtime::special_property_cache;
 use crate::runtime::string_prototype::{StringPrototype, trim_primitive_string};
-use crate::runtime::value::same_value;
-use crate::utf16::TrimMode;
+use crate::runtime::value::{append_number_to_string, same_value};
+use crate::runtime::weak_map::WeakMap;
+use crate::runtime::weak_set::WeakSet;
+use crate::utf16::{TrimMode, Utf16StringBuilder, Utf16View};
 
 /// The address of the runtime helper of `intrinsic`, or 0 if JIT code calls it in another way. Every intrinsic with a
 /// `HelperCall` has a helper here.
@@ -44,23 +58,46 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::StringPrototypeTrim => jit_function_address!(string_trim),
         Intrinsic::StringPrototypeTrimStart => jit_function_address!(string_trim_start),
         Intrinsic::StringPrototypeTrimEnd => jit_function_address!(string_trim_end),
+        Intrinsic::StringPrototypeSplit => jit_function_address!(string_split),
+        Intrinsic::StringPrototypeReplace => jit_function_address!(string_replace),
+        Intrinsic::ArrayIsArray => jit_function_address!(array_is_array),
+        Intrinsic::ArrayPrototypePop => jit_function_address!(array_pop),
+        Intrinsic::ArrayPrototypeShift => jit_function_address!(array_shift),
+        Intrinsic::ArrayPrototypeSlice => jit_function_address!(array_slice),
+        Intrinsic::ArrayPrototypeIndexOf => jit_function_address!(array_index_of),
+        Intrinsic::ArrayPrototypeIncludes => jit_function_address!(array_includes),
+        Intrinsic::ArrayPrototypeJoin => jit_function_address!(array_join),
         Intrinsic::RegExpPrototypeExec => jit_function_address!(regexp_exec),
         Intrinsic::RegExpPrototypeTest => jit_function_address!(regexp_test),
         Intrinsic::MapPrototypeGet => jit_function_address!(map_get),
         Intrinsic::MapPrototypeHas => jit_function_address!(map_has),
         Intrinsic::MapPrototypeSet => jit_function_address!(map_set),
+        Intrinsic::MapPrototypeDelete => jit_function_address!(map_delete),
         Intrinsic::SetPrototypeHas => jit_function_address!(set_has),
         Intrinsic::SetPrototypeAdd => jit_function_address!(set_add),
+        Intrinsic::SetPrototypeDelete => jit_function_address!(set_delete),
+        Intrinsic::WeakMapPrototypeGet => jit_function_address!(weak_map_get),
+        Intrinsic::WeakMapPrototypeHas => jit_function_address!(weak_map_has),
+        Intrinsic::WeakMapPrototypeSet => jit_function_address!(weak_map_set),
+        Intrinsic::WeakMapPrototypeDelete => jit_function_address!(weak_map_delete),
+        Intrinsic::WeakSetPrototypeHas => jit_function_address!(weak_set_has),
+        Intrinsic::WeakSetPrototypeAdd => jit_function_address!(weak_set_add),
+        Intrinsic::WeakSetPrototypeDelete => jit_function_address!(weak_set_delete),
         Intrinsic::ObjectIs => jit_function_address!(object_is),
         Intrinsic::ObjectKeys => jit_function_address!(object_keys),
+        Intrinsic::ObjectValues => jit_function_address!(object_values),
+        Intrinsic::ObjectEntries => jit_function_address!(object_entries),
+        Intrinsic::ObjectCreate => jit_function_address!(object_create),
+        Intrinsic::ObjectGetPrototypeOf => jit_function_address!(object_get_prototype_of),
+        Intrinsic::ObjectPrototypeToString => jit_function_address!(object_to_string),
         Intrinsic::ObjectAssign => jit_function_address!(object_assign),
         Intrinsic::ReflectGet => jit_function_address!(reflect_get),
         Intrinsic::FunctionPrototypeApply
         | Intrinsic::FunctionPrototypeCall
         | Intrinsic::ArrayPrototypePush
-        | Intrinsic::ArrayPrototypeSlice
         | Intrinsic::ArrayPrototypeSplice
         | Intrinsic::ObjectPrototypeHasOwnProperty
+        | Intrinsic::ObjectHasOwn
         | Intrinsic::StringFromCharCode
         | Intrinsic::StringConstructor
         | Intrinsic::ArrayConstructor
@@ -183,6 +220,331 @@ extern "C" fn string_trim_end(vm: &Vm, string_value: u64) -> u64 {
     trim_primitive_string(vm, string(string_value).as_string(), TrimMode::Right).0
 }
 
+/// `string.split(separator, limit)` for primitive strings and an undefined or int32 limit; declines otherwise.
+#[jit_abi]
+extern "C" fn string_split(vm: &Vm, string_value: u64, separator_value: u64, limit_value: u64) -> u64 {
+    let limit_val = Value::from_bits(limit_value);
+    let limit = if limit_val.is_undefined() {
+        u32::MAX
+    } else if limit_val.is_int32() {
+        limit_val.as_i32() as u32
+    } else {
+        return Value::EMPTY.0;
+    };
+    let Some(realm) = vm.current_realm() else {
+        return Value::EMPTY.0;
+    };
+    StringPrototype::split_string(
+        vm,
+        realm,
+        string(string_value).as_string(),
+        string(separator_value).as_string(),
+        limit,
+    )
+    .0
+}
+
+/// `string.replace(search, replace)` for primitive strings.
+#[jit_abi]
+extern "C" fn string_replace(vm: &Vm, string_value: u64, search_value: u64, replace_value: u64) -> u64 {
+    StringPrototype::replace_string(
+        vm,
+        string(string_value).as_string(),
+        string(search_value).as_string(),
+        string(replace_value).as_string(),
+    )
+    .0
+}
+
+fn optional_integer_or_infinity(value: Value, default: f64) -> Option<f64> {
+    if value.is_undefined() {
+        Some(default)
+    } else if value.is_int32() {
+        Some(f64::from(value.as_i32()))
+    } else if value.is_number() {
+        let number = value.as_f64();
+        Some(if number.is_nan() || number == 0.0 {
+            0.0
+        } else if number.is_infinite() {
+            number
+        } else {
+            number.trunc()
+        })
+    } else {
+        None
+    }
+}
+
+fn is_empty_simple_array(array: &Array) -> bool {
+    array.indexed_storage_kind() == IndexedStorageKind::None
+        && array.indexed_array_like_size() == 0
+        && !array.is_proxy_target()
+        && !array.may_interfere_with_indexed_property_access()
+}
+
+/// `Array.isArray(arg)` for non-Proxy values; declines on Proxy so the slow path validates revocation.
+#[jit_abi]
+extern "C" fn array_is_array(_vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let value = Value::from_bits(argument);
+    if !value.is_object() {
+        return Value::FALSE.0;
+    }
+    let object = value.as_object();
+    if object.is::<Array>() {
+        return Value::TRUE.0;
+    }
+    if object.is::<ProxyObject>() {
+        return Value::EMPTY.0;
+    }
+    Value::FALSE.0
+}
+
+/// `array.pop()` for packed or empty simple arrays with writable length; declines otherwise.
+#[jit_abi]
+extern "C" fn array_pop(_vm: &Vm, this_value: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(array) = value.as_object().downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if !array.length_is_writable() {
+        return Value::EMPTY.0;
+    }
+    if is_empty_simple_array(&array) {
+        return Value::UNDEFINED.0;
+    }
+    if array.is_simple_packed_array() {
+        if array.indexed_array_like_size() == 0 {
+            return Value::UNDEFINED.0;
+        }
+        let last = array.indexed_take_last();
+        return if last.value.is_empty() {
+            Value::UNDEFINED.0
+        } else {
+            last.value.0
+        };
+    }
+    Value::EMPTY.0
+}
+
+/// `array.shift()` for packed/holey/empty simple arrays with writable length; declines otherwise.
+#[jit_abi]
+extern "C" fn array_shift(_vm: &Vm, this_value: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(array) = value.as_object().downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if !array.length_is_writable() {
+        return Value::EMPTY.0;
+    }
+    if array.indexed_array_like_size() == 0 {
+        if is_empty_simple_array(&array) || array.is_simple_packed_array() || can_use_holey_shift_fast_path(&array) {
+            return Value::UNDEFINED.0;
+        }
+        return Value::EMPTY.0;
+    }
+    if can_use_packed_shift_fast_path(&array) || can_use_holey_shift_fast_path(&array) {
+        let first = array.indexed_take_first().value;
+        return if first.is_empty() { Value::UNDEFINED.0 } else { first.0 };
+    }
+    Value::EMPTY.0
+}
+
+/// `array.slice(start, end)` for packed or empty arrays with unchanged Array species and numeric/undefined bounds.
+#[jit_abi]
+extern "C" fn array_slice(vm: &Vm, this_value: u64, start_arg: u64, end_arg: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(array) = value.as_object().downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if !can_use_packed_or_empty_array_fast_path(&array) {
+        return Value::EMPTY.0;
+    }
+    let Some(realm) = vm.current_realm() else {
+        return Value::EMPTY.0;
+    };
+    if array.shape().prototype() != Some(realm.array_prototype())
+        || array.shape().lookup(&vm.names.constructor).is_some()
+        || !realm_watchpoints::array_species_is_unchanged(vm, realm)
+    {
+        return Value::EMPTY.0;
+    }
+    let initial_length = f64::from(array.indexed_array_like_size());
+    let Some(relative_start) = optional_integer_or_infinity(Value::from_bits(start_arg), 0.0) else {
+        return Value::EMPTY.0;
+    };
+    let Some(relative_end) = optional_integer_or_infinity(Value::from_bits(end_arg), initial_length) else {
+        return Value::EMPTY.0;
+    };
+    let actual_start = if relative_start == f64::NEG_INFINITY {
+        0.0
+    } else if relative_start < 0.0 {
+        (initial_length + relative_start).max(0.0)
+    } else {
+        relative_start.min(initial_length)
+    };
+    let final_ = if relative_end == f64::NEG_INFINITY {
+        0.0
+    } else if relative_end < 0.0 {
+        (initial_length + relative_end).max(0.0)
+    } else {
+        relative_end.min(initial_length)
+    };
+    let start = actual_start as u32;
+    let end = final_ as u32;
+    let result_array = Array::create_empty(vm, realm);
+    if start < end {
+        array.copy_packed_elements_range_to(start, end, &result_array);
+    }
+    Value::from_object(result_array).0
+}
+
+/// `array.indexOf(searchElement, fromIndex)` for packed or empty simple arrays.
+#[jit_abi]
+extern "C" fn array_index_of(_vm: &Vm, this_value: u64, search_element: u64, from_index: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(array) = value.as_object().downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if is_empty_simple_array(&array) {
+        return Value::from_i32(-1).0;
+    }
+    if !array.is_simple_packed_array() {
+        return Value::EMPTY.0;
+    }
+    let length = array.indexed_array_like_size();
+    if length == 0 {
+        return Value::from_i32(-1).0;
+    }
+    let Some(n) = optional_integer_or_infinity(Value::from_bits(from_index), 0.0) else {
+        return Value::EMPTY.0;
+    };
+    if n == f64::INFINITY || n >= f64::from(length) {
+        return Value::from_i32(-1).0;
+    }
+    let k = if n == f64::NEG_INFINITY {
+        0
+    } else if n >= 0.0 {
+        n as u32
+    } else {
+        (f64::from(length) + n).max(0.0) as u32
+    };
+    match array.indexed_packed_index_of(Value::from_bits(search_element), k) {
+        Some(index) => Value::from_f64(f64::from(index)).0,
+        None => Value::from_i32(-1).0,
+    }
+}
+
+/// `array.includes(searchElement, fromIndex)` for packed or empty simple arrays.
+#[jit_abi]
+extern "C" fn array_includes(_vm: &Vm, this_value: u64, search_element: u64, from_index: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(array) = value.as_object().downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if is_empty_simple_array(&array) {
+        return Value::FALSE.0;
+    }
+    if !array.is_simple_packed_array() {
+        return Value::EMPTY.0;
+    }
+    let length = array.indexed_array_like_size();
+    if length == 0 {
+        return Value::FALSE.0;
+    }
+    let Some(n) = optional_integer_or_infinity(Value::from_bits(from_index), 0.0) else {
+        return Value::EMPTY.0;
+    };
+    if n == f64::INFINITY || n >= f64::from(length) {
+        return Value::FALSE.0;
+    }
+    let k = if n == f64::NEG_INFINITY {
+        0
+    } else if n >= 0.0 {
+        n as u32
+    } else {
+        (f64::from(length) + n).max(0.0) as u32
+    };
+    Value::from_bool(array.indexed_packed_includes(Value::from_bits(search_element), k)).0
+}
+
+/// `array.join(separator)` for packed or empty simple arrays containing only primitive values (excluding Symbol/BigInt).
+#[jit_abi]
+extern "C" fn array_join(vm: &Vm, this_value: u64, separator_arg: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let this_object = value.as_object();
+    let Some(array) = this_object.downcast::<Array>() else {
+        return Value::EMPTY.0;
+    };
+    if array_join_has_seen(this_object) || !(is_empty_simple_array(&array) || array.is_simple_packed_array()) {
+        return Value::EMPTY.0;
+    }
+    let separator_val = Value::from_bits(separator_arg);
+    if !separator_val.is_undefined() && !separator_val.is_string() {
+        return Value::EMPTY.0;
+    }
+    let length = array.indexed_array_like_size();
+    if length == 0 {
+        return Value::from_string(vm.empty_string()).0;
+    }
+    for index in 0..length {
+        let element = array.indexed_element(index);
+        if !(element.is_string() || element.is_number() || element.is_nullish() || element.is_boolean()) {
+            return Value::EMPTY.0;
+        }
+    }
+    if length == 1 {
+        let element = array.indexed_element(0);
+        if element.is_string() {
+            return element.0;
+        }
+        if element.is_nullish() {
+            return Value::from_string(vm.empty_string()).0;
+        }
+    }
+    let separator_string = (!separator_val.is_undefined()).then(|| separator_val.as_string());
+    let separator = separator_string
+        .as_ref()
+        .map_or(Utf16View::Ascii(b","), |string| string.utf16_string_view());
+    let element_capacity = (length as usize).min(1024) * 8;
+    let separator_capacity = (length as usize).saturating_sub(1).min(1024) * separator.length_in_code_units().min(8);
+    let mut builder = Utf16StringBuilder::with_capacity(element_capacity + separator_capacity);
+    for index in 0..length {
+        if index > 0 {
+            builder.append(separator);
+        }
+        let element = array.indexed_element(index);
+        if element.is_nullish() {
+            continue;
+        }
+        if element.is_string() {
+            builder.append(element.as_string().utf16_string_view());
+        } else if element.is_number() {
+            append_number_to_string(&mut builder, element.as_f64());
+        } else if element.is_boolean() {
+            builder.append(Utf16View::Ascii(if element.as_bool() { b"true" } else { b"false" }));
+        }
+    }
+    Value::from_string(PrimitiveString::create(vm, builder.to_utf16_string())).0
+}
+
 /// `regexp.exec(string)`, for a RegExp object `regexp` whose exec runs no code (see
 /// `regexp_builtin_exec_running_no_code()`).
 #[jit_abi]
@@ -270,6 +632,128 @@ extern "C" fn set_add(vm: &Vm, set_value: u64, key: u64) -> u64 {
     set_value
 }
 
+/// `map.delete(key)`, or the empty value if the `this` value is no Map.
+#[jit_abi]
+extern "C" fn map_delete(vm: &Vm, map_value: u64, key: u64) -> u64 {
+    let Some(map) = map(map_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_bool(map.map_remove(vm, canonicalize_keyed_collection_key(Value::from_bits(key)))).0
+}
+
+/// `set.delete(key)`, or the empty value if the `this` value is no Set.
+#[jit_abi]
+extern "C" fn set_delete(vm: &Vm, set_value: u64, key: u64) -> u64 {
+    let Some(set) = set(set_value) else {
+        return Value::EMPTY.0;
+    };
+    Value::from_bool(set.set_remove(vm, canonicalize_keyed_collection_key(Value::from_bits(key)))).0
+}
+
+fn weak_map(value: u64) -> Option<crate::layout::cell::Gc<WeakMap>> {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return None;
+    }
+    value.as_object().downcast::<WeakMap>()
+}
+
+#[jit_abi]
+extern "C" fn weak_map_get(_vm: &Vm, weak_map_value: u64, key: u64) -> u64 {
+    let Some(weak_map) = weak_map(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::UNDEFINED.0;
+    }
+    weak_map.weak_map_get(key.as_cell()).unwrap_or(Value::UNDEFINED).0
+}
+
+#[jit_abi]
+extern "C" fn weak_map_has(_vm: &Vm, weak_map_value: u64, key: u64) -> u64 {
+    let Some(weak_map) = weak_map(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::FALSE.0;
+    }
+    Value::from_bool(weak_map.weak_map_has(key.as_cell())).0
+}
+
+#[jit_abi]
+extern "C" fn weak_map_set(vm: &Vm, weak_map_value: u64, key: u64, value: u64) -> u64 {
+    let Some(weak_map) = weak_map(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::EMPTY.0;
+    }
+    preserve_identity_of_value_held_weakly(key);
+    weak_map.weak_map_set(vm, key.as_cell(), Value::from_bits(value));
+    weak_map_value
+}
+
+#[jit_abi]
+extern "C" fn weak_map_delete(vm: &Vm, weak_map_value: u64, key: u64) -> u64 {
+    let Some(weak_map) = weak_map(weak_map_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::FALSE.0;
+    }
+    Value::from_bool(weak_map.weak_map_remove(vm, key.as_cell())).0
+}
+
+fn weak_set(value: u64) -> Option<crate::layout::cell::Gc<WeakSet>> {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return None;
+    }
+    value.as_object().downcast::<WeakSet>()
+}
+
+#[jit_abi]
+extern "C" fn weak_set_has(_vm: &Vm, weak_set_value: u64, key: u64) -> u64 {
+    let Some(weak_set) = weak_set(weak_set_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::FALSE.0;
+    }
+    Value::from_bool(weak_set.weak_set_has(key.as_cell())).0
+}
+
+#[jit_abi]
+extern "C" fn weak_set_add(vm: &Vm, weak_set_value: u64, key: u64) -> u64 {
+    let Some(weak_set) = weak_set(weak_set_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::EMPTY.0;
+    }
+    preserve_identity_of_value_held_weakly(key);
+    weak_set.weak_set_add(vm, key.as_cell());
+    weak_set_value
+}
+
+#[jit_abi]
+extern "C" fn weak_set_delete(vm: &Vm, weak_set_value: u64, key: u64) -> u64 {
+    let Some(weak_set) = weak_set(weak_set_value) else {
+        return Value::EMPTY.0;
+    };
+    let key = Value::from_bits(key);
+    if !can_be_held_weakly(key) {
+        return Value::FALSE.0;
+    }
+    Value::from_bool(weak_set.weak_set_remove(vm, key.as_cell())).0
+}
+
 /// `Object.is(lhs, rhs)` fallback when the two NaN-boxed bit patterns differ.
 #[jit_abi]
 extern "C" fn object_is(_vm: &Vm, _receiver: u64, lhs: u64, rhs: u64) -> u64 {
@@ -295,6 +779,91 @@ extern "C" fn object_keys(vm: &Vm, _receiver: u64, value: u64) -> u64 {
         .shape()
         .with_own_enumerable_string_keys(vm, |keys, _| array.set_indexed_property_elements(keys));
     Value::from_object(array).0
+}
+
+/// `Object.values(value)` for an ordinary non-dictionary object with no own accessors; declines with empty otherwise.
+#[jit_abi]
+extern "C" fn object_values(vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(realm) = vm.current_realm() else {
+        return Value::EMPTY.0;
+    };
+    object_values_running_no_code(vm, realm, value.as_object()).map_or(Value::EMPTY.0, |result| result.0)
+}
+
+/// `Object.entries(value)` for an ordinary non-dictionary object with contiguous enumerable non-accessor properties;
+/// declines with empty otherwise.
+#[jit_abi]
+extern "C" fn object_entries(vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let Some(realm) = vm.current_realm() else {
+        return Value::EMPTY.0;
+    };
+    object_entries_running_no_code(vm, realm, value.as_object()).map_or(Value::EMPTY.0, |result| result.0)
+}
+
+/// `Object.create(prototype, properties)` when `prototype` is an object or null and `properties` is undefined.
+#[jit_abi]
+extern "C" fn object_create(vm: &Vm, _receiver: u64, prototype: u64, properties: u64) -> u64 {
+    let prototype = Value::from_bits(prototype);
+    let properties = Value::from_bits(properties);
+    if !properties.is_undefined() || (!prototype.is_object() && !prototype.is_null()) {
+        return Value::EMPTY.0;
+    }
+    let Some(realm) = vm.current_realm() else {
+        return Value::EMPTY.0;
+    };
+    Value::from_object(Object::create(
+        vm,
+        realm,
+        (!prototype.is_null()).then(|| prototype.as_object()),
+    ))
+    .0
+}
+
+/// `Object.getPrototypeOf(value)` for objects with ordinary `[[GetPrototypeOf]]`; declines otherwise.
+#[jit_abi]
+extern "C" fn object_get_prototype_of(_vm: &Vm, _receiver: u64, value: u64) -> u64 {
+    let value = Value::from_bits(value);
+    if !value.is_object() {
+        return Value::EMPTY.0;
+    }
+    let object = value.as_object();
+    if !object.has_ordinary_get_prototype_of() {
+        return Value::EMPTY.0;
+    }
+    object.shape().prototype().map_or(Value::NULL, Value::from_object).0
+}
+
+/// `Object.prototype.toString.call(this_value)` for nullish values and cache-hit objects; declines otherwise.
+#[jit_abi]
+extern "C" fn object_to_string(vm: &Vm, this_value: u64) -> u64 {
+    let value = Value::from_bits(this_value);
+    if value.is_object() {
+        return special_property_cache::object_to_string(&value.as_object())
+            .map_or(Value::EMPTY.0, |string| Value::from_string(string).0);
+    }
+    if value.is_undefined() {
+        return Value::from_string(PrimitiveString::create_from_fly_string(
+            vm,
+            &Utf16FlyString::from_utf8("[object Undefined]"),
+        ))
+        .0;
+    }
+    if value.is_null() {
+        return Value::from_string(PrimitiveString::create_from_fly_string(
+            vm,
+            &Utf16FlyString::from_utf8("[object Null]"),
+        ))
+        .0;
+    }
+    Value::EMPTY.0
 }
 
 /// `Object.assign(target, src1, src2, src3)` for ordinary cached shapes without running any JS code; declines with

@@ -38,6 +38,8 @@ use crate::runtime::set_iterator::SetIterator;
 pub(crate) static ADD_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::add);
 /// %Set.prototype.has%, which JIT code calls through a runtime helper.
 pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::has);
+/// %Set.prototype.delete%, which JIT code calls through a runtime helper.
+pub(crate) static DELETE_FUNCTION: RawNativeFunctionPointer = raw_native!(SetPrototype::delete_);
 
 /// %Set.prototype%.
 #[repr(C)]
@@ -93,7 +95,7 @@ impl SetPrototype {
 
         define_native_function(&names.add, ADD_FUNCTION, 1);
         define_native_function(&names.clear, raw_native!(SetPrototype::clear), 0);
-        define_native_function(&names.delete_, raw_native!(SetPrototype::delete_), 1);
+        define_native_function(&names.delete_, DELETE_FUNCTION, 1);
         define_native_function(&names.difference, raw_native!(SetPrototype::difference), 1);
         define_native_function(&names.entries, raw_native!(SetPrototype::entries), 0);
         define_native_function(&names.forEach, raw_native!(SetPrototype::for_each), 1);

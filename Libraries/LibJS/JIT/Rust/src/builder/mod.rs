@@ -1850,10 +1850,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if let Some(flow) = self.try_build_builtin_constructor_call(instruction)? {
                     return Ok(Some(flow));
                 }
-                if let Some(flow) = self.try_build_helper_call(instruction)? {
+                if let Some(flow) = self.try_build_arguments_slice(instruction)? {
                     return Ok(Some(flow));
                 }
-                if let Some(flow) = self.try_build_arguments_slice(instruction)? {
+                if let Some(flow) = self.try_build_helper_call(instruction)? {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_inline_call(instruction)? {

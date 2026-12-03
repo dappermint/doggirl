@@ -55,7 +55,7 @@ use crate::runtime::realm::Realm;
 use crate::runtime::shape::{AssignCopy, Shape, ShapeLookup};
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::symbol::Symbol;
-use crate::runtime::value::{PreferredType, is_strictly_equal, same_value};
+use crate::runtime::value::{PreferredType, is_strictly_equal, same_value, same_value_zero};
 use crate::runtime::value_storage;
 use crate::utf16::to_utf16_fly_string;
 
@@ -5003,6 +5003,18 @@ impl Object {
             .iter()
             .position(|element| is_strictly_equal(value, *element))
             .map(|offset| start + offset as u32)
+    }
+
+    pub fn indexed_packed_includes(&self, value: Value, start: u32) -> bool {
+        let count = self.indexed_packed_elements_span_size();
+        if start >= count {
+            return false;
+        }
+        // SAFETY: The count is within the elements buffer, and SameValueZero runs no code that could write it.
+        let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
+        elements[start as usize..]
+            .iter()
+            .any(|element| same_value_zero(value, *element))
     }
 
     /// Copies the first elements of packed storage into `destination`.

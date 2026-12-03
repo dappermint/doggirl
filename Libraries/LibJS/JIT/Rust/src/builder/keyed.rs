@@ -528,6 +528,10 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.check_callee(callee, target)?;
                 (this_value, *key)
             }
+            ([object, key, ..], Some((target, Intrinsic::ObjectHasOwn))) => {
+                self.check_callee(callee, target)?;
+                (*object, *key)
+            }
             // NB: `Function.prototype.call` forwarding to hasOwnProperty.
             ([object, key], Some((call, Intrinsic::FunctionPrototypeCall)))
                 if feedback.forwarded.is_some_and(|forwarded| {

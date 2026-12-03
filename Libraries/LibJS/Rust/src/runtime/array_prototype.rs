@@ -63,6 +63,12 @@ fn see_object_unless_seen(object: Gc<Object>) -> Option<UnseeObjectGuard> {
         .then(|| UnseeObjectGuard { object_address })
 }
 
+/// Whether `object` is currently being joined on this thread.
+pub(crate) fn array_join_has_seen(object: Gc<Object>) -> bool {
+    let object_address = object.as_ptr().addr();
+    ARRAY_JOIN_SEEN_OBJECTS.with_borrow(|seen_objects| !seen_objects.is_empty() && seen_objects.contains(&object_address))
+}
+
 /// %Array.prototype%, which is an Array exotic object.
 #[repr(C)]
 #[derive(Trace)]
@@ -120,10 +126,15 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
     value
 }
 
-/// The native functions of Array.prototype.push, slice and splice, which JIT code knows.
+/// The native functions of Array.prototype builtins that JIT code knows.
 pub(crate) static PUSH_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::push);
+pub(crate) static POP_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::pop);
+pub(crate) static SHIFT_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::shift);
 pub(crate) static SLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::slice);
 pub(crate) static SPLICE_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::splice);
+pub(crate) static INDEX_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::index_of);
+pub(crate) static INCLUDES_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::includes);
+pub(crate) static JOIN_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPrototype::join);
 
 impl ArrayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayPrototype> {
@@ -161,13 +172,13 @@ impl ArrayPrototype {
         define_native_function(&names.flat, raw_native!(ArrayPrototype::flat), 0);
         define_native_function(&names.flatMap, raw_native!(ArrayPrototype::flat_map), 1);
         define_native_javascript_backed_function(&names.forEach, intrinsics.for_each_array_prototype_function(vm));
-        define_native_function(&names.includes, raw_native!(ArrayPrototype::includes), 1);
-        define_native_function(&names.indexOf, raw_native!(ArrayPrototype::index_of), 1);
-        define_native_function(&names.join, raw_native!(ArrayPrototype::join), 1);
+        define_native_function(&names.includes, INCLUDES_FUNCTION, 1);
+        define_native_function(&names.indexOf, INDEX_OF_FUNCTION, 1);
+        define_native_function(&names.join, JOIN_FUNCTION, 1);
         define_native_function(&names.keys, raw_native!(ArrayPrototype::keys), 0);
         define_native_function(&names.lastIndexOf, raw_native!(ArrayPrototype::last_index_of), 1);
         define_native_javascript_backed_function(&names.map, intrinsics.map_array_prototype_function(vm));
-        define_native_function(&names.pop, raw_native!(ArrayPrototype::pop), 0);
+        define_native_function(&names.pop, POP_FUNCTION, 0);
         define_native_function(&names.push, PUSH_FUNCTION, 1);
         define_native_javascript_backed_function(&names.reduce, intrinsics.reduce_array_prototype_function(vm));
         define_native_javascript_backed_function(
@@ -175,7 +186,7 @@ impl ArrayPrototype {
             intrinsics.reduce_right_array_prototype_function(vm),
         );
         define_native_function(&names.reverse, raw_native!(ArrayPrototype::reverse), 0);
-        define_native_function(&names.shift, raw_native!(ArrayPrototype::shift), 0);
+        define_native_function(&names.shift, SHIFT_FUNCTION, 0);
         define_native_function(&names.slice, SLICE_FUNCTION, 2);
         define_native_javascript_backed_function(&names.some, intrinsics.some_array_prototype_function(vm));
         define_native_function(&names.sort, raw_native!(ArrayPrototype::sort), 1);
@@ -582,6 +593,14 @@ impl ArrayPrototype {
             };
         }
         let value_to_find = vm.argument(0);
+        if let Some(array) = this_object.downcast::<Array>()
+            && array.is_simple_packed_array()
+            && u64::from(array.indexed_array_like_size()) == length
+        {
+            return Ok(Value::from_bool(
+                array.indexed_packed_includes(value_to_find, from_index as u32),
+            ));
+        }
         for i in from_index..length {
             let element = this_object.get(vm, &property_key(i))?;
             if same_value_zero(element, value_to_find) {
@@ -1915,7 +1934,7 @@ fn has_is_concat_spreadable(vm: &Vm, array: &Array, concat_spreadable_key: &Prop
     array.has_property(vm, concat_spreadable_key)
 }
 
-fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {
+pub(crate) fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {
     // An array that never had any elements has no indexed storage at all. Like a packed array, it has no holes that
     // could read through to the prototype chain.
     if array.indexed_storage_kind() == IndexedStorageKind::None && array.indexed_array_like_size() == 0 {
@@ -1926,14 +1945,14 @@ fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {
     can_use_packed_array_fast_path(array)
 }
 
-fn can_use_packed_shift_fast_path(array: &Array) -> bool {
+pub(crate) fn can_use_packed_shift_fast_path(array: &Array) -> bool {
     // Packed: every index in [0, size) is an own property, so memmove semantics match the spec even if the prototype
     // chain has indexed properties (HasProperty never escapes to the proto) and even if the array is non-extensible
     // (no new own properties are created).
     array.is_simple_packed_array() && array.length_is_writable()
 }
 
-fn can_use_holey_shift_fast_path(array: &Array) -> bool {
+pub(crate) fn can_use_holey_shift_fast_path(array: &Array) -> bool {
     // Holey: the spec path uses HasProperty + Get on every index, so a poisoned prototype changes the outcome on holes.
     // A set() on a hole slot also creates a new own property, which a non-extensible array rejects with TypeError.
     !array.is_proxy_target()

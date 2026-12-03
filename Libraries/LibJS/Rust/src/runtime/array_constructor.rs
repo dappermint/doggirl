@@ -38,6 +38,9 @@ use crate::runtime::set::Set;
 use crate::runtime::set_iterator::set_iteration_is_unobservable;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 
+/// %Array.isArray%, which JIT code calls through a runtime helper.
+pub(crate) static IS_ARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::is_array);
+
 /// The getter of Array[@@species], which has_intrinsic_symbol_species_getter() looks for.
 static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(ArrayConstructor::symbol_species_getter);
 
@@ -143,15 +146,7 @@ impl ArrayConstructor {
             1,
             attributes,
         );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isArray,
-            raw_native!(ArrayConstructor::is_array),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
         object.define_native_function(
             vm,
             realm,

@@ -11,6 +11,7 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call, can_be_held_weakly, preserve_identity_of_value_held_weakly};
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
@@ -23,6 +24,12 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::weak_map::WeakMap;
+
+/// %WeakMap.prototype% builtins that JIT code calls through runtime helpers.
+pub(crate) static DELETE_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::delete_);
+pub(crate) static GET_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::get);
+pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::has);
+pub(crate) static SET_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::set);
 
 /// %WeakMap.prototype%.
 #[repr(C)]
@@ -60,16 +67,16 @@ impl WeakMapPrototype {
             object.define_native_function(vm, realm, name, function, length, attr, None);
         };
 
-        define_native_function(&names.delete_, raw_native!(WeakMapPrototype::delete_), 1);
-        define_native_function(&names.get, raw_native!(WeakMapPrototype::get), 1);
+        define_native_function(&names.delete_, DELETE_FUNCTION, 1);
+        define_native_function(&names.get, GET_FUNCTION, 1);
         define_native_function(&names.getOrInsert, raw_native!(WeakMapPrototype::get_or_insert), 2);
         define_native_function(
             &names.getOrInsertComputed,
             raw_native!(WeakMapPrototype::get_or_insert_computed),
             2,
         );
-        define_native_function(&names.has, raw_native!(WeakMapPrototype::has), 1);
-        define_native_function(&names.set, raw_native!(WeakMapPrototype::set), 2);
+        define_native_function(&names.has, HAS_FUNCTION, 1);
+        define_native_function(&names.set, SET_FUNCTION, 2);
 
         // 24.3.3.6 WeakMap.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-weakmap.prototype-@@tostringtag
         object.define_direct_property(

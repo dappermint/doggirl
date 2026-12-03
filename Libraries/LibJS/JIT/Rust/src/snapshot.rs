@@ -630,6 +630,8 @@ pub struct ForwardedCallSnapshot {
     pub target: CellId,
     /// Which intrinsic `target` is, if it is one the compiler knows.
     pub target_intrinsic: Option<Intrinsic>,
+    /// The realm of `target`, if it is a raw native function.
+    pub target_realm: Option<CellId>,
     pub argument_count: u32,
     /// The index in `Snapshot::executables` of `target`'s executable, if it
     /// is an inlining candidate.
@@ -952,14 +954,28 @@ pub enum Intrinsic {
     FunctionPrototypeApply,
     /// `Function.prototype.call`.
     FunctionPrototypeCall,
+    /// `Array.isArray`.
+    ArrayIsArray,
     /// `Array.prototype.push`.
     ArrayPrototypePush,
+    /// `Array.prototype.pop`.
+    ArrayPrototypePop,
+    /// `Array.prototype.shift`.
+    ArrayPrototypeShift,
     /// `Array.prototype.slice`.
     ArrayPrototypeSlice,
     /// `Array.prototype.splice`.
     ArrayPrototypeSplice,
+    /// `Array.prototype.indexOf`.
+    ArrayPrototypeIndexOf,
+    /// `Array.prototype.includes`.
+    ArrayPrototypeIncludes,
+    /// `Array.prototype.join`.
+    ArrayPrototypeJoin,
     /// `Object.prototype.hasOwnProperty`.
     ObjectPrototypeHasOwnProperty,
+    /// `Object.prototype.toString`.
+    ObjectPrototypeToString,
     /// `String.fromCharCode`.
     StringFromCharCode,
     /// `String`, the constructor, called as a function.
@@ -1002,6 +1018,10 @@ pub enum Intrinsic {
     StringPrototypeTrimStart,
     /// `String.prototype.trimEnd`.
     StringPrototypeTrimEnd,
+    /// `String.prototype.split`.
+    StringPrototypeSplit,
+    /// `String.prototype.replace`.
+    StringPrototypeReplace,
     /// `RegExp.prototype.exec`.
     RegExpPrototypeExec,
     /// `RegExp.prototype.test`.
@@ -1012,14 +1032,42 @@ pub enum Intrinsic {
     MapPrototypeHas,
     /// `Map.prototype.set`.
     MapPrototypeSet,
+    /// `Map.prototype.delete`.
+    MapPrototypeDelete,
     /// `Set.prototype.has`.
     SetPrototypeHas,
     /// `Set.prototype.add`.
     SetPrototypeAdd,
+    /// `Set.prototype.delete`.
+    SetPrototypeDelete,
+    /// `WeakMap.prototype.get`.
+    WeakMapPrototypeGet,
+    /// `WeakMap.prototype.has`.
+    WeakMapPrototypeHas,
+    /// `WeakMap.prototype.set`.
+    WeakMapPrototypeSet,
+    /// `WeakMap.prototype.delete`.
+    WeakMapPrototypeDelete,
+    /// `WeakSet.prototype.has`.
+    WeakSetPrototypeHas,
+    /// `WeakSet.prototype.add`.
+    WeakSetPrototypeAdd,
+    /// `WeakSet.prototype.delete`.
+    WeakSetPrototypeDelete,
     /// `Object.is`.
     ObjectIs,
     /// `Object.keys`.
     ObjectKeys,
+    /// `Object.values`.
+    ObjectValues,
+    /// `Object.entries`.
+    ObjectEntries,
+    /// `Object.create`.
+    ObjectCreate,
+    /// `Object.getPrototypeOf`.
+    ObjectGetPrototypeOf,
+    /// `Object.hasOwn`.
+    ObjectHasOwn,
     /// `Object.assign`.
     ObjectAssign,
     /// `Reflect.get`.
@@ -1151,6 +1199,55 @@ impl Intrinsic {
             | Intrinsic::StringPrototypeTrim
             | Intrinsic::StringPrototypeTrimStart
             | Intrinsic::StringPrototypeTrimEnd => call(&[], HelperResult::String),
+            Intrinsic::StringPrototypeSplit => Some(HelperCall {
+                receiver: String,
+                arguments: &[String, HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::StringPrototypeReplace => Some(HelperCall {
+                receiver: String,
+                arguments: &[String, String],
+                result: HelperResult::String,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ArrayIsArray => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ArrayPrototypePop | Intrinsic::ArrayPrototypeShift => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS | Locations::SHAPES,
+                writes: Locations::ELEMENTS_AND_COUNTS,
+            }),
+            Intrinsic::ArrayPrototypeSlice => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::OptionalValue, HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS | Locations::NAMED,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ArrayPrototypeIndexOf | Intrinsic::ArrayPrototypeIncludes => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::OptionalValue, HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS | Locations::SHAPES,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ArrayPrototypeJoin => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::ELEMENTS_AND_COUNTS | Locations::SHAPES,
+                writes: Locations::NONE,
+            }),
             // NB: RegExpBuiltinExec and RegExp.prototype.test read and write lastIndex.
             Intrinsic::RegExpPrototypeExec | Intrinsic::RegExpPrototypeTest => Some(HelperCall {
                 receiver: HelperOperand::Value,
@@ -1159,25 +1256,35 @@ impl Intrinsic {
                 reads: Locations::NAMED,
                 writes: Locations::NAMED_SLOTS,
             }),
-            // NB: The helpers decline for receivers that are no Map/Set, which
+            // NB: The helpers decline for receivers that are no Map/Set/WeakMap/WeakSet, which
             //     the slow path throws for.
-            Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas | Intrinsic::SetPrototypeHas => Some(HelperCall {
+            Intrinsic::MapPrototypeGet
+            | Intrinsic::MapPrototypeHas
+            | Intrinsic::SetPrototypeHas
+            | Intrinsic::WeakMapPrototypeGet
+            | Intrinsic::WeakMapPrototypeHas
+            | Intrinsic::WeakSetPrototypeHas => Some(HelperCall {
                 receiver: HelperOperand::Value,
-                arguments: &[HelperOperand::Value],
+                arguments: &[HelperOperand::OptionalValue],
                 result: HelperResult::Value,
                 reads: Locations::COLLECTIONS,
                 writes: Locations::NONE,
             }),
-            Intrinsic::MapPrototypeSet => Some(HelperCall {
+            Intrinsic::MapPrototypeSet | Intrinsic::WeakMapPrototypeSet => Some(HelperCall {
                 receiver: HelperOperand::Value,
-                arguments: &[HelperOperand::Value, HelperOperand::Value],
+                arguments: &[HelperOperand::OptionalValue, HelperOperand::OptionalValue],
                 result: HelperResult::Value,
                 reads: Locations::COLLECTIONS,
                 writes: Locations::COLLECTIONS,
             }),
-            Intrinsic::SetPrototypeAdd => Some(HelperCall {
+            Intrinsic::SetPrototypeAdd
+            | Intrinsic::MapPrototypeDelete
+            | Intrinsic::SetPrototypeDelete
+            | Intrinsic::WeakMapPrototypeDelete
+            | Intrinsic::WeakSetPrototypeAdd
+            | Intrinsic::WeakSetPrototypeDelete => Some(HelperCall {
                 receiver: HelperOperand::Value,
-                arguments: &[HelperOperand::Value],
+                arguments: &[HelperOperand::OptionalValue],
                 result: HelperResult::Value,
                 reads: Locations::COLLECTIONS,
                 writes: Locations::COLLECTIONS,
@@ -1189,11 +1296,32 @@ impl Intrinsic {
                 reads: Locations::NONE,
                 writes: Locations::NONE,
             }),
-            Intrinsic::ObjectKeys => Some(HelperCall {
+            Intrinsic::ObjectKeys | Intrinsic::ObjectValues | Intrinsic::ObjectEntries => Some(HelperCall {
                 receiver: HelperOperand::Value,
                 arguments: &[HelperOperand::Value],
                 result: HelperResult::Value,
                 reads: Locations::NAMED | Locations::ELEMENTS_AND_COUNTS,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ObjectCreate => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value, HelperOperand::OptionalValue],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ObjectGetPrototypeOf => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::SHAPES,
+                writes: Locations::NONE,
+            }),
+            Intrinsic::ObjectPrototypeToString => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[],
+                result: HelperResult::Value,
+                reads: Locations::NAMED,
                 writes: Locations::NONE,
             }),
             Intrinsic::ObjectAssign => Some(HelperCall {

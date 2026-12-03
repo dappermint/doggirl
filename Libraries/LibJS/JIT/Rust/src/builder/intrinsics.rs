@@ -1061,58 +1061,93 @@ impl<'a> GraphBuilder<'a, '_> {
         else {
             return Ok(None);
         };
-        let Some((intrinsic, call)) = self
-            .peek_intrinsic_callee(*call_feedback)
-            .and_then(|intrinsic| Some((intrinsic, intrinsic.helper_call()?)))
-        else {
+        let Some(feedback) = self.call_feedback(*call_feedback) else {
             return Ok(None);
         };
-        assert_ne!(
-            (self.runtime.helper_calls.0)(intrinsic),
-            0,
-            "{intrinsic:?} has a HelperCall but no runtime helper"
-        );
+        let Some((callee_target, callee_intrinsic)) = feedback.monomorphic_intrinsic() else {
+            return Ok(None);
+        };
         // NB: Helpers run in the realm of the calling code.
         let realm = self
             .function
             .executable
             .function
             .map_or(self.runtime.realm, |function| function.realm);
-        let builtin_realm = self
-            .call_feedback(*call_feedback)
-            .and_then(|feedback| feedback.native_call)
-            .map(|native| native.realm);
-        if builtin_realm != Some(realm) {
-            return Ok(None);
-        }
+        let (intrinsic, call, forwarded_target, effective_this, effective_args) =
+            if let Some(call) = callee_intrinsic.helper_call() {
+                if feedback.native_call.map(|native| native.realm) != Some(realm) {
+                    return Ok(None);
+                }
+                (callee_intrinsic, call, None, Some(*this_value), *arguments)
+            } else if callee_intrinsic == Intrinsic::FunctionPrototypeCall
+                && let Some(forwarded) = feedback.forwarded
+                && forwarded.forwarding == crate::snapshot::Forwarding::Call
+                && forwarded.target_realm == Some(realm)
+                && let Some(target_intrinsic) = forwarded.target_intrinsic
+                && let Some(call) = target_intrinsic.helper_call()
+            {
+                let (effective_this, effective_args) = match arguments.split_first() {
+                    Some((first, rest)) => (Some(*first), rest),
+                    None => (None, &[][..]),
+                };
+                if effective_this.is_none()
+                    && !matches!(call.receiver, HelperOperand::Value | HelperOperand::OptionalValue)
+                {
+                    return Ok(None);
+                }
+                (
+                    target_intrinsic,
+                    call,
+                    Some(forwarded.target),
+                    effective_this,
+                    effective_args,
+                )
+            } else {
+                return Ok(None);
+            };
+        assert_ne!(
+            (self.runtime.helper_calls.0)(intrinsic),
+            0,
+            "{intrinsic:?} has a HelperCall but no runtime helper"
+        );
         // NB: Calls without a required argument pass undefined, which the
         //     slow path converts. Variadic builtins like Object.assign cannot
         //     drop arguments beyond those their helper takes.
-        if !intrinsic.ignores_extra_arguments() && arguments.len() > call.arguments.len() {
+        if !intrinsic.ignores_extra_arguments() && effective_args.len() > call.arguments.len() {
             return Ok(None);
         }
-        let passes_required_arguments = call.arguments.iter().skip(arguments.len()).all(|operand| {
+        let passes_required_arguments = call.arguments.iter().skip(effective_args.len()).all(|operand| {
             matches!(
                 operand,
                 HelperOperand::Int32 { absent: Some(_) } | HelperOperand::OptionalValue
             )
         });
         if !passes_required_arguments
+            || !self.may_speculate(ExitKind::SlowPath)
+            || !self.may_speculate(ExitKind::BadCallTarget)
             || self.holds_virtual_arguments(*this_value)
             || arguments.iter().any(|operand| self.holds_virtual_arguments(*operand))
-            || self.checked_intrinsic_callee(*call_feedback, *callee)?.is_none()
         {
             return Ok(None);
+        }
+        self.check_callee(*callee, callee_target)?;
+        if let Some(forwarded_target) = forwarded_target {
+            self.check_callee(*this_value, forwarded_target)?;
         }
         // OPTIMIZATION: `Object.is(a, b)` is true whenever both NaN-boxed values have identical bits (including
         //               equal int32s, same object/string/symbol pointers, -0 vs -0, and canonical NaN vs NaN).
         //               Only unequal bits call the helper to check SameValue on strings, bigints, or NaN payloads.
         if intrinsic == Intrinsic::ObjectIs {
-            let receiver = self.read(*this_value)?;
-            let receiver = self.tagged(receiver);
-            let lhs = self.read(arguments[0])?;
+            let receiver = match effective_this {
+                Some(receiver) => {
+                    let receiver = self.read(receiver)?;
+                    self.tagged(receiver)
+                }
+                None => self.constant(crate::ir::value::UNDEFINED),
+            };
+            let lhs = self.read(effective_args[0])?;
             let lhs = self.tagged(lhs);
-            let rhs = self.read(arguments[1])?;
+            let rhs = self.read(effective_args[1])?;
             let rhs = self.tagged(rhs);
             let (same_bits, different_bits) =
                 self.branch_both_ways(BranchCondition::TaggedEquals { equal: true }, &[lhs, rhs]);
@@ -1133,8 +1168,8 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let mut inputs = self.node_list();
-        let operands = core::iter::once(Some(*this_value))
-            .chain((0..call.arguments.len()).map(|index| arguments.get(index).copied()));
+        let operands = core::iter::once(effective_this)
+            .chain((0..call.arguments.len()).map(|index| effective_args.get(index).copied()));
         for (operand, kind) in operands.zip(core::iter::once(call.receiver).chain(call.arguments.iter().copied())) {
             let input = match (operand, kind) {
                 (Some(operand), HelperOperand::Value | HelperOperand::OptionalValue) => self.read(operand)?,
@@ -1146,7 +1181,9 @@ impl<'a> GraphBuilder<'a, '_> {
                     let value = self.read(operand)?;
                     self.int32_or_slow_path(&mut slow_paths, value)
                 }
-                (None, HelperOperand::OptionalValue) => self.constant(crate::ir::value::UNDEFINED),
+                (None, HelperOperand::Value | HelperOperand::OptionalValue) => {
+                    self.constant(crate::ir::value::UNDEFINED)
+                }
                 (None, HelperOperand::Int32 { absent: Some(absent) }) => self.int32_constant(absent),
                 (None, _) => unreachable!("calls pass the required arguments"),
             };

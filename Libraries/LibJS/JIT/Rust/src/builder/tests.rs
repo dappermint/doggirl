@@ -2443,6 +2443,7 @@ pub(crate) mod inlining {
             forwarding,
             target: CellId::from_address(CALLEE_FUNCTION),
             target_intrinsic: None,
+            target_realm: None,
             argument_count: 1,
             inline_executable: Some(1),
             bound_this: value::UNDEFINED,
@@ -3064,16 +3065,18 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
     use crate::snapshot::{CallFeedbackSnapshot, CellId, Intrinsic, NativeCallTarget};
 
     let build_intrinsic_call = |intrinsic: Intrinsic, arg_count: usize| -> String {
-        let arg_operands = [a(0), r(6), a(0), r(6), a(0)];
-        let args: Vec<Operand> = arg_operands[..arg_count].to_vec();
+        let mut layout = test_layout();
+        layout.number_of_arguments = 6;
+        let arg = |i: u32| Operand::from_raw(layout.arguments_base() + i);
+        let args: Vec<Operand> = (1..=arg_count as u32).map(arg).collect();
         let program = assemble(|_| {
             vec![
                 Instruction::Enter,
-                inlining::call(r(5), c(0), c(1), args.clone()),
+                inlining::call(r(5), c(0), arg(0), args.clone()),
                 Instruction::Return { value: r(5) },
             ]
         });
-        let mut snapshot = snapshot_for(&program, test_layout());
+        let mut snapshot = snapshot_for(&program, layout);
         snapshot.runtime.helper_calls = crate::snapshot::HelperCallAddresses(|_| 0x2000);
         let realm = snapshot.runtime.realm;
         snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
@@ -3094,7 +3097,7 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
             construct: None,
         }]);
         let graph = optimized_graph(&snapshot);
-        dump(&graph, &test_layout())
+        dump(&graph, &snapshot.executables[0].layout)
     };
 
     let object_is_ir = build_intrinsic_call(Intrinsic::ObjectIs, 2);
@@ -3103,14 +3106,57 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
     assert!(object_is_ir.contains("BoxBool"), "{object_is_ir}");
 
     for (intrinsic, argc) in [
+        (Intrinsic::ArrayIsArray, 0),
+        (Intrinsic::ArrayIsArray, 1),
+        (Intrinsic::ArrayPrototypePop, 0),
+        (Intrinsic::ArrayPrototypeShift, 0),
+        (Intrinsic::ArrayPrototypeSlice, 0),
+        (Intrinsic::ArrayPrototypeSlice, 1),
+        (Intrinsic::ArrayPrototypeSlice, 2),
+        (Intrinsic::ArrayPrototypeIndexOf, 0),
+        (Intrinsic::ArrayPrototypeIndexOf, 1),
+        (Intrinsic::ArrayPrototypeIndexOf, 2),
+        (Intrinsic::ArrayPrototypeIncludes, 0),
+        (Intrinsic::ArrayPrototypeIncludes, 1),
+        (Intrinsic::ArrayPrototypeIncludes, 2),
+        (Intrinsic::ArrayPrototypeJoin, 0),
+        (Intrinsic::ArrayPrototypeJoin, 1),
+        (Intrinsic::StringPrototypeSplit, 1),
+        (Intrinsic::StringPrototypeSplit, 2),
+        (Intrinsic::StringPrototypeReplace, 2),
         (Intrinsic::ObjectKeys, 1),
+        (Intrinsic::ObjectValues, 1),
+        (Intrinsic::ObjectEntries, 1),
+        (Intrinsic::ObjectCreate, 1),
+        (Intrinsic::ObjectCreate, 2),
+        (Intrinsic::ObjectGetPrototypeOf, 1),
+        (Intrinsic::ObjectPrototypeToString, 0),
         (Intrinsic::ObjectAssign, 2),
         (Intrinsic::ObjectAssign, 3),
         (Intrinsic::ObjectAssign, 4),
         (Intrinsic::RegExpPrototypeTest, 1),
         (Intrinsic::MapPrototypeSet, 2),
+        (Intrinsic::MapPrototypeDelete, 0),
+        (Intrinsic::MapPrototypeDelete, 1),
         (Intrinsic::SetPrototypeHas, 1),
         (Intrinsic::SetPrototypeAdd, 1),
+        (Intrinsic::SetPrototypeDelete, 0),
+        (Intrinsic::SetPrototypeDelete, 1),
+        (Intrinsic::WeakMapPrototypeGet, 0),
+        (Intrinsic::WeakMapPrototypeGet, 1),
+        (Intrinsic::WeakMapPrototypeHas, 0),
+        (Intrinsic::WeakMapPrototypeHas, 1),
+        (Intrinsic::WeakMapPrototypeSet, 0),
+        (Intrinsic::WeakMapPrototypeSet, 1),
+        (Intrinsic::WeakMapPrototypeSet, 2),
+        (Intrinsic::WeakMapPrototypeDelete, 0),
+        (Intrinsic::WeakMapPrototypeDelete, 1),
+        (Intrinsic::WeakSetPrototypeHas, 0),
+        (Intrinsic::WeakSetPrototypeHas, 1),
+        (Intrinsic::WeakSetPrototypeAdd, 0),
+        (Intrinsic::WeakSetPrototypeAdd, 1),
+        (Intrinsic::WeakSetPrototypeDelete, 0),
+        (Intrinsic::WeakSetPrototypeDelete, 1),
         (Intrinsic::ReflectGet, 2),
         (Intrinsic::ReflectGet, 3),
     ] {
@@ -3121,5 +3167,69 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
     assert!(
         !object_assign_5.contains("CallIntrinsic ObjectAssign"),
         "{object_assign_5}"
+    );
+    let object_has_own_ir = build_intrinsic_call(Intrinsic::ObjectHasOwn, 2);
+    assert!(object_has_own_ir.contains("ProbeHasOwnProperty"), "{object_has_own_ir}");
+
+    let build_forwarded_call = |target_intrinsic: Intrinsic, arg_count: usize, same_realm: bool| -> String {
+        use crate::snapshot::{ForwardedCallSnapshot, Forwarding};
+        let mut layout = test_layout();
+        layout.number_of_arguments = 4;
+        let arg = |i: u32| Operand::from_raw(layout.arguments_base() + i);
+        let args: Vec<Operand> = (1..=arg_count as u32).map(arg).collect();
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                inlining::call(r(5), c(0), arg(0), args.clone()),
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let mut snapshot = snapshot_for(&program, layout);
+        snapshot.runtime.helper_calls = crate::snapshot::HelperCallAddresses(|_| 0x2000);
+        let realm = snapshot.runtime.realm;
+        snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+            target: Some(CellId::from_address(0x9000)),
+            flags: 0,
+            value: 0,
+            inline_executable: None,
+            direct_call: None,
+            native_call: None,
+            forwarded: Some(ForwardedCallSnapshot {
+                forwarding: Forwarding::Call,
+                target: CellId::from_address(0x9100),
+                target_intrinsic: Some(target_intrinsic),
+                target_realm: same_realm.then_some(realm),
+                argument_count: arg_count as u32,
+                inline_executable: None,
+                bound_this: 0,
+                bound_arguments_start: 0,
+                bound_argument_count: 0,
+            }),
+            target_intrinsic: Some(Intrinsic::FunctionPrototypeCall),
+            target_builtin: None,
+            construct: None,
+        }]);
+        let graph = optimized_graph(&snapshot);
+        dump(&graph, &snapshot.executables[0].layout)
+    };
+    let to_string_ir = build_forwarded_call(Intrinsic::ObjectPrototypeToString, 1, true);
+    assert!(
+        to_string_ir.contains("CallIntrinsic ObjectPrototypeToString"),
+        "{to_string_ir}"
+    );
+    let slice_forwarded_ir = build_forwarded_call(Intrinsic::ArrayPrototypeSlice, 2, true);
+    assert!(
+        slice_forwarded_ir.contains("CallIntrinsic ArrayPrototypeSlice"),
+        "{slice_forwarded_ir}"
+    );
+    let cross_realm_ir = build_forwarded_call(Intrinsic::ObjectPrototypeToString, 1, false);
+    assert!(
+        !cross_realm_ir.contains("CallIntrinsic ObjectPrototypeToString"),
+        "{cross_realm_ir}"
+    );
+    let missing_string_this_ir = build_forwarded_call(Intrinsic::StringPrototypeSplit, 0, true);
+    assert!(
+        !missing_string_this_ir.contains("CallIntrinsic StringPrototypeSplit"),
+        "{missing_string_this_ir}"
     );
 }
