@@ -34,6 +34,7 @@
   ),
   cacheDir ? null,
   buildType ? "Release",
+  enableLto ? true,
   enableSharedLibs ? false,
   enableUpdateCheck ? false,
   enableSparkle ? false,
@@ -73,6 +74,7 @@ stdenv.mkDerivation {
   cmakeFlags = [
     "-GNinja"
     "-DCMAKE_BUILD_TYPE=${buildType}"
+    "-DLADYBIRD_ENABLE_LTO=${if enableLto then "ON" else "OFF"}"
     "-DBUILD_SHARED_LIBS=${if enableSharedLibs then "ON" else "OFF"}"
     "-DBUILD_TESTING=${if enableTesting then "ON" else "OFF"}"
     "-DENABLE_NETWORK_DOWNLOADS=OFF"

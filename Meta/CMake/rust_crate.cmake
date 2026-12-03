@@ -59,7 +59,7 @@ function(import_rust_crate)
     # Rust's release profile normally aborts on panic. Crates that parse untrusted input may opt
     # into unwinding so they can contain dependency panics at their FFI boundary.
     if (ARG_PANIC_UNWIND)
-        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_PANIC=unwind")
+        list(APPEND cargo_env "CARGO_PROFILE_${cargo_profile_env}_PANIC=unwind")
     endif()
     list(APPEND cargo_env ${ARG_ENVIRONMENT})
 
@@ -331,6 +331,7 @@ function(test_rust_crate)
         MANIFEST_PATH "${ARG_MANIFEST_PATH}"
         CRATE_NAME ${ARG_CRATE_NAME}
         TARGET_DIR "${CMAKE_BINARY_DIR}/cargo/tests/${ARG_CRATE_NAME}"
+        NO_LTO
     )
     list(APPEND cargo_env ${ARG_ENVIRONMENT})
     # Test binaries link OpenSSL themselves where libcrypto_rust is asked to; see its build script.
@@ -357,7 +358,7 @@ endfunction()
 
 # Shared cargo setup for Rust build and test targets.
 function(_rust_crate_common_setup)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "MANIFEST_PATH;CRATE_NAME;FFI_OUTPUT_DIR;TARGET_DIR" "")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "NO_LTO" "MANIFEST_PATH;CRATE_NAME;FFI_OUTPUT_DIR;TARGET_DIR" "")
 
     set(manifest_path "${CMAKE_CURRENT_SOURCE_DIR}/${ARG_MANIFEST_PATH}")
 
@@ -376,9 +377,15 @@ function(_rust_crate_common_setup)
     if (build_type_upper STREQUAL "DEBUG")
         set(cargo_profile_flag "")
         set(cargo_profile_dir "debug")
+        set(cargo_profile_env "DEV")
+    elseif (LADYBIRD_ENABLE_LTO AND NOT ARG_NO_LTO)
+        set(cargo_profile_flag "--profile=distribution")
+        set(cargo_profile_dir "distribution")
+        set(cargo_profile_env "DISTRIBUTION")
     else()
         set(cargo_profile_flag "--release")
         set(cargo_profile_dir "release")
+        set(cargo_profile_env "RELEASE")
     endif()
 
     if (ARG_TARGET_DIR)
@@ -400,11 +407,11 @@ function(_rust_crate_common_setup)
     # The optimized builds otherwise leave out every debug assertion, which then runs only in unit tests. A sanitizer
     # build is one that is run to find bugs, so it checks them too.
     if (ENABLE_ADDRESS_SANITIZER OR ENABLE_UNDEFINED_SANITIZER)
-        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true")
+        list(APPEND cargo_env "CARGO_PROFILE_${cargo_profile_env}_DEBUG_ASSERTIONS=true")
     endif()
 
     if (LADYBIRD_GENERATE_SYMBOL_FILES)
-        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only")
+        list(APPEND cargo_env "CARGO_PROFILE_${cargo_profile_env}_DEBUG=line-tables-only")
     endif()
 
     if (RUSTC_WRAPPER)
@@ -456,6 +463,7 @@ function(_rust_crate_common_setup)
     set(cargo_common_flags "${cargo_common_flags}" PARENT_SCOPE)
     set(cargo_env "${cargo_env}" PARENT_SCOPE)
     set(cargo_output_dir "${cargo_output_dir}" PARENT_SCOPE)
+    set(cargo_profile_env "${cargo_profile_env}" PARENT_SCOPE)
     set(manifest_path "${manifest_path}" PARENT_SCOPE)
     set(workspace_dir "${workspace_dir}" PARENT_SCOPE)
 endfunction()
