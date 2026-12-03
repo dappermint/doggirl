@@ -1053,6 +1053,24 @@ impl<'a> RasterSpaceGeometry<'a> {
         ))
     }
 
+    /// Fast path for trees without filters or masks: computes antialiased bounds using `context.clip` directly.
+    pub(crate) fn reach_of_content_without_filters_or_masks(
+        &self,
+        drawn_within: FloatRect,
+        context: ContextRef,
+    ) -> Reach<IntRect> {
+        if self.shows_nothing_of(drawn_within, context) {
+            return Reach::Nothing;
+        }
+        let Some(bounds) = self.bounds_where_extent_lands(context.spatial, Reach::Within(drawn_within), context.spatial) else {
+            return Reach::Nothing;
+        };
+        antialiased_reach_in_device_pixels(intersect_bounds(
+            bounds,
+            chain_bounds_of_clip(context.clip, &self.rastered_affine_clip_chain_bounds_by_clip),
+        ))
+    }
+
     /// As `reach_of_content`, for content a raster draws inside `composited_effect`, the innermost effect the compositor
     /// composites at or above the effect of `context`, which it leaves out with the effects around it and the clips the
     /// effect is entered within: through the filters inside the effect, within the clips inside it, and within as far

@@ -102,7 +102,7 @@ impl ListBeingPlaced<'_> {
         placed: &PlacedBeforeEffects,
         animations_without_layers: &mut Vec<(AnimatedNode, WhyAnimationHasNoLayer)>,
     ) -> WhyEffectsAreCompositedRegardlessOfLayerContent {
-        let (tree, list) = (self.tree, self.list);
+        let tree = self.tree;
         let mut why_composited = WhyEffectsAreCompositedRegardlessOfLayerContent {
             why_by_effect_index: vec![None; tree.effect_nodes.len()],
             composited_effects: Vec::new(),
@@ -114,7 +114,7 @@ impl ListBeingPlaced<'_> {
             }
         }
         for media in &placed.media {
-            let effect_of_media = list.run(media.run_index.0 as usize).context.effect;
+            let effect_of_media = self.run(media.run_index.0 as usize).context.effect;
             why_composited.composite_from(
                 tree,
                 effect_of_media,
@@ -341,7 +341,7 @@ impl ListBeingPlaced<'_> {
             return false;
         };
         placed.media.iter().any(|media| {
-            let effect_of_media = self.list.run(media.run_index.0 as usize).context.effect;
+            let effect_of_media = self.run(media.run_index.0 as usize).context.effect;
             (media.run_index.0 as usize) < read.first_run_index
                 && self
                     .nesting_of_live_effects

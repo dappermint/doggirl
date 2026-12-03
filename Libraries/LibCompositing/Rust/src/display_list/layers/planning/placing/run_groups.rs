@@ -37,17 +37,17 @@ impl ListBeingPlaced<'_> {
     pub(super) fn place_run_groups(&self) -> (RunGroupsPlaced, Vec<(AnimatedNode, WhyAnimationHasNoLayer)>) {
         let (tree, list, tables) = (self.tree, self.list, &self.tables);
         let spaces = tables.spaces();
-        let mut run_blends_with_root_group_by_run_index = vec![false; list.run_count()];
-        for record in &list.summary().destination_blending_records {
-            let effect = list.run(record.run_index as usize).context.effect;
+        let mut run_blends_with_root_group_by_run_index = vec![false; self.runs.len()];
+        for record in &list.planning_records().destination_blending_records {
+            let effect = self.run(record.run_index as usize).context.effect;
             if tree.content_under_effect_composites_into_root_group(effect) {
                 run_blends_with_root_group_by_run_index[record.run_index as usize] = true;
             }
         }
         let mut runs_of_animated_space_by_space_index: Vec<Vec<usize>> = vec![Vec::new(); spaces.len()];
         if self.some_space_is_animated {
-            for run_index in 0..list.run_count() {
-                let space = tables.deepest_space_of(list.run(run_index).context.spatial);
+            for (run_index, (run, _)) in self.runs.iter().enumerate() {
+                let space = tables.deepest_space_of(run.context.spatial);
                 if is_animated_space(&spaces[space.0]) {
                     runs_of_animated_space_by_space_index[space.0].push(run_index);
                 }
@@ -55,8 +55,8 @@ impl ListBeingPlaced<'_> {
         }
         let mut placed = RunGroupsBeingPlaced {
             groups: Vec::with_capacity(self.run_groups.first_and_last_run_of_groups().len()),
-            reach_of_run_by_run_index: vec![IntRect::default(); list.run_count()],
-            run_moves_within_space_by_run_index: vec![false; list.run_count()],
+            reach_of_run_by_run_index: vec![IntRect::default(); self.runs.len()],
+            run_moves_within_space_by_run_index: vec![false; self.runs.len()],
             swept_reach_in_parent_space_by_space_index: vec![None; spaces.len()],
             animated_space_is_decided: vec![false; spaces.len()],
             animated_space_is_refused: vec![false; spaces.len()],
@@ -101,13 +101,13 @@ impl ListBeingPlaced<'_> {
         let (list, tables, run_groups) = (self.list, &self.tables, &*self.run_groups);
         let spaces = tables.spaces();
         for run_index in run_indices {
-            let space = tables.deepest_space_of(list.run(run_index).context.spatial);
+            let space = tables.deepest_space_of(self.run(run_index).context.spatial);
             if !is_animated_space(&spaces[space.0]) || placed.animated_space_is_decided[space.0] {
                 continue;
             }
             placed.animated_space_is_decided[space.0] = true;
             let canvases_and_videos_placed_before = list
-                .summary()
+                .planning_records()
                 .live_content_records
                 .iter()
                 .filter(|media| matches!(media.content, LiveContent::Canvas(_) | LiveContent::VideoFrame(_)))
@@ -135,6 +135,27 @@ impl ListBeingPlaced<'_> {
         }
     }
 
+    fn deepest_space_and_composite_clips_of_run(
+        &self,
+        run_index: usize,
+        animated_space_is_refused: &[bool],
+        effect_holds_content_of_several_spaces: &[bool],
+    ) -> (RasterSpaceIndex, Rc<[CompositeClip]>) {
+        let mut space = self.tables.deepest_space_of(self.run(run_index).context.spatial);
+        while space != RasterSpaceIndex::VIEWPORT {
+            if let Some(clips) = self.composite_clips_of_run_in(
+                run_index,
+                space,
+                animated_space_is_refused,
+                effect_holds_content_of_several_spaces,
+            ) {
+                return (space, clips);
+            }
+            space = self.tables.spaces()[space.0].parent_index;
+        }
+        (RasterSpaceIndex::VIEWPORT, Rc::from([]))
+    }
+
     // Chooses the raster space and composite clips for a run group. Starts at the lowest common ancestor of each run's
     // deepest valid space, and walks up to parent spaces until every run in the group leaves the same composite clips
     // (falling back to the viewport with no composite clips).
@@ -145,37 +166,60 @@ impl ListBeingPlaced<'_> {
     ) -> (RasterSpaceIndex, Vec<CompositeClip>) {
         let spaces = self.tables.spaces();
         let effect_holds_content_of_several_spaces = &self.effect_holds_content_of_several_spaces_by_effect_index;
-        let mut raster_space_index = run_indices
-            .clone()
-            .map(|run_index| {
-                self.deepest_space_of_run(
-                    run_index,
-                    animated_space_is_refused,
-                    effect_holds_content_of_several_spaces,
-                )
-            })
-            .reduce(|first, second| lowest_common_ancestor_space(spaces, first, second))
-            .unwrap_or(RasterSpaceIndex::VIEWPORT);
+        let first_run_index = *run_indices.start();
+        let (first_space, first_clips) = self.deepest_space_and_composite_clips_of_run(
+            first_run_index,
+            animated_space_is_refused,
+            effect_holds_content_of_several_spaces,
+        );
+        if first_run_index == *run_indices.end() {
+            return (
+                first_space,
+                if first_space == RasterSpaceIndex::VIEWPORT {
+                    Vec::new()
+                } else {
+                    one_composite_clip_per_space_sorted_by_space(&first_clips)
+                },
+            );
+        }
+        let mut raster_space_index = first_space;
+        for run_index in (first_run_index + 1)..=*run_indices.end() {
+            let space = self.deepest_space_of_run(
+                run_index,
+                animated_space_is_refused,
+                effect_holds_content_of_several_spaces,
+            );
+            raster_space_index = lowest_common_ancestor_space(spaces, raster_space_index, space);
+        }
+        let mut cached_first_clips = (raster_space_index == first_space).then_some(first_clips);
         loop {
-            let mut clips_of_runs = run_indices.clone().map(|run_index| {
+            if raster_space_index == RasterSpaceIndex::VIEWPORT {
+                return (raster_space_index, Vec::new());
+            }
+            let first_clips = cached_first_clips.take().or_else(|| {
                 self.composite_clips_of_run_in(
-                    run_index,
+                    first_run_index,
                     raster_space_index,
                     animated_space_is_refused,
                     effect_holds_content_of_several_spaces,
                 )
             });
-            let first_clips = clips_of_runs.next().flatten();
             if let Some(first_clips) = first_clips
-                && clips_of_runs.all(|clips| clips.as_deref() == Some(&*first_clips))
+                && ((first_run_index + 1)..=*run_indices.end()).all(|run_index| {
+                    self.composite_clips_of_run_in(
+                        run_index,
+                        raster_space_index,
+                        animated_space_is_refused,
+                        effect_holds_content_of_several_spaces,
+                    )
+                    .as_deref()
+                        == Some(&*first_clips)
+                })
             {
                 return (
                     raster_space_index,
                     one_composite_clip_per_space_sorted_by_space(&first_clips),
                 );
-            }
-            if raster_space_index == RasterSpaceIndex::VIEWPORT {
-                return (raster_space_index, Vec::new());
             }
             raster_space_index = spaces[raster_space_index.0].parent_index;
         }
@@ -187,14 +231,14 @@ impl ListBeingPlaced<'_> {
         run_blends_with_root_group_by_run_index: &[bool],
         placed: &mut RunGroupsBeingPlaced,
     ) -> PlacedRunGroup {
-        let (tree, list, tables) = (self.tree, self.list, &self.tables);
+        let (tree, tables) = (self.tree, &self.tables);
         let (raster_space_index, composite_clips) =
             self.space_and_composite_clips_of_runs(run_indices.clone(), &placed.animated_space_is_refused);
         let geometry = &self.geometries[raster_space_index.0];
         let mut moves_within_space = false;
         for run_index in run_indices.clone() {
             let run_moves_within_space = self
-                .context_moves_within_space(list.run(run_index).context, raster_space_index)
+                .context_moves_within_space(self.run(run_index).context, raster_space_index)
                 || self.runs_reaching_outside.inline_clips_of_run_move_within_space(
                     tree,
                     tables,
@@ -207,7 +251,7 @@ impl ListBeingPlaced<'_> {
         let mut reach_of_run_group = IntRect::default();
         let mut reach_read_by_records_blending_with_root_group = Reach::Nothing;
         for run_index in run_indices.clone() {
-            let run = list.run(run_index);
+            let run = self.run(run_index);
             let ink_bounds_unless_moving_within_space = (!moves_within_space).then(|| run.ink_bounds.to_float());
             let reach_of_run = geometry.part_of_extent_reached_by(geometry.reach_of_content(
                 &self.filters_and_clips,
@@ -226,11 +270,11 @@ impl ListBeingPlaced<'_> {
             None => true,
             Some(root_isolation_effect) => run_indices.clone().any(|run_index| {
                 self.nesting_of_live_effects
-                    .is_or_is_inside(list.run(run_index).context.effect, root_isolation_effect)
+                    .is_or_is_inside(self.run(run_index).context.effect, root_isolation_effect)
             }),
         };
         let inside_effect_holding_content_of_several_spaces = tree
-            .effect_chain_from(list.run(*run_indices.start()).context.effect)
+            .effect_chain_from(self.run(*run_indices.start()).context.effect)
             .find(|&effect| self.effect_holds_content_of_several_spaces(effect));
         PlacedRunGroup {
             raster_space_index,
@@ -253,7 +297,7 @@ impl ListBeingPlaced<'_> {
     ) -> Option<WhyAnimationHasNoLayer> {
         let (tree, list, tables) = (self.tree, self.list, &self.tables);
         if list
-            .summary()
+            .planning_records()
             .destination_blending_records
             .iter()
             .any(|record| run_indices_of_space.binary_search(&(record.run_index as usize)).is_ok())
@@ -261,7 +305,7 @@ impl ListBeingPlaced<'_> {
             return Some(WhyAnimationHasNoLayer::ItHoldsRecordsThatBlendWithWhatIsBelowThem);
         }
         for &run_index in run_indices_of_space {
-            for effect in tree.effect_chain_from(list.run(run_index).context.effect) {
+            for effect in tree.effect_chain_from(self.run(run_index).context.effect) {
                 let effect_spatial = tree.effect_nodes[effect.0 as usize].spatial;
                 let composited_around_space = tables.animated_space_holding_every_run_of_effect(effect) == Some(space)
                     && !tables.moves_with(effect_spatial, space);
@@ -289,7 +333,7 @@ impl ListBeingPlaced<'_> {
         run_indices_of_space: &[usize],
         canvases_and_videos_placed_before: impl Iterator<Item = (RasterSpaceIndex, IntRect)>,
     ) -> Result<IntRect, WhyAnimationHasNoLayer> {
-        let (tree, list, tables, geometries) = (self.tree, self.list, &self.tables, self.geometries);
+        let (tree, tables, geometries) = (self.tree, &self.tables, self.geometries);
         let filters_and_clips = &self.filters_and_clips;
         let raster_space = tables.spaces()[space.0];
         let RasterSpaceAnchorKind::AnimatedTransform { raster_scale } = raster_space.anchor_kind else {
@@ -304,7 +348,7 @@ impl ListBeingPlaced<'_> {
         // Content that moves within the space, as a sample of an animation inside it moves it or spreads it, reaches
         // wherever its clips fixed in the space let it.
         let content_reach_in_space = run_indices_of_space.iter().fold(Reach::Nothing, |reach, &run_index| {
-            let run = list.run(run_index);
+            let run = self.run(run_index);
             if run.ink_bounds.is_empty() {
                 return reach;
             }
@@ -328,7 +372,7 @@ impl ListBeingPlaced<'_> {
         let parent_of_anchor = tree.spatial_nodes[raster_space.anchor.0 as usize].parent;
         let reach_within_clips_fixed_in_parent_space =
             run_indices_of_space.iter().fold(Reach::Nothing, |reach, &run_index| {
-                reach.united(parent_geometry.reach_of_content(filters_and_clips, None, list.run(run_index).context))
+                reach.united(parent_geometry.reach_of_content(filters_and_clips, None, self.run(run_index).context))
             });
         let swept_bounds_in_parent_space = (!tables.spatial_moves_within_space(parent_of_anchor, parent_space))
             .then(|| {

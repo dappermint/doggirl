@@ -22,7 +22,9 @@ use super::effect_clip_plan::EffectClipPlan;
 use super::ffi_bytes::FfiBytes;
 use super::nested_records::span_bytes;
 use super::placement::RunGroups;
-use super::summary::{DisplayListSummary, summarize, summary_of_pieces};
+use super::summary::{
+    DisplayListSummary, PlanningRecordsSummary, planning_records_of_pieces, summarize, summary_of_pieces,
+};
 use super::tile_keys::{ChunkPlacedInRasterSpace, ContentHash, RecordTable};
 use super::validate::validate_tape;
 use crate::visual_context::VisualContextTree;
@@ -205,7 +207,10 @@ impl ListChunk {
     }
 
     pub fn summary(&self) -> &DisplayListSummary {
-        self.summary.get_or_init(|| summarize(self.records(), self.runs()))
+        match &self.records_and_runs {
+            RecordsAndRuns::SharedWith(chunk) => chunk.summary(),
+            RecordsAndRuns::Copied { records, runs } => self.summary.get_or_init(|| summarize(records.as_slice(), runs)),
+        }
     }
 
     pub fn record_table(&self) -> &RecordTable {
@@ -265,6 +270,7 @@ pub struct DisplayListStorage {
     // they were found to hold for, and found to hold again only for the samples of such an animation.
     cached_run_groups: Mutex<Option<(u64, Arc<RunGroups>)>>,
     summary: OnceLock<DisplayListSummary>,
+    planning_records: OnceLock<PlanningRecordsSummary>,
     declaration_of_mask_content_by_mask_effect: OnceLock<HashMap<EffectNodeIndex, ListPosition>>,
 }
 
@@ -287,6 +293,7 @@ impl DisplayListStorage {
             effect_clip_plan: OnceLock::new(),
             cached_run_groups: Mutex::new(None),
             summary: OnceLock::new(),
+            planning_records: OnceLock::new(),
             declaration_of_mask_content_by_mask_effect: OnceLock::new(),
         })
     }
@@ -457,12 +464,24 @@ impl DisplayListStorage {
         })
     }
 
+    pub fn planning_records(&self) -> &PlanningRecordsSummary {
+        self.planning_records.get_or_init(|| {
+            planning_records_of_pieces(self.chunks_in_paint_order.iter().enumerate().map(|(index, chunk)| {
+                (
+                    chunk.summary(),
+                    self.first_run_index_of_each_chunk_then_run_count[index],
+                    ChunkIndexInList(index as u32),
+                )
+            }))
+        })
+    }
+
     /// Where the list declares the content of the mask `mask_effect`, if it does. A mask composites the content of
     /// its last declaration, wherever in the list that is.
     pub fn declaration_of_mask_content(&self, mask_effect: EffectNodeIndex) -> Option<ListPosition> {
         self.declaration_of_mask_content_by_mask_effect
             .get_or_init(|| {
-                self.summary()
+                self.planning_records()
                     .mask_declarations
                     .iter()
                     .map(|declaration| (declaration.mask_effect, declaration.record.position))

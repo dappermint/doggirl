@@ -19,7 +19,7 @@ impl ListBeingPlaced<'_> {
         let mut media_without_layers = Vec::new();
         let spatial_node_is_under_transform_animation_leaving_plane =
             spatial_nodes_under_transform_animations(tree, |node| tree.transform_animation_of_node_leaves_plane(node));
-        for live_content_record in &list.summary().live_content_records {
+        for live_content_record in &list.planning_records().live_content_records {
             let content = live_content_record.content;
             if matches!(content, LiveContent::ImageFrame(_)) {
                 continue;
@@ -34,14 +34,14 @@ impl ListBeingPlaced<'_> {
                     content,
                     record,
                     spatial_node_is_under_transform_animation_leaving_plane
-                        .get(list.run(run_index as usize).context.spatial.0 as usize)
+                        .get(self.run(run_index as usize).context.spatial.0 as usize)
                         .copied()
                         .unwrap_or(false),
                 )
             };
             match why_no_layer {
                 None => {
-                    let record_span = list.span_of_run(run_index as usize);
+                    let record_span = self.span_of_run(run_index as usize);
                     debug_assert_eq!(
                         record_position, record_span.begin,
                         "live content with a layer is alone in its run"
@@ -119,7 +119,7 @@ impl ListBeingPlaced<'_> {
         if !header.command_type.is_alone_in_its_run() {
             return Some(WhyMediaHasNoLayer::DrawnInsideAnotherCommand);
         }
-        let run = self.list.run(run_index);
+        let run = self.run(run_index);
         let geometry = &self.geometries[self.space_of_run(runs, run_index).0].raster;
         if is_under_transform_animation_leaving_plane || !geometry.world.draw_matrix(run.context.spatial).is_2d_affine()
         {
@@ -152,14 +152,14 @@ impl ListBeingPlaced<'_> {
     fn record_painted_after_can_show_over(&self, runs: &RunGroupsPlaced, run_index: usize, reach: IntRect) -> bool {
         let list = self.list;
         let space = self.space_of_run(runs, run_index);
-        let spatial = list.run(run_index).context.spatial;
-        let (header, payload) = list.record_at(list.span_of_run(run_index).begin);
+        let spatial = self.run(run_index).context.spatial;
+        let (header, payload) = list.record_at(self.span_of_run(run_index).begin);
         let Some(bounds) = bounding_rect_computed_from_payload(&header, payload) else {
             return true;
         };
         let margin = ANTIALIASING_MARGIN_IN_DEVICE_PIXELS;
         let bounds = bounds.inflated_edges(margin, margin, margin, margin);
-        (run_index + 1..list.run_count()).any(|later_run_index| {
+        (run_index + 1..self.runs.len()).any(|later_run_index| {
             if self.space_of_run(runs, later_run_index) != space
                 || runs.reach_of_run_by_run_index[later_run_index]
                     .intersected(reach)
@@ -167,7 +167,7 @@ impl ListBeingPlaced<'_> {
             {
                 return false;
             }
-            if list.run(later_run_index).context.spatial != spatial {
+            if self.run(later_run_index).context.spatial != spatial {
                 return true;
             }
             let (chunk_index, run_index_in_chunk) = list.chunk_of_run(later_run_index);

@@ -786,13 +786,13 @@ impl SentDisplayListChunks {
 }
 
 fn layer_plan_made_from(display_list_id: u64, inputs: InputsOfLayerPlan) -> LayerPlanSent {
-    let planned = inputs.plan();
+    let (stack, note_lines) = inputs.plan_for_wire();
     LayerPlanSent {
         plan: Arc::new(LayerPlan {
             display_list_id,
             viewport_rect: inputs.viewport_rect(),
-            note_lines: planned.note_lines_for_layers_overlay(),
-            stack: planned.stack_on_wire,
+            note_lines,
+            stack,
         }),
         inputs,
     }

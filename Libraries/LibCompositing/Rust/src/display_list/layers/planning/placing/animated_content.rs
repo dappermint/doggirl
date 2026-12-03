@@ -94,7 +94,7 @@ impl ListBeingPlaced<'_> {
         &self,
         placed: &PlacedBeforeEffects,
     ) -> Option<(ReachByAnimationAndSpace, Vec<usize>)> {
-        let (tree, list) = (self.tree, self.list);
+        let tree = self.tree;
         let animations = tree.visual_animations();
         let viewport_extent = self.geometries[RasterSpaceIndex::VIEWPORT.0].extent;
         let mut reach_by_animation_and_space = ReachByAnimationAndSpace::new();
@@ -127,8 +127,8 @@ impl ListBeingPlaced<'_> {
 
         let mut animations_of_run: Vec<u32> = Vec::new();
         let mut spatial_nodes_of_run: Vec<SpatialNodeIndex> = Vec::new();
-        for run_index in 0..list.run_count() {
-            let context = list.run(run_index).context;
+        for (run_index, &(run, _)) in self.runs.iter().enumerate() {
+            let context = run.context;
             animations_of_run.clear();
             spatial_nodes_of_run.clear();
             spatial_nodes_of_run.push(context.spatial);
@@ -244,7 +244,7 @@ impl ListBeingPlaced<'_> {
         let space = self.space_of_run(runs, run_index);
         let space_is_animated = is_animated_space(&spaces[space.0]);
         let mut reach = self.reach_of_run_within_its_inline_clips_in_spaces_of_their_own(runs, run_index);
-        for effect in self.tree.effect_chain_from(self.list.run(run_index).context.effect) {
+        for effect in self.tree.effect_chain_from(self.run(run_index).context.effect) {
             match placed.backdrop_reads.reach_of(effect) {
                 Reach::Nothing => {}
                 Reach::Within(read_reach) if !space_is_animated && self.space_of_effect(runs, effect) == space => {
@@ -285,7 +285,7 @@ impl ListBeingPlaced<'_> {
             return reach_of_run;
         }
         let list = self.list;
-        let context = list.run(run_index).context;
+        let context = self.run(run_index).context;
         let geometry = &self.geometries[run_group.raster_space_index.0];
         let world = &geometry.raster.world;
         let Some(command_to_root) = world.draw_matrix_if_known(context.spatial) else {

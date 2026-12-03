@@ -271,7 +271,7 @@ pub unsafe extern "C" fn render_state_rasterize_last_recording(
         &connection,
         &poster,
         token,
-        &recording.display_list,
+        recording.display_list(),
         tree,
         Vec::new(),
         None,

@@ -119,7 +119,11 @@ impl PlannedLayers {
     /// their own layer, with nodes named by their indices, as many and as long as a plan holds.
     /// A stack of one layer that replays the whole list has none.
     pub fn note_lines_for_layers_overlay(&self) -> Vec<String> {
-        if self.stack.replays_whole_list() {
+        if self.stack.replays_whole_list()
+            || (self.stack.composited_effects.is_empty()
+                && self.placement.media_without_layers.is_empty()
+                && self.placement.backdrop_readers_in_paint_order.is_empty())
+        {
             return Vec::new();
         }
         let presentation_of_no_frame = WindowServerPresentationOfMedia::default();

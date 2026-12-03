@@ -373,4 +373,96 @@ impl InputsOfLayerPlan {
             &self.anchors_of_tree,
         )
     }
+
+    /// Produces the wire representation and layer-overlay notes of this plan, using a direct single-band
+    /// fast path when no scrollers, sticky/animated nodes, layer-pushing effects, blending, or live media exist.
+    pub fn plan_for_wire(&self) -> (StackOnWire, Vec<String>) {
+        if let Some(fast) = self.try_plan_single_viewport_band_for_wire() {
+            return fast;
+        }
+        let planned = self.plan();
+        let note_lines = planned.note_lines_for_layers_overlay();
+        (planned.stack_on_wire, note_lines)
+    }
+
+    fn try_plan_single_viewport_band_for_wire(&self) -> Option<(StackOnWire, Vec<String>)> {
+        let layer_inputs = LayerStackInputs {
+            list: &self.list,
+            tree: &self.tree,
+            scroll_offsets: &self.scroll_offsets_plan_reads,
+            viewport_rect: self.viewport_rect,
+        };
+        if why_list_cannot_be_layered(&layer_inputs).is_some()
+            || !super::wire::compositor_takes_plans_within(self.viewport_rect)
+            || !self.anchors_of_tree.anchors.is_empty()
+            || self
+                .anchors_of_tree
+                .spatial_node_moves_on_its_own()
+                .iter()
+                .any(|&moves| moves)
+            || LayeringObstacles::of(&self.tree).sorts_planes_by_depth
+            || !self.tree.visual_animations().is_empty()
+        {
+            return None;
+        }
+        if self.tree.effect_nodes.iter().enumerate().any(|(index, node)| {
+            self.tree.root_isolation_effect != Some(crate::display_list::commands::EffectNodeIndex(index as u32))
+                && node.data.pushes_layer()
+        }) {
+            return None;
+        }
+        let planning_records = self.list.planning_records();
+        if !planning_records.destination_blending_records.is_empty()
+            || planning_records
+                .live_content_records
+                .iter()
+                .any(|record| !matches!(record.content, crate::display_list::summary::LiveContent::ImageFrame(_)))
+        {
+            return None;
+        }
+
+        let spaces = crate::display_list::placement::RasterSpaces::of_spaces(
+            &self.tree,
+            vec![RasterSpace::of_viewport(self.viewport_rect)],
+        );
+        let what_every_space_of_tree_shares = crate::display_list::placement::WhatEverySpaceOfTreeShares::of(&self.tree);
+        let geometry = crate::display_list::placement::RasterSpaceGeometry::new(
+            &self.tree,
+            &spaces,
+            crate::display_list::placement::RasterSpaceIndex::VIEWPORT,
+            &self.scroll_offsets_plan_reads,
+            libgfx_rust::FloatMatrix4x4::identity(),
+            &what_every_space_of_tree_shares,
+        );
+        let mut reach = IntRect::default();
+        let mut record_spans: Vec<crate::display_list::storage::ListSpan> = Vec::new();
+        for (chunk_index, chunk) in self.list.chunks().iter().enumerate() {
+            let chunk_index = crate::display_list::storage::ChunkIndexInList(chunk_index as u32);
+            for run in chunk.runs() {
+                if run.ink_bounds.is_empty() {
+                    continue;
+                }
+                let run_reach = geometry
+                    .reach_of_content_without_filters_or_masks(run.ink_bounds.to_float(), run.context)
+                    .part_of(self.viewport_rect);
+                if run_reach.is_empty() {
+                    continue;
+                }
+                reach = reach.united(run_reach);
+                let run_span = crate::display_list::storage::ListSpan {
+                    begin: crate::display_list::storage::ListPosition::new(chunk_index, run.offset),
+                    end: crate::display_list::storage::ListPosition::new(chunk_index, run.offset + run.size),
+                };
+                match record_spans.last_mut() {
+                    Some(last) if last.end == run_span.begin => last.end = run_span.end,
+                    _ => record_spans.push(run_span),
+                }
+            }
+        }
+        let plan = super::LayeredPlan::single_viewport_band(record_spans, reach);
+        if super::wire::plan_holds_more_than_compositor_decodes(&plan) {
+            return None;
+        }
+        Some((StackOnWire::Layered(plan), Vec::new()))
+    }
 }

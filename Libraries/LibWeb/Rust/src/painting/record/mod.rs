@@ -66,8 +66,8 @@ pub struct RecordingOutput {
     /// The chunks of the display list in paint order: the canvas, recorded outside the walked scopes, the chunks of
     /// those, and the inspector's overlays.
     pub(crate) chunks: Arc<[Arc<order_tree::RecordedChunk>]>,
-    /// The display list's tape: its chunks one after another.
-    pub display_list: Arc<RecordedDisplayList>,
+    /// The display list's tape, materialized lazily when a caller needs the flattened buffer.
+    display_list: std::sync::OnceLock<Arc<RecordedDisplayList>>,
     /// The scopes the recording walked, with what each part of them recorded, which the next recording reuses its
     /// clean output by.
     pub(crate) recorded_root: Option<Arc<order_tree::RecordedScope>>,
@@ -95,6 +95,21 @@ pub struct RecordingOutput {
     pub async_scrolling_metadata: Option<libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata>,
     /// Where the records of the tape come from, by their offsets in it, for a recording that notes it.
     pub(crate) record_notes: Option<Arc<crate::painting::display_list::recorder::RecordNotes>>,
+}
+
+impl RecordingOutput {
+    /// Returns the flattened display list tape, building it lazily on demand.
+    pub fn display_list(&self) -> &Arc<RecordedDisplayList> {
+        self.display_list.get_or_init(|| {
+            Arc::new(RecordedDisplayList::of_chunks(
+                self.chunks.iter().map(|chunk| &**chunk.latest()),
+            ))
+        })
+    }
+
+    pub(crate) fn display_list_is_materialized(&self) -> bool {
+        self.display_list.get().is_some()
+    }
 }
 
 pub(crate) struct RecordingResult {

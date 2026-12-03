@@ -89,7 +89,7 @@ impl DisplayList {
 
     // Visits the carets the list draws outside of any group.
     pub fn for_each_caret(&self, mut visit: impl FnMut(&PaintCaret)) {
-        for live_content_record in &self.storage.summary().live_content_records {
+        for live_content_record in &self.storage.planning_records().live_content_records {
             if live_content_record.content != LiveContent::Caret {
                 continue;
             }

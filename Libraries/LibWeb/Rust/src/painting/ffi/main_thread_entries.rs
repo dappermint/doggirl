@@ -856,7 +856,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         .filter(|rect| !rect.is_empty())
         .map_or(Reach::Nothing, Reach::Within);
     let Reach::Within(bounds) =
-        bounds_of_runs_inside_context(&tree, &output.display_list.command_runs, context, &geometry)
+        bounds_of_runs_inside_context(&tree, &output.display_list().command_runs, context, &geometry)
             .united(border_box_in_raster)
     else {
         return RasterizationOutcome::NotRasterized;
@@ -915,7 +915,7 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         &connection,
         &poster,
         token,
-        &output.display_list,
+        output.display_list(),
         tree,
         scroll_offsets,
         Some(inside_context),

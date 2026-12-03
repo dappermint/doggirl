@@ -147,6 +147,10 @@ impl RasterSpaceAnchorsOfTree {
             spatial_node_moves_on_its_own: spatial_node_moves_on_its_own.into(),
         }
     }
+
+    pub(super) fn spatial_node_moves_on_its_own(&self) -> &[bool] {
+        &self.spatial_node_moves_on_its_own
+    }
 }
 
 /// The raster spaces of a tree at a set of anchors, with what placing a list among them reads past what rastering

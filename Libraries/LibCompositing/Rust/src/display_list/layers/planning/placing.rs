@@ -44,7 +44,7 @@ use crate::display_list::builder::{
     bounding_rect_computed_from_payload, for_each_command, has_inline_clip_in_its_own_space, record_can_paint_within,
 };
 use crate::display_list::commands::{
-    ClipNodeIndex, ContextRef, EffectNodeIndex, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
+    ClipNodeIndex, ContextRef, DisplayListCommandRun, EffectNodeIndex, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
 };
 use crate::display_list::effect_geometry::{
     FiltersOfEffects, KeyframeFiltersOfEffects, backdrop_filter_read_reach, filter_may_spread_at_some_sample,
@@ -62,7 +62,7 @@ use crate::display_list::placement::{
 };
 use crate::display_list::reach::Reach;
 use crate::display_list::replay::{OwnSpaceClipExtent, own_space_clip_extent};
-use crate::display_list::storage::{DisplayListStorage, RunIndexInChunk, RunIndexInList};
+use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListPosition, ListSpan, RunIndexInChunk, RunIndexInList};
 use crate::display_list::summary::{IndexedRecord, LiveContent};
 use crate::display_list::tiles::CellRange;
 use crate::host::FfiVisualAnimationTargetKind;
@@ -188,6 +188,7 @@ struct EffectFacts {
 struct ListBeingPlaced<'a> {
     tree: &'a VisualContextTree,
     list: &'a DisplayListStorage,
+    runs: Vec<(&'a DisplayListCommandRun, ChunkIndexInList)>,
     run_groups: Arc<RunGroups>,
     tables: PlacementTables,
     geometries: &'a [RasterSpaceGeometryForPlacing<'a>],
@@ -265,6 +266,7 @@ fn mark_effect_chain(
 fn effect_facts_and_effects_in_paint_order(
     tree: &VisualContextTree,
     list: &DisplayListStorage,
+    flat_runs: &[(&DisplayListCommandRun, ChunkIndexInList)],
     tables: &PlacementTables,
     geometries: &[RasterSpaceGeometryForPlacing],
     run_groups: &RunGroups,
@@ -318,8 +320,8 @@ fn effect_facts_and_effects_in_paint_order(
             });
         }
     }
-    for record in &list.summary().destination_blending_records {
-        let effect = list.run(record.run_index as usize).context.effect;
+    for record in &list.planning_records().destination_blending_records {
+        let effect = flat_runs[record.run_index as usize].0.context.effect;
         mark_effect_chain(tree, &mut effect_facts, effect, |facts| {
             &mut facts.holds_records_blending_with_what_is_below_them
         });
@@ -343,6 +345,13 @@ impl<'a> ListBeingPlaced<'a> {
         filters_and_clips: FiltersAndClipsOfList<'a>,
     ) -> Self {
         let (tree, list) = (inputs.tree, inputs.list);
+        let mut flat_runs = Vec::with_capacity(list.run_count());
+        for (chunk_index, chunk) in list.chunks().iter().enumerate() {
+            let chunk_index = ChunkIndexInList(chunk_index as u32);
+            for run in chunk.runs() {
+                flat_runs.push((run, chunk_index));
+            }
+        }
         let mut tables = PlacementTables::new(tree, spaces, geometries);
         let some_space_is_animated = tables.spaces().iter().any(is_animated_space);
         if some_space_is_animated {
@@ -350,10 +359,11 @@ impl<'a> ListBeingPlaced<'a> {
         }
         let run_groups = list.run_groups(tree);
         let (effect_facts, effects_in_paint_order_with_outer_before_inner) =
-            effect_facts_and_effects_in_paint_order(tree, list, &tables, geometries, &run_groups);
+            effect_facts_and_effects_in_paint_order(tree, list, &flat_runs, &tables, geometries, &run_groups);
         Self {
             tree,
             list,
+            runs: flat_runs,
             run_groups,
             tables,
             geometries,
@@ -364,6 +374,20 @@ impl<'a> ListBeingPlaced<'a> {
             effects_in_paint_order_with_outer_before_inner,
             runs_reaching_outside: RunsReachingOutsideTheirContext::new(list),
             effect_holds_content_of_several_spaces_by_effect_index: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn run(&self, run_index: usize) -> &'a DisplayListCommandRun {
+        self.runs[run_index].0
+    }
+
+    #[inline]
+    pub(super) fn span_of_run(&self, run_index: usize) -> ListSpan {
+        let (run, chunk_index) = self.runs[run_index];
+        ListSpan {
+            begin: ListPosition::new(chunk_index, run.offset),
+            end: ListPosition::new(chunk_index, run.offset + run.size),
         }
     }
 
@@ -392,7 +416,7 @@ impl<'a> ListBeingPlaced<'a> {
         {
             return None;
         }
-        let context = self.list.run(run_index).context;
+        let context = self.run(run_index).context;
         self.tables
             .composite_clips_in(self.tree, context, space, effect_holds_content_of_several_spaces)
     }
@@ -403,7 +427,7 @@ impl<'a> ListBeingPlaced<'a> {
         animated_space_is_refused: &[bool],
         effect_holds_content_of_several_spaces: &[bool],
     ) -> RasterSpaceIndex {
-        let mut space = self.tables.deepest_space_of(self.list.run(run_index).context.spatial);
+        let mut space = self.tables.deepest_space_of(self.run(run_index).context.spatial);
         while space != RasterSpaceIndex::VIEWPORT
             && self
                 .composite_clips_of_run_in(
@@ -452,11 +476,11 @@ impl<'a> ListBeingPlaced<'a> {
         if let Some(node) = Self::node_of_effect_holding_content_of_several_spaces(runs, effect) {
             return node.reach;
         }
-        let (tree, list) = (self.tree, self.list);
+        let tree = self.tree;
         runs.reach_by_effect_index_once_worked_out.get_or_init(|| {
             let mut reach_by_effect_index = vec![IntRect::default(); tree.effect_nodes.len()];
             for (run_index, &reach_of_run) in runs.reach_of_run_by_run_index.iter().enumerate() {
-                for effect in tree.effect_chain_from(list.run(run_index).context.effect) {
+                for effect in tree.effect_chain_from(self.run(run_index).context.effect) {
                     if self.run_group_of_effect(effect) == self.run_groups.group_of_run(run_index) {
                         let reach_of_effect = &mut reach_by_effect_index[effect.0 as usize];
                         *reach_of_effect = reach_of_effect.united(reach_of_run);
@@ -473,11 +497,10 @@ impl<'a> ListBeingPlaced<'a> {
         placed_effects: &[PlacedEffect],
         innermost_placed_effect_at_or_around_by_effect_index: &[Option<PlacedEffectIndex>],
     ) -> (Vec<PlacedRecordStretch>, Vec<bool>) {
-        let list = self.list;
         let (runs, placed_media) = (&placed.runs, &placed.media);
         let innermost_placed_effect_of_run = |run_index: usize| {
             innermost_placed_effect_at_or_around_by_effect_index
-                .get(list.run(run_index).context.effect.0 as usize)
+                .get(self.run(run_index).context.effect.0 as usize)
                 .copied()
                 .flatten()
         };
@@ -485,7 +508,7 @@ impl<'a> ListBeingPlaced<'a> {
         let mut record_stretches: Vec<PlacedRecordStretch> = Vec::with_capacity(runs.groups.len());
         let mut remaining_placed_media = placed_media.iter().enumerate().peekable();
         let mut tiles_hold_content_moving_within_space_by_space_index = vec![false; self.tables.spaces().len()];
-        for run_index in 0..list.run_count() {
+        for run_index in 0..self.runs.len() {
             let run_group_index = self.run_groups.group_of_run(run_index);
             let innermost_placed_effect = innermost_placed_effect_of_run(run_index);
             if let Some((placed_media_index, media)) =
@@ -503,8 +526,8 @@ impl<'a> ListBeingPlaced<'a> {
             if runs.run_moves_within_space_by_run_index[run_index] {
                 tiles_hold_content_moving_within_space_by_space_index[self.space_of_run(runs, run_index).0] = true;
             }
-            let run_span = list.span_of_run(run_index);
-            let run_draws_nothing = list.run(run_index).ink_bounds.is_empty();
+            let run_span = self.span_of_run(run_index);
+            let run_draws_nothing = self.run(run_index).ink_bounds.is_empty();
             // The reach of an effect holding content of several spaces is in the space of its node.
             let reach_of_run_in_stretch = match innermost_placed_effect {
                 _ if run_draws_nothing => IntRect::default(),

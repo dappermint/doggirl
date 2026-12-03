@@ -768,6 +768,32 @@ pub struct LayeredPlan {
     reach_of_animated_content: Option<Vec<AnimatedContentReach>>,
 }
 
+impl LayeredPlan {
+    pub(super) fn single_viewport_band(
+        record_spans: Vec<ListSpan>,
+        reach_of_layer_below_all_cuts: IntRect,
+    ) -> Self {
+        Self {
+            nodes: vec![NodeOfPlan {
+                raster_space_index: RasterSpaceIndex::VIEWPORT,
+                composite_clips: Vec::new(),
+                composited_effect: None,
+                parent_index: None,
+                reach_in_parent_node: Reach::Anywhere,
+            }],
+            bands: vec![BandOfPlan {
+                placement_node_index: PlacementNodeIndex(0),
+                record_spans,
+                reach_of_layer_below_all_cuts,
+                cuts: Vec::new(),
+            }],
+            tiles_hold_content_moving_within_space_by_space_index: vec![false],
+            swept_reach_in_parent_space_by_space_index: vec![None],
+            reach_of_animated_content: Some(Vec::new()),
+        }
+    }
+}
+
 /// A placement node without its identity, which the stack works out of the node, the node it is in and the spaces.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 struct NodeOfPlan {

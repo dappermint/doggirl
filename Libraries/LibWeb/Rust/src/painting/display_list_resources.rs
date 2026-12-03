@@ -9,8 +9,7 @@
 //! has the image frames registered with it for as long as anything holds them, and gets the records of the SVG images
 //! in the list's tape.
 
-use crate::painting::display_list::builder::RecordedDisplayList;
-use crate::painting::display_list::summary::{DisplayListSummary, summarize};
+use crate::painting::display_list::summary::DisplayListSummary;
 use crate::painting::vector_image_records::VectorImageRecords;
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::image_frame::ImageFrameHandle;
@@ -65,9 +64,4 @@ impl DisplayListResources {
             }
         }
     }
-}
-
-/// The ids of the resources the commands of `display_list` name.
-pub(crate) fn summary_of(display_list: &RecordedDisplayList) -> DisplayListSummary {
-    summarize(&display_list.bytes, &display_list.command_runs)
 }

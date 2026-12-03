@@ -7,7 +7,7 @@
 use crate::layout::LayoutNodeArena;
 use crate::painting::display_list::chunks::Chunk;
 use crate::painting::display_list::commands::{DisplayListCommandType, DisplayListResourceId, PaintVectorImage};
-use crate::painting::display_list_resources::{DisplayListResources, summary_of};
+use crate::painting::display_list_resources::DisplayListResources;
 use crate::painting::host::FfiRecordingPublishCallbacks;
 use crate::painting::paint_state::PendingRecording;
 use crate::painting::record::recorder_state::RecorderState;
@@ -58,27 +58,21 @@ pub(crate) fn render_vector_images(
 }
 
 /// Patches the placeholders of SVG images in `output` with the ids of `vector_images`, one for each image: finishes
-/// every chunk of the recording that draws one, and the display list's tape with it.
+/// every chunk of the recording that draws one.
 fn patch_vector_image_placeholders(output: &mut RecordingOutput, vector_images: &[Arc<VectorImageRecords>]) {
     let id_field_offset = std::mem::offset_of!(PaintVectorImage, vector_image_id);
-    let chunks = Arc::clone(&output.chunks);
-    let display_list = Arc::make_mut(&mut output.display_list);
-    debug_assert_eq!(
-        chunks.len(),
-        display_list.chunks.len(),
-        "a tape holds one chunk for each of the list's"
+    debug_assert!(
+        !output.display_list_is_materialized(),
+        "placeholders are patched before any flat tape is materialized"
     );
-    let mut chunk_start = 0;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let chunk_end = display_list.chunks[index].byte_end as usize;
-        let records = chunk_start..chunk_end;
-        chunk_start = chunk_end;
+    for chunk in output.chunks.iter() {
         if !chunk.draws_vector_image_placeholders() || chunk.finished().is_some() {
             continue;
         }
+        let recorded = chunk.recorded();
         let mut patch_offsets = Vec::new();
         crate::painting::display_list::nested_records::for_each_command_including_nested(
-            &display_list.bytes[records.clone()],
+            &recorded.records,
             &mut |command_type, payload_offset, payload| {
                 if command_type != DisplayListCommandType::PaintVectorImage {
                     return;
@@ -87,21 +81,18 @@ fn patch_vector_image_placeholders(output: &mut RecordingOutput, vector_images: 
                     crate::painting::display_list::builder::read_command::<PaintVectorImage>(payload).vector_image_id;
                 if is_vector_image_placeholder(id) {
                     patch_offsets.push((
-                        records.start + payload_offset + id_field_offset,
+                        payload_offset + id_field_offset,
                         vector_images[vector_image_placeholder_index(id)].id(),
                     ));
                 }
             },
         );
+        let mut bytes = recorded.records.clone();
         for &(offset, resolved_id) in &patch_offsets {
-            display_list.bytes[offset..offset + std::mem::size_of::<u64>()]
+            bytes[offset..offset + std::mem::size_of::<u64>()]
                 .copy_from_slice(&DisplayListResourceId(resolved_id).0.to_ne_bytes());
         }
-        let finished = chunk.finish(Chunk::named(
-            display_list.bytes[records].to_vec(),
-            chunk.recorded().runs.clone(),
-        ));
-        display_list.chunks[index].id = finished.id;
+        chunk.finish(Chunk::named(bytes, recorded.runs.clone()));
     }
 }
 
@@ -214,21 +205,12 @@ fn drawn_vector_image_ids(
     if carried.is_empty() {
         return drawn;
     }
-    let mut drawn_ids = std::collections::HashSet::new();
-    crate::painting::display_list::nested_records::for_each_command_including_nested(
-        &output.display_list.bytes,
-        &mut |command_type, _, payload| {
-            if command_type == DisplayListCommandType::PaintVectorImage {
-                drawn_ids.insert(
-                    crate::painting::display_list::builder::read_command::<PaintVectorImage>(payload).vector_image_id,
-                );
-            }
-        },
-    );
     for &(request, id) in carried {
-        if drawn_ids.contains(&DisplayListResourceId(id))
-            && !drawn.iter().any(|(drawn_request, _)| *drawn_request == request)
-        {
+        let still_drawn = output
+            .chunks
+            .iter()
+            .any(|chunk| chunk.latest().summary().vector_image_ids.binary_search(&id).is_ok());
+        if still_drawn && !drawn.iter().any(|(drawn_request, _)| *drawn_request == request) {
             drawn.push((request, id));
         }
     }
@@ -269,9 +251,28 @@ fn publish_resources(
             .vector_images
             .insert(vector_image.id(), vector_image);
     }
+    let same_chunks = recorder
+        .published_recording
+        .as_ref()
+        .is_some_and(|source| Arc::ptr_eq(&output.chunks, &source.chunks));
     // What the recording copied from the one it read paint commands from draws what that one drew.
     if let Some(source) = recorder.published_recording.as_deref() {
-        display_list_resources.complete_from(&summary_of(&output.display_list), &source.resources);
+        if same_chunks {
+            display_list_resources.include_fonts_and_image_frames(&source.resources);
+            for (id, vector_image) in &source.resources.vector_images {
+                display_list_resources
+                    .vector_images
+                    .entry(*id)
+                    .or_insert_with(|| vector_image.clone());
+            }
+        } else if !source.resources.fonts.is_empty()
+            || !source.resources.image_frames.is_empty()
+            || !source.resources.vector_images.is_empty()
+        {
+            for chunk in output.chunks.iter() {
+                display_list_resources.complete_from(chunk.latest().summary(), &source.resources);
+            }
+        }
     }
     output.resources = display_list_resources;
     // Only a recording that publishes becomes the one the next recording copies from, so only it keeps the SVG images
@@ -279,13 +280,13 @@ fn publish_resources(
     let published = recorder.published_recording.as_deref().filter(|_| publishes_recording);
     output.vector_image_ids_by_request =
         drawn_vector_image_ids(&output, &vector_image_render_requests, &resolved_ids, published);
-    output.is_identical_to_published_recording = recorder.published_recording.as_ref().is_some_and(|source| {
-        Arc::ptr_eq(&output.display_list, &source.display_list)
-            && output.hit_test_items_stamp == source.hit_test_items_stamp
-            && output.recorded_structural_epoch == source.recorded_structural_epoch
-            && output.wheel_event_listener_state_generation == source.wheel_event_listener_state_generation
-            && output.has_blocking_wheel_event_listeners == source.has_blocking_wheel_event_listeners
-    });
+    output.is_identical_to_published_recording = same_chunks
+        && recorder.published_recording.as_ref().is_some_and(|source| {
+            output.hit_test_items_stamp == source.hit_test_items_stamp
+                && output.recorded_structural_epoch == source.recorded_structural_epoch
+                && output.wheel_event_listener_state_generation == source.wheel_event_listener_state_generation
+                && output.has_blocking_wheel_event_listeners == source.has_blocking_wheel_event_listeners
+        });
     // A recording that repeats the one published last publishes its display list again, under its id.
     output.display_list_id = match recorder.published_recording.as_deref() {
         Some(source) if output.is_identical_to_published_recording => source.display_list_id,

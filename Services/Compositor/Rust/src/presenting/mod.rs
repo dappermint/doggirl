@@ -1254,7 +1254,7 @@ impl ContextPresenting {
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
             && self.device_pixel_ratio.fract() == 0.0
-            && display_list.storage().summary().destination_blending_records.is_empty()
+            && display_list.storage().planning_records().destination_blending_records.is_empty()
             // A blend or backdrop filter that reads the root group needs its original isolation from the canvas fill.
             && !tree.blend_mode_or_backdrop_filter_reads_root_group()
     }

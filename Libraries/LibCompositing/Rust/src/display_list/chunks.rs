@@ -26,11 +26,55 @@ impl ChunkId {
 
 /// A stretch of whole records with the runs that cover them, which name the records by their offsets from where the
 /// chunk starts. A chunk is immutable once named, so that every holder of one name draws the same.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chunk {
     pub id: ChunkId,
     pub records: Vec<u8>,
     pub runs: Vec<DisplayListCommandRun>,
+    summary: std::sync::OnceLock<super::summary::DisplayListSummary>,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self {
+            id: ChunkId::default(),
+            records: Vec::new(),
+            runs: Vec::new(),
+            summary: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.records == other.records && self.runs == other.runs
+    }
+}
+
+impl Eq for Chunk {}
+
+impl std::fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chunk")
+            .field("id", &self.id)
+            .field("records", &self.records)
+            .field("runs", &self.runs)
+            .finish()
+    }
+}
+
+impl Clone for Chunk {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            records: self.records.clone(),
+            runs: self.runs.clone(),
+            summary: self
+                .summary
+                .get()
+                .cloned()
+                .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+        }
+    }
 }
 
 impl Chunk {
@@ -40,7 +84,14 @@ impl Chunk {
             id: chunk_id(&records, &runs, 0),
             records,
             runs,
+            summary: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The summary of this chunk alone, computed lazily once and shared across frames.
+    pub fn summary(&self) -> &super::summary::DisplayListSummary {
+        self.summary
+            .get_or_init(|| super::summary::summarize(&self.records, &self.runs))
     }
 }
 

@@ -114,15 +114,15 @@ impl ListBeingPlaced<'_> {
         placed_run_groups: &[PlacedRunGroup],
         reach_of_run_by_run_index: &[IntRect],
     ) -> Vec<Option<NodeOfEffectHoldingContentOfSeveralSpaces>> {
-        let (tree, list, tables) = (self.tree, self.list, &self.tables);
+        let (tree, tables) = (self.tree, &self.tables);
         if self.effect_holds_content_of_several_spaces_by_effect_index.is_empty() {
             return Vec::new();
         }
         let space_of_run =
             |run_index: usize| placed_run_groups[self.run_groups.group_of_run(run_index).0].raster_space_index;
         let mut space_by_effect_index: Vec<Option<RasterSpaceIndex>> = vec![None; tree.effect_nodes.len()];
-        for run_index in 0..list.run_count() {
-            for effect in tree.effect_chain_from(list.run(run_index).context.effect) {
+        for (run_index, &(run, _)) in self.runs.iter().enumerate() {
+            for effect in tree.effect_chain_from(run.context.effect) {
                 if self.effect_holds_content_of_several_spaces(effect) {
                     let space = &mut space_by_effect_index[effect.0 as usize];
                     *space = Some(match *space {
@@ -134,7 +134,7 @@ impl ListBeingPlaced<'_> {
         }
         let mut reach_by_effect_index = vec![IntRect::default(); tree.effect_nodes.len()];
         for (run_index, &reach_of_run) in reach_of_run_by_run_index.iter().enumerate() {
-            let run = list.run(run_index);
+            let run = self.run(run_index);
             if run.ink_bounds.is_empty() {
                 continue;
             }

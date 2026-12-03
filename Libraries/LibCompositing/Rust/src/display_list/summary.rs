@@ -73,7 +73,7 @@ pub struct MaskDeclarationRecord {
     pub mask_effect: EffectNodeIndex,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayListSummary {
     pub font_ids: Vec<u64>,
     pub image_frame_ids: Vec<u64>,
@@ -81,6 +81,15 @@ pub struct DisplayListSummary {
     pub vector_image_ids: Vec<u64>,
     pub canvas_ids: Vec<u64>,
     pub composited_context_ids: Vec<u64>,
+    pub live_content_records: Vec<LiveContentRecord>,
+    pub destination_blending_records: Vec<IndexedRecord>,
+    pub mask_declarations: Vec<MaskDeclarationRecord>,
+}
+
+/// The subset of a display list summary needed for layer planning and replay: live content,
+/// destination blending, and mask declarations, without merging/sorting the six resource ID sets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanningRecordsSummary {
     pub live_content_records: Vec<LiveContentRecord>,
     pub destination_blending_records: Vec<IndexedRecord>,
     pub mask_declarations: Vec<MaskDeclarationRecord>,
@@ -339,8 +348,46 @@ pub fn summary_of_pieces<'a>(
         &mut summary.canvas_ids,
         &mut summary.composited_context_ids,
     ] {
-        ids.sort_unstable();
-        ids.dedup();
+        if ids.len() > 1 {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+    }
+    summary
+}
+
+/// Merges only the per-record planning facts (live content, destination blending, and mask declarations)
+/// across chunk summaries without copying or sorting the resource ID tables.
+pub fn planning_records_of_pieces<'a>(
+    pieces: impl IntoIterator<Item = (&'a DisplayListSummary, u32, ChunkIndexInList)>,
+) -> PlanningRecordsSummary {
+    let mut summary = PlanningRecordsSummary::default();
+    for (chunk_summary, first_run_index_of_chunk, chunk_index) in pieces {
+        let shift_into_list = |record: &IndexedRecord| record.shifted_into_list(first_run_index_of_chunk, chunk_index);
+        if !chunk_summary.live_content_records.is_empty() {
+            summary.live_content_records.extend(
+                chunk_summary
+                    .live_content_records
+                    .iter()
+                    .map(|live_content_record| LiveContentRecord {
+                        record: shift_into_list(&live_content_record.record),
+                        content: live_content_record.content,
+                    }),
+            );
+        }
+        if !chunk_summary.destination_blending_records.is_empty() {
+            summary
+                .destination_blending_records
+                .extend(chunk_summary.destination_blending_records.iter().map(shift_into_list));
+        }
+        if !chunk_summary.mask_declarations.is_empty() {
+            summary
+                .mask_declarations
+                .extend(chunk_summary.mask_declarations.iter().map(|declaration| MaskDeclarationRecord {
+                    record: shift_into_list(&declaration.record),
+                    mask_effect: declaration.mask_effect,
+                }));
+        }
     }
     summary
 }

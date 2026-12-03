@@ -2035,3 +2035,166 @@ fn a_backdrop_filter_painted_after_an_animation_widens_its_reach_by_how_far_it_r
         REACH_OF_ELEMENT.inflated_edges(widening, widening, widening, widening)
     );
 }
+
+#[test]
+fn plan_for_wire_matches_full_plan_across_single_space_and_bailout_cases() {
+    use crate::display_list::builder::DisplayListBuilder;
+    use crate::display_list::chunks::Chunk;
+    use crate::display_list::layers::StackOnWire;
+    use crate::display_list::storage::{DisplayListStorage, ListChunk};
+
+    let assert_matches_plan = |list: Arc<DisplayListStorage>, tree: VisualContextTree, scroll_offsets: &[FloatPoint]| {
+        let inputs = InputsOfLayerPlan::new(list, Arc::new(tree), scroll_offsets, VIEWPORT);
+        let planned = inputs.plan();
+        let note_lines = planned.note_lines_for_layers_overlay();
+        assert_eq!(inputs.plan_for_wire(), (planned.stack_on_wire, note_lines));
+    };
+
+    // Full-viewport and partial-viewport single-space pages, including empty ink bounds and empty leading/trailing chunks.
+    let (tree, root) = tree_with_root_isolation_effect(1.0);
+    assert_matches_plan(
+        ListOfOneChunk::default().with(fill(VIEWPORT, GREEN), root).storage(),
+        tree.clone(),
+        &[],
+    );
+    assert_matches_plan(
+        ListOfOneChunk::default()
+            .with(fill(IntRect::new(20, 30, 80, 40), GREEN), root)
+            .with(fill(IntRect::new(50, 60, 0, 10), GREEN), root)
+            .storage(),
+        tree.clone(),
+        &[],
+    );
+    assert_matches_plan(
+        ListOfOneChunk::default()
+            .with(fill(IntRect::new(10, 10, 0, 0), GREEN), root)
+            .storage(),
+        tree.clone(),
+        &[],
+    );
+
+    let mut b1 = DisplayListBuilder::new();
+    b1.append(&fill(IntRect::new(10, 10, 30, 30), GREEN), &[], root);
+    let mut b2 = DisplayListBuilder::new();
+    b2.append(&fill(IntRect::new(200, 150, 40, 20), GREEN), &[], root);
+    let empty_chunk = Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(Chunk::named(
+        Vec::new(),
+        Vec::new(),
+    ))));
+    let multi_chunk = DisplayListStorage::of_chunks(vec![
+        empty_chunk.clone(),
+        Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(b1.take_chunk()))),
+        Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(b2.take_chunk()))),
+        empty_chunk,
+    ])
+    .unwrap();
+    let wire_fast = InputsOfLayerPlan::new(multi_chunk.clone(), Arc::new(tree.clone()), &[], VIEWPORT).plan_for_wire();
+    assert!(matches!(wire_fast.0, StackOnWire::Layered(_)));
+    assert!(wire_fast.1.is_empty());
+    assert_matches_plan(multi_chunk, tree.clone(), &[]);
+
+    // Visible run, offscreen run in a separate context, and another visible run in the same chunk.
+    let mut offscreen_tree = tree;
+    let offscreen_ctx = transformed_context(&mut offscreen_tree, root, FloatRect::new(0.0, 0.0, 10.0, 10.0));
+    assert_matches_plan(
+        ListOfOneChunk::default()
+            .with(fill(IntRect::new(10, 10, 20, 20), GREEN), root)
+            .with(fill(IntRect::new(5000, 5000, 20, 20), GREEN), offscreen_ctx)
+            .with(fill(IntRect::new(100, 100, 20, 20), GREEN), root)
+            .storage(),
+        offscreen_tree,
+        &[],
+    );
+
+    // Clipped and statically transformed runs within a single viewport space.
+    let (mut clipped_tree, clip_root) = tree_with_root_isolation_effect(1.0);
+    let mut translated = FloatMatrix4x4::identity();
+    translated.elements[0][3] = 50.0;
+    translated.elements[1][3] = 25.0;
+    let moved_spatial = clipped_tree.append_spatial(
+        SpatialData::Transform(TransformData {
+            matrix: translated,
+            ..transform(FloatRect::new(0.0, 0.0, 60.0, 40.0))
+        }),
+        clip_root.spatial,
+    );
+    let clipped = clipped_context(
+        &mut clipped_tree,
+        ContextRef {
+            spatial: moved_spatial,
+            ..clip_root
+        },
+        IntRect::new(0, 0, 60, 40),
+        libgfx_rust::CornerRadii::default(),
+    );
+    assert_matches_plan(
+        ListOfOneChunk::default()
+            .with(fill(IntRect::new(0, 0, 400, 400), GREEN), clipped)
+            .storage(),
+        clipped_tree,
+        &[],
+    );
+
+    // Bailout: document scroller anchor.
+    let (scroll_tree, _doc_root, doc_scroll) = tree_with_document_scroll();
+    assert_matches_plan(
+        ListOfOneChunk::default().with(fill(VIEWPORT, GREEN), doc_scroll).storage(),
+        scroll_tree,
+        &[FloatPoint::default(), FloatPoint { x: 0.0, y: 120.0 }],
+    );
+
+    // Bailout: layer-pushing effect (opacity).
+    let (mut effect_tree, effect_root) = tree_with_root_isolation_effect(1.0);
+    let translucent = element_with_own_effect(&mut effect_tree, effect_root, effect_root, 0.5);
+    assert_matches_plan(
+        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), translucent).storage(),
+        effect_tree,
+        &[],
+    );
+
+    // Bailout: live canvas media.
+    let (canvas_tree, canvas_root) = tree_with_root_isolation_effect(1.0);
+    assert_matches_plan(
+        ListOfOneChunk::default().with(canvas(ELEMENT, 7), canvas_root).storage(),
+        canvas_tree,
+        &[],
+    );
+
+    // Bailout: animated node.
+    let (mut anim_tree, anim_root) = tree_with_root_isolation_effect(1.0);
+    let anim_effect = element_with_own_effect(&mut anim_tree, anim_root, anim_root, 1.0);
+    anim_tree.set_visual_animations(vec![opacity_animation_of(anim_effect.effect, 1.0, 0.0)]);
+    assert_matches_plan(
+        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), anim_effect).storage(),
+        anim_tree,
+        &[],
+    );
+
+    // Bailout: 3D sorting context.
+    let (mut sort_tree, sort_root) = tree_with_root_isolation_effect(1.0);
+    let preserve = sort_tree.append_spatial(
+        SpatialData::Transform(TransformData {
+            establishes_sorting_context: true,
+            ..transform(ELEMENT.to_float())
+        }),
+        sort_root.spatial,
+    );
+    let mut moved_forward = FloatMatrix4x4::identity();
+    moved_forward.elements[2][3] = 10.0;
+    let plane = ContextRef {
+        spatial: sort_tree.append_spatial(
+            SpatialData::Transform(TransformData {
+                matrix: moved_forward,
+                sorting_context_root_index: Some(preserve),
+                ..transform(ELEMENT.to_float())
+            }),
+            preserve,
+        ),
+        ..sort_root
+    };
+    assert_matches_plan(
+        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), plane).storage(),
+        sort_tree,
+        &[],
+    );
+}

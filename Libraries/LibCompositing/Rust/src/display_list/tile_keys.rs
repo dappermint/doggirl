@@ -270,7 +270,7 @@ impl<'a> TileKeyingOfList<'a> {
         {
             return true;
         }
-        if self.display_list.summary().mask_declarations.is_empty() {
+        if self.display_list.planning_records().mask_declarations.is_empty() {
             return false;
         }
         let nearest_mask_by_effect_index = self
@@ -381,7 +381,7 @@ fn frame_state_hash_of(
     let mut hasher = ContentHasher::new();
     let mut position_hashed_last = None;
     // A record that draws live content in records nested in it is noted once for each.
-    for live_content_record in &display_list.summary().live_content_records {
+    for live_content_record in &display_list.planning_records().live_content_records {
         let position = live_content_record.record.position;
         if position_hashed_last == Some(position) || positions_of_layers_of_their_own.binary_search(&position).is_ok() {
             continue;

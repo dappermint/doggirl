@@ -1012,7 +1012,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                     mark_layer_at_or_above_as_read(effect_read_from);
                 }
             }
-            for record in &display_list.summary().destination_blending_records {
+            for record in &display_list.planning_records().destination_blending_records {
                 let effect_read_from = display_list.run(record.run_index as usize).context.effect;
                 if !effect_read_from.is_none() {
                     mark_layer_at_or_above_as_read(effect_read_from);
