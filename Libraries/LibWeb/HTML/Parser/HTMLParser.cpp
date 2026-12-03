@@ -167,12 +167,15 @@ static Utf16String utf16_string_from_span(ReadonlySpan<char16_t> utf16, IsKnownT
 
 static constexpr size_t newline_then_spaces_table_size = 64;
 
+static constexpr size_t max_cached_class_tokens = 4;
+
 struct CachedAsciiAttributeValueEntry {
     u32 hash { 0 };
     Utf16String value;
-    Optional<Utf16FlyString> single_class_token;
-    u64 single_class_filter_bit { 0 };
-    bool checked_for_single_class { false };
+    Array<Utf16FlyString, max_cached_class_tokens> class_tokens;
+    u64 class_filter_bits { 0 };
+    u8 class_token_count { 0 };
+    bool checked_for_classes { false };
 };
 
 static constexpr size_t ascii_value_cache_size = 1024;
@@ -263,34 +266,46 @@ static bool ascii_span_equals_latin1(ReadonlySpan<CodeUnit> code_units, Readonly
     }
 }
 
-static bool ascii_bytes_contain_whitespace(ReadonlyBytes bytes)
+static void populate_cached_class_tokens(CachedAsciiAttributeValueEntry& entry, ReadonlyBytes bytes)
 {
-    for (u8 byte : bytes) {
-        if (byte <= ' ' && Infra::is_ascii_whitespace(byte))
-            return true;
+    entry.checked_for_classes = true;
+    entry.class_token_count = 0;
+    entry.class_filter_bits = 0;
+    size_t i = 0;
+    while (i < bytes.size()) {
+        while (i < bytes.size() && bytes[i] <= ' ' && Infra::is_ascii_whitespace(bytes[i]))
+            ++i;
+        if (i >= bytes.size())
+            break;
+        size_t start = i;
+        while (i < bytes.size() && !(bytes[i] <= ' ' && Infra::is_ascii_whitespace(bytes[i])))
+            ++i;
+        if (entry.class_token_count == max_cached_class_tokens) {
+            for (u8 j = 0; j < entry.class_token_count; ++j)
+                entry.class_tokens[j] = Utf16FlyString {};
+            entry.class_token_count = 0;
+            entry.class_filter_bits = 0;
+            return;
+        }
+        ReadonlyBytes token = bytes.slice(start, i - start);
+        Utf16FlyString fly = token.size() == bytes.size()
+            ? Utf16FlyString { entry.value }
+            : Utf16FlyString::from_utf8_without_validation(StringView { token });
+        if (token.size() == bytes.size())
+            entry.value = fly.to_utf16_string();
+        entry.class_filter_bits |= DOM::Element::name_filter_bit(fly);
+        entry.class_tokens[entry.class_token_count++] = move(fly);
     }
-    return false;
-}
-
-static ReadonlyBytes trim_ascii_whitespace(ReadonlyBytes bytes)
-{
-    size_t start = 0;
-    while (start < bytes.size() && bytes[start] <= ' ' && Infra::is_ascii_whitespace(bytes[start]))
-        ++start;
-    size_t end = bytes.size();
-    while (end > start && bytes[end - 1] <= ' ' && Infra::is_ascii_whitespace(bytes[end - 1]))
-        --end;
-    return bytes.slice(start, end - start);
 }
 
 // OPTIMIZATION: Repeated ASCII attribute values (such as UUIDs, "checkbox", "completed", or repeated class names in
-//               list markup) share a single immutable string buffer and, for single-token class values, a pre-interned
-//               Utf16FlyString so detached element parsing skips both whitespace scanning and fly-string table lookups.
+//               list markup) share a single immutable string buffer and, for class values with up to four tokens,
+//               pre-interned Utf16FlyStrings so detached element parsing skips both whitespace scanning and fly-string table lookups.
 template<typename CodeUnit>
-static Utf16String cached_ascii_attribute_value(Array<CachedAsciiAttributeValueEntry, ascii_value_cache_size>& cache, ReadonlySpan<CodeUnit> code_units, bool prefer_fly_string, Utf16FlyString const*& out_single_class_token, u64& out_single_class_filter_bit)
+static Utf16String cached_ascii_attribute_value(Array<CachedAsciiAttributeValueEntry, ascii_value_cache_size>& cache, ReadonlySpan<CodeUnit> code_units, bool prefer_fly_string, ReadonlySpan<Utf16FlyString>& out_class_tokens, u64& out_class_filter_bits)
 {
-    out_single_class_token = nullptr;
-    out_single_class_filter_bit = 0;
+    out_class_tokens = {};
+    out_class_filter_bits = 0;
     auto const length = code_units.size();
     size_t const min_length = prefer_fly_string ? 1 : 8;
     if (length < min_length || length > ascii_value_cache_max_length)
@@ -302,52 +317,32 @@ static Utf16String cached_ascii_attribute_value(Array<CachedAsciiAttributeValueE
         auto cached_bytes = entry.value.utf16_view().latin1_span();
         if (ascii_span_equals_latin1(code_units, cached_bytes)) {
             if (prefer_fly_string) {
-                if (!entry.checked_for_single_class) {
-                    entry.checked_for_single_class = true;
-                    auto trimmed = trim_ascii_whitespace(cached_bytes);
-                    if (!trimmed.is_empty() && !ascii_bytes_contain_whitespace(trimmed)) {
-                        Utf16FlyString fly = trimmed.size() == cached_bytes.size()
-                            ? Utf16FlyString { entry.value }
-                            : Utf16FlyString::from_utf8_without_validation(StringView { trimmed });
-                        if (trimmed.size() == cached_bytes.size())
-                            entry.value = fly.to_utf16_string();
-                        entry.single_class_filter_bit = DOM::Element::name_filter_bit(fly);
-                        entry.single_class_token = move(fly);
-                    }
-                }
-                if (entry.single_class_token.has_value()) {
-                    out_single_class_token = &entry.single_class_token.value();
-                    out_single_class_filter_bit = entry.single_class_filter_bit;
+                if (!entry.checked_for_classes)
+                    populate_cached_class_tokens(entry, cached_bytes);
+                if (entry.class_token_count != 0) {
+                    out_class_tokens = { entry.class_tokens.data(), entry.class_token_count };
+                    out_class_filter_bits = entry.class_filter_bits;
                 }
             }
             return entry.value;
         }
     }
 
-    auto value = utf16_string_from_ascii_code_units(code_units);
-    Optional<Utf16FlyString> single_class_token;
-    u64 single_class_filter_bit = 0;
-    bool checked_for_single_class = false;
+    entry.hash = hash;
+    entry.value = utf16_string_from_ascii_code_units(code_units);
+    for (u8 j = 0; j < entry.class_token_count; ++j)
+        entry.class_tokens[j] = Utf16FlyString {};
+    entry.class_token_count = 0;
+    entry.class_filter_bits = 0;
+    entry.checked_for_classes = false;
     if (prefer_fly_string) {
-        checked_for_single_class = true;
-        auto bytes = value.utf16_view().latin1_span();
-        auto trimmed = trim_ascii_whitespace(bytes);
-        if (!trimmed.is_empty() && !ascii_bytes_contain_whitespace(trimmed)) {
-            Utf16FlyString fly = trimmed.size() == bytes.size()
-                ? Utf16FlyString { value }
-                : Utf16FlyString::from_utf8_without_validation(StringView { trimmed });
-            if (trimmed.size() == bytes.size())
-                value = fly.to_utf16_string();
-            single_class_filter_bit = DOM::Element::name_filter_bit(fly);
-            single_class_token = move(fly);
+        populate_cached_class_tokens(entry, entry.value.utf16_view().latin1_span());
+        if (entry.class_token_count != 0) {
+            out_class_tokens = { entry.class_tokens.data(), entry.class_token_count };
+            out_class_filter_bits = entry.class_filter_bits;
         }
     }
-    entry = { hash, value, move(single_class_token), single_class_filter_bit, checked_for_single_class };
-    if (entry.single_class_token.has_value()) {
-        out_single_class_token = &entry.single_class_token.value();
-        out_single_class_filter_bit = entry.single_class_filter_bit;
-    }
-    return value;
+    return entry.value;
 }
 
 template<typename CodeUnit>
@@ -1945,19 +1940,22 @@ private:
                         }
                     }
                     bool const is_class = hot_kind == RustFfiHtmlFragmentAttributeKind::Class;
-                    Utf16FlyString const* preinterned_single_class = nullptr;
-                    u64 single_class_filter_bit = 0;
+                    ReadonlySpan<Utf16FlyString> preinterned_class_tokens;
+                    u64 class_filter_bits = 0;
                     Utf16String value;
                     if (attribute.value_length != 0) {
                         auto value_code_units = input_span.slice(attribute.value_start, attribute.value_length);
                         value = attribute.value_is_ascii
-                            ? cached_ascii_attribute_value(caches.attribute_values, value_code_units, is_class, preinterned_single_class, single_class_filter_bit)
+                            ? cached_ascii_attribute_value(caches.attribute_values, value_code_units, is_class, preinterned_class_tokens, class_filter_bits)
                             : utf16_string_from_span(value_code_units, IsKnownToBeASCII::No);
                     }
                     if (skip_observer_checks) {
-                        if (is_class && preinterned_single_class) {
+                        if (is_class && !preinterned_class_tokens.is_empty()) {
                             auto const& hot = hot_attr_names[to_underlying(RustFfiHtmlFragmentAttributeKind::Class)];
-                            element->append_single_class_attribute_from_detached_parser(*hot.qualified_name, move(value), hot.name_filter_bit, *preinterned_single_class, single_class_filter_bit);
+                            if (preinterned_class_tokens.size() == 1)
+                                element->append_single_class_attribute_from_detached_parser(*hot.qualified_name, move(value), hot.name_filter_bit, preinterned_class_tokens[0], class_filter_bits);
+                            else
+                                element->append_class_attributes_from_detached_parser(*hot.qualified_name, move(value), hot.name_filter_bit, preinterned_class_tokens, class_filter_bits);
                             continue;
                         }
                         if (hot_kind == RustFfiHtmlFragmentAttributeKind::DataId) {

@@ -39,6 +39,7 @@ pub struct ScrollState {
     // Each slot's own scroll offset. A frame a document published shares them, so a write copies
     // them only while such a frame still holds them.
     own_offsets: Arc<Vec<CssPixelPoint>>,
+    sticky_count: usize,
     // Whether any box but the viewport could take or keep a wheel event. A registry reset keeps it, so
     // the rebuild that follows sees a change only when the document's scrollers changed.
     pub has_non_viewport_wheel_scroll_target_candidate: bool,
@@ -47,6 +48,7 @@ pub struct ScrollState {
 impl ScrollState {
     pub fn clear(&mut self) {
         self.states.clear();
+        self.sticky_count = 0;
         match Arc::get_mut(&mut self.own_offsets) {
             Some(own_offsets) => own_offsets.clear(),
             None => self.own_offsets = Arc::default(),
@@ -78,12 +80,17 @@ impl ScrollState {
         paintable: NodeSlotId,
         parent_slot: ScrollStateSlot,
     ) -> ScrollStateSlot {
+        self.sticky_count += 1;
         self.append(ScrollNodeState {
             paintable,
             is_sticky: true,
             node_index,
             parent_slot,
         })
+    }
+
+    pub fn has_sticky_nodes(&self) -> bool {
+        self.sticky_count > 0
     }
 
     pub fn states(&self) -> &[ScrollNodeState] {

@@ -31,6 +31,9 @@ impl<'a> Node<'a> {
 
     /// https://dom.spec.whatwg.org/#concept-tree-ancestor
     pub fn is_ancestor_of(self, other: Node<'a>) -> bool {
+        if self.first_child().is_none() || self.root() != other.root() {
+            return false;
+        }
         // OPTIMIZATION: Each link is tested for null while it is still compressed, and then decoded without a null
         //               check, so each step up is one load, one test, one decode and one compare, as in C++'s
         //               TreeNode::is_ancestor_of().
@@ -111,16 +114,26 @@ impl<'a> Node<'a> {
     pub fn is_host_including_inclusive_ancestor_of(self, other: Node<'a>) -> bool {
         // An object A is a host-including inclusive ancestor of an object B, if either A is an inclusive ancestor of B,
         // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host.
+        let self_root = self.root();
         let mut other = other;
         loop {
-            if self.is_inclusive_ancestor_of(other) {
-                return true;
+            let other_root = other.root();
+            if self_root == other_root {
+                if self == other {
+                    return true;
+                }
+                if self.first_child().is_none() {
+                    return false;
+                }
+                if self == other_root {
+                    return true;
+                }
+                return self.is_ancestor_of(other);
             }
-            let root = other.root();
-            if root.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
+            if other_root.node_type() != NodeType::DOCUMENT_FRAGMENT_NODE {
                 return false;
             }
-            let Some(host) = root.host() else {
+            let Some(host) = other_root.host() else {
                 return false;
             };
             other = host;

@@ -770,11 +770,17 @@ impl<'tree> Commit<'_, 'tree> {
             }
             self.arena_mut().note_paint_change(node, paint_change);
         }
-        if offset_changed {
+        let is_svg_svg = self.arena().data(node).kind.get() == crate::layout::node_data::NodeKind::SVGSVGBox;
+        let svg_own_geometry_changed = is_svg_svg
+            && (offset_changed
+                || change.box_properties_changed
+                || change.placement_changed
+                || change.scrollable_overflow_changed);
+        if offset_changed || svg_own_geometry_changed {
             self.arena_mut()
                 .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::MovedWithDescendants);
         }
-        if fragment_content_changed {
+        if fragment_content_changed && (!is_svg_svg || svg_own_geometry_changed || change.child_sequence_changed) {
             self.arena_mut()
                 .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::RecommittedInPlace);
         }

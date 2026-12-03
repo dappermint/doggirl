@@ -218,6 +218,9 @@ trait ReconciledNode: SlotNode {
     fn replace(tree: &mut VisualContextTree, index: Self::Index, node: Self) -> bool;
     fn tombstone_slot(tree: &mut VisualContextTree, index: Self::Index) -> bool;
     fn role(&self) -> &'static str;
+    fn is_scroll_or_sticky(&self) -> bool {
+        false
+    }
     fn patch_requires_recording(&self) -> bool {
         false
     }
@@ -244,6 +247,9 @@ impl ReconciledNode for SpatialNode {
     }
     fn role(&self) -> &'static str {
         spatial_role(&self.data)
+    }
+    fn is_scroll_or_sticky(&self) -> bool {
+        matches!(self.data, SpatialData::Scroll(_) | SpatialData::Sticky(_))
     }
 }
 
@@ -294,6 +300,9 @@ impl ReconciledNode for EffectNode {
         effect_role(&self.data)
     }
     // A mask's content is recorded per display list, so a changed mask needs a recording.
+    fn is_scroll_or_sticky(&self) -> bool {
+        false
+    }
     fn patch_requires_recording(&self) -> bool {
         matches!(self.data, EffectNodeData::Mask(_))
     }
@@ -320,6 +329,9 @@ fn write_node<N: ReconciledNode>(
     };
     let current = &N::slots(tree)[N::raw(handle) as usize];
     let was_live = current.is_live();
+    if node.is_scroll_or_sticky() || (was_live && current.is_scroll_or_sticky()) {
+        delta.scroll_or_sticky_changed = true;
+    }
     let shape_matches = was_live && current.same_shape(&node);
     let payload_matches = shape_matches && current.same_payload(&node);
     if !shape_matches {
@@ -364,7 +376,11 @@ fn retire_surplus<N: ReconciledNode>(
         outcome.shape_changed = true;
     }
     for &handle in existing.get(used..).unwrap_or(&[]) {
-        let role = N::slots(tree)[N::raw(handle) as usize].role();
+        let slot = &N::slots(tree)[N::raw(handle) as usize];
+        let role = slot.role();
+        if slot.is_scroll_or_sticky() {
+            delta.scroll_or_sticky_changed = true;
+        }
         if N::tombstone_slot(tree, handle) {
             delta.note_tombstoned();
             if let Some(events) = events {

@@ -127,11 +127,71 @@ impl SvgResourceUsers {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DirtyChildren {
+    Few { children: [NodeSlotId; 4], len: u8 },
+    Many,
+}
+
+impl Default for DirtyChildren {
+    fn default() -> Self {
+        Self::Few {
+            children: [NodeSlotId::INVALID; 4],
+            len: 0,
+        }
+    }
+}
+
+impl DirtyChildren {
+    fn push(&mut self, child: NodeSlotId) {
+        let Self::Few { children, len } = self else {
+            return;
+        };
+        let count = *len as usize;
+        if children[..count].contains(&child) {
+            return;
+        }
+        if count < children.len() {
+            children[count] = child;
+            *len += 1;
+        } else {
+            *self = Self::Many;
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkPlan {
     work: HashMap<NodeSlotId, BoxDirtyBits>,
     revalidate_children_of: HashSet<NodeSlotId>,
-    ancestors_of_work: HashSet<NodeSlotId>,
+    dirty_children_by_parent: HashMap<NodeSlotId, DirtyChildren>,
+}
+
+fn is_hidden_by_collapsed_columns(layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) -> bool {
+    layout_arena
+        .node_kind_if_live(slot)
+        .is_some_and(|kind| !crate::layout::node_facts::kind_is_svg_box(kind))
+        && crate::painting::paintable_geometry::committed_hidden_by_collapsed_columns(layout_arena, slot)
+}
+
+fn insert_dirty_child_ancestors(
+    layout_arena: &impl PaintableRowsRead,
+    dirty_children_by_parent: &mut HashMap<NodeSlotId, DirtyChildren>,
+    slot: NodeSlotId,
+) {
+    let mut child = slot;
+    while let Some(parent) = paint_order::paint_parent(layout_arena, child) {
+        let mut parent_already_seen = false;
+        dirty_children_by_parent
+            .entry(parent)
+            .and_modify(|_| parent_already_seen = true)
+            .or_default()
+            .push(child);
+        if parent_already_seen {
+            break;
+        }
+        child = parent;
+    }
 }
 
 fn expand_dirty_entries(
@@ -170,7 +230,10 @@ fn expand_dirty_entries(
             continue;
         }
         let mut bits = *bits;
-        if layout_arena.node_kind_if_live(*slot) == Some(NodeKind::SVGSVGBox) && !bits.is_value_only() {
+        if layout_arena.node_kind_if_live(*slot) == Some(NodeKind::SVGSVGBox)
+            && !bits.is_value_only()
+            && bits != BoxDirtyBits::of(VisualContextBoxDirtyKind::RecommittedInPlace)
+        {
             bits.insert(VisualContextBoxDirtyKind::MovedWithDescendants);
         }
         work.entry(*slot).or_default().merge(bits);
@@ -242,26 +305,17 @@ fn expand_dirty_entries(
                 .insert(VisualContextBoxDirtyKind::OffsetPathContainingBlockChanged);
         }
     }
-    let mut ancestors_of_work = HashSet::default();
-    let insert_ancestors = |ancestors_of_work: &mut HashSet<NodeSlotId>, slot: NodeSlotId| {
-        let mut ancestor = paint_order::paint_parent(layout_arena, slot);
-        while let Some(current) = ancestor {
-            if !ancestors_of_work.insert(current) {
-                break;
-            }
-            ancestor = paint_order::paint_parent(layout_arena, current);
-        }
-    };
+    let mut dirty_children_by_parent = HashMap::default();
     for &slot in work.keys() {
-        insert_ancestors(&mut ancestors_of_work, slot);
+        insert_dirty_child_ancestors(layout_arena, &mut dirty_children_by_parent, slot);
     }
     for &slot in &revalidate_children_of {
-        insert_ancestors(&mut ancestors_of_work, slot);
+        insert_dirty_child_ancestors(layout_arena, &mut dirty_children_by_parent, slot);
     }
     let mut plan = WorkPlan {
         work,
         revalidate_children_of,
-        ancestors_of_work,
+        dirty_children_by_parent,
     };
     plan.add_anchored_boxes_below_dirty_scroll_chains(layout_arena);
     Ok(plan)
@@ -269,13 +323,7 @@ fn expand_dirty_entries(
 
 impl WorkPlan {
     fn insert_ancestors_of_work(&mut self, layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) {
-        let mut ancestor = paint_order::paint_parent(layout_arena, slot);
-        while let Some(current) = ancestor {
-            if !self.ancestors_of_work.insert(current) {
-                break;
-            }
-            ancestor = paint_order::paint_parent(layout_arena, current);
-        }
+        insert_dirty_child_ancestors(layout_arena, &mut self.dirty_children_by_parent, slot);
     }
 
     fn box_or_paint_ancestor_is_dirty(&self, layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) -> bool {
@@ -337,7 +385,11 @@ fn tombstone_removed_blocks(
         for removed in &dirty.removed {
             events.clear();
             for index in &removed.node_handles.spatial {
-                let role = spatial_role(&tree.spatial_nodes[index.0 as usize].data);
+                let data = &tree.spatial_nodes[index.0 as usize].data;
+                let role = spatial_role(data);
+                if matches!(data, SpatialData::Scroll(_) | SpatialData::Sticky(_)) {
+                    delta.scroll_or_sticky_changed = true;
+                }
                 if tree.tombstone_spatial_slot(*index) {
                     delta.note_tombstoned();
                     events.push(NodeEvent {
@@ -373,6 +425,12 @@ fn tombstone_removed_blocks(
 
     for removed in &dirty.removed {
         for index in &removed.node_handles.spatial {
+            if matches!(
+                tree.spatial_nodes[index.0 as usize].data,
+                SpatialData::Scroll(_) | SpatialData::Sticky(_)
+            ) {
+                delta.scroll_or_sticky_changed = true;
+            }
             if tree.tombstone_spatial_slot(*index) {
                 delta.note_tombstoned();
             }
@@ -690,20 +748,18 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
             Err(reason) => return IncrementalUpdateResult::NeedsFullBuild(reason),
         }
     };
-    let Some(tree) = state.tree.as_mut() else {
+    if state.tree.is_none() {
         return IncrementalUpdateResult::NeedsFullBuild(VisualContextUpdateScope::FreshTree);
-    };
+    }
     let mut delta = VisualContextTreeDelta::default();
     debug_assert!(
         scope != VisualContextUpdateScope::FreshTree || state.dirty_boxes.removed.is_empty(),
         "removed handles name nodes of the discarded tree"
     );
-    tombstone_removed_blocks(
-        std::sync::Arc::make_mut(tree),
-        &state.dirty_boxes,
-        &mut delta,
-        state.trace.as_mut(),
-    );
+    if !state.dirty_boxes.removed.is_empty() {
+        let tree = std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"));
+        tombstone_removed_blocks(tree, &state.dirty_boxes, &mut delta, state.trace.as_mut());
+    }
     if scope.rebuilds_every_box() {
         state.offset_path_boxes.clear();
     }
@@ -715,7 +771,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         return IncrementalUpdateResult::NeedsFullBuild(VisualContextUpdateScope::FreshTree);
     };
     if scope.rebuilds_every_box() {
-        std::sync::Arc::make_mut(tree)
+        std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"))
             .set_visual_viewport_transform(super::node_values::visual_viewport_transform_data(&tree_inputs));
     }
     let initial_capacity = if scope.rebuilds_every_box() {
@@ -733,17 +789,47 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
                          input_for_children: DescendantVisualContexts,
                          cascade: ChildCascade,
                          visit_every_child: bool| {
-        let pushed_children_begin = stack.len();
-        paint_order::for_each_paint_child(layout_arena, parent, |child| {
-            if visit_every_child || plan.work.contains_key(&child) || plan.ancestors_of_work.contains(&child) {
+        if visit_every_child {
+            let pushed_children_begin = stack.len();
+            paint_order::for_each_paint_child(layout_arena, parent, |child| {
                 stack.push(PendingBox {
                     slot: child,
                     input: input_for_children,
                     cascade,
                 });
+            });
+            stack[pushed_children_begin..].reverse();
+        } else if let Some(entry) = plan.dirty_children_by_parent.get(&parent) {
+            match *entry {
+                DirtyChildren::Few { children, len } => {
+                    for &child in children[..len as usize].iter().rev() {
+                        if !is_hidden_by_collapsed_columns(layout_arena, child) {
+                            stack.push(PendingBox {
+                                slot: child,
+                                input: input_for_children,
+                                cascade,
+                            });
+                        }
+                    }
+                }
+                DirtyChildren::Many => {
+                    let pushed_children_begin = stack.len();
+                    paint_order::for_each_paint_child(layout_arena, parent, |child| {
+                        if plan.work.contains_key(&child)
+                            || plan.revalidate_children_of.contains(&child)
+                            || plan.dirty_children_by_parent.contains_key(&child)
+                        {
+                            stack.push(PendingBox {
+                                slot: child,
+                                input: input_for_children,
+                                cascade,
+                            });
+                        }
+                    });
+                    stack[pushed_children_begin..].reverse();
+                }
             }
-        });
-        stack[pushed_children_begin..].reverse();
+        }
     };
     push_children(
         &*layout_arena,
@@ -949,7 +1035,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         };
         let revalidate_children = plan.revalidate_children_of.contains(&slot);
         let visit_every_child = scope.rebuilds_every_box() || child_cascade.visits_every_child() || revalidate_children;
-        if visit_every_child || plan.ancestors_of_work.contains(&slot) {
+        if visit_every_child || plan.dirty_children_by_parent.contains_key(&slot) {
             let output_for_children = output_for_children.unwrap_or_else(|| {
                 *layout_arena
                     .paintable_visual_context_record(slot)
@@ -967,27 +1053,61 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         }
     }
 
-    let tree = std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"));
-    if incremental_tree_requires_fresh_build(tree, &delta) {
-        return IncrementalUpdateResult::NeedsFullBuild(VisualContextUpdateScope::FreshTree);
+    {
+        let tree = state.tree.as_deref().expect("the tree exists throughout the pass");
+        if incremental_tree_requires_fresh_build(tree, &delta) {
+            return IncrementalUpdateResult::NeedsFullBuild(VisualContextUpdateScope::FreshTree);
+        }
+        debug_assert!(tree.node_references_are_consistent());
+        tree.debug_assert_slot_accounting();
     }
-    debug_assert!(tree.node_references_are_consistent());
-    let scroll_state = rebuild_scroll_state_from_tree(&*layout_arena, tree, &tree_inputs);
-    tree.debug_assert_slot_accounting();
+    let needs_scroll_state_rebuild =
+        scope.rebuilds_every_box() || delta.scroll_or_sticky_changed || state.scroll_state.slot_count() == 0;
+    if needs_scroll_state_rebuild {
+        let tree = std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"));
+        let scroll_state = rebuild_scroll_state_from_tree(&*layout_arena, tree, &tree_inputs);
+        // Whether any box but the viewport could take or keep a wheel event decides if scroll metadata
+        // everywhere carries per-box wheel targets.
+        if state.scroll_state.has_non_viewport_wheel_scroll_target_candidate
+            != scroll_state.has_non_viewport_wheel_scroll_target_candidate
+        {
+            layout_arena.note_everything_paints_anew();
+        }
+        state.scroll_state = scroll_state;
+    } else {
+        #[cfg(debug_assertions)]
+        {
+            let tree = state.tree.as_deref().expect("the tree exists throughout the pass");
+            for (index, node) in tree.spatial_nodes.iter().enumerate() {
+                match &node.data {
+                    SpatialData::Scroll(scroll) => {
+                        assert!(scroll.state_slot < state.scroll_state.slot_count());
+                        let entry = state.scroll_state.state_at_slot(scroll.state_slot);
+                        assert!(!entry.is_sticky);
+                        assert_eq!(entry.node_index.0 as usize, index);
+                    }
+                    SpatialData::Sticky(sticky) => {
+                        assert!(sticky.state_slot < state.scroll_state.slot_count());
+                        let entry = state.scroll_state.state_at_slot(sticky.state_slot);
+                        assert!(entry.is_sticky);
+                        assert_eq!(entry.node_index.0 as usize, index);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if state.scroll_state.has_sticky_nodes() {
+            let tree = state.tree.as_mut().expect("the tree exists throughout the pass");
+            super::refresh::refresh_sticky_constraints(&*layout_arena, &state.scroll_state, tree, &tree_inputs);
+        }
+    }
     if delta.structural_epoch_changed {
+        let tree = std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"));
         tree.structural_epoch = allocate_structural_epoch();
         // The animations name nodes of the epoch they were published with; the main thread
         // publishes them again for this one.
         tree.clear_visual_animations();
     }
-    // Whether any box but the viewport could take or keep a wheel event decides if scroll metadata
-    // everywhere carries per-box wheel targets.
-    if state.scroll_state.has_non_viewport_wheel_scroll_target_candidate
-        != scroll_state.has_non_viewport_wheel_scroll_target_candidate
-    {
-        layout_arena.note_everything_paints_anew();
-    }
-    state.scroll_state = scroll_state;
     state.needs_to_refresh_scroll_state = true;
     IncrementalUpdateResult::Applied(Box::new(IncrementalUpdateOutcome { delta, assignments }))
 }

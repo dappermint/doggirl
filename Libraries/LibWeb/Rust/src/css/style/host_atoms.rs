@@ -491,6 +491,17 @@ pub(crate) fn attribute_is_known_unread(host: &DocumentHost, name: StyleAtomID) 
     !read
 }
 
+/// Whether an `attr()` in the host's declarations may read the attribute `name`.
+pub(crate) fn attribute_may_be_read_by_attr_function(host: &DocumentHost, name: StyleAtomID) -> bool {
+    let atoms = host.engine_memo().atoms.borrow();
+    let Some(PublishedAttributeName { substitution_name, .. }) = atoms.published_attribute_names.get(&name) else {
+        return true;
+    };
+    substitution_name
+        .as_deref()
+        .is_some_and(|local_name| atoms.attr_names_read.may_read(local_name))
+}
+
 /// Notes the attribute in `namespace` called `local_name` as one the host withholds from the engine.
 ///
 /// # Safety

@@ -25,6 +25,7 @@ use super::attr;
 use super::collection::collection_attributes_changed;
 use super::element_core::ELEMENT_EXTRA_HAS_CLASS_LIST;
 use super::element_core::ELEMENT_EXTRA_HAS_INSERTION_RELEVANT_ATTR;
+use super::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
 use super::element_steps;
@@ -43,6 +44,7 @@ use super::mutation_observers::MutationRecordType;
 use super::mutation_observers::queue_a_mutation_record;
 use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
+use super::node_class::NODE_CLASS_HAS_PRESENTATIONAL_HINTS;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
@@ -518,7 +520,35 @@ pub(super) fn handle_attribute_changes(
     ) {
         steps |= ATTRIBUTE_CHANGE_RUN_ATTRIBUTE_CHANGE_STEPS;
     } else if value_changed && style_engine_hears {
-        steps |= ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
+        let local_name = parts.local_name();
+        let handled = element.class_id().steps() & NODE_CLASS_HAS_PRESENTATIONAL_HINTS == 0
+            && !attribute_needs_cxx_style_or_invalidation_hook(local_name.units())
+            && {
+                let stage_result = {
+                    let element_read = element
+                        .read(main_thread)
+                        .as_element()
+                        .expect("only an element has attributes");
+                    dom_inputs::try_record_plain_attribute_change(
+                        element_read,
+                        element_flags & ELEMENT_INITIAL_STYLE_FEATURES_PENDING == 0,
+                        local_name.raw_identity(),
+                        new_value,
+                    )
+                };
+                match stage_result {
+                    dom_inputs::PlainAttributeStageResult::Handled { staged_first_input } => {
+                        if staged_first_input {
+                            hooks::style_engine_staged_first_input(main_thread, element.document());
+                        }
+                        true
+                    }
+                    dom_inputs::PlainAttributeStageResult::FallbackToCxx => false,
+                }
+            };
+        if !handled {
+            steps |= ATTRIBUTE_CHANGE_TELL_STYLE_ENGINE;
+        }
     }
     if steps & ATTRIBUTE_CHANGE_STEPS != 0 {
         if !value_changed {
@@ -583,7 +613,7 @@ fn run_core_attribute_change_steps(element: NodeRef, local_name: Utf16StringUnit
 
 /// The interned string with the code units of the string `string`.
 #[inline(always)]
-pub(super) fn fly_string_of(string: BorrowedString) -> ak::Utf16FlyString {
+pub(crate) fn fly_string_of(string: BorrowedString) -> ak::Utf16FlyString {
     if is_short_raw(string.raw()) {
         // SAFETY: A short string is its own interned string, and owns no storage.
         return unsafe { ak::Utf16FlyString::from_raw_owned(string.raw()) };
@@ -753,6 +783,39 @@ fn has_attribute_change_steps(
         return true;
     }
     has_base_attribute_change_steps(name.local_name().units(), is_html_element, value_changed)
+}
+
+#[inline(always)]
+fn attribute_needs_cxx_style_or_invalidation_hook(local_name: Utf16StringUnits<'_>) -> bool {
+    let Utf16StringUnits::Ascii(ascii) = local_name else {
+        return true;
+    };
+    matches!(
+        ascii,
+        b"headingoffset"
+            | b"headingreset"
+            | b"type"
+            | b"controls"
+            | b"contenteditable"
+            | b"cols"
+            | b"rows"
+            | b"size"
+            | b"min"
+            | b"max"
+            | b"step"
+            | b"width"
+            | b"height"
+            | b"border"
+            | b"cellpadding"
+            | b"disabled"
+            | b"placeholder"
+            | b"checked"
+            | b"required"
+            | b"readonly"
+            | b"switch"
+            | b"value"
+            | b"selected"
+    )
 }
 
 /// Whether the attribute change steps of every element, or of every HTML element where `is_html_element` says so, do
@@ -1160,6 +1223,46 @@ pub unsafe extern "C" fn rust_dom_append_detached_single_class_attribute(
     let class = unsafe { ak::Utf16FlyString::from_raw_borrowed(single_class) };
     // SAFETY: Nothing borrows the element's classes.
     unsafe { core.class_names().append(class) };
+}
+
+/// Appends a multi-token `class` attribute to a brand-new detached element without running observers or callbacks.
+///
+/// # Safety
+///
+/// As for `rust_dom_append_detached_attribute_raw`, plus `classes` must point to `class_count` raw words of live
+/// AK::Utf16FlyString values borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_detached_class_attributes(
+    element: &NodeCell,
+    name: NonNull<QualifiedNameImpl>,
+    value: usize,
+    name_filter_bit: u64,
+    classes: *const usize,
+    class_count: usize,
+    class_filter_bits: u64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    debug_assert!(!element.is_connected() && element.parent().is_none());
+    // SAFETY: The caller passes its reference to the value.
+    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
+    // SAFETY: The caller keeps the name's parts alive for the call.
+    let name = hold_qualified_name(unsafe { name.as_ref() });
+    let core = element.element_core().expect("only an element has attributes");
+    core.subtree_name_filter_cell()
+        .set(core.subtree_name_filter() | name_filter_bit | class_filter_bits);
+    // SAFETY: Nothing borrows an attribute of the list.
+    unsafe { core.attribute_list().append(name, value) };
+    // SAFETY: `classes` holds `class_count` borrowed raw string identities kept live for the call.
+    let classes = unsafe { core::slice::from_raw_parts(classes, class_count) };
+    for &raw_class in classes {
+        // SAFETY: The caller keeps each class string alive for the call.
+        let class = unsafe { ak::Utf16FlyString::from_raw_borrowed(raw_class) };
+        // SAFETY: Nothing borrows the element's classes.
+        unsafe { core.class_names().append(class) };
+    }
 }
 
 /// Appends an `id` attribute to a brand-new detached element without running observers or callbacks.

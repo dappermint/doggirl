@@ -728,6 +728,7 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
     // that had an identity before this take-in are collected.
     GC::RootVector<GC::Ref<DOM::Element>> slottables_identified_earlier;
     size_t element_count = 0;
+    bool saw_slot = false;
     auto collect = [&](DOM::Node& node, TreeScopeID tree_scope) {
         node.set_style_arrival_pending(false);
         node.set_descendant_style_arrival_pending(false);
@@ -739,6 +740,7 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
             dom_order_arrivals.append(*element);
             ++element_count;
             if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
+                saw_slot = true;
                 HTML::assign_slottables_if_needed(*slot);
                 for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
                     if (auto* assigned = as_if<DOM::Element>(*slottable); assigned && assigned->style_node_id() != no_style_node)
@@ -851,7 +853,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
         return;
     StyleEngineFFI::style_engine_link_nodes_in_dom_order(style_engine.host(), dom_order_arrivals.span());
 
-    republish_assigned_slots_of(dom_order_arrivals);
+    if (document.has_shadow_roots() || saw_slot)
+        republish_assigned_slots_of(dom_order_arrivals);
 
     // What the insertion steps publish about a node under its identity waited for the identity (see Node::inserted()).
     auto focused_area = document.focused_area();
@@ -870,7 +873,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
     }
 
     // The top layer is published whole, naming only the members that have arrived.
-    if (any_of(arrivals, [](auto const& arrival) { auto* element = as_if<DOM::Element>(*arrival.node); return element && element->in_top_layer(); }))
+    if (document.has_top_layer_elements()
+        && any_of(arrivals, [](auto const& arrival) { auto* element = as_if<DOM::Element>(*arrival.node); return element && element->in_top_layer(); }))
         record_top_layer_changed(document);
 
     // The insertion that connected a subtree marked it for the layout tree build under the identity it did not have
@@ -1036,11 +1040,19 @@ static bool precedes_in_shadow_including_tree_order(DOM::Node const& a, DOM::Nod
 //               marks, which reach every child of each node on the path to one.
 static bool take_listed_arrival_roots(DOM::Document& document, GC::RootVector<GC::Ref<DOM::Node>> const& listed, GC::RootVector<PendingArrivalRoot, 16>& roots, HiddenChildArrivalDecision& decision)
 {
-    GC::RootVector<GC::Ref<DOM::Node>> found;
-    GC::RootHashTable<GC::Ref<DOM::Node>> seen;
+    GC::RootVector<GC::Ref<DOM::Node>, 4> found;
+    Optional<GC::RootHashTable<GC::Ref<DOM::Node>>> seen;
+    if (listed.size() > 4)
+        seen.emplace();
     for (auto node : listed) {
-        if (!node->is_connected() || !node->style_arrival_pending() || &node->document() != &document || seen.set(node) != HashSetResult::InsertedNewEntry)
+        if (!node->is_connected() || !node->style_arrival_pending() || &node->document() != &document)
             continue;
+        if (seen.has_value()) {
+            if (seen->set(node) != HashSetResult::InsertedNewEntry)
+                continue;
+        } else if (found.contains_slow(node)) {
+            continue;
+        }
         // A node in a subtree waiting to arrive arrives with it.
         bool in_waiting_subtree = false;
         for (auto* ancestor = node->parent_or_shadow_host(); ancestor; ancestor = ancestor->parent_or_shadow_host()) {
@@ -1052,9 +1064,11 @@ static bool take_listed_arrival_roots(DOM::Document& document, GC::RootVector<GC
         if (!in_waiting_subtree)
             found.append(node);
     }
-    quick_sort(found, [](auto const& a, auto const& b) {
-        return precedes_in_shadow_including_tree_order(*a, *b);
-    });
+    if (found.size() > 1) {
+        quick_sort(found, [](auto const& a, auto const& b) {
+            return precedes_in_shadow_including_tree_order(*a, *b);
+        });
+    }
     // The marks on the path to each subtree are cleared, and kept on the path to one whose children go on waiting.
     GC::RootVector<GC::Ref<DOM::Node>> waiting;
     for (auto node : found) {
@@ -1193,9 +1207,15 @@ static void publish_element_selector_features(StyleEngine& style_engine, DOM::El
     //     engine reads the attribute as it is.
     bool has_own_language = false;
     bool has_own_directionality = has_flag(kind.open_facts, ElementOpenFacts::OwnDirectionality);
-    for (auto const& attribute : element.attribute_list()) {
-        has_own_language |= attribute.name.local_name() == HTML::AttributeNames::lang;
-        has_own_directionality |= attribute.name.local_name() == HTML::AttributeNames::dir;
+    static u64 const lang_or_dir_filter_mask = DOM::Element::name_filter_bit(HTML::AttributeNames::lang)
+        | DOM::Element::name_filter_bit(HTML::AttributeNames::dir);
+    if ((element.subtree_name_filter() & lang_or_dir_filter_mask) != 0) {
+        for (auto const& attribute : element.attribute_list()) {
+            has_own_language |= attribute.name.local_name() == HTML::AttributeNames::lang;
+            has_own_directionality |= attribute.name.local_name() == HTML::AttributeNames::dir;
+        }
+    } else {
+        element.synchronize_all_attributes();
     }
 
     auto ask_local_link = SelectorMatching::AskLocalLink::Yes;
@@ -3308,10 +3328,11 @@ void record_element_attribute_changed(DOM::Element& element, Utf16FlyString cons
     if (name == HTML::AttributeNames::headingoffset || name == HTML::AttributeNames::headingreset)
         record_heading_levels_in_subtree(element);
 
-    // Attribute presence decides whether the element cascades presentational hints. Changing
-    // only a value cannot move that fact, except for an input's type, which also decides its
-    // box adjustments and whether it supports dimension attributes.
-    if (old_value.has_value() != new_value.has_value() || name == HTML::AttributeNames::type)
+    // Attribute changes only affect adjustment facts, construction facts, or box kinds for `type`,
+    // `<audio controls>`, and `contenteditable` (conditional SVG attributes republish via record_element_box_kind).
+    if (name == HTML::AttributeNames::type
+        || (name == HTML::AttributeNames::controls && element.namespace_uri() == Namespace::HTML && element.local_name() == HTML::TagNames::audio)
+        || name == HTML::AttributeNames::contenteditable)
         record_element_adjustment_facts(element);
 
     // What the replaced content of a form control or a canvas is sized from.

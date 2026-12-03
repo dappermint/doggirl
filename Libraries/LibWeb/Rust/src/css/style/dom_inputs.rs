@@ -20,11 +20,12 @@ use super::host_atoms;
 use super::index::{AttributeFact, StyleAtomID};
 use super::projection_writes::ElementArrivalFacts;
 use super::tree::StyleNodeID;
+use crate::dom::attributes::fly_string_of;
 use crate::dom::element::Element;
 use crate::dom::element_core::ELEMENT_INITIAL_STYLE_FEATURES_PENDING;
 use crate::dom::node::{Node, NodeCell};
 use crate::dom::node_core::NodeType;
-use crate::dom::strings::{FlyStringField, StringField};
+use crate::dom::strings::{BorrowedString, FlyStringField, StringField};
 use crate::render_state::{ArenaChange, DocumentHost};
 
 crate::stage::main_thread_ffi_entries!();
@@ -628,6 +629,53 @@ fn for_each_class_membership_change<T>(
             changed(class, true);
         }
     }
+}
+
+pub(crate) enum PlainAttributeStageResult {
+    Handled { staged_first_input: bool },
+    FallbackToCxx,
+}
+
+/// Stages a plain, non-namespaced attribute change directly in Rust when no C++ invalidation or `attr()` lookup is needed.
+pub(crate) fn try_record_plain_attribute_change(
+    element: Element<'_>,
+    is_published: bool,
+    local_name: usize,
+    new_value: Option<usize>,
+) -> PlainAttributeStageResult {
+    let Some((host, node)) = identified(element.node()) else {
+        return PlainAttributeStageResult::FallbackToCxx;
+    };
+    // SAFETY: Guaranteed by the caller.
+    let name = unsafe { host_atoms::intern_attribute_name(host, local_name, 0) };
+    if host_atoms::attribute_is_known_unread(host, name) {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { host_atoms::note_attribute_withheld(host, local_name, 0) };
+        return PlainAttributeStageResult::Handled {
+            staged_first_input: false,
+        };
+    }
+    if host_atoms::attribute_may_be_read_by_attr_function(host, name) {
+        return PlainAttributeStageResult::FallbackToCxx;
+    }
+    let value = new_value.map(|new_value| {
+        // SAFETY: The value lives for the call.
+        let value = fly_string_of(unsafe { BorrowedString::from_raw(new_value) });
+        // SAFETY: `value` lives for the call.
+        unsafe { host_atoms::intern_attribute_value(host, name, value.raw_identity()) }
+    });
+    let staged_first_input = stage_local_feature(
+        host,
+        is_published,
+        &FfiLocalFeatureDelta {
+            node: node.raw(),
+            feature_kind: FfiFeatureKind::Attribute,
+            name_atom: name.0,
+            new_kind: value.map_or(FfiFeatureValueKind::Absent, |_| FfiFeatureValueKind::Atom),
+            new_atom: value.map_or(0, |value| value.0),
+        },
+    );
+    PlainAttributeStageResult::Handled { staged_first_input }
 }
 
 /// Stages the element whose identity is `node` taking the value `value`, or none where it is gone, of its attribute in

@@ -18,6 +18,7 @@
 
 namespace AK {
 
+class Utf16FlyString;
 class Utf16String;
 
 }
@@ -210,6 +211,12 @@ public:
             view.m_length_in_code_points = length_in_code_points;
 
         return view;
+    }
+
+    ALWAYS_INLINE void set_precomputed_hash(Badge<Utf16FlyString>, u32 hash) const
+    {
+        atomic_store(&m_header.hash, hash, memory_order_relaxed);
+        atomic_fetch_or(&m_header.flags, static_cast<u32>(HasHash), memory_order_release);
     }
 
     ALWAYS_INLINE void mark_as_fly_string(Badge<Utf16FlyString>) const { atomic_fetch_or(&m_header.flags, static_cast<u32>(IsFlyString), memory_order_release); }

@@ -694,12 +694,35 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
     }
 }
 
+static bool is_svg_paint_resource_root(SVGElement const& element)
+{
+    return is<SVGGradientElement>(element) || is<SVGPatternElement>(element) || is<SVGFilterElement>(element);
+}
+
+static void refresh_is_inside_svg_paint_resource_subtree(SVGElement& root)
+{
+    auto compute_for = [](SVGElement const& element) {
+        if (is_svg_paint_resource_root(element))
+            return true;
+        if (auto const* svg_parent = as_if<SVGElement>(element.parent_element().ptr()))
+            return svg_parent->is_inside_svg_paint_resource();
+        return false;
+    };
+    root.set_is_inside_svg_paint_resource(compute_for(root));
+    root.for_each_in_subtree_of_type<SVGElement>([&](SVGElement& descendant) {
+        descendant.set_is_inside_svg_paint_resource(compute_for(descendant));
+        return TraversalDecision::Continue;
+    });
+}
+
 bool SVGElement::describes_svg_paint_resource() const
 {
     if (!document().has_svg_paint_resource_element())
         return false;
+    if (is_connected())
+        return is_inside_svg_paint_resource();
     for (auto const* element = this; element; element = as_if<SVGElement>(element->parent_element().ptr())) {
-        if (is<SVGGradientElement>(*element) || is<SVGPatternElement>(*element) || is<SVGFilterElement>(*element))
+        if (is_svg_paint_resource_root(*element))
             return true;
     }
     return false;
@@ -730,8 +753,11 @@ void SVGElement::note_svg_paint_resource_description_may_have_changed()
 void SVGElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
 {
     Base::moved_from(is_subtree_root, old_ancestor);
+    bool was_inside = is_inside_svg_paint_resource();
+    if (document().has_svg_paint_resource_element() && is_subtree_root == IsSubtreeRoot::Yes)
+        refresh_is_inside_svg_paint_resource_subtree(*this);
     auto const* old_svg_ancestor = as_if<SVGElement>(old_ancestor.ptr());
-    if (describes_svg_paint_resource() || (old_svg_ancestor && old_svg_ancestor->describes_svg_paint_resource()))
+    if (was_inside || describes_svg_paint_resource() || (old_svg_ancestor && old_svg_ancestor->describes_svg_paint_resource()))
         document().note_svg_paint_resources_changed();
 }
 
@@ -739,7 +765,7 @@ void SVGElement::adopted_from(DOM::Document& old_document)
 {
     Base::adopted_from(old_document);
     m_presentation_attribute_style.clear();
-    if (is<SVGGradientElement>(*this) || is<SVGPatternElement>(*this) || is<SVGFilterElement>(*this))
+    if (is_svg_paint_resource_root(*this))
         document().set_has_svg_paint_resource_element();
 }
 
@@ -754,6 +780,13 @@ void SVGElement::inserted()
 {
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
+
+    bool inside_paint_resource = is_svg_paint_resource_root(*this);
+    if (!inside_paint_resource && document().has_svg_paint_resource_element()) {
+        if (auto const* svg_parent = as_if<SVGElement>(parent_element().ptr()))
+            inside_paint_resource = svg_parent->is_inside_svg_paint_resource();
+    }
+    set_is_inside_svg_paint_resource(inside_paint_resource);
 
     update_use_elements_that_reference_this();
     note_svg_paint_resource_description_may_have_changed();
@@ -817,6 +850,7 @@ void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor,
 {
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
     note_svg_paint_resource_description_may_have_changed();
+    set_is_inside_svg_paint_resource(is_svg_paint_resource_root(*this));
 
     auto is_use_element_shadow_root = [](Node& node) {
         auto* shadow_root = as_if<DOM::ShadowRoot>(node);

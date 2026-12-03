@@ -123,6 +123,10 @@ bool SVGGraphicsElement::conditional_processing_attributes_evaluate_to_true() co
 {
     if (!has_attributes())
         return true;
+    static u64 const conditional_processing_filter_mask = Element::name_filter_bit(AttributeNames::requiredExtensions)
+        | Element::name_filter_bit(AttributeNames::systemLanguage);
+    if ((subtree_name_filter() & conditional_processing_filter_mask) == 0)
+        return true;
     // If the attribute is not present, then it implicitly evaluates to "true".
     if (auto required_extensions = get_attribute_ns({}, AttributeNames::requiredExtensions); required_extensions.has_value() && !required_extensions_evaluate_to_true(*required_extensions))
         return false;

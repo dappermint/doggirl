@@ -34,6 +34,10 @@ impl VisualContextBoxDirtyKind {
 pub struct BoxDirtyBits(u16);
 
 impl BoxDirtyBits {
+    pub const fn of(kind: VisualContextBoxDirtyKind) -> Self {
+        Self(kind.bit())
+    }
+
     pub fn insert(&mut self, kind: VisualContextBoxDirtyKind) {
         self.0 |= kind.bit();
     }

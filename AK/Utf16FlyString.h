@@ -233,8 +233,8 @@ private:
     {
     }
 
-    template<typename ViewType>
-    static Optional<Utf16FlyString> create_fly_string_from_cache(ViewType const&);
+    template<typename ViewType, typename CreateFn>
+    static Utf16FlyString intern_with_matching_hash(ViewType const&, CreateFn&&);
 
     Detail::Utf16StringBase m_data;
 };

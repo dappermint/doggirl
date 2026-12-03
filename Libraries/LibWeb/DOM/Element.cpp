@@ -1023,6 +1023,8 @@ CSS::ElementBoxKind Element::box_kind() const
 
 bool Element::attribute_is_presentational_hint(Utf16FlyString const& name) const
 {
+    if (auto const* svg_element = as_if<SVG::SVGElement>(*this))
+        return svg_element->is_presentational_hint(name);
     return RustFFI::rust_dom_element_is_presentational_hint(this, name.raw_identity());
 }
 

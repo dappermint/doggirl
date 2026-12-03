@@ -69,57 +69,60 @@ void did_destroy_utf16_fly_string_data(Badge<Detail::Utf16StringData>, Detail::U
 
 }
 
-template<typename ViewType>
-Optional<Utf16FlyString> Utf16FlyString::create_fly_string_from_cache(ViewType const& string)
+template<typename ViewType, typename CreateFn>
+Utf16FlyString Utf16FlyString::intern_with_matching_hash(ViewType const& string, CreateFn&& create_string)
 {
     if (string.is_empty())
         return {};
 
     if constexpr (IsSame<ViewType, StringView>) {
-        if (string.length() <= Detail::MAX_SHORT_STRING_BYTE_COUNT && string.is_ascii())
-            return Utf16String::from_utf8_without_validation(string);
+        if (string.length() <= Detail::MAX_SHORT_STRING_BYTE_COUNT)
+            return from_ascii_short_string_without_validation(string.characters_without_null_termination(), string.length());
     } else {
         if (string.length_in_code_units() <= Detail::MAX_SHORT_STRING_BYTE_COUNT && string.is_ascii())
-            return Utf16String::from_utf16(string);
+            return Utf16FlyString { Detail::Utf16StringBase { Utf16String::from_utf16(string) } };
     }
 
     auto const hash = string.hash();
     auto& shard = utf16_fly_string_table().shard_for(hash);
     MutexLocker locker { shard.mutex };
 
-    auto it = shard.strings.find(hash, [&](auto const& entry) { return *entry == string; });
-    if (it != shard.strings.end() && (*it)->try_ref())
+    if (auto it = shard.strings.find(hash, [&](auto const& entry) { return *entry == string; }); it != shard.strings.end() && (*it)->try_ref())
         return Utf16FlyString { Detail::Utf16StringBase(adopt_ref(**it)) };
 
-    return {};
+    Utf16String created = create_string(string);
+    if (created.has_short_ascii_storage())
+        return Utf16FlyString { Detail::Utf16StringBase { move(created) } };
+
+    auto const* data = created.data({});
+    data->set_precomputed_hash({}, hash);
+    shard.strings.set(data);
+    data->mark_as_fly_string({});
+    return Utf16FlyString { Detail::Utf16StringBase { move(created) } };
 }
 
 Utf16FlyString Utf16FlyString::from_utf8(StringView string)
 {
-    if (auto result = create_fly_string_from_cache(string); result.has_value())
-        return result.release_value();
+    if (string.is_ascii())
+        return intern_with_matching_hash(string, [](StringView s) { return Utf16String::from_ascii_without_validation(s.bytes()); });
     return Utf16String::from_utf8(string);
 }
 
 Utf16FlyString Utf16FlyString::from_ascii_without_validation(StringView string)
 {
-    if (auto result = create_fly_string_from_cache(string); result.has_value())
-        return result.release_value();
-    return Utf16String::from_ascii_without_validation(string.bytes());
+    return intern_with_matching_hash(string, [](StringView s) { return Utf16String::from_ascii_without_validation(s.bytes()); });
 }
 
 Utf16FlyString Utf16FlyString::from_utf8_without_validation(StringView string)
 {
-    if (auto result = create_fly_string_from_cache(string); result.has_value())
-        return result.release_value();
+    if (string.is_ascii())
+        return intern_with_matching_hash(string, [](StringView s) { return Utf16String::from_ascii_without_validation(s.bytes()); });
     return Utf16String::from_utf8_without_validation(string);
 }
 
 Utf16FlyString Utf16FlyString::from_utf16(Utf16View const& string)
 {
-    if (auto result = create_fly_string_from_cache(string); result.has_value())
-        return result.release_value();
-    return Utf16String::from_utf16(string);
+    return intern_with_matching_hash(string, [](Utf16View const& s) { return Utf16String::from_utf16(s); });
 }
 
 Utf16FlyString::Utf16FlyString(Utf16String const& string)

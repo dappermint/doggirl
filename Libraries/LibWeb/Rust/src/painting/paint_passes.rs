@@ -937,6 +937,7 @@ pub(crate) fn update_accumulated_visual_contexts(
             structural_epoch_changed: outcome.structural_epoch_changed,
             requires_display_list_recording: outcome.requires_display_list_recording,
             tombstoned_any_node: false,
+            scroll_or_sticky_changed: false,
         };
         trace.finish_update(header, asked_scope, VisualContextUpdateScope::FreshTree, &delta, |_| {
             (None, false)

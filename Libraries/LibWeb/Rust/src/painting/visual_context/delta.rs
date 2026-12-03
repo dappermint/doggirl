@@ -9,6 +9,7 @@ pub struct VisualContextTreeDelta {
     pub structural_epoch_changed: bool,
     pub requires_display_list_recording: bool,
     pub tombstoned_any_node: bool,
+    pub scroll_or_sticky_changed: bool,
 }
 
 impl VisualContextTreeDelta {

@@ -259,6 +259,15 @@ public:
         VERIFY(!is_connected() && !parent());
         RustFFI::rust_dom_append_detached_single_class_attribute(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw(), name_filter_bit, single_class.raw_identity(), single_class_filter_bit);
     }
+    void append_class_attributes_from_detached_parser(QualifiedName const& name, Utf16String value, u64 name_filter_bit, ReadonlySpan<Utf16FlyString> classes, u64 class_filter_bits)
+    {
+        VERIFY(!is_connected() && !parent());
+        VERIFY(!classes.is_empty() && classes.size() <= 4);
+        size_t raw_classes[4];
+        for (size_t i = 0; i < classes.size(); ++i)
+            raw_classes[i] = static_cast<size_t>(classes[i].raw_identity());
+        RustFFI::rust_dom_append_detached_class_attributes(this, const_cast<QualifiedName::Impl*>(name.identity()), move(value).into_raw(), name_filter_bit, raw_classes, classes.size(), class_filter_bits);
+    }
     void append_id_attribute_from_detached_parser(QualifiedName const& name, Utf16String value, u64 name_filter_bit)
     {
         VERIFY(!is_connected() && !parent());
@@ -854,6 +863,9 @@ public:
     Optional<Directionality> directionality_unless_from_parent() const;
     bool is_auto_directionality_form_associated_element() const;
 
+    bool is_inside_svg_paint_resource() const { return m_is_inside_svg_paint_resource; }
+    void set_is_inside_svg_paint_resource(bool value) { m_is_inside_svg_paint_resource = value; }
+
     Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
     Optional<Utf16FlyString> name() const;
 
@@ -1095,6 +1107,7 @@ private:
     // Whether the style attribute was set while the element was not connected, so that whether Content Security
     // Policy blocks it is decided when the element is inserted.
     bool m_style_attribute_awaits_content_security_policy_check : 1 { false };
+    bool m_is_inside_svg_paint_resource : 1 { false };
 
     // https://dom.spec.whatwg.org/#concept-element-custom-element-state
     CustomElementState m_custom_element_state { CustomElementState::Undefined };
