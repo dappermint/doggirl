@@ -4,7 +4,7 @@
 
 doggirl is [dappermint](https://github.com/dappermint)'s hard fork of [ladybird](https://github.com/LadybirdBrowser/ladybird), an independent web browser built around its own standards-based engine. the fork focuses on browser performance and interaction latency. it keeps ladybird's [multi-process architecture](Documentation/ProcessArchitecture.md) and works on hot paths in the javascript engine, layout, style and rendering
 
-v0.4.2 speeds up selected javascript calls, prototype property lookups and number parsing. [release history](https://github.com/dappermint/doggirl/releases)
+v0.4.3 merges upstream ladybird up to `f51c0b9eae`, restores the fork's gc, dom, style and layout fast paths, and adds aarch64 jit, render sync, paint preparation, svg text path and inline layout optimisations. [release history](https://github.com/dappermint/doggirl/releases)
 
 > [!IMPORTANT]
 > doggirl is pre-alpha. expect compatibility gaps and crashes
@@ -14,13 +14,13 @@ v0.4.2 speeds up selected javascript calls, prototype property lookups and numbe
 the nix flake installs a prebuilt macOS bundle on `aarch64-darwin` using a SHA-256 pin. try the release without installing it
 
 ```sh
-nix run github:dappermint/doggirl/v0.4.2#doggirl
+nix run github:dappermint/doggirl/v0.4.3#doggirl
 ```
 
 install the same release in your user profile
 
 ```sh
-nix profile install github:dappermint/doggirl/v0.4.2#doggirl
+nix profile install github:dappermint/doggirl/v0.4.3#doggirl
 doggirl
 ```
 
@@ -29,7 +29,7 @@ doggirl
 pin the release in your `flake.nix` inputs
 
 ```nix
-inputs.doggirl.url = "github:dappermint/doggirl/v0.4.2";
+inputs.doggirl.url = "github:dappermint/doggirl/v0.4.3";
 ```
 
 add `doggirl` to your `outputs` arguments. add the module and option below to your existing `nix-darwin` configuration's `modules` list
@@ -45,6 +45,17 @@ modules = [
 apply your configuration with `sudo darwin-rebuild switch --flake .#my-mac`, using your configuration name in place of `my-mac`. the module installs the prebuilt bundle and exposes settings for profiles and launch flags. [nix module options](Documentation/Nix.md)
 
 for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environment.systemPackages` or `home.packages`
+
+## v0.4.3 test results
+
+| check | result |
+| --- | --- |
+| libweb | 20,954 passed, 118 skipped, 1 failed, 1 timed out, 0 crashed (both intermittent timing cases passed 3/3 on solo rerun) |
+| libjs runtime | 9,305 passed and 3 expected failures, with the same counts under moving gc |
+| libjs ast, bytecode and jit | 101 ast and 171 bytecode files passed. all 810 jit stress tests and 102 ir tests passed |
+| nix on apple silicon | 7 flake checks passed. the installed browser passed checks for http, javascript, flex layout, canvas and about-page audio |
+
+[full test results](https://github.com/dappermint/doggirl/releases/download/v0.4.3/test-results.json)
 
 ## v0.4.2 test results
 
@@ -69,6 +80,22 @@ for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environmen
 all 59 libweb cases that failed or crashed in v0.4.0 passed in v0.4.1. [test results](https://github.com/dappermint/doggirl/releases/download/v0.4.1/test-results.json)
 
 ## speedometer 3.1
+
+### v0.4.3 against v0.4.2, upstream, chromium and firefox
+
+| browser | median score | launch range |
+| --- | ---: | ---: |
+| doggirl v0.4.3 | 34.00 | 33.76 to 34.07 |
+| doggirl v0.4.2 | 33.58 | 32.98 to 33.97 |
+| upstream ladybird `690336455f` | 22.96 | 21.49 to 23.08 |
+| chromium 160.0.8190.0 | 47.46 | 47.21 to 47.69 |
+| firefox 161.0 | 51.91 | 51.58 to 52.55 |
+
+across matched blocks, v0.4.3 scored +1.21% against v0.4.2 (95% confidence interval -0.22% to +2.66%) and +49.82% against upstream. it reached 71.6% of chromium's score (95% confidence interval 71.0% to 72.2%)
+
+all five builds ran on the same apple m5 pro with macOS 27.3 on 3 december 2026. each build occupied each launch position once across five blocks. scored launches used fresh headless profiles, a 1280 × 900 css-pixel viewport at scale 1 and ten complete iterations. the harness excluded 1 failed block before retrying
+
+[raw runs and build hashes](https://github.com/dappermint/doggirl/releases/download/v0.4.3/speedometer-3.1.json)
 
 ### v0.4.2 against v0.4.1, upstream, chromium and firefox
 
