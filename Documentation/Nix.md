@@ -150,6 +150,10 @@ Add the flake input and import `doggirl.darwinModules.default`:
               };
 
               permissions = {
+                camera = {
+                  policy = "ask";
+                  sites."https://meet.example.com" = "allow";
+                };
                 geolocation.policy = "block";
                 microphone = {
                   policy = "ask";

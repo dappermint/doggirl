@@ -100,6 +100,7 @@
   ];
 
   permissionNames = [
+    "camera"
     "geolocation"
     "microphone"
     "notifications"
@@ -154,6 +155,13 @@
     "vulkan_video.system_ffmpeg.direct_export"
     "vulkan_video.system_ffmpeg.h264"
     "vulkan_video.system_ffmpeg.h265"
+    "vaapi_video"
+    "vaapi_video.bundled_ffmpeg"
+    "vaapi_video.bundled_ffmpeg.vp9"
+    "vaapi_video.bundled_ffmpeg.av1"
+    "vaapi_video.system_ffmpeg"
+    "vaapi_video.system_ffmpeg.h264"
+    "vaapi_video.system_ffmpeg.h265"
   ];
 
   # Exact mapping from Nix option names under configVariables to Ladybird's

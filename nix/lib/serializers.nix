@@ -184,6 +184,9 @@ let
           siteFilters = autoplaySiteFilters;
         };
 
+        camera = {
+          inherit (profile.permissions.camera) policy;
+        };
         geolocation = {
           inherit (profile.permissions.geolocation) policy;
         };

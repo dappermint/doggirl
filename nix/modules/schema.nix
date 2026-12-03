@@ -539,6 +539,12 @@ let
             '';
           };
 
+          camera = mkOption {
+            type = permissionSectionType "camera";
+            default = { };
+            description = "Camera permission default policy and per-origin decisions.";
+          };
+
           geolocation = mkOption {
             type = permissionSectionType "geolocation";
             default = { };

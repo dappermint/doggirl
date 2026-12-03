@@ -174,6 +174,12 @@ let
       };
     };
     permissions = {
+      camera = {
+        policy = "ask";
+        sites = {
+          "https://meet.example.org" = "allow";
+        };
+      };
       geolocation = {
         policy = "block";
         sites = {
@@ -520,6 +526,7 @@ in
             "browsingBehavior",
             "searchEngine",
             "autoplay",
+            "camera",
             "geolocation",
             "microphone",
             "notifications",
@@ -578,6 +585,7 @@ in
         assert len(settings["searchEngine"]["custom"]) == 2
         assert settings["autoplay"]["policy"] == "block-audio-and-video"
         assert len(settings["autoplay"]["siteFilters"]) == 2
+        assert settings["camera"] == {"policy": "ask"}
         assert settings["geolocation"] == {"policy": "block"}
         assert settings["microphone"] == {"policy": "ask"}
         assert settings["notifications"] == {"policy": "block"}
@@ -616,7 +624,7 @@ in
         perms = json.loads(Path(dev["permissionsFile"]).read_text())
         assert perms["version"] == 1
         assert perms["embargoes"] == []
-        assert len(perms["decisions"]) == 4
+        assert len(perms["decisions"]) == 5
         for decision in perms["decisions"]:
             assert set(decision.keys()) == {"origin", "permission", "decision"}
             assert decision["permission"] in constants["permissionNames"]
