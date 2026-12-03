@@ -189,6 +189,12 @@ pub extern "C" fn document_host_visual_contexts_need_update(host: &DocumentHost)
     host.paint_preparation().visual_contexts_need_update.get()
 }
 
+/// Whether `host`'s document currently holds any published compositor animations on its visual context tree.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_has_published_compositor_animations(host: &DocumentHost) -> bool {
+    host.has_published_compositor_animations()
+}
+
 /// Notes that the visual context tree of `host`'s document changed in a way the compositor has not been sent.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_note_visual_context_tree_needs_compositor_update(host: &DocumentHost) {
@@ -400,10 +406,11 @@ pub(super) fn apply_walk_assignments(
     arena: &mut crate::layout::LayoutNodeArena,
     outcome: &mut crate::painting::visual_context::incremental::IncrementalUpdateOutcome,
 ) {
-    let mut paintable_rows = arena.paintable_rows_mut();
-    for assignment in std::mem::take(&mut outcome.assignments) {
-        assignment.apply(&mut paintable_rows);
-    }
+    arena.with_paintable_rows_mut(|paintable_rows| {
+        for assignment in std::mem::take(&mut outcome.assignments) {
+            assignment.apply(paintable_rows);
+        }
+    });
 }
 
 /// Marks the entry the event loop calls between two tasks to take a finished recording in.

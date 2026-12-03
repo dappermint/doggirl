@@ -649,6 +649,23 @@ impl DocumentHost {
         self.lanes_taken_in.get().is_some()
     }
 
+    /// Whether the hover plan for an animation-free rendering update can seal its read-only frame on the render
+    /// owner as `seal_plan` runs, avoiding a synchronous main-thread `host.run` reclaim after commit.
+    pub(crate) fn can_seal_hover_on_render_side(&self) -> bool {
+        if !self.changes.is_empty()
+            || self.in_job.get()
+            || self.away.borrow().is_some()
+            || self.waits_for_frame.get()
+            || self.flown_style.borrow().is_some()
+        {
+            return false;
+        }
+        let seed = self.seed.take();
+        let has_seed = seed.is_some();
+        self.seed.set(seed);
+        !has_seed
+    }
+
     /// Hands `plan` to the lane of the frame the host presented last, or none, for the tasks after the rendering update
     /// with the serial number `update`. The plan of an update that sealed after a later one took the lanes in leaves them
     /// waiting for that one's.

@@ -674,12 +674,6 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     inputs.has_navigable_container_with_composited_context = reconcile_navigable_container_paint_facts(read, document);
     inputs.surface_clear_color = surface_clear_color;
     if (auto navigable = document.navigable()) {
-        bool viewport_keeps_horizontal_scrolls = false;
-        bool viewport_keeps_vertical_scrolls = false;
-        if (auto* viewport_box = document.layout_node(read)) {
-            viewport_keeps_horizontal_scrolls = Painting::box_ending_scroll_chain(*viewport_box, 1, 0) == viewport_box;
-            viewport_keeps_vertical_scrolls = Painting::box_ending_scroll_chain(*viewport_box, 0, 1) == viewport_box;
-        }
         inputs.has_async_scrolling_metadata = true;
         inputs.async_scrolling_metadata = {
             .has_document_id = true,
@@ -688,8 +682,8 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
             .wheel_event_listener_state_generation = navigable->page().wheel_event_listener_state_generation(),
             .has_blocking_wheel_event_listeners = wheel_event_region_state.has_blocking_wheel_event_listeners,
             .has_blocking_wheel_event_region_covering_viewport = wheel_event_region_state.has_blocking_wheel_event_region_covering_viewport,
-            .viewport_keeps_horizontal_scrolls = viewport_keeps_horizontal_scrolls,
-            .viewport_keeps_vertical_scrolls = viewport_keeps_vertical_scrolls,
+            .viewport_keeps_horizontal_scrolls = false,
+            .viewport_keeps_vertical_scrolls = false,
             .device_pixels_per_css_pixel = device_pixels_per_css_pixel,
         };
     }

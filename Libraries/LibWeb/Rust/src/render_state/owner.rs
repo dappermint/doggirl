@@ -357,6 +357,43 @@ pub(super) fn with_lanes<R>(
     })
 }
 
+/// On the owner: runs `job` on the render state and lanes of `document`, where a job made its render state.
+pub(super) fn with_state_and_lanes<R>(
+    document: DocumentId,
+    job: impl FnOnce(&mut RenderState, &mut Option<super::clock::LaneSlot>) -> R,
+) -> Option<R> {
+    hold(|| {
+        let (state_ptr, job_runs_on_state_ptr, lanes_ptr) = with_states(|states| {
+            let entry = states.get(&document)?;
+            Some((
+                entry.state.get(),
+                std::ptr::from_ref(&entry.job_runs_on_state),
+                std::ptr::from_ref(&entry.lanes),
+            ))
+        })?;
+        // SAFETY: The entry stays boxed in the map until a job retires it, which no job of the document runs inside of.
+        let job_runs_on_state = unsafe { &*job_runs_on_state_ptr };
+        assert!(
+            !job_runs_on_state.replace(true),
+            "a job reached the render state of its own document again"
+        );
+        struct JobEnds<'a>(&'a Cell<bool>);
+        impl Drop for JobEnds<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _job_ends = JobEnds(job_runs_on_state);
+        // SAFETY: As above.
+        let lanes = unsafe { &*lanes_ptr };
+        let mut taken = lanes.take();
+        // SAFETY: As above, and the assertion makes this the only reference to the state while the job runs.
+        let answer = job(unsafe { &mut *state_ptr }, &mut taken);
+        lanes.set(taken);
+        Some(answer)
+    })
+}
+
 /// On the owner: drops the render state of `document`, where a job made one, and its lanes.
 pub(super) fn retire(document: DocumentId) {
     hold(|| {

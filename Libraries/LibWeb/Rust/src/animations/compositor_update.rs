@@ -352,6 +352,10 @@ pub(crate) struct ForcedCompositorFrames {
 }
 
 impl ForcedCompositorFrames {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.effects_layers.boxes.is_empty() && self.background_colors.boxes.is_empty()
+    }
+
     fn of_kind(&self, kind: FfiCompositorFrameKind) -> &ForcedFrames {
         match kind {
             FfiCompositorFrameKind::EffectsLayer => &self.effects_layers,

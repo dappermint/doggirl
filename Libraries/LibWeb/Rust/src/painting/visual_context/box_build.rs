@@ -77,7 +77,21 @@ impl PaintableVisualContextAssignment {
             }
             None => (false, false),
         };
-        {
+        let data_changed = {
+            let current = layout_arena.paintable_data(self.slot);
+            current.establishes_stacking_context != self.record.stacking_context.establishes_stacking_context
+                || current.own_scroll_node_index != self.own_scroll_node_index
+                || current.node_identity != self.node_identity
+                || current.has_accumulated_visual_context != self.has_accumulated_visual_context
+                || current.accumulated_visual_context != self.accumulated_visual_context
+                || current.accumulated_visual_context_for_descendants
+                    != self.accumulated_visual_context_for_descendants
+                || current.has_flag(PaintableFlag::HasNonInvertibleCssTransform)
+                    != self.has_non_invertible_css_transform
+                || current.has_flag(PaintableFlag::HiddenByEmptySvgMaskOrClip)
+                    != self.hidden_by_empty_svg_mask_or_clip
+        };
+        if data_changed {
             let mut data = layout_arena.paintable_data_mut(self.slot);
             data.establishes_stacking_context = self.record.stacking_context.establishes_stacking_context;
             data.own_scroll_node_index = self.own_scroll_node_index;

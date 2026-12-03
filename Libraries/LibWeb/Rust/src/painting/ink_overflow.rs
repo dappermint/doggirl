@@ -879,43 +879,44 @@ impl crate::layout::LayoutNodeArena {
             .map(|node| (self.node_pre_order_label(node), node.index))
             .collect();
         ordered.sort_unstable_by_key(|&(label, _)| label);
-        let mut source = self.paintable_rows_mut();
-        // Warm ancestors before descendants: a first layout requests every row, and resolving
-        // absolute geometry in the reverse order would repeatedly walk their containing blocks.
-        for &(_, index) in &ordered {
-            paintable_geometry::absolute_rect(&source, NodeSlotId { index });
-        }
-        // Reversing ascending pre-order produces a valid descending max-heap in place.
-        ordered.reverse();
-        let mut queue = std::collections::BinaryHeap::from(ordered);
-        let mut scratch_met = crate::fast_hash::FastSet::default();
-        let mut recalculated = 0;
-        while let Some((_, index)) = queue.pop() {
-            let node = NodeSlotId { index };
-            let index = node.slot_index() as usize;
-            source.paintable_rows.ink_overflow_dirty[index] = false;
-            let ink = recalculated_ink_overflow(&source, state, node, &mut scratch_met);
-            recalculated += 1;
-            let hit_test_bounds_of_lines = hit_test_bounds_of_lines(&source, node);
-            if hit_test_bounds_of_lines.is_some() || source.committed_side_data(node).hit_test_bounds_of_lines.is_some()
-            {
-                source.committed_side_data_mut(node).hit_test_bounds_of_lines = hit_test_bounds_of_lines;
+        let recalculated = self.with_paintable_rows_mut(|source| {
+            // Warm ancestors before descendants: a first layout requests every row, and resolving
+            // absolute geometry in the reverse order would repeatedly walk their containing blocks.
+            for &(_, index) in &ordered {
+                paintable_geometry::absolute_rect(source, NodeSlotId { index });
             }
-            let store = &mut source.paintable_rows;
-            if store.ink_overflow.get(index).is_some_and(|previous| *previous == ink) {
-                continue;
+            // Reversing ascending pre-order produces a valid descending max-heap in place.
+            ordered.reverse();
+            let mut queue = std::collections::BinaryHeap::from(ordered);
+            let mut scratch_met = crate::fast_hash::FastSet::default();
+            let mut recalculated = 0;
+            while let Some((_, index)) = queue.pop() {
+                let node = NodeSlotId { index };
+                let index = node.slot_index() as usize;
+                source.paintable_rows.ink_overflow_dirty[index] = false;
+                let ink = recalculated_ink_overflow(source, state, node, &mut scratch_met);
+                recalculated += 1;
+                let hit_test_bounds_of_lines = hit_test_bounds_of_lines(source, node);
+                if source.committed_side_data(node).hit_test_bounds_of_lines != hit_test_bounds_of_lines {
+                    source.committed_side_data_mut(node).hit_test_bounds_of_lines = hit_test_bounds_of_lines;
+                }
+                let store = &mut source.paintable_rows;
+                if store.ink_overflow.get(index).is_some_and(|previous| *previous == ink) {
+                    continue;
+                }
+                store.ink_overflow.grow_to(index + 1);
+                store.ink_overflow.set(index, ink);
+                store.ink_overflow_stamp = crate::cow_column::new_edit_token();
+                let block = source.paintable_data(node).containing_block;
+                if source.slot_is_live(block)
+                    && source.paintable_row_is_populated(block)
+                    && source.paintable_rows.mark_ink_overflow_dirty(block)
+                {
+                    queue.push((source.node_pre_order_label(block), block.index));
+                }
             }
-            store.ink_overflow.grow_to(index + 1);
-            store.ink_overflow.set(index, ink);
-            store.ink_overflow_stamp = crate::cow_column::new_edit_token();
-            let block = source.paintable_data(node).containing_block;
-            if source.slot_is_live(block)
-                && source.paintable_row_is_populated(block)
-                && source.paintable_rows.mark_ink_overflow_dirty(block)
-            {
-                queue.push((source.node_pre_order_label(block), block.index));
-            }
-        }
+            recalculated
+        });
         recalculated
     }
 

@@ -110,6 +110,7 @@ pub unsafe extern "C" fn render_state_seal_clock_plan(
         if elements.is_empty()
             && round.is_some()
             && let Some(hover) = &mut hover
+            && !host.can_seal_hover_on_render_side()
         {
             host.run(read, false, |state| hover.seal_read_only_frame(state));
         }

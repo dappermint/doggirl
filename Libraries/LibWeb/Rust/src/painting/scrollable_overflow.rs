@@ -132,8 +132,9 @@ impl LayoutNodeArena {
         if had_scrollable_overflow != has_scrollable_overflow {
             self.scrollable_overflow.scrollability_changed = true;
             self.note_paint_change(node, RowPaintChange::EVERYTHING_IT_PAINTS);
-            self.paintable_rows_mut()
-                .note_paint_change_in_paint_subtree(node, RowPaintChange::SCROLL_METADATA);
+            self.with_paintable_rows_mut(|rows| {
+                rows.note_paint_change_in_paint_subtree(node, RowPaintChange::SCROLL_METADATA);
+            });
             self.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::ScrollableOverflowFlipped);
         }
     }

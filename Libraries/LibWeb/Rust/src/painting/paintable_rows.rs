@@ -276,6 +276,7 @@ pub(crate) struct PaintableRowStore {
     pub(crate) stacking_context_roots_flagged_for_resort: Vec<NodeSlotId>,
     line_roots_needing_fragment_ownership: Vec<NodeSlotId>,
     absolute_rect_memo_epoch: u64,
+    absolute_rect_memo: ReusableAbsoluteRectMemo,
     committed_fragment_links: CowColumn<CommittedFragmentLinkSlot, PAINTABLE_SLOTS_PER_CHUNK>,
     image_map_areas: crate::painting::image_map_areas::ImageMapAreaColumn,
     unique_node_ids: UniqueNodeIdColumn,
@@ -318,8 +319,23 @@ pub(crate) struct PaintableRows<Arena> {
     absolute_rects: RefCell<crate::painting::record::recorder_state::AbsoluteRectMemo>,
 }
 
+#[derive(Default)]
+struct ReusableAbsoluteRectMemo(crate::painting::record::recorder_state::AbsoluteRectMemo);
+
+impl Clone for ReusableAbsoluteRectMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 pub(crate) type PaintableRowsRef<'a> = PaintableRows<&'a LayoutNodeArena>;
 pub(crate) type PaintableRowsMut<'a> = PaintableRows<&'a mut LayoutNodeArena>;
+
+impl<Arena> PaintableRows<Arena> {
+    pub(crate) fn into_absolute_rects(self) -> crate::painting::record::recorder_state::AbsoluteRectMemo {
+        self.absolute_rects.into_inner()
+    }
+}
 
 impl Clone for PaintableRowsRef<'_> {
     fn clone(&self) -> Self {
@@ -788,6 +804,41 @@ impl LayoutNodeArena {
         }
     }
 
+    pub(crate) fn paintable_rows_with_memo(
+        &self,
+        memo: crate::painting::record::recorder_state::AbsoluteRectMemo,
+    ) -> PaintableRowsRef<'_> {
+        PaintableRows {
+            arena: self,
+            absolute_rects: RefCell::new(memo),
+        }
+    }
+
+    pub(crate) fn take_reusable_absolute_rect_memo(
+        &mut self,
+    ) -> crate::painting::record::recorder_state::AbsoluteRectMemo {
+        std::mem::take(&mut self.paintable_rows.absolute_rect_memo.0)
+    }
+
+    pub(crate) fn restore_reusable_absolute_rect_memo(
+        &mut self,
+        memo: crate::painting::record::recorder_state::AbsoluteRectMemo,
+    ) {
+        self.paintable_rows.absolute_rect_memo.0 = memo;
+    }
+
+    pub(crate) fn with_paintable_rows_mut<R>(&mut self, f: impl FnOnce(&mut PaintableRowsMut<'_>) -> R) -> R {
+        let memo = self.take_reusable_absolute_rect_memo();
+        let mut rows = PaintableRows {
+            arena: self,
+            absolute_rects: RefCell::new(memo),
+        };
+        let result = f(&mut rows);
+        let PaintableRows { arena, absolute_rects } = rows;
+        arena.restore_reusable_absolute_rect_memo(absolute_rects.into_inner());
+        result
+    }
+
     /// The layout tree's shape and paint facts, the paintable rows and the columns read beside them
     /// as they are now. The live columns go on being written, copying only the
     /// chunks the publication shares.
@@ -1069,24 +1120,31 @@ impl LayoutNodeArena {
             index,
             (!node_handles.is_empty()).then_some(node_handles),
         );
-        let shared = &mut self.paintable_rows.shared_descendant_visual_contexts;
-        let record = HeldVisualContextRecord {
-            inherited_input: shared.share(record.inherited_input),
-            output_for_descendants: shared.share(record.output_for_descendants),
-            owns_geometry_dependent_nodes: record.owns_geometry_dependent_nodes,
-            subtree_may_own_geometry_dependent_nodes: record.subtree_may_own_geometry_dependent_nodes,
-            stacking_context: record.stacking_context,
-        };
-        if self
+        let record_unchanged = self
             .paintable_rows
             .visual_context_records
             .get(index)
             .and_then(|current| current.as_deref())
-            != Some(&record)
-        {
+            .is_some_and(|current| {
+                *current.inherited_input == record.inherited_input
+                    && *current.output_for_descendants == record.output_for_descendants
+                    && current.owns_geometry_dependent_nodes == record.owns_geometry_dependent_nodes
+                    && current.subtree_may_own_geometry_dependent_nodes
+                        == record.subtree_may_own_geometry_dependent_nodes
+                    && current.stacking_context == record.stacking_context
+            });
+        if !record_unchanged {
+            let shared = &mut self.paintable_rows.shared_descendant_visual_contexts;
+            let held = HeldVisualContextRecord {
+                inherited_input: shared.share(record.inherited_input),
+                output_for_descendants: shared.share(record.output_for_descendants),
+                owns_geometry_dependent_nodes: record.owns_geometry_dependent_nodes,
+                subtree_may_own_geometry_dependent_nodes: record.subtree_may_own_geometry_dependent_nodes,
+                stacking_context: record.stacking_context,
+            };
             self.paintable_rows
                 .visual_context_records
-                .set(index, Some(Box::new(record)));
+                .set(index, Some(Box::new(held)));
         }
         if let Some(inputs) = inputs {
             if self.update_paint_order_inputs(id, inputs) {

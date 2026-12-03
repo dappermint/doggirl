@@ -371,9 +371,11 @@ pub(crate) fn absolute_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssP
     }
     let mut block = data.containing_block;
     let mut block_fragment = containing_block_fragment(arena, slot);
+    let mut chain: smallvec::SmallVec<[(NodeSlotId, CssPixelPoint); 16]> = smallvec::SmallVec::new();
+    let mut base = CssPixelPoint::default();
     while !block.is_invalid() && arena.paintable_row_is_populated(block) {
         if block_fragment != 0 {
-            rect = rect.translated_by(absolute_fragment_rect(arena, block, block_fragment as usize).location());
+            base = absolute_fragment_rect(arena, block, block_fragment as usize).location();
             break;
         }
         let block_data = arena.paintable_data(block);
@@ -384,18 +386,26 @@ pub(crate) fn absolute_rect(arena: &impl GeometryRead, slot: NodeSlotId) -> CssP
             break;
         }
         if block_kind == Some(crate::layout::node_data::NodeKind::SVGForeignObjectBox) {
-            rect = rect.translated_by(committed_offset(arena, block).into());
+            base = committed_offset(arena, block).into();
             break;
         }
         // A containing block whose rect this geometry already memoized carries its own containing blocks.
         if let Some(block_rect) = arena.memoized_absolute_rect(block) {
-            rect = rect.translated_by(block_rect.location());
+            base = block_rect.location();
             break;
         }
-        rect = rect.translated_by(committed_offset(arena, block).into());
+        chain.push((block, committed_offset(arena, block).into()));
         block_fragment = containing_block_fragment(arena, block);
         block = block_data.containing_block;
     }
+    for &(ancestor, offset) in chain.iter().rev() {
+        base = CssPixelPoint::new(base.x + offset.x, base.y + offset.y);
+        arena.memoize_absolute_rect(
+            ancestor,
+            CssPixelRect::from_location_and_size(base, committed_content_size(arena, ancestor).into()),
+        );
+    }
+    rect = rect.translated_by(base);
     arena.memoize_absolute_rect(slot, rect);
     rect
 }
@@ -639,12 +649,11 @@ pub(crate) fn first_fragment_padding_box_rect(arena: &impl GeometryRead, slot: N
         return inline_box_union_at(arena, slot, absolute, |unions| unions.padding);
     }
     let padding = committed_padding(arena, slot);
-    let content_size = committed_content_size(arena, slot);
     CssPixelRect::new(
         absolute.x - padding.left,
         absolute.y - padding.top,
-        content_size.width + padding.left + padding.right,
-        content_size.height + padding.top + padding.bottom,
+        absolute.width + padding.left + padding.right,
+        absolute.height + padding.top + padding.bottom,
     )
 }
 

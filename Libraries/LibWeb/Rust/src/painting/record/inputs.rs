@@ -44,10 +44,16 @@ impl UnframedRecordingInputs {
         self,
         tree_inputs: crate::painting::host::FfiVisualContextTreeInputs,
         root_background_source: RootBackgroundSource,
+        viewport_keeps_horizontal_scrolls: bool,
+        viewport_keeps_vertical_scrolls: bool,
     ) -> RecordingInputs {
         let Self(mut inputs) = self;
         inputs.device_pixels_per_css_pixel = tree_inputs.device_pixels_per_css_pixel;
         inputs.uncaptured.root_background_source = root_background_source;
+        if let Some(metadata) = &mut inputs.async_scrolling_metadata {
+            metadata.viewport_keeps_horizontal_scrolls = viewport_keeps_horizontal_scrolls;
+            metadata.viewport_keeps_vertical_scrolls = viewport_keeps_vertical_scrolls;
+        }
         inputs
     }
 }

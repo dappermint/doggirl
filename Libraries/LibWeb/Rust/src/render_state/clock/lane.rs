@@ -296,8 +296,22 @@ pub(in crate::render_state) fn note_host_write(document: DocumentId) {
 
 /// On the render owner: hands the lane of the frame of `document` sampled last `plan`, which the rendering update with
 /// the serial number `update` that sampled it sealed, or none.
-pub(in crate::render_state) fn seal_plan(document: DocumentId, plan: Option<ClockPlan>, update: u64) {
-    with_slot(document, |slot| slot.deliver_plan(plan, update));
+pub(in crate::render_state) fn seal_plan(document: DocumentId, mut plan: Option<ClockPlan>, update: u64) {
+    owner::with_state_and_lanes(document, |state, slot| {
+        let Some(slot) = slot.as_mut() else {
+            return;
+        };
+        if let Some(plan_ref) = plan.as_mut()
+            && !plan_ref.animates()
+            && !matches!(slot.lanes, Lanes::None)
+            && let Some(hover) = plan_ref.hover_mut()
+            && hover.needs_render_state()
+        {
+            hover.seal_read_only_frame(state);
+        }
+        slot.deliver_plan(plan, update);
+        slot.publish();
+    });
 }
 
 /// On the render owner: has the lanes of the document `ticks` belong to present nothing until the rendering update with

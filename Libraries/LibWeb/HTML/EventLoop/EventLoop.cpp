@@ -1445,7 +1445,25 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
     for (auto& document : docs)
         document->page().prepare_canvas_contexts_for_compositing();
 
+    // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
+    //         UI process routes input over the container's content navigable by. Report the rects before Step 22 so
+    //         parent-document reads do not reclaim committed iframe frames, and only re-report after Step 22 when a
+    //         document along that container's ancestor chain actually painted.
+    auto container_in_docs = [&](NavigableContainer const& container) {
+        return any_of(docs, [&](auto const& document) { return document.ptr() == &container.document(); });
+    };
+    auto report_container_viewport_rect = [](NavigableContainer& container) {
+        // The container's box is the rendering update's own read of its document's render state.
+        Layout::ForcedReadScope read { container.document() };
+        container.report_content_navigable_viewport_rect(read);
+    };
+    for (auto* container : NavigableContainer::all_instances()) {
+        if (container_in_docs(*container))
+            report_container_viewport_rect(*container);
+    }
+
     // 22. For each doc of docs, update the rendering or user interface of doc and its node navigable to reflect the current state.
+    Vector<DOM::Document const*, 4> painted_docs;
     for (auto& doc : docs.in_reverse()) {
         auto navigable = doc->navigable();
         // AD-HOC: Script that ran earlier in this rendering update may have spun the event loop and run tasks that
@@ -1455,20 +1473,33 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
             did_update_rendering(*doc);
         if (!navigable || !navigable->paint_next_frame_if_needed(DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate, lay_out_first))
             continue;
+        painted_docs.append(doc.ptr());
         ++m_rendering_scheduler_counters.paints;
         note_rendering_trace_event("paint"sv);
         if (navigable->is_local_root())
             navigable->page().process_screenshot_requests();
     }
 
-    // AD-HOC: Any scroll or layout of a document between a navigable container and its local root moves the rect the
-    //         UI process routes input over the container's content navigable by. Report the rects of the containers
-    //         in docs, whose layout is up to date along with that of every document above them.
-    for (auto* container : NavigableContainer::all_instances()) {
-        if (any_of(docs, [&](auto const& document) { return document.ptr() == &container->document(); })) {
-            // The container's box is the rendering update's own read of its document's render state.
-            Layout::ForcedReadScope read { container->document() };
-            container->report_content_navigable_viewport_rect(read);
+    if (!painted_docs.is_empty()) {
+        auto ancestor_chain_painted = [&](NavigableContainer const& container) {
+            if (painted_docs.contains_slow(&container.document()))
+                return true;
+            for (auto navigable = container.document().navigable(); navigable && !navigable->is_local_root();) {
+                auto parent_container = navigable->container();
+                if (!parent_container)
+                    break;
+                auto parent_navigable = parent_container->document().navigable();
+                if (parent_navigable && painted_docs.contains_slow(parent_navigable->active_document().ptr()))
+                    return true;
+                if (painted_docs.contains_slow(&parent_container->document()))
+                    return true;
+                navigable = parent_navigable;
+            }
+            return false;
+        };
+        for (auto* container : NavigableContainer::all_instances()) {
+            if (container_in_docs(*container) && ancestor_chain_painted(*container))
+                report_container_viewport_rect(*container);
         }
     }
 

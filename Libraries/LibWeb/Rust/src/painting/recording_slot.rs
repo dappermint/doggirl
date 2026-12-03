@@ -604,6 +604,8 @@ pub(crate) struct FrozenFrame {
     pub(crate) frame: crate::painting::published_frame::PublishedFrame,
     pub(crate) tree_inputs: crate::painting::host::FfiVisualContextTreeInputs,
     pub(crate) root_background_source: crate::painting::host::RootBackgroundSource,
+    pub(crate) viewport_keeps_horizontal_scrolls: bool,
+    pub(crate) viewport_keeps_vertical_scrolls: bool,
     pub(crate) trace_recordings: bool,
     pub(crate) rows_version: crate::layout::RowsVersion,
     /// The frame again, for the clock lane of a committed frame to keep.
@@ -618,6 +620,13 @@ pub(crate) fn freeze_recording_frame(arena: &mut LayoutNodeArena, inputs: FrameI
     if !arena.paintable_row_is_populated(inputs.viewport) || arena.stacking_context_entries(inputs.viewport).is_none() {
         return None;
     }
+    let (viewport_keeps_horizontal_scrolls, viewport_keeps_vertical_scrolls) = {
+        let rows = arena.paintable_rows();
+        (
+            crate::painting::scroll_chain::box_ending_scroll_chain(&rows, inputs.viewport, 1.0, 0.0) == inputs.viewport,
+            crate::painting::scroll_chain::box_ending_scroll_chain(&rows, inputs.viewport, 0.0, 1.0) == inputs.viewport,
+        )
+    };
     // The root background paints the union of the viewport and the root's overflow, so it is the
     // one output a viewport move can change. Drop its caches before the frame is published instead
     // of treating the viewport position as a frame-wide input.
@@ -650,6 +659,8 @@ pub(crate) fn freeze_recording_frame(arena: &mut LayoutNodeArena, inputs: FrameI
         root_background_source: paint_state
             .root_background_source
             .expect("a recording follows paint preparation"),
+        viewport_keeps_horizontal_scrolls,
+        viewport_keeps_vertical_scrolls,
         trace_recordings: paint_state.trace_recordings,
         held: None,
     })

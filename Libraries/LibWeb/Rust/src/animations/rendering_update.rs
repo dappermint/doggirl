@@ -299,6 +299,8 @@ pub enum DocumentAnimationsQuery {
     AnyCanSkipPerFrameStyleUpdate,
     /// Whether a scroll timeline is associated with the document, as one or zero.
     AnyScrollTimeline,
+    /// Whether updating compositor animations has any associated animation or forced frame to inspect.
+    HasCompositorUpdateWork,
 }
 
 /// Answers `query` of the animations associated with a document.
@@ -330,6 +332,10 @@ pub unsafe extern "C" fn animations_document_animations_query(
                 .timelines
                 .iter()
                 .any(|timeline| timeline.borrow().scroll().is_some()),
+        ),
+        DocumentAnimationsQuery::HasCompositorUpdateWork => usize::from(
+            !document.forced_compositor_frames.is_empty()
+                || document.set_mut(DocumentAnimationSetKind::Associated).iter().next().is_some(),
         ),
     }
 }

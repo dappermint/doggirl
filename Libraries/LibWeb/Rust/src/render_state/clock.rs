@@ -160,6 +160,10 @@ impl ClockPlan {
         !self.elements.is_empty()
     }
 
+    pub(super) fn hover_mut(&mut self) -> Option<&mut hover::HoverPlan> {
+        self.hover.as_mut()
+    }
+
     /// Whether the plan samples animations or needs mutable state to hover.
     fn needs_render_state(&self) -> bool {
         self.animates() || self.hover.as_ref().is_some_and(hover::HoverPlan::needs_render_state)
@@ -520,7 +524,12 @@ impl CommittedFrame {
                     relay.land(RecordingAnswer::nothing_recorded(recorder, Some(presentation)));
                     return;
                 };
-                let inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+                let inputs = inputs.for_frame(
+                    frozen.tree_inputs,
+                    frozen.root_background_source,
+                    frozen.viewport_keeps_horizontal_scrolls,
+                    frozen.viewport_keeps_vertical_scrolls,
+                );
                 if !inputs.records_whole_document && !inputs.records_without_visual_contexts {
                     frozen.held = held_for_lane(state, &frozen.frame, viewport);
                 }

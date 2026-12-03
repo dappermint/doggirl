@@ -891,7 +891,9 @@ pub(crate) fn update_accumulated_visual_contexts(
     let values_may_have_changed = scope != VisualContextUpdateScope::DirtyPath || !state.dirty_boxes.is_empty();
 
     while scope != VisualContextUpdateScope::FreshTree {
-        let result = update_visual_context_tree(&mut arena.paintable_rows_mut(), viewport, inputs, scope, &mut state);
+        let result = arena.with_paintable_rows_mut(|paintable_rows| {
+            update_visual_context_tree(paintable_rows, viewport, inputs, scope, &mut state)
+        });
         match result {
             IncrementalUpdateResult::Applied(mut outcome) => {
                 super::ffi::apply_walk_assignments(arena, &mut outcome);
@@ -956,20 +958,21 @@ fn fresh_visual_context_tree_build(
         &inputs,
     );
     fresh_tree.viewport_assignment.node_identity = arena.unique_node_ids().id(viewport);
-    {
-        let mut paintable_rows = arena.paintable_rows_mut();
+    arena.with_paintable_rows_mut(|paintable_rows| {
         paintable_rows.drop_all_visual_context_records();
-        fresh_tree.viewport_assignment.apply(&mut paintable_rows);
-    }
+        fresh_tree.viewport_assignment.apply(paintable_rows);
+    });
     state.tree = Some(std::sync::Arc::new(fresh_tree.tree));
     state.dirty_boxes.clear();
-    let mut outcome = match update_visual_context_tree(
-        &mut arena.paintable_rows_mut(),
-        viewport,
-        inputs,
-        VisualContextUpdateScope::FreshTree,
-        state,
-    ) {
+    let mut outcome = match arena.with_paintable_rows_mut(|paintable_rows| {
+        update_visual_context_tree(
+            paintable_rows,
+            viewport,
+            inputs,
+            VisualContextUpdateScope::FreshTree,
+            state,
+        )
+    }) {
         IncrementalUpdateResult::Applied(outcome) => *outcome,
         IncrementalUpdateResult::NeedsFullBuild(_) => {
             unreachable!("a fresh tree walk has a tree and a viewport record")
@@ -979,7 +982,9 @@ fn fresh_visual_context_tree_build(
     super::ffi::apply_walk_assignments(arena, &mut outcome);
     arena.rebuild_all_stacking_context_entries_from_records(viewport);
     arena.take_line_roots_needing_fragment_ownership();
-    crate::painting::fragment_ownership::assign_fragment_ownership(&mut arena.paintable_rows_mut(), viewport);
+    arena.with_paintable_rows_mut(|paintable_rows| {
+        crate::painting::fragment_ownership::assign_fragment_ownership(paintable_rows, viewport);
+    });
     state.quarantined_slots_are_releasable = false;
     debug_assert_every_live_node_is_owned(
         &arena.paintable_rows(),

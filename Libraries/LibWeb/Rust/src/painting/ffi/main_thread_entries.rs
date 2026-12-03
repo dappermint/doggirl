@@ -729,7 +729,12 @@ pub unsafe extern "C" fn render_state_record_display_list(
         host.recording().give_back_recorder(recorder);
         return FfiRecordingStart::NothingToRecord;
     };
-    let inputs = inputs.for_frame(frame.tree_inputs, frame.root_background_source);
+    let inputs = inputs.for_frame(
+        frame.tree_inputs,
+        frame.root_background_source,
+        frame.viewport_keeps_horizontal_scrolls,
+        frame.viewport_keeps_vertical_scrolls,
+    );
     let answer =
         crate::painting::recording_slot::RecordingJob::new(frame, recorder, viewport, None).run_on_paint_thread(inputs);
     host.recording().accept_recording_answer(answer);
@@ -830,7 +835,12 @@ pub unsafe extern "C" fn render_state_rasterize_element(
         };
         (tree, context, space, border_box, point_in_space)
     };
-    let mut inputs = inputs.for_frame(frozen.tree_inputs, frozen.root_background_source);
+    let mut inputs = inputs.for_frame(
+        frozen.tree_inputs,
+        frozen.root_background_source,
+        frozen.viewport_keeps_horizontal_scrolls,
+        frozen.viewport_keeps_vertical_scrolls,
+    );
     inputs.isolated_subtree = Some(subtree);
     let frame = frozen.frame;
     let (pending, recorder) = crate::paint_stage::paint_thread().run(move || {

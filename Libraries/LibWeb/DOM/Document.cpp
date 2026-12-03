@@ -9184,6 +9184,16 @@ void Document::force_visual_context_tree_rebuild_on_next_compositor_animation_up
 
 void Document::update_compositor_animations(Layout::BegunRead const& read)
 {
+    if (!m_has_throttled_animation_style_update
+        && !m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing
+        && !Layout::RustFFI::document_host_has_published_compositor_animations(layout_node_arena().host())
+        && !Animations::RustFFI::animations_document_animations_query(m_animations, Animations::RustFFI::DocumentAnimationsQuery::HasCompositorUpdateWork)) {
+        paint_state().publish_compositor_animations(read, Painting::DocumentPaintState::PublishPendingCompositorAnimations::No);
+        if (m_compositor_animation_observation_timer)
+            m_compositor_animation_observation_timer->stop();
+        return;
+    }
+
     CompositorAnimationUpdatePass pass { *this, read };
     pass.viewport_mapping = Painting::viewport_mapping(*this);
     paint_state().begin_compositor_animation_update();
