@@ -6647,13 +6647,21 @@ pub(crate) fn parse_css_value_from_source(
     property_id: u16,
     source: TokenizerInput<'_>,
 ) -> ParseOutcome {
-    let mut source_utf16 = Vec::with_capacity(source.len());
-    source.append_to(&mut source_utf16);
     match component_values_from_source(source) {
         Ok(values) => {
             if property_id == property_id::CUSTOM || contains_arbitrary_substitution_function(&values) {
-                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16.as_slice())) {
-                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, &source_utf16),
+                let owned_utf16;
+                let source_utf16: &[u16] = match source {
+                    TokenizerInput::Utf16(units) => units,
+                    TokenizerInput::Latin1(_) => {
+                        let mut buf = Vec::with_capacity(source.len());
+                        source.append_to(&mut buf);
+                        owned_utf16 = buf;
+                        owned_utf16.as_slice()
+                    }
+                };
+                match consume_a_list_of_component_values(tokenize_for_parser(source_utf16)) {
+                    Ok(values) => parse_css_value_with_utf16_source(context, property_id, &values, source_utf16),
                     Err(()) => ParseOutcome::NotHandled,
                 }
             } else {

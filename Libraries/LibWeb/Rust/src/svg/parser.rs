@@ -273,6 +273,102 @@ impl<'a> Parser<'a> {
             return slice.parse::<f32>().map_err(|_| ());
         }
 
+        if let Input::Utf16(units) = self.input {
+            let len = units.len();
+            let start = self.position;
+            if start >= len {
+                return Err(());
+            }
+            let first = units[start];
+            let is_digit = |u: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&u);
+            let starts_with_digit = is_digit(first);
+            let starts_with_fraction = first == u16::from(b'.') && start + 1 < len && is_digit(units[start + 1]);
+            if !starts_with_digit && !starts_with_fraction {
+                return Err(());
+            }
+            let mut pos = start;
+            let mut mantissa: u64 = 0;
+            let mut fast_exact = true;
+            let mut integer_digits = 0usize;
+            while pos < len && is_digit(units[pos]) {
+                let d = u64::from(units[pos] - u16::from(b'0'));
+                if fast_exact {
+                    let next = mantissa * 10 + d;
+                    if next <= MAX_EXACT_F32_MANTISSA {
+                        mantissa = next;
+                    } else {
+                        fast_exact = false;
+                    }
+                }
+                integer_digits += 1;
+                pos += 1;
+            }
+
+            let mut fractional_digits = 0usize;
+            if pos < len && units[pos] == u16::from(b'.') {
+                pos += 1;
+                while pos < len && is_digit(units[pos]) {
+                    let d = u64::from(units[pos] - u16::from(b'0'));
+                    if fast_exact {
+                        let next = mantissa * 10 + d;
+                        if next <= MAX_EXACT_F32_MANTISSA {
+                            mantissa = next;
+                        } else {
+                            fast_exact = false;
+                        }
+                    }
+                    fractional_digits += 1;
+                    pos += 1;
+                }
+            }
+            if integer_digits == 0 && fractional_digits == 0 {
+                return Err(());
+            }
+
+            let mut has_exponent = false;
+            if pos < len && (units[pos] == u16::from(b'e') || units[pos] == u16::from(b'E')) {
+                let exponent_start = pos;
+                pos += 1;
+                if pos < len && (units[pos] == u16::from(b'+') || units[pos] == u16::from(b'-')) {
+                    pos += 1;
+                }
+                let digits_start = pos;
+                while pos < len && is_digit(units[pos]) {
+                    pos += 1;
+                }
+                if pos == digits_start {
+                    pos = exponent_start;
+                } else {
+                    has_exponent = true;
+                }
+            }
+
+            self.position = pos;
+            if fast_exact && !has_exponent && fractional_digits < POW10_F32.len() {
+                return Ok(if fractional_digits == 0 {
+                    mantissa as f32
+                } else {
+                    (mantissa as f32) / POW10_F32[fractional_digits]
+                });
+            }
+            let slice_len = pos - start;
+            if slice_len <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..slice_len].iter_mut().zip(&units[start..pos]) {
+                    // Every unit in `units[start..pos]` was verified to be ASCII (`0..=9`, `.`, `e`, `E`, `+`, `-`).
+                    *dst = src as u8;
+                }
+                // SAFETY: Every byte in `buf[..slice_len]` is ASCII.
+                let slice = unsafe { std::str::from_utf8_unchecked(&buf[..slice_len]) };
+                return slice.parse::<f32>().map_err(|_| ());
+            }
+            let number = self.ascii_range(start, pos)?;
+            return std::str::from_utf8(&number)
+                .map_err(|_| ())?
+                .parse::<f32>()
+                .map_err(|_| ());
+        }
+
         let starts_with_digit = self.current_ascii().is_some_and(|unit| unit.is_ascii_digit());
         let starts_with_fraction =
             self.current_ascii() == Some(b'.') && self.ascii_at(1).is_some_and(|unit| unit.is_ascii_digit());
@@ -322,41 +418,80 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_integer(&mut self) -> Result<i32, ()> {
-        if let Input::Latin1(bytes) = self.input {
-            let len = bytes.len();
-            let start = self.position;
-            let mut pos = start;
-            if pos < len && matches!(bytes[pos], b'+' | b'-') {
-                pos += 1;
+        let accumulate = |negative: bool, digits: usize, acc: i64| -> Option<i32> {
+            if digits <= 9 {
+                let signed = if negative { -acc } else { acc };
+                return i32::try_from(signed).ok();
             }
-            let digits_start = pos;
-            while pos < len && bytes[pos].is_ascii_digit() {
-                pos += 1;
+            None
+        };
+        match self.input {
+            Input::Latin1(bytes) => {
+                let len = bytes.len();
+                let start = self.position;
+                let mut pos = start;
+                let negative = if pos < len && matches!(bytes[pos], b'+' | b'-') {
+                    let is_neg = bytes[pos] == b'-';
+                    pos += 1;
+                    is_neg
+                } else {
+                    false
+                };
+                let digits_start = pos;
+                let mut acc: i64 = 0;
+                while pos < len && bytes[pos].is_ascii_digit() {
+                    if pos - digits_start < 9 {
+                        acc = acc * 10 + i64::from(bytes[pos] - b'0');
+                    }
+                    pos += 1;
+                }
+                let digit_count = pos - digits_start;
+                if digit_count == 0 {
+                    return Err(());
+                }
+                self.position = pos;
+                if let Some(value) = accumulate(negative, digit_count, acc) {
+                    return Ok(value);
+                }
+                // SAFETY: Every byte in `bytes[start..pos]` was verified to be ASCII (`+`, `-`, `0..=9`).
+                let slice = unsafe { std::str::from_utf8_unchecked(&bytes[start..pos]) };
+                slice.parse::<i32>().map_err(|_| ())
             }
-            if pos == digits_start {
-                return Err(());
+            Input::Utf16(units) => {
+                let len = units.len();
+                let start = self.position;
+                let mut pos = start;
+                let negative = if pos < len && (units[pos] == u16::from(b'+') || units[pos] == u16::from(b'-')) {
+                    let is_neg = units[pos] == u16::from(b'-');
+                    pos += 1;
+                    is_neg
+                } else {
+                    false
+                };
+                let digits_start = pos;
+                let mut acc: i64 = 0;
+                let is_digit = |u: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&u);
+                while pos < len && is_digit(units[pos]) {
+                    if pos - digits_start < 9 {
+                        acc = acc * 10 + i64::from(units[pos] - u16::from(b'0'));
+                    }
+                    pos += 1;
+                }
+                let digit_count = pos - digits_start;
+                if digit_count == 0 {
+                    return Err(());
+                }
+                self.position = pos;
+                if let Some(value) = accumulate(negative, digit_count, acc) {
+                    return Ok(value);
+                }
+                let integer = self.ascii_range(start, pos)?;
+                std::str::from_utf8(&integer)
+                    .map_err(|_| ())?
+                    .parse::<i32>()
+                    .map_err(|_| ())
             }
-            self.position = pos;
-            // SAFETY: Every byte in `bytes[start..pos]` was verified to be ASCII (`+`, `-`, `0..=9`).
-            let slice = unsafe { std::str::from_utf8_unchecked(&bytes[start..pos]) };
-            return slice.parse::<i32>().map_err(|_| ());
         }
-        let start = self.position;
-        if matches!(self.current_ascii(), Some(b'+' | b'-')) {
-            self.consume();
-        }
-        let digits_start = self.position;
-        while self.current_ascii().is_some_and(|unit| unit.is_ascii_digit()) {
-            self.consume();
-        }
-        if self.position == digits_start {
-            return Err(());
-        }
-        let integer = self.ascii_range(start, self.position)?;
-        std::str::from_utf8(&integer)
-            .map_err(|_| ())?
-            .parse::<i32>()
-            .map_err(|_| ())
     }
 
     pub(super) fn matches_coordinate(&self) -> bool {
@@ -443,11 +578,38 @@ mod tests {
             let utf16_units: Vec<u16> = case.encode_utf16().collect();
             let mut utf16 = Parser::new(Input::Utf16(&utf16_units));
             let actual_utf16 = utf16.parse_number().unwrap();
+            assert!(utf16.done(), "unconsumed trailing units for {case:?}");
             assert_eq!(
                 actual_utf16.to_bits(),
                 expected.to_bits(),
                 "utf16 mismatch for {case:?}: got {actual_utf16} vs {expected}"
             );
+        }
+        let fallback_cases = [
+            "123456789.123456789",
+            "0.0000000000000000000123",
+            "1234567890123456789012345678901234567890123456789012345678901234567890",
+        ];
+        for case in fallback_cases {
+            let expected: f32 = case.parse().unwrap();
+            let utf16_units: Vec<u16> = case.encode_utf16().collect();
+            let mut utf16 = Parser::new(Input::Utf16(&utf16_units));
+            assert_eq!(utf16.parse_number().unwrap().to_bits(), expected.to_bits());
+        }
+        for (input, expected) in [
+            ("0", Ok(0)),
+            ("-0", Ok(0)),
+            ("42", Ok(42)),
+            ("-123456", Ok(-123456)),
+            ("2147483647", Ok(i32::MAX)),
+            ("-2147483648", Ok(i32::MIN)),
+            ("9999999999", Err(())),
+        ] {
+            let mut latin1 = Parser::new(Input::Latin1(input.as_bytes()));
+            assert_eq!(latin1.parse_integer(), expected);
+            let utf16_units: Vec<u16> = input.encode_utf16().collect();
+            let mut utf16 = Parser::new(Input::Utf16(&utf16_units));
+            assert_eq!(utf16.parse_integer(), expected);
         }
     }
 }

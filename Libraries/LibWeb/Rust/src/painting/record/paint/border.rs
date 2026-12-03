@@ -271,11 +271,7 @@ fn stroke_patterned_path(
         cap_style: if dotted { CapStyle::Round } else { CapStyle::Butt },
         join_style: JoinStyle::Miter,
         miter_limit: 4.0,
-        dash_array: if dotted {
-            vec![0.0, interval]
-        } else {
-            vec![interval, interval]
-        },
+        dash_array: &if dotted { [0.0, interval] } else { [interval, interval] },
         dash_offset: if path_is_closed && !dotted {
             interval * 1.5
         } else {
@@ -1561,7 +1557,7 @@ fn paint_border_shape(
             join_style: JoinStyle::Miter,
             // INTEROP: Corners of the shape stay sharp however acute they are, as in other engines.
             miter_limit: 1000.0,
-            dash_array: Vec::new(),
+            dash_array: &[],
             dash_offset: 0.0,
             path,
             opacity: 1.0,

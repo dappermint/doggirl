@@ -1383,7 +1383,6 @@ impl SvgShapeGeometry {
     }
 
     fn svg_rect_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
         let computed_width = style.width();
         let computed_height = style.height();
         // FIXME: to_px rounds prematurely here - we shouldn't round to fixed point CSSPixels until
@@ -1411,12 +1410,13 @@ impl SvgShapeGeometry {
         // Non-positive dimensions disable rendering. In particular, a negative width or height is
         // an invalid geometry value rather than a rectangle extending in the opposite direction.
         if width <= 0.0 || height <= 0.0 {
-            return path;
+            return libgfx_rust::path::Path::new();
         }
 
         let (rx, ry) = Self::svg_rect_corner_radii(style, width as f32, height as f32);
         let radii = FloatSize { width: rx, height: ry };
         let corner = (rx > 0.0) && (ry > 0.0);
+        let mut path = libgfx_rust::path::Path::with_capacity(if corner { 9 } else { 5 }, if corner { 12 } else { 4 });
         let x_axis_rotation = 0.0;
         let large_arc_flag = false;
         let sweep_flag = true;
@@ -1510,7 +1510,6 @@ impl SvgShapeGeometry {
     }
 
     fn svg_circle_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
         let svg_reset = style.svg_reset();
         let to_px = |handle: &ComputedStyleValueHandle, basis: CssPixels| {
             handle
@@ -1528,26 +1527,21 @@ impl SvgShapeGeometry {
         let r = to_px(&svg_reset.r, normalized_diagonal).to_float();
 
         // A zero radius disables rendering.
-        if r == 0.0 {
-            return path;
+        if r <= 0.0 {
+            return libgfx_rust::path::Path::new();
         }
-        let large_arc = false;
-        let sweep = true;
-        // 1. A move-to command to the point cx+r,cy;
-        path.move_to(FloatPoint { x: cx + r, y: cy });
-        // 2. arc to cx,cy+r;
-        path.arc_to(FloatPoint { x: cx, y: cy + r }, r, large_arc, sweep);
-        // 3. arc to cx-r,cy;
-        path.arc_to(FloatPoint { x: cx - r, y: cy }, r, large_arc, sweep);
-        // 4. arc to cx,cy-r;
-        path.arc_to(FloatPoint { x: cx, y: cy - r }, r, large_arc, sweep);
-        // 5. arc with a segment-completing close path operation.
-        path.arc_to(FloatPoint { x: cx + r, y: cy }, r, large_arc, sweep);
+        let mut path = libgfx_rust::path::Path::with_capacity(5, 9);
+        path.append_full_ellipse(
+            FloatPoint { x: cx, y: cy },
+            FloatSize { width: r, height: r },
+            0.0,
+            0.0,
+            false,
+        );
         path
     }
 
     fn svg_ellipse_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
         let svg_reset = style.svg_reset();
         let computed_rx = &svg_reset.rx;
         let computed_ry = &svg_reset.ry;
@@ -1582,53 +1576,21 @@ impl SvgShapeGeometry {
             ry = rx;
         }
         if rx <= 0.0 || ry <= 0.0 {
-            return path;
+            return libgfx_rust::path::Path::new();
         }
-        let radii = FloatSize { width: rx, height: ry };
-
-        let x_axis_rotation = 0.0;
-        let large_arc = false;
-        // NB: Spec says sweep should be false, but it's wrong. https://github.com/w3c/svgwg/issues/765
-        let sweep = true;
-        // 1. A move-to command to the point cx+rx,cy;
-        path.move_to(FloatPoint { x: cx + rx, y: cy });
-        // 2. arc to cx,cy+ry;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx, y: cy + ry },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 3. arc to cx-rx,cy;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx - rx, y: cy },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 4. arc to cx,cy-ry;
-        path.elliptical_arc_to(
-            FloatPoint { x: cx, y: cy - ry },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
-        );
-        // 5. arc with a segment-completing close path operation.
-        path.elliptical_arc_to(
-            FloatPoint { x: cx + rx, y: cy },
-            radii,
-            x_axis_rotation,
-            large_arc,
-            sweep,
+        let mut path = libgfx_rust::path::Path::with_capacity(5, 9);
+        path.append_full_ellipse(
+            FloatPoint { x: cx, y: cy },
+            FloatSize { width: rx, height: ry },
+            0.0,
+            0.0,
+            false,
         );
         path
     }
 
     fn svg_line_path(&self, attributes: &FfiSvgAttributeFacts) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
+        let mut path = libgfx_rust::path::Path::with_capacity(2, 2);
         let viewport_width = self.viewport_width.to_float();
         let viewport_height = self.viewport_height.to_float();
         // 1. perform an absolute moveto operation to absolute location (x1,y1)
@@ -1645,10 +1607,10 @@ impl SvgShapeGeometry {
     }
 
     fn svg_poly_path(points: Option<&[FfiFloatPoint]>, close: bool) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::new();
         let Some(points) = points.filter(|points| !points.is_empty()) else {
-            return path;
+            return libgfx_rust::path::Path::new();
         };
+        let mut path = libgfx_rust::path::Path::with_capacity(points.len() + usize::from(close), points.len());
         // 1. perform an absolute moveto operation to the first coordinate pair in the list of points
         path.move_to(FloatPoint {
             x: points[0].x,

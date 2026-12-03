@@ -1078,7 +1078,7 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
         };
         let stroke_line = |recorder: &mut PaintRecorder<'_, O>,
                            segment: DecorationSegment,
-                           dash_array: Vec<f32>,
+                           dash_array: &[f32],
                            cap_style: CapStyle| {
             let center_y = top_y as f32 + thickness as f32 / 2.0;
             let mut path = Path::new();
@@ -1109,19 +1109,22 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
         match geometry.stroke {
             DecorationStrokeGeometry::Single(LineStyle::Dashed) => {
                 let dash = (thickness * 2) as f32;
+                let dashes = [dash, dash];
                 for segment in &segments {
-                    stroke_line(recorder, *segment, vec![dash, dash], CapStyle::Butt);
+                    stroke_line(recorder, *segment, &dashes, CapStyle::Butt);
                 }
             }
             DecorationStrokeGeometry::Single(LineStyle::Dotted) => {
                 // Dots one line thickness across, one thickness apart. A dot narrower than 3 device pixels is square,
                 // since antialiasing would wash out a round one that small.
                 let size = thickness as f32;
+                let small_dashes = [size, size];
+                let round_dashes = [0.0, size * 2.0];
                 for segment in &segments {
                     if thickness < 3 {
-                        stroke_line(recorder, *segment, vec![size, size], CapStyle::Butt);
+                        stroke_line(recorder, *segment, &small_dashes, CapStyle::Butt);
                     } else {
-                        stroke_line(recorder, *segment, vec![0.0, size * 2.0], CapStyle::Round);
+                        stroke_line(recorder, *segment, &round_dashes, CapStyle::Round);
                     }
                 }
             }
@@ -1155,7 +1158,7 @@ pub(crate) fn paint_decoration_lines<O: Observer>(
                         cap_style: CapStyle::Round,
                         join_style: JoinStyle::Round,
                         miter_limit: 0.0,
-                        dash_array: Vec::new(),
+                        dash_array: &[],
                         dash_offset: 0.0,
                         path: &path,
                         opacity: 1.0,

@@ -20,12 +20,27 @@ pub struct CommandPayloadBuilder {
 
 impl CommandPayloadBuilder {
     pub fn new<C: DisplayListCommand>(builder: &DisplayListBuilder) -> Self {
+        Self::new_with_buffer::<C>(builder, Vec::new())
+    }
+
+    pub fn new_with_buffer<C: DisplayListCommand>(builder: &DisplayListBuilder, mut inline_payload: Vec<u8>) -> Self {
         debug_assert_eq!(builder.byte_size() % super::builder::COMMAND_ALIGNMENT, 0);
+        inline_payload.clear();
         Self {
             payload_start_offset: builder.byte_size() + HEADER_SIZE,
             command_size: std::mem::size_of::<C>(),
-            inline_payload: Vec::new(),
+            inline_payload,
         }
+    }
+
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.inline_payload
+    }
+
+    pub fn append_path(&mut self, path: &libgfx_rust::path::Path) -> DisplayListDataSpan {
+        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
+        path.serialize_append_to(&mut self.inline_payload);
+        self.data_span_from(payload_relative_offset)
     }
 
     pub fn append_data(&mut self, bytes: &[u8], alignment: usize) -> DisplayListDataSpan {
@@ -68,19 +83,27 @@ impl CommandPayloadBuilder {
     }
 
     pub fn append_f32s(&mut self, values: &[f32]) -> DisplayListDataSpan {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
-        for value in values {
-            bytes.extend_from_slice(&value.to_ne_bytes());
+        if values.is_empty() {
+            return DisplayListDataSpan::default();
         }
-        self.append_data(&bytes, std::mem::align_of::<f32>())
+        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<f32>());
+        self.inline_payload.reserve(std::mem::size_of_val(values));
+        for value in values {
+            self.inline_payload.extend_from_slice(&value.to_ne_bytes());
+        }
+        self.data_span_from(payload_relative_offset)
     }
 
     pub fn append_colors(&mut self, colors: &[Color]) -> DisplayListDataSpan {
-        let mut bytes = Vec::with_capacity(colors.len() * 4);
-        for color in colors {
-            bytes.extend_from_slice(&color.0.to_ne_bytes());
+        if colors.is_empty() {
+            return DisplayListDataSpan::default();
         }
-        self.append_data(&bytes, std::mem::align_of::<u32>())
+        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
+        self.inline_payload.reserve(std::mem::size_of_val(colors));
+        for color in colors {
+            self.inline_payload.extend_from_slice(&color.0.to_ne_bytes());
+        }
+        self.data_span_from(payload_relative_offset)
     }
 
     pub fn inline_data(&self) -> &[u8] {
@@ -241,7 +264,7 @@ pub struct StrokePathParams<'a> {
     pub cap_style: CapStyle,
     pub join_style: JoinStyle,
     pub miter_limit: f32,
-    pub dash_array: Vec<f32>,
+    pub dash_array: &'a [f32],
     pub dash_offset: f32,
     pub path: &'a libgfx_rust::path::Path,
     pub opacity: f32,
@@ -353,9 +376,14 @@ pub struct DisplayListRecorder {
     enclosing_group_transform: Option<AffineTransform>,
     // Present only while a recording for the display list dump notes where its records come from.
     record_noting: Option<Box<RecordNoting>>,
+    // Reused temporary buffer for serializing inline command payloads (e.g. path verbs and paint stops).
+    scratch_inline_payload: Vec<u8>,
 }
 
 impl DisplayListRecorder {
+    pub fn has_force_dark(&self) -> bool {
+        self.force_dark.is_some()
+    }
     /// Notes, for each record from now on, the box and phase that recorded it, and the text a glyph run draws.
     pub(crate) fn note_record_origins(&mut self) {
         self.record_noting = Some(Box::default());
@@ -718,8 +746,9 @@ impl DisplayListRecorder {
         }
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
-        let mut payload = CommandPayloadBuilder::new::<FillPath>(&self.builder);
-        let path_data = payload.append_data(&params.path.serialize_to_bytes(), std::mem::align_of::<u32>());
+        let scratch = std::mem::take(&mut self.scratch_inline_payload);
+        let mut payload = CommandPayloadBuilder::new_with_buffer::<FillPath>(&self.builder, scratch);
+        let path_data = payload.append_path(params.path);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = FillPath {
             path_bounding_rect,
@@ -733,6 +762,7 @@ impl DisplayListRecorder {
             compositing_and_blending_operator,
         };
         self.append_command(&command, payload.inline_data());
+        self.scratch_inline_payload = payload.into_buffer();
     }
 
     pub fn stroke_path(&mut self, params: StrokePathParams<'_>) {
@@ -754,9 +784,10 @@ impl DisplayListRecorder {
         }
         let resolved = self.resolve_paint_style_or_color(&params.paint_style_or_color, params.force_dark_role);
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
-        let mut payload = CommandPayloadBuilder::new::<StrokePath>(&self.builder);
-        let path_data = payload.append_data(&params.path.serialize_to_bytes(), std::mem::align_of::<u32>());
-        let dash_array = payload.append_f32s(&params.dash_array);
+        let scratch = std::mem::take(&mut self.scratch_inline_payload);
+        let mut payload = CommandPayloadBuilder::new_with_buffer::<StrokePath>(&self.builder, scratch);
+        let path_data = payload.append_path(params.path);
+        let dash_array = payload.append_f32s(params.dash_array);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = StrokePath {
             cap_style: params.cap_style,
@@ -774,6 +805,7 @@ impl DisplayListRecorder {
             should_anti_alias: params.should_anti_alias,
         };
         self.append_command(&command, payload.inline_data());
+        self.scratch_inline_payload = payload.into_buffer();
     }
 
     pub fn draw_ellipse(&mut self, rect: IntRect, color: Color, thickness: i32, force_dark_role: ForceDarkRole) {

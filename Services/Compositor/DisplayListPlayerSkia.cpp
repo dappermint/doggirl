@@ -1292,8 +1292,10 @@ void DisplayListPlayerSkia::play_command(StrokePath const& command)
     paint.setStrokeCap(to_skia_cap(command.cap_style));
     paint.setStrokeJoin(to_skia_join(command.join_style));
     paint.setStrokeMiter(command.miter_limit);
-    auto dash_array = inline_objects<float>(command.dash_array);
-    paint.setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
+    if (command.dash_array.size > 0) {
+        auto dash_array = inline_objects<float>(command.dash_array);
+        paint.setPathEffect(SkDashPathEffect::Make({ dash_array.data(), dash_array.size() }, command.dash_offset));
+    }
     surface().canvas().drawPath(path, paint);
 }
 

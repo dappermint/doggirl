@@ -38,9 +38,11 @@ Parser::ParseContextStorage::ParseContextStorage(Parser& parser, ParseContextMod
         context.value_contexts = value_contexts.span();
     }
 
+    ReadonlyBytes document_url_bytes {};
+    ReadonlyBytes document_base_url_bytes {};
     if (parser.m_document) {
-        document_url = parser.m_document->serialized_url();
-        document_base_url = parser.m_document->serialized_base_url();
+        document_url_bytes = parser.m_document->serialized_url().bytes();
+        document_base_url_bytes = parser.m_document->serialized_base_url().bytes();
         if (mode == ParseContextMode::Syntax) {
             length_resolution_context = to_ffi_length_resolution_context_with_container_bases(
                 Length::ResolutionContext::for_document(*parser.m_document), all_container_relative_length_units_mask);
@@ -56,8 +58,8 @@ Parser::ParseContextStorage::ParseContextStorage(Parser& parser, ParseContextMod
         .is_ua_style_sheet = mode == ParseContextMode::Syntax && parser.m_is_ua_style_sheet == IsUAStyleSheet::Yes,
         .value_contexts = context.value_contexts,
         .declared_namespaces = mode == ParseContextMode::Syntax ? parser.m_declared_namespaces.handle() : nullptr,
-        .document_url = document_url.bytes(),
-        .document_base_url = document_base_url.bytes(),
+        .document_url = document_url_bytes,
+        .document_base_url = document_base_url_bytes,
         .length_resolution_context = length_resolution_context.has_value() ? &*length_resolution_context : nullptr,
         .random_function_index = &parser.m_random_function_index,
     };
@@ -123,6 +125,21 @@ RefPtr<StyleValue const> Parser::parse_primitive_value_from_source(ValueType val
         &context.context, to_underlying(value_type), ffi_utf16_view(source), accepted_range.min, accepted_range.max);
     if (!parsed)
         return nullptr;
+    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
+}
+
+RefPtr<StyleValue const> parse_svg_d_presentation_attribute(Utf16View value)
+{
+    if (value.is_empty())
+        return nullptr;
+    ValueParserFFI::ParseContext context {};
+    context.is_svg_presentation_attribute = true;
+    ValueParserFFI::FfiParseStatus status { ValueParserFFI::FfiParseStatus::Invalid };
+    auto const* parsed = ValueParserFFI::rust_parse_css_value(
+        &context, to_underlying(PropertyID::D), ffi_utf16_view(value), &status);
+    if (status != ValueParserFFI::FfiParseStatus::Parsed)
+        return nullptr;
+    VERIFY(parsed);
     return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
 }
 

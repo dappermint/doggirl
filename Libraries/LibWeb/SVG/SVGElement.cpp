@@ -306,6 +306,9 @@ struct PresentationAttributeValueKeyTraits : DefaultTraits<PresentationAttribute
 
 static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::Document const& document, CSS::PropertyID property_id, Utf16View value)
 {
+    if (property_id == CSS::PropertyID::D)
+        return CSS::Parser::parse_svg_d_presentation_attribute(value);
+
     CSS::Parser::ParsingParams parsing_context { document, CSS::Parser::ParsingMode::SVGPresentationAttribute };
     // NB: The transform, gradientTransform, and patternTransform attributes use the SVG
     //     transform-list grammar (optional commas, unitless values, three-argument
@@ -313,7 +316,7 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
     //     grammar and re-express the resulting matrix as a single-function transform
     //     list, the shape the CSS parser produces for the transform property.
     if (property_id == CSS::PropertyID::Transform) {
-        auto transform_list = parse_transform(Utf16String::from_utf16(value));
+        auto transform_list = parse_transform(value);
         if (!transform_list.has_value())
             return {};
         auto matrix = transform_from_transform_list(*transform_list);
@@ -417,6 +420,22 @@ static RefPtr<CSS::StyleValue const> try_parse_simple_svg_translate(Utf16View va
         CSS::StyleValueList::Separator::Space);
 }
 
+static bool is_simple_rgb_function(Utf16View value)
+{
+    auto const trimmed = value.trim_ascii_whitespace();
+    auto const length = trimmed.length_in_code_units();
+    if (length < 5 || trimmed.code_unit_at(length - 1) != u')')
+        return false;
+    size_t open_paren = 0;
+    if (length >= 4 && trimmed.substring_view(0, 4).equals_ignoring_ascii_case("rgb("sv))
+        open_paren = 3;
+    else if (length >= 5 && trimmed.substring_view(0, 5).equals_ignoring_ascii_case("rgba("sv))
+        open_paren = 4;
+    else
+        return false;
+    return !trimmed.substring_view(open_paren + 1, length - open_paren - 2).contains(u'(');
+}
+
 static RefPtr<CSS::StyleValue const> try_parse_simple_svg_presentation_attribute(CSS::PropertyID property_id, Utf16View value)
 {
     switch (property_id) {
@@ -444,6 +463,72 @@ static RefPtr<CSS::StyleValue const> try_parse_simple_svg_presentation_attribute
         if (auto number = parse_simple_svg_presentation_number(value); number.has_value() && *number >= 1.0)
             return CSS::NumberStyleValue::create(*number);
         return {};
+    case CSS::PropertyID::Fill:
+    case CSS::PropertyID::Stroke: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("none"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::None);
+        if (trimmed.equals_ignoring_ascii_case("currentcolor"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Currentcolor);
+        return {};
+    }
+    case CSS::PropertyID::FillRule:
+    case CSS::PropertyID::ClipRule: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("nonzero"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Nonzero);
+        if (trimmed.equals_ignoring_ascii_case("evenodd"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Evenodd);
+        return {};
+    }
+    case CSS::PropertyID::StrokeLinecap: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("butt"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Butt);
+        if (trimmed.equals_ignoring_ascii_case("round"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Round);
+        if (trimmed.equals_ignoring_ascii_case("square"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Square);
+        return {};
+    }
+    case CSS::PropertyID::StrokeLinejoin: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("miter"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Miter);
+        if (trimmed.equals_ignoring_ascii_case("round"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Round);
+        if (trimmed.equals_ignoring_ascii_case("bevel"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Bevel);
+        return {};
+    }
+    case CSS::PropertyID::TextAnchor: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("start"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Start);
+        if (trimmed.equals_ignoring_ascii_case("middle"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Middle);
+        if (trimmed.equals_ignoring_ascii_case("end"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::End);
+        return {};
+    }
+    case CSS::PropertyID::Visibility: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("visible"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Visible);
+        if (trimmed.equals_ignoring_ascii_case("hidden"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Hidden);
+        return {};
+    }
+    case CSS::PropertyID::PointerEvents: {
+        auto const trimmed = value.trim_ascii_whitespace();
+        if (trimmed.equals_ignoring_ascii_case("none"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::None);
+        if (trimmed.equals_ignoring_ascii_case("auto"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::Auto);
+        if (trimmed.equals_ignoring_ascii_case("all"sv))
+            return CSS::KeywordStyleValue::create(CSS::Keyword::All);
+        return {};
+    }
     case CSS::PropertyID::Transform:
         return try_parse_simple_svg_translate(value);
     default:
@@ -456,12 +541,22 @@ static RefPtr<CSS::StyleValue const> try_parse_simple_svg_presentation_attribute
 // mode, and a parsed value is immutable, so the copies share one.
 RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::PropertyID property_id, Utf16View value) const
 {
+    if (property_id != CSS::PropertyID::Transform) {
+        if (auto fast = try_parse_simple_svg_presentation_attribute(property_id, value))
+            return fast;
+    }
+
     // OPTIMIZATION: Avoid hashing, copying, and thrashing the shared cache for large unique values (e.g. chart paths).
-    if (value.length_in_code_units() > 256)
+    size_t const max_cached_length = property_id == CSS::PropertyID::D ? 64 : 256;
+    if (value.length_in_code_units() > max_cached_length)
         return parse_presentation_attribute_uncached(document(), property_id, value);
 
-    if (property_id != CSS::PropertyID::D && property_id != CSS::PropertyID::Transform && value.contains(u'('))
+    if (property_id != CSS::PropertyID::D
+        && property_id != CSS::PropertyID::Transform
+        && value.contains(u'(')
+        && !((property_id == CSS::PropertyID::Fill || property_id == CSS::PropertyID::Stroke) && is_simple_rgb_function(value))) {
         return parse_presentation_attribute_uncached(document(), property_id, value);
+    }
 
     static NeverDestroyed<HashMap<PresentationAttributeValueKey, RefPtr<CSS::StyleValue const>, PresentationAttributeValueKeyTraits>> s_values;
     auto& values = *s_values;
@@ -471,7 +566,9 @@ RefPtr<CSS::StyleValue const> SVGElement::parse_presentation_attribute(CSS::Prop
     if (auto it = values.find(hash, [&](auto const& entry) { return entry.key.property_id == property_id && entry.key.in_quirks_mode == in_quirks_mode && entry.key.value == value; }); it != values.end())
         return it->value;
 
-    auto parsed = try_parse_simple_svg_presentation_attribute(property_id, value);
+    RefPtr<CSS::StyleValue const> parsed;
+    if (property_id == CSS::PropertyID::Transform)
+        parsed = try_parse_simple_svg_presentation_attribute(property_id, value);
     if (!parsed)
         parsed = parse_presentation_attribute_uncached(document(), property_id, value);
     // A page that generates its attributes would grow this without bound.

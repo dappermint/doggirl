@@ -81,16 +81,21 @@ fn svg_paint_facts<O: Observer>(
     facts.fill_color = svg_paint_color(&svg.fill, style.current_color());
     facts.stroke_color = svg_paint_color(&svg.stroke, style.current_color());
     facts.references_paint_server = svg.fill.kind == SVG_PAINT_URL || svg.stroke.kind == SVG_PAINT_URL;
-    let stroke = svg_stroke_style(layout_arena, paintable, &style);
-    facts.cap_style = stroke.cap_style;
-    facts.join_style = stroke.join_style;
-    facts.miter_limit = stroke.miter_limit;
-    facts.non_scaling_stroke = stroke.non_scaling_stroke;
     facts.paint_order = svg.paint_order;
     facts.paint_order_count = 3;
-    facts.stroke_width = stroke.width;
-    facts.stroke_dashoffset = stroke.dash_offset;
-    (facts, stroke.dash_array)
+    let dash_array = if facts.stroke_color.is_some() || facts.references_paint_server {
+        let stroke = svg_stroke_style(layout_arena, paintable, &style);
+        facts.cap_style = stroke.cap_style;
+        facts.join_style = stroke.join_style;
+        facts.miter_limit = stroke.miter_limit;
+        facts.non_scaling_stroke = stroke.non_scaling_stroke;
+        facts.stroke_width = stroke.width;
+        facts.stroke_dashoffset = stroke.dash_offset;
+        stroke.dash_array
+    } else {
+        Vec::new()
+    };
+    (facts, dash_array)
 }
 
 pub(crate) fn svg_stroke_style(
@@ -560,15 +565,32 @@ fn paint_path_parts<O: Observer>(
     // Content below the viewport transform node records in user units scaled by the device pixel
     // ratio; the visual context tree applies the viewport and element transforms at replay.
     let device_scale = recorder.inputs.device_pixels_per_css_pixel as f32;
+    let needs_scale = device_scale != 1.0;
     let paint_transform = [device_scale, 0.0, 0.0, device_scale, 0.0, 0.0];
+    let need_paint_context = !recorder.draws_clip_path_geometry() && facts.references_paint_server;
     let segments = crate::painting::paintable_geometry::committed_svg_text_segments(recorder.source, paintable);
-    // Each part of the path to paint, with its bounding box in user units, and the glyphs of color fonts that paint
-    // along with it.
+    // Each part of the path to paint, with its bounding box in user units when needed for a paint server, and the
+    // glyphs of color fonts that paint along with it.
     type Part<'a> = (
-        libgfx_rust::path::Path,
-        FloatRect,
+        std::borrow::Cow<'a, libgfx_rust::path::Path>,
+        Option<FloatRect>,
         &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
     );
+    fn make_part<'a>(
+        raw_path: &'a libgfx_rust::path::Path,
+        color_glyph_runs: &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
+        needs_scale: bool,
+        paint_transform: [f32; 6],
+        need_paint_context: bool,
+    ) -> Part<'a> {
+        let path = if needs_scale {
+            std::borrow::Cow::Owned(raw_path.copy_transformed(paint_transform))
+        } else {
+            std::borrow::Cow::Borrowed(raw_path)
+        };
+        let bounds = need_paint_context.then(|| FloatRect::from_array(raw_path.bounding_box()));
+        (path, bounds, color_glyph_runs)
+    }
     let parts: smallvec::SmallVec<[Part<'_>; 1]> = match &segments {
         Some(segments) => {
             let range = match path_parts {
@@ -583,18 +605,22 @@ fn paint_path_parts<O: Observer>(
             segments[range]
                 .iter()
                 .map(|segment| {
-                    (
-                        segment.path.copy_transformed(paint_transform),
-                        FloatRect::from_array(segment.path.bounding_box()),
+                    make_part(
+                        &segment.path,
                         segment.color_glyph_runs.as_slice(),
+                        needs_scale,
+                        paint_transform,
+                        need_paint_context,
                     )
                 })
                 .collect()
         }
-        None => smallvec::smallvec![(
-            computed_path.copy_transformed(paint_transform),
-            FloatRect::from_array(computed_path.bounding_box()),
-            &[][..],
+        None => smallvec::smallvec![make_part(
+            &computed_path,
+            &[],
+            needs_scale,
+            paint_transform,
+            need_paint_context
         )],
     };
     let anti_alias = should_anti_alias(facts.should_anti_alias);
@@ -615,29 +641,46 @@ fn paint_path_parts<O: Observer>(
         }
         return;
     }
-    let svg_role = svg_content_force_dark_role(recorder.source, paintable);
+    let svg_role = if recorder.recorder.has_force_dark() {
+        svg_content_force_dark_role(recorder.source, paintable)
+    } else {
+        ForceDarkRole::Svg
+    };
 
-    let geometry =
-        crate::painting::paintable_geometry::committed_svg_geometry(recorder.source, paintable).unwrap_or_default();
-    let object_bounding_box = paint_server_object_bounding_box(recorder.source, paintable, &geometry);
+    let paint_server_env = if need_paint_context {
+        let geometry =
+            crate::painting::paintable_geometry::committed_svg_geometry(recorder.source, paintable).unwrap_or_default();
+        let object_bounding_box = paint_server_object_bounding_box(recorder.source, paintable, &geometry);
+        let content_scale = recorder.own_accumulated_2d_scale(paintable);
+        Some((geometry.viewport_user_rect, object_bounding_box, content_scale))
+    } else {
+        None
+    };
+
     for (path, path_bounding_box, color_glyph_runs) in &parts {
         // NB: A paint server is placed from the bounding box of the path it paints, so each part is painted with its
         //     own.
-        let paint_context = SvgPaintContext {
-            viewport: geometry.viewport_user_rect,
-            path_bounding_box: *path_bounding_box,
+        let paint_context = paint_server_env.map(|(viewport, object_bounding_box, content_scale)| SvgPaintContext {
+            viewport,
+            path_bounding_box: path_bounding_box.expect("computed whenever need_paint_context is true"),
             object_bounding_box,
             paint_transform: affine(paint_transform),
-            content_scale: recorder.own_accumulated_2d_scale(paintable),
-        };
+            content_scale,
+        });
         for index in 0..facts.paint_order_count as usize {
             match facts.paint_order[index] {
                 paint_order::FILL => {
+                    if facts.fill_color.is_none() && !facts.references_paint_server {
+                        continue;
+                    }
                     let fill_opacity = facts.fill_opacity;
                     let fill_winding = WindingRule::from_raw(facts.fill_winding);
+                    let fill_paint_style = paint_context
+                        .as_ref()
+                        .and_then(|ctx| paint_server_style(recorder, paintable, false, ctx));
                     // NB: The glyphs of a color font paint with their own colors, wherever the text has a fill.
                     if !color_glyph_runs.is_empty() {
-                        let opacity = if paint_server_style(recorder, paintable, false, &paint_context).is_some() {
+                        let opacity = if fill_paint_style.is_some() {
                             Some(fill_opacity)
                         } else {
                             facts
@@ -648,7 +691,7 @@ fn paint_path_parts<O: Observer>(
                             paint_color_glyph_runs(recorder, paintable, color_glyph_runs, opacity, device_scale);
                         }
                     }
-                    if let Some(paint_style) = paint_server_style(recorder, paintable, false, &paint_context) {
+                    if let Some(paint_style) = fill_paint_style {
                         recorder.recorder.fill_path(FillPathParams {
                             force_dark_role: svg_role,
                             path,
@@ -671,6 +714,9 @@ fn paint_path_parts<O: Observer>(
                     }
                 }
                 paint_order::STROKE => {
+                    if (facts.stroke_color.is_none() && !facts.references_paint_server) || facts.stroke_width == 0.0 {
+                        continue;
+                    }
                     // https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects
                     // With the non-scaling-stroke vector effect, stroke outline shall be calculated in
                     // the "host" coordinate space instead of user coordinate system.
@@ -683,13 +729,22 @@ fn paint_path_parts<O: Observer>(
                         }
                     }
                     let stroke_thickness = facts.stroke_width * stroke_scale;
-                    let stroke_dasharray: Vec<f32> = dash_array.iter().map(|value| value * stroke_scale).collect();
+                    let scaled_dash_array: Vec<f32>;
+                    let stroke_dasharray: &[f32] = if dash_array.is_empty() || stroke_scale == 1.0 {
+                        &dash_array
+                    } else {
+                        scaled_dash_array = dash_array.iter().map(|value| value * stroke_scale).collect();
+                        &scaled_dash_array
+                    };
                     let stroke_dashoffset = facts.stroke_dashoffset * stroke_scale;
                     let stroke_opacity = facts.stroke_opacity;
+                    let stroke_paint_style = paint_context
+                        .as_ref()
+                        .and_then(|ctx| paint_server_style(recorder, paintable, true, ctx));
 
                     // NB: A glyph of a color font has no outline to stroke, so a stroke paints the glyph itself.
                     if !color_glyph_runs.is_empty() && stroke_thickness > 0.0 {
-                        let opacity = if paint_server_style(recorder, paintable, true, &paint_context).is_some() {
+                        let opacity = if stroke_paint_style.is_some() {
                             Some(stroke_opacity)
                         } else {
                             facts
@@ -701,7 +756,7 @@ fn paint_path_parts<O: Observer>(
                         }
                     }
 
-                    if let Some(paint_style) = paint_server_style(recorder, paintable, true, &paint_context) {
+                    if let Some(paint_style) = stroke_paint_style {
                         recorder.recorder.stroke_path(StrokePathParams {
                             force_dark_role: svg_role,
                             cap_style: facts.cap_style,
@@ -750,7 +805,11 @@ fn paint_color_glyph_runs<O: Observer>(
     use crate::painting::display_list::commands::{DisplayListGlyph, FontResourceId};
     use crate::painting::display_list::recorder::GlyphRunForRecording;
 
-    let svg_role = svg_content_force_dark_role(recorder.source, paintable);
+    let svg_role = if recorder.recorder.has_force_dark() {
+        svg_content_force_dark_role(recorder.source, paintable)
+    } else {
+        ForceDarkRole::Svg
+    };
     let Some(style) = recorder.source.node_style_if_live(paintable) else {
         return;
     };

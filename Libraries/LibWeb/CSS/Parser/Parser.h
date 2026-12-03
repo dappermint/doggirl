@@ -147,8 +147,6 @@ private:
 
         Vector<ValueParserFFI::FfiValueParsingContext, 2> value_contexts;
         Optional<ComputedValuesFFI::FfiLengthResolutionContext> length_resolution_context;
-        String document_url;
-        String document_base_url;
         ValueParserFFI::ParseContext context {};
     };
 
@@ -175,6 +173,7 @@ private:
 };
 
 Optional<RustRule> parse_keyframe_rule(ParsingParams const&, Utf16View);
+RefPtr<StyleValue const> parse_svg_d_presentation_attribute(Utf16View);
 
 }
 
