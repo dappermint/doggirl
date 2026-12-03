@@ -43,7 +43,9 @@ use crate::runtime::error_data::ErrorData;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::indexed_properties::{IndexedDictionary, ValueAndAttributes};
 use crate::runtime::iterator::BuiltinIteratorNext;
-use crate::runtime::native_function::{NativeFunction, NativeFunctionMethods, RawNativeFunction};
+use crate::runtime::native_function::{
+    NATIVE_FUNCTION_METHODS, NativeFunction, NativeFunctionMethods, RawNativeFunction,
+};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::primitive_string::PrimitiveString;
@@ -518,6 +520,7 @@ macro_rules! is_ordinary_method {
         core::ptr::fn_addr_eq($methods.$method, ORDINARY_OBJECT_METHODS.$method)
             || core::ptr::fn_addr_eq($methods.$method, ARRAY_OBJECT_METHODS.$method)
             || core::ptr::fn_addr_eq($methods.$method, ECMASCRIPT_FUNCTION_OBJECT_METHODS.$method)
+            || core::ptr::fn_addr_eq($methods.$method, NATIVE_FUNCTION_METHODS.$method)
     };
 }
 
@@ -1090,14 +1093,17 @@ impl Object {
             return false;
         }
         let methods = self.methods();
-        // NB: ECMAScript function objects only answer lazily created "length", "name" and "prototype" properties
-        //     themselves, and arrays only "length" and array indices.
+        // NB: ECMAScript function objects and native functions only answer lazily created "length", "name" (and
+        //     "prototype" for ECMAScript functions) properties themselves, and arrays only "length" and array indices.
         (core::ptr::fn_addr_eq(
             methods.internal_get_own_property,
             ORDINARY_OBJECT_METHODS.internal_get_own_property,
         ) || core::ptr::fn_addr_eq(
             methods.internal_get_own_property,
             ECMASCRIPT_FUNCTION_OBJECT_METHODS.internal_get_own_property,
+        ) || core::ptr::fn_addr_eq(
+            methods.internal_get_own_property,
+            NATIVE_FUNCTION_METHODS.internal_get_own_property,
         ) || core::ptr::fn_addr_eq(
             methods.internal_get_own_property,
             ARRAY_OBJECT_METHODS.internal_get_own_property,
@@ -1108,6 +1114,7 @@ impl Object {
     /// Whether this object has ordinary named property lookup, and an ordinary [[Set]].
     pub fn has_ordinary_named_property_lookup_and_set(&self) -> bool {
         self.has_ordinary_named_property_lookup()
+            && !self.has_lazy_native_length_and_name()
             && core::ptr::fn_addr_eq(self.methods().internal_set, ORDINARY_OBJECT_METHODS.internal_set)
     }
 
@@ -1138,14 +1145,19 @@ impl Object {
         if core::ptr::fn_addr_eq(internal_get_own_property, ordinary_get_own_property) {
             return true;
         }
-        // NB: ECMAScript function objects only answer lazily created "length", "name" and "prototype" properties
-        //     themselves.
-        core::ptr::fn_addr_eq(
+        // NB: ECMAScript function objects and native functions only answer lazily created "length", "name" (and
+        //     "prototype" for ECMAScript functions) properties themselves.
+        (core::ptr::fn_addr_eq(
             internal_get_own_property,
             ECMASCRIPT_FUNCTION_OBJECT_METHODS.internal_get_own_property,
         ) && *property_key != vm.names.prototype
             && *property_key != vm.names.length
-            && *property_key != vm.names.name
+            && *property_key != vm.names.name)
+            || (core::ptr::fn_addr_eq(
+                internal_get_own_property,
+                NATIVE_FUNCTION_METHODS.internal_get_own_property,
+            ) && *property_key != vm.names.length
+                && *property_key != vm.names.name)
     }
 
     // 7.3.13 HasOwnProperty ( O, P ), https://tc39.es/ecma262/#sec-hasownproperty
@@ -2221,6 +2233,7 @@ impl Object {
     pub fn own_string_keyed_properties_are_in_shape(&self) -> bool {
         self.eligible_for_own_property_enumeration_fast_path()
             && !self.is_ecmascript_function_object()
+            && !self.has_lazy_native_length_and_name()
             && !self.has_magical_length_property()
             && !self.has_parameter_map()
     }
@@ -3225,9 +3238,14 @@ impl Object {
         }
 
         // NB: Setting a lazy property of a function must find it.
-        if self.is_ecmascript_function_object() && (*property_key == vm.names.length || *property_key == vm.names.name)
+        if (self.is_ecmascript_function_object() || self.has_lazy_native_length_and_name())
+            && (*property_key == vm.names.length || *property_key == vm.names.name)
         {
-            cast_ref::<Object, EcmascriptFunctionObject>(self).reify_length_and_name(vm);
+            if self.is_ecmascript_function_object() {
+                cast_ref::<Object, EcmascriptFunctionObject>(self).reify_length_and_name(vm);
+            } else {
+                cast_ref::<Object, NativeFunction>(self).reify_length_and_name(vm);
+            }
         }
 
         let Some(metadata) = self.shape().lookup(property_key) else {
@@ -3437,6 +3455,8 @@ impl Object {
         while let Some(current) = object {
             if current.is_ecmascript_function_object() {
                 cast_ref::<Object, EcmascriptFunctionObject>(&current).reify_lazy_property(vm, property_key);
+            } else if current.has_lazy_native_length_and_name() {
+                cast_ref::<Object, NativeFunction>(&current).reify_lazy_property(vm, property_key);
             }
             if let Some(value_and_attributes) = current.storage_get(vm, property_key) {
                 return value_and_attributes.value;
@@ -3997,6 +4017,18 @@ impl Object {
         self.set_flag(object_flag::HAS_INTRINSIC_ACCESSORS);
     }
 
+    pub(crate) fn has_lazy_native_length_and_name(&self) -> bool {
+        self.has_flag(object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME)
+    }
+
+    pub(crate) fn set_has_lazy_native_length_and_name(&self) {
+        self.set_flag(object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME);
+    }
+
+    pub(crate) fn clear_has_lazy_native_length_and_name(&self) {
+        self.clear_flag(object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME);
+    }
+
     pub(crate) fn has_unimplemented_properties(&self) -> bool {
         self.has_flag(object_flag::HAS_UNIMPLEMENTED_PROPERTIES)
     }
@@ -4131,6 +4163,8 @@ impl Object {
     fn reify_lazy_function_properties(&self, vm: &Vm) {
         if self.is_ecmascript_function_object() {
             cast_ref::<Object, EcmascriptFunctionObject>(self).reify_lazy_properties(vm);
+        } else if self.has_lazy_native_length_and_name() {
+            cast_ref::<Object, NativeFunction>(self).reify_length_and_name(vm);
         }
     }
 
@@ -4594,7 +4628,8 @@ impl Object {
             self.ensure_indexed_elements(index + 1);
         }
 
-        if index >= self.indexed_array_like_size() {
+        let grew = index >= self.indexed_array_like_size();
+        if grew {
             // Growing
             let new_size = index + 1;
 
@@ -4615,8 +4650,12 @@ impl Object {
         self.set_indexed_element(index, value);
 
         // Promote Holey -> Packed when filling the last hole.
-        // Only check when writing to the last index to avoid O(N^2) scanning.
-        if self.indexed_storage_kind() == IndexedStorageKind::Holey && index == self.indexed_array_like_size() - 1 {
+        // Only check when writing to the last index in place to avoid O(N^2) scanning on growth.
+        if !grew
+            && !storing_hole
+            && self.indexed_storage_kind() == IndexedStorageKind::Holey
+            && index == self.indexed_array_like_size() - 1
+        {
             let available_elements = self.indexed_packed_element_count();
             let has_holes = (0..available_elements).any(|index| self.indexed_element(index).is_empty());
             if !has_holes && self.indexed_elements_capacity() >= self.indexed_array_like_size() {

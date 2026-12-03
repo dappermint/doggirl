@@ -5,7 +5,7 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
+use core::ops::{ControlFlow, Deref};
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -13,13 +13,18 @@ use libgc_api::Trace;
 use libjs_abi::Builtin;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::root::MarkedVec;
 use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
-use crate::layout::function_object::FUNCTION_LENGTH_AND_NAME_SLOTS;
 pub use crate::layout::function_object::{
     DirectGetterFunction, NativeFunction, NativeFunctionTableEntry, NativeFunctionType, RawNativeFunction,
+};
+use crate::layout::function_object::{
+    FUNCTION_LENGTH_AND_NAME_SLOTS, NATIVE_FUNCTION_LAZY_LENGTH_SHIFT, NATIVE_FUNCTION_LAZY_PREFIX_GET,
+    NATIVE_FUNCTION_LAZY_PREFIX_MASK, NATIVE_FUNCTION_LAZY_PREFIX_NONE, NATIVE_FUNCTION_LAZY_PREFIX_SET,
+    NATIVE_FUNCTION_LAZY_PREFIX_SHIFT, NATIVE_FUNCTION_MAX_LAZY_LENGTH, NATIVE_FUNCTION_TABLE_INDEX_MASK,
 };
 use crate::layout::member::Member;
 use crate::layout::object::Object;
@@ -31,11 +36,14 @@ use crate::runtime::class_field_definition::ClassElementName;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
+use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject, format_prefixed_fly_name};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, allocate_object};
+use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::shape::Shape;
 
 /// The methods of a NativeFunction that the classes extending it override.
 pub struct NativeFunctionMethods {
@@ -58,6 +66,13 @@ pub static NATIVE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFuncti
 };
 
 pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
+    internal_get_own_property: NativeFunction::internal_get_own_property,
+    // NB: Native functions answer for lazily created "length" and "name" themselves, whatever their shape holds.
+    is_cacheable_for_absence_of: |_, vm, property_key| {
+        *property_key != vm.names.length && *property_key != vm.names.name
+    },
+    eligible_for_own_property_enumeration_fast_path: |object| !object.has_lazy_native_length_and_name(),
+    internal_own_property_keys: NativeFunction::internal_own_property_keys,
     internal_call: Some(NativeFunction::internal_call),
     internal_construct: Some(NativeFunction::internal_construct),
     has_constructor: |_| false,
@@ -99,7 +114,34 @@ fn as_native_function(object: &Object) -> &NativeFunction {
     cast_ref(object)
 }
 
+fn lazy_prefix_code(prefix: Option<&str>) -> Option<u32> {
+    match prefix {
+        None => Some(NATIVE_FUNCTION_LAZY_PREFIX_NONE),
+        Some("get") => Some(NATIVE_FUNCTION_LAZY_PREFIX_GET),
+        Some("set") => Some(NATIVE_FUNCTION_LAZY_PREFIX_SET),
+        Some(_) => None,
+    }
+}
+
+fn lazy_length_and_name_parts<'a>(
+    length: i32,
+    name: &'a PropertyKey,
+    prefix: Option<&str>,
+) -> Option<(&'a Utf16FlyString, u32)> {
+    if !name.is_string() || !(0..=NATIVE_FUNCTION_MAX_LAZY_LENGTH).contains(&length) {
+        return None;
+    }
+    let prefix_code = lazy_prefix_code(prefix)?;
+    Some((name.as_string(), prefix_code))
+}
+
 impl NativeFunction {
+    pub fn new_with_shape(class: &'static Class, shape: Gc<Shape>, realm: Gc<Realm>, builtin: Option<Builtin>) -> Self {
+        let base = FunctionObject::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::No);
+        base.set_builtin(builtin);
+        Self::from_function_object(base, None, realm)
+    }
+
     pub fn new_with_realm(
         vm: &Vm,
         class: &'static Class,
@@ -169,11 +211,24 @@ impl NativeFunction {
         // 1. If realm is not present, set realm to the current Realm Record.
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
-        // 2. If prototype is not present, set prototype to realm.[[Intrinsics]].[[%Function.prototype%]].
-        let prototype = realm.function_prototype();
-
         // 3. Let internalSlotsList be a List containing the names of all the internal slots that 10.3 requires for the built-in function object that is about to be created.
         // 4. Append to internalSlotsList the elements of additionalInternalSlotsList.
+
+        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
+            let function = CapturingNativeFunction::create(
+                vm,
+                NativeFunction::new_with_shape(
+                    CapturingNativeFunction::CLASS,
+                    realm.native_function_lazy_shape(),
+                    realm,
+                    builtin,
+                ),
+                captures,
+                behaviour,
+            );
+            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
+            return function;
+        }
 
         // 5. Let func be a new built-in function object that, when called, performs the action described by behaviour using the provided arguments as the values of the corresponding parameters specified by behaviour. The new function object has internal slots whose names are the elements of internalSlotsList, and an [[InitialName]] internal slot.
         // 6. Set func.[[Prototype]] to prototype.
@@ -182,22 +237,19 @@ impl NativeFunction {
         // 9. Set func.[[InitialName]] to null.
         let function = CapturingNativeFunction::create(
             vm,
-            NativeFunction::new_with_realm(vm, CapturingNativeFunction::CLASS, Some(prototype), realm, builtin),
+            NativeFunction::new_with_shape(
+                CapturingNativeFunction::CLASS,
+                realm.native_function_shape(),
+                realm,
+                builtin,
+            ),
             captures,
             behaviour,
         );
 
-        function.unsafe_set_shape(realm.native_function_shape());
-
         // 10. Perform SetFunctionLength(func, length).
-        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
-
-        // 11. If prefix is not present, then
-        //     a. Perform SetFunctionName(func, name).
-        // 12. Else,
-        //     a. Perform SetFunctionName(func, name, prefix).
-        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
-        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
+        // 11-12. Perform SetFunctionName(func, name [, prefix]).
+        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
 
         // 13. Return func.
         function
@@ -451,11 +503,126 @@ impl NativeFunction {
     }
 
     pub fn initial_name(&self) -> Option<Utf16FlyString> {
+        let encoded = self.raw_native_function_index.get();
+        let prefix_code = (encoded >> NATIVE_FUNCTION_LAZY_PREFIX_SHIFT) & NATIVE_FUNCTION_LAZY_PREFIX_MASK;
+        if prefix_code != NATIVE_FUNCTION_LAZY_PREFIX_NONE
+            && let Some(base) = self.initial_name.get()
+        {
+            let prefix = match prefix_code {
+                NATIVE_FUNCTION_LAZY_PREFIX_GET => "get",
+                NATIVE_FUNCTION_LAZY_PREFIX_SET => "set",
+                _ => unreachable!("{prefix_code} is not a lazy native function name prefix"),
+            };
+            let prefixed = format_prefixed_fly_name(prefix, &base);
+            self.initial_name.set(Some(prefixed.clone()));
+            self.raw_native_function_index
+                .set(encoded & !(NATIVE_FUNCTION_LAZY_PREFIX_MASK << NATIVE_FUNCTION_LAZY_PREFIX_SHIFT));
+            return Some(prefixed);
+        }
         self.initial_name.get()
     }
 
     pub fn set_initial_name(&self, initial_name: Utf16FlyString) {
         self.initial_name.set(Some(initial_name));
+    }
+
+    fn initialize_lazy_length_and_name(&self, length: i32, fly_name: &Utf16FlyString, prefix_code: u32) {
+        let table_index = self.raw_native_function_index.get() & NATIVE_FUNCTION_TABLE_INDEX_MASK;
+        debug_assert!((0..=NATIVE_FUNCTION_MAX_LAZY_LENGTH).contains(&length));
+        debug_assert!(prefix_code <= NATIVE_FUNCTION_LAZY_PREFIX_MASK);
+        let encoded = table_index
+            | (prefix_code << NATIVE_FUNCTION_LAZY_PREFIX_SHIFT)
+            | ((length as u32) << NATIVE_FUNCTION_LAZY_LENGTH_SHIFT);
+        self.initial_name.set(Some(fly_name.clone()));
+        self.raw_native_function_index.set(encoded);
+        self.set_has_lazy_native_length_and_name();
+    }
+
+    fn initialize_eager_length_and_name(
+        &self,
+        vm: &Vm,
+        realm: Gc<Realm>,
+        length: i32,
+        name: &PropertyKey,
+        prefix: Option<&str>,
+    ) {
+        self.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
+        let function_name = self.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
+        self.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
+    }
+
+    #[inline(always)]
+    pub(crate) fn reify_length_and_name(&self, vm: &Vm) {
+        if self.has_lazy_native_length_and_name() {
+            self.reify_lazy_length_and_name(vm);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
+        if self.has_lazy_native_length_and_name()
+            && (*property_key == vm.names.length || *property_key == vm.names.name)
+        {
+            self.reify_lazy_length_and_name(vm);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reify_lazy_length_and_name(&self, vm: &Vm) {
+        let encoded = self.raw_native_function_index.get();
+        let length = (encoded >> NATIVE_FUNCTION_LAZY_LENGTH_SHIFT) as i32;
+        let full_name = self.initial_name().unwrap_or_default();
+        self.clear_has_lazy_native_length_and_name();
+        self.raw_native_function_index
+            .set(encoded & NATIVE_FUNCTION_TABLE_INDEX_MASK);
+
+        let name_string = PrimitiveString::create_from_fly_string(vm, &full_name);
+        let old_shape = self.shape();
+        old_shape.mark_unstable(vm);
+        let realm = old_shape.realm();
+        let length_value = Value::from_i32(length);
+        let name_value = Value::from_string(name_string);
+
+        if old_shape == realm.native_function_lazy_shape() {
+            self.unsafe_set_shape(realm.native_function_shape());
+            self.initialize_direct(realm.native_function_length_offset(), length_value);
+            self.initialize_direct(realm.native_function_name_offset(), name_value);
+            return;
+        }
+
+        // Slow path: properties were added or the prototype changed before "length"/"name" was materialized.
+        let mut shape = realm.native_function_shape();
+        if shape.prototype() != old_shape.prototype() {
+            shape = shape.create_prototype_transition(vm, old_shape.prototype());
+        }
+        let property_count = old_shape.property_count() as usize;
+        let property_keys = MarkedVec::with_capacity(vm, property_count);
+        let mut property_attributes = Vec::with_capacity(property_count);
+        old_shape.for_each_property_in_insertion_order(|property_key, metadata| {
+            property_keys.push(property_key.clone());
+            property_attributes.push(metadata.attributes);
+            ControlFlow::Continue(())
+        });
+        for (position, attributes) in property_attributes.into_iter().enumerate() {
+            let property_key = property_keys.get(position).expect("the position is in bounds");
+            shape = shape.create_put_transition(vm, &property_key, attributes);
+        }
+        self.insert_named_properties(shape, 0, &[length_value, name_value]);
+    }
+
+    fn internal_get_own_property(
+        object: &Object,
+        vm: &Vm,
+        property_key: &PropertyKey,
+    ) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
+        as_native_function(object).reify_lazy_property(vm, property_key);
+        object.ordinary_get_own_property(vm, property_key)
+    }
+
+    fn internal_own_property_keys<'vm>(object: &Object, vm: &'vm Vm) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
+        as_native_function(object).reify_length_and_name(vm);
+        object.ordinary_own_property_keys(vm)
     }
 }
 
@@ -716,6 +883,24 @@ impl Deref for RawNativeFunction {
 }
 
 impl RawNativeFunction {
+    pub fn new_with_shape(
+        vm: &Vm,
+        class: &'static Class,
+        native_function: RawNativeFunctionPointer,
+        shape: Gc<Shape>,
+        realm: Gc<Realm>,
+        builtin: Option<Builtin>,
+    ) -> RawNativeFunction {
+        let base = NativeFunction::new_with_shape(class, shape, realm, builtin);
+        base.set_is_raw_native_function();
+        base.raw_native_function_index
+            .set(vm.register_native_function(NativeFunctionTableEntry {
+                function: native_function,
+                function_type: NativeFunctionType::RawNativeFunction,
+            }));
+        RawNativeFunction { base }
+    }
+
     pub fn new_with_realm(
         vm: &Vm,
         class: &'static Class,
@@ -764,14 +949,32 @@ impl RawNativeFunction {
     ) -> Gc<RawNativeFunction> {
         let realm = realm.unwrap_or_else(|| vm.current_realm().expect("there is a current realm"));
 
-        let prototype = realm.function_prototype();
+        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
+            let function = allocate_object(vm, |_| {
+                Self::new_with_shape(
+                    vm,
+                    Self::CLASS,
+                    behaviour,
+                    realm.native_function_lazy_shape(),
+                    realm,
+                    builtin,
+                )
+            });
+            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
+            return function;
+        }
+
         let function = allocate_object(vm, |_| {
-            Self::new_with_realm(vm, Self::CLASS, behaviour, Some(prototype), realm, builtin)
+            Self::new_with_shape(
+                vm,
+                Self::CLASS,
+                behaviour,
+                realm.native_function_shape(),
+                realm,
+                builtin,
+            )
         });
-        function.unsafe_set_shape(realm.native_function_shape());
-        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
-        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
-        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
+        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
         function
     }
 
@@ -860,24 +1063,29 @@ impl DirectGetterFunction {
         configuration: DirectGetterConfiguration,
         prefix: Option<&str>,
     ) -> Gc<DirectGetterFunction> {
+        if let Some((fly_name, prefix_code)) = lazy_length_and_name_parts(length, name, prefix) {
+            let function = allocate_object(vm, |_| {
+                Self::new_with_shape(vm, behaviour, realm.native_function_lazy_shape(), realm, configuration)
+            });
+            function.initialize_lazy_length_and_name(length, fly_name, prefix_code);
+            return function;
+        }
+
         let function = allocate_object(vm, |_| {
-            Self::new(vm, behaviour, realm.function_prototype(), realm, configuration)
+            Self::new_with_shape(vm, behaviour, realm.native_function_shape(), realm, configuration)
         });
-        function.unsafe_set_shape(realm.native_function_shape());
-        function.initialize_direct(realm.native_function_length_offset(), Value::from_i32(length));
-        let function_name = function.make_function_name(vm, &ClassElementName::PropertyKey(name.clone()), prefix);
-        function.initialize_direct(realm.native_function_name_offset(), Value::from_string(function_name));
+        function.initialize_eager_length_and_name(vm, realm, length, name, prefix);
         function
     }
 
-    fn new(
+    fn new_with_shape(
         vm: &Vm,
         native_function: RawNativeFunctionPointer,
-        prototype: Gc<Object>,
+        shape: Gc<Shape>,
         realm: Gc<Realm>,
         configuration: DirectGetterConfiguration,
     ) -> DirectGetterFunction {
-        let base = RawNativeFunction::new_with_realm(vm, Self::CLASS, native_function, Some(prototype), realm, None);
+        let base = RawNativeFunction::new_with_shape(vm, Self::CLASS, native_function, shape, realm, None);
         let word_size = size_of::<usize>();
         let value_size = match configuration.implementation_value_kind {
             DirectGetterValueKind::Pointer => word_size,

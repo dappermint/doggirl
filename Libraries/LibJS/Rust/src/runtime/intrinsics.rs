@@ -217,6 +217,7 @@ define_intrinsics! {
     generator_function_prototype_property_offset: Cell<u32>,
 
     native_function_shape: NullableMember<Shape>,
+    native_function_lazy_shape: NullableMember<Shape>,
     native_function_length_offset: Cell<u32>,
     native_function_name_offset: Cell<u32>,
 
@@ -496,6 +497,7 @@ created_intrinsics! {
         generator_function_shape: Shape => "generator function shape",
         async_generator_function_shape: Shape => "async generator function shape",
         native_function_shape: Shape => "native function shape",
+        native_function_lazy_shape: Shape => "native function lazy shape",
         unmapped_arguments_object_shape: Shape => "unmapped arguments object shape",
         mapped_arguments_object_shape: Shape => "mapped arguments object shape",
         regexp_builtin_exec_array_shape: Shape => "RegExpBuiltinExec array shape",
@@ -1192,6 +1194,10 @@ impl Intrinsics {
             .set(offset_of(native_function_shape, &names.name));
         self.native_function_shape.set(Some(native_function_shape));
 
+        let native_function_lazy_shape = Shape::create(vm, realm);
+        native_function_lazy_shape.set_prototype_without_transition(vm, function_prototype);
+        self.native_function_lazy_shape.set(Some(native_function_lazy_shape));
+
         let iterator = PropertyKey::from(vm.well_known_symbols().iterator);
 
         let unmapped_arguments_object_shape = Shape::create(vm, realm);
@@ -1208,6 +1214,8 @@ impl Intrinsics {
             .set(offset_of(unmapped_arguments_object_shape, &names.callee));
         self.unmapped_arguments_object_shape
             .set(Some(unmapped_arguments_object_shape));
+        realm.set_unmapped_arguments_object_shape(unmapped_arguments_object_shape);
+        debug_assert_eq!(self.unmapped_arguments_object_length_offset.get(), 0);
 
         let mapped_arguments_object_shape = Shape::create(vm, realm);
         mapped_arguments_object_shape.set_prototype_without_transition(vm, object_prototype);

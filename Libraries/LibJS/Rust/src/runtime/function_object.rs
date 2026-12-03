@@ -25,7 +25,7 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
-use crate::utf16::Utf16View;
+use crate::utf16::{Utf16View, to_utf16_fly_string};
 
 /// The internal methods of FunctionObject, which declares [[Call]] and leaves it to the classes extending it.
 pub static FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
@@ -47,6 +47,26 @@ impl Deref for FunctionObject {
     fn deref(&self) -> &Object {
         &self.base
     }
+}
+
+/// Formats `<prefix> <fly_name>` as a `Utf16FlyString`, using a stack buffer for short ASCII names.
+pub(crate) fn format_prefixed_fly_name(prefix: &str, fly_name: &Utf16FlyString) -> Utf16FlyString {
+    if prefix.is_ascii()
+        && let Utf16View::Ascii(name_bytes) = Utf16View::of_fly_string(fly_name)
+        && prefix.len() + 1 + name_bytes.len() <= 64
+    {
+        let mut buf = [0u8; 64];
+        let p = prefix.len();
+        let total = p + 1 + name_bytes.len();
+        buf[..p].copy_from_slice(prefix.as_bytes());
+        buf[p] = b' ';
+        buf[p + 1..total].copy_from_slice(name_bytes);
+        return Utf16FlyString::from_utf8(core::str::from_utf8(&buf[..total]).expect("prefixed name is ASCII"));
+    }
+    let mut code_units: Vec<u16> = prefix.encode_utf16().collect();
+    code_units.push(u16::from(b' '));
+    Utf16View::of_fly_string(fly_name).append_to(&mut code_units);
+    to_utf16_fly_string(&Utf16String::from_utf16(&code_units))
 }
 
 impl FunctionObject {
@@ -135,27 +155,13 @@ impl FunctionObject {
                     }
                     return PrimitiveString::create_from_fly_string(vm, fly_name);
                 }
-                Some(prefix)
-                    if prefix.is_ascii()
-                        && let Utf16View::Ascii(name_bytes) = Utf16View::of_fly_string(fly_name)
-                        && prefix.len() + 1 + name_bytes.len() <= 64 =>
-                {
-                    let mut buf = [0u8; 64];
-                    let p = prefix.len();
-                    let total = p + 1 + name_bytes.len();
-                    buf[..p].copy_from_slice(prefix.as_bytes());
-                    buf[p] = b' ';
-                    buf[p + 1..total].copy_from_slice(name_bytes);
+                Some(prefix) => {
+                    let prefixed = format_prefixed_fly_name(prefix, fly_name);
                     if let Some(native_function) = native_function {
-                        let prefixed = Utf16FlyString::from_utf8(
-                            core::str::from_utf8(&buf[..total]).expect("prefixed name is ASCII"),
-                        );
                         native_function.set_initial_name(prefixed.clone());
-                        return PrimitiveString::create_from_fly_string(vm, &prefixed);
                     }
-                    return PrimitiveString::create_from_ascii(vm, &buf[..total]);
+                    return PrimitiveString::create_from_fly_string(vm, &prefixed);
                 }
-                Some(_) => {}
             }
         }
 

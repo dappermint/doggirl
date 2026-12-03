@@ -9,7 +9,7 @@ use core::cell::Cell;
 use super::cell::{CellHeader, Gc};
 use super::environment::{DeclarativeEnvironment, GlobalEnvironment};
 use super::object::Object;
-use super::shape::WatchpointSet;
+use super::shape::{Shape, WatchpointSet};
 use crate::layout_forward::{ForeignCellSlot, Intrinsics, RealmStorage};
 
 #[repr(C)]
@@ -29,5 +29,8 @@ pub struct Realm {
     /// The state of the generator of Math.random, which is all zeros until the realm draws its first number (see
     /// `Realm::random_number()`).
     pub random_number_generator_state: Cell<[u64; 2]>,
+    /// Premade shape of unmapped `arguments` objects (`Intrinsics::unmapped_arguments_object_shape`), cached for JIT
+    /// stubs without traversing `intrinsics`.
+    pub unmapped_arguments_object_shape: Cell<Option<Gc<Shape>>>,
     pub storage: RealmStorage,
 }

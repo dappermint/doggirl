@@ -678,20 +678,71 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     // Nullish argArray -> 0 arguments.
                     self.masm
                         .branch_on_nullish(Condition::Equal, receiver, no_forwarded_arguments);
-                    // Otherwise require a non-interfering packed Array with length <= 64 and length <= capacity.
+                    // Otherwise require a non-interfering packed Array (or untouched unmapped ArgumentsObject) with
+                    // length <= 64 and length <= capacity.
                     self.branch_on_tag(Condition::NotEqual, receiver, value::OBJECT_TAG, slow);
                     self.emit_unbox_cell(temp, receiver);
-                    let required = u32::from(rt_layout.object_flag_has_magical_length);
-                    let forbidden = u32::from(rt_layout.object_flag_may_interfere);
                     self.masm
                         .load16(scratch, &Address::new(temp, offsets.object_flags as i32));
-                    self.masm.and32_imm(scratch, scratch, required | forbidden);
-                    self.masm
-                        .branch32_imm(Condition::NotEqual, scratch, required as i32, slow);
-                    self.masm.load32(
-                        callee_frame,
-                        &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+                    self.masm.branch_test32(
+                        Condition::NonZero,
+                        scratch,
+                        u32::from(rt_layout.object_flag_may_interfere),
+                        slow,
                     );
+                    let check_packed_elements = self.masm.new_label();
+                    if layout.realm_unmapped_arguments_object_shape != 0
+                        && offsets.vm_current_realm != 0
+                        && offsets.object_named_properties != 0
+                    {
+                        let not_array = self.masm.new_label();
+                        self.masm.branch_test32(
+                            Condition::Zero,
+                            scratch,
+                            u32::from(rt_layout.object_flag_has_magical_length),
+                            not_array,
+                        );
+                        self.masm.load32(
+                            callee_frame,
+                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+                        );
+                        self.masm.jump(check_packed_elements);
+
+                        self.masm.bind(not_array);
+                        self.emit_load_compressed_cell(callee_frame, &Address::new(temp, offsets.object_shape as i32));
+                        self.masm.load64(scratch, &vm_field(offsets.vm_current_realm));
+                        self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, slow);
+                        self.masm.load64(
+                            scratch,
+                            &Address::new(scratch, layout.realm_unmapped_arguments_object_shape as i32),
+                        );
+                        self.masm.branch64(Condition::NotEqual, callee_frame, scratch, slow);
+
+                        self.masm.load64(
+                            callee_frame,
+                            &Address::new(temp, offsets.object_named_properties as i32),
+                        );
+                        self.masm.load64(callee_frame, &Address::new(callee_frame, 0));
+                        self.branch_on_tag(Condition::NotEqual, callee_frame, value::INT32_TAG, slow);
+                        self.masm.move32(callee_frame, callee_frame);
+                        self.masm.load32(
+                            scratch,
+                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+                        );
+                        self.masm.branch32(Condition::Above, callee_frame, scratch, slow);
+                    } else {
+                        self.masm.branch_test32(
+                            Condition::Zero,
+                            scratch,
+                            u32::from(rt_layout.object_flag_has_magical_length),
+                            slow,
+                        );
+                        self.masm.load32(
+                            callee_frame,
+                            &Address::new(temp, rt_layout.object_indexed_array_like_size as i32),
+                        );
+                    }
+                    self.masm.bind(check_packed_elements);
                     self.masm
                         .branch32_imm(Condition::Equal, callee_frame, 0, no_forwarded_arguments);
                     self.masm.branch32_imm(Condition::Above, callee_frame, 64, slow);

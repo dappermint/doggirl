@@ -42,6 +42,18 @@ pub struct TransitionKey {
     pub attributes: PropertyAttributes,
 }
 
+#[derive(Hash)]
+struct TransitionKeyRef<'a> {
+    property_key: &'a PropertyKey,
+    attributes: PropertyAttributes,
+}
+
+impl hashbrown::Equivalent<TransitionKey> for TransitionKeyRef<'_> {
+    fn equivalent(&self, key: &TransitionKey) -> bool {
+        *self.property_key == key.property_key && self.attributes == key.attributes
+    }
+}
+
 /// The bits of Shape::flags, the flags of a shape that are not its forward transition storage.
 mod shape_flag {
     pub const DICTIONARY: u8 = 1 << 0;
@@ -67,7 +79,7 @@ enum PropertyCountChange {
 }
 
 type PropertyTable = IndexMap<PropertyKey, PropertyMetadata, RandomState>;
-type ForwardTransitionMap = HashMap<TransitionKey, GcWeak<Shape>, RandomState>;
+type ForwardTransitionMap = hashbrown::HashMap<TransitionKey, GcWeak<Shape>, RandomState>;
 
 /// The properties of a dictionary shape, which it changes in place. A shape keeps it where other shapes keep their
 /// descriptor array.
@@ -886,7 +898,12 @@ impl Shape {
         longest
     }
 
-    fn get_or_prune_cached_forward_transition(&self, vm: &Vm, key: &TransitionKey) -> Option<Gc<Shape>> {
+    fn get_or_prune_cached_forward_transition(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        attributes: PropertyAttributes,
+    ) -> Option<Gc<Shape>> {
         if self.is_prototype_shape() {
             return None;
         }
@@ -902,15 +919,19 @@ impl Shape {
                     .descriptors()
                     .expect("the target of a transition has descriptors");
                 descriptors
-                    .has_property_at_enum_index(self.property_count(), &key.property_key, key.attributes)
+                    .has_property_at_enum_index(self.property_count(), property_key, attributes)
                     .then_some(target)
             }
             ShapeStorageState::Extra(extra) => {
                 let mut forward_transitions = extra.forward_transitions.borrow_mut(vm);
-                let target = forward_transitions.get(key)?;
+                let key_ref = TransitionKeyRef {
+                    property_key,
+                    attributes,
+                };
+                let target = forward_transitions.get(&key_ref)?;
                 let Some(shape) = target.get() else {
                     // The cached forward transition has gone stale (from garbage collection). Prune it.
-                    forward_transitions.remove(key);
+                    forward_transitions.remove(&key_ref);
                     return None;
                 };
                 Some(shape)
@@ -919,14 +940,27 @@ impl Shape {
     }
 
     /// Remembers a transition that adds a property, which the word of the storage can hold when it is the only one.
-    fn cache_put_transition(&self, vm: &Vm, key: TransitionKey, shape: Gc<Shape>) {
+    fn cache_put_transition(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        attributes: PropertyAttributes,
+        shape: Gc<Shape>,
+    ) {
         assert!(!self.is_prototype_shape());
         match self.storage.state() {
             ShapeStorageState::Empty | ShapeStorageState::PutTransition(None) => {
                 self.storage.set_put_transition(GcWeak::new(vm.heap(), shape));
             }
             ShapeStorageState::PutTransition(Some(_)) | ShapeStorageState::Extra(_) => {
-                self.cache_forward_transition(vm, key, shape);
+                self.cache_forward_transition(
+                    vm,
+                    TransitionKey {
+                        property_key: property_key.clone(),
+                        attributes,
+                    },
+                    shape,
+                );
             }
         }
     }
@@ -993,11 +1027,7 @@ impl Shape {
         {
             return target;
         }
-        let key = TransitionKey {
-            property_key: property_key.clone(),
-            attributes,
-        };
-        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, &key) {
+        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, property_key, attributes) {
             return existing_shape;
         }
         let new_shape = vm
@@ -1023,7 +1053,7 @@ impl Shape {
         new_shape.add_key_to_bloom(property_key);
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
         if !self.is_prototype_shape() {
-            self.cache_put_transition(vm, key, new_shape);
+            self.cache_put_transition(vm, property_key, attributes, new_shape);
         }
         new_shape
     }
@@ -1035,11 +1065,7 @@ impl Shape {
         attributes: PropertyAttributes,
     ) -> Gc<Shape> {
         self.mark_unstable(vm);
-        let key = TransitionKey {
-            property_key: property_key.clone(),
-            attributes,
-        };
-        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, &key) {
+        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, property_key, attributes) {
             return existing_shape;
         }
         let new_shape = vm
@@ -1050,7 +1076,14 @@ impl Shape {
         descriptors.set_attributes(vm, property_key, attributes, self.property_count());
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
         if !self.is_prototype_shape() {
-            self.cache_forward_transition(vm, key, new_shape);
+            self.cache_forward_transition(
+                vm,
+                TransitionKey {
+                    property_key: property_key.clone(),
+                    attributes,
+                },
+                new_shape,
+            );
         }
         new_shape
     }

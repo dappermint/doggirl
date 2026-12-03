@@ -491,6 +491,17 @@ fn call_other_function_from_jit(
             let target_this = arguments.first().copied().unwrap_or(Value::UNDEFINED);
             let argument_array = arguments.get(1).copied().unwrap_or(Value::UNDEFINED);
             if argument_array.is_nullish() {
+                if unwrap_depth == 0 {
+                    record_forwarded_call(
+                        vm,
+                        frame_of(site.frame),
+                        site.pc,
+                        callee.as_cell(),
+                        this_value.as_cell(),
+                        CallFeedbackForwarding::Apply,
+                        0,
+                    );
+                }
                 return call_from_jit(vm, site, this_value, target_this, &[], unwrap_depth + 1);
             }
             if !argument_array.is_object() {
@@ -1062,16 +1073,21 @@ fn finish_direct_call_frames(
 ) -> SlowPathControl {
     // NB: The callee's frame, and the frames of the calls it inlined that its exit materialized, run in the
     //     interpreter from now on.
-    assert!(
-        for_each_frame_above(vm, frame, |callee_frame| {
-            frame_of(callee_frame).runs_jit_code.set(false);
-        }),
-        "the calling frame is on the running frame's chain"
-    );
+    let running = vm.running_execution_context().expect("the callee frame is running");
+    let running_ref = frame_of(running);
+    if running_ref.caller_frame.get() == frame.as_ptr() {
+        running_ref.runs_jit_code.set(false);
+    } else {
+        assert!(
+            for_each_frame_above(vm, frame, |callee_frame| {
+                frame_of(callee_frame).runs_jit_code.set(false);
+            }),
+            "the calling frame is on the running frame's chain"
+        );
+    }
     if status != EntryStatus::ExitInterpreter as u64 {
-        let callee_frame = vm.running_execution_context().expect("the callee frame is running");
-        if frame_of(callee_frame).program_counter.get() == 0 {
-            super::tier_up::charge_call_from_compiled_code(vm, &super::executable_of(frame_of(callee_frame)));
+        if running_ref.program_counter.get() == 0 {
+            super::tier_up::charge_call_from_compiled_code(vm, &super::executable_of(running_ref));
         }
         vm.run_running_frame_in_interpreter();
     }

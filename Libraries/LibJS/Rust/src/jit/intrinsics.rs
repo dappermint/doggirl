@@ -107,8 +107,11 @@ fn has_ordinary_lookups(object: Gc<Object>) -> bool {
         && !object.is_platform_object()
 }
 
-/// Whether the object is an ECMAScript function that has the property `key` without having made it yet.
+/// Whether the object is a function that has the property `key` without having made it yet.
 fn has_lazy_function_property(vm: &Vm, object: Gc<Object>, key: &PropertyKey) -> bool {
+    if object.has_lazy_native_length_and_name() && (*key == vm.names.length || *key == vm.names.name) {
+        return true;
+    }
     as_ecmascript_function_object(object).is_some_and(|function| function.has_lazy_property(vm, key))
 }
 

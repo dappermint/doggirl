@@ -1050,8 +1050,12 @@ impl EcmascriptFunctionObject {
     }
 
     pub fn set_name(&self, vm: &Vm, name: &Utf16FlyString) {
-        self.set_flag(ecmascript_function_flags::HAS_CUSTOM_NAME, true);
         let name_string = PrimitiveString::create_from_fly_string(vm, name);
+        self.set_name_string(vm, name_string);
+    }
+
+    fn set_name_string(&self, vm: &Vm, name_string: Gc<PrimitiveString>) {
+        self.set_flag(ecmascript_function_flags::HAS_CUSTOM_NAME, true);
         if self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
             self.reify_lazy_length_and_name_with_name(vm, name_string);
             return;
@@ -1069,7 +1073,7 @@ impl EcmascriptFunctionObject {
 
     pub fn set_inferred_name(&self, vm: &Vm, name: &ClassElementName, prefix: Option<&str>) {
         let function_name = self.make_function_name(vm, name, prefix);
-        self.set_name(vm, &to_utf16_fly_string(&function_name.utf16_string()));
+        self.set_name_string(vm, function_name);
     }
 
     pub fn name_for_call_stack(&self) -> Utf16String {

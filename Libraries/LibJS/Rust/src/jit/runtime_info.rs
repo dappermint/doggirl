@@ -687,6 +687,7 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
             bound_target_function
         )),
         bound_function_this: offset(offset_of!(crate::runtime::bound_function::BoundFunction, bound_this)),
+        realm_unmapped_arguments_object_shape: offset(offset_of!(Realm, unmapped_arguments_object_shape)),
         call_stub: 0,
         call_forwarding_stub: 0,
         get_by_id_accessor_stub: 0,

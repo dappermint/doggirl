@@ -31,7 +31,13 @@ pub fn warming_up_dispatch_table() -> Box<DispatchTable> {
     mixed_dispatch_table(|name| {
         matches!(
             name,
-            "Enter" | "EnterCoercingThis" | "EnterWithOwnEnvironments" | "Call" | "Return" | "End"
+            "Enter"
+                | "EnterCoercingThis"
+                | "EnterWithOwnEnvironments"
+                | "Call"
+                | "CallWithArgumentArray"
+                | "Return"
+                | "End"
         ) || name.contains("Loop")
     })
 }
@@ -40,7 +46,7 @@ pub fn warming_up_dispatch_table() -> Box<DispatchTable> {
 /// to a caller that may run with other handlers (see `InterpreterTier::Unprofiled`). Nothing counts the tier-up
 /// budget of executables the JIT never compiles.
 pub fn unprofiled_dispatch_table() -> Box<DispatchTable> {
-    mixed_dispatch_table(|name| matches!(name, "Call" | "Return" | "End"))
+    mixed_dispatch_table(|name| matches!(name, "Call" | "CallWithArgumentArray" | "Return" | "End"))
 }
 
 /// The plain handlers, with the profiling build's handlers for the instructions whose names `use_profiling` selects.

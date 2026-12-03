@@ -1691,6 +1691,9 @@ pub struct DynamicCallLayout {
     pub bound_function_target: u32,
     /// `BoundFunction::bound_this` (boxed `Value`).
     pub bound_function_this: u32,
+    /// `Realm::unmapped_arguments_object_shape` (nullable cell pointer to `Shape`), or 0 if unmapped
+    /// `ArgumentsObject` forwarding in call stubs is disabled. Its `"length"` slot is always at index 0.
+    pub realm_unmapped_arguments_object_shape: u32,
     /// The address of the call stub (see `codegen::generate_call_stub()`),
     /// or 0 if JIT code makes every call it does not make directly through
     /// `RuntimeInfo::jit_call`.

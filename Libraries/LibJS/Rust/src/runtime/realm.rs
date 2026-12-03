@@ -82,6 +82,7 @@ unsafe impl Trace for Realm {
         //     moves the sets rewrites them.
         self.array_iterator_next_watchpoint_set.trace(visitor);
         self.array_iterator_return_watchpoint_set.trace(visitor);
+        self.unmapped_arguments_object_shape.trace(visitor);
     }
 }
 
@@ -115,6 +116,7 @@ realm_intrinsic_accessors! {
         generator_function_shape: Shape,
         async_generator_function_shape: Shape,
         native_function_shape: Shape,
+        native_function_lazy_shape: Shape,
         unmapped_arguments_object_shape: Shape,
         mapped_arguments_object_shape: Shape,
         regexp_builtin_exec_array_shape: Shape,
@@ -173,6 +175,7 @@ impl Realm {
             array_iterator_next_watchpoint_set: Cell::new(None),
             array_iterator_return_watchpoint_set: Cell::new(None),
             random_number_generator_state: Cell::new([0; 2]),
+            unmapped_arguments_object_shape: Cell::new(None),
             storage,
         })
     }
@@ -299,6 +302,11 @@ impl Realm {
         self.assert_not_empty();
         assert!(self.intrinsics.get().is_none());
         self.intrinsics.set(Some(intrinsics));
+    }
+
+    pub(crate) fn set_unmapped_arguments_object_shape(&self, shape: Gc<Shape>) {
+        self.assert_not_empty();
+        self.unmapped_arguments_object_shape.set(Some(shape));
     }
 
     pub fn global_object(&self) -> Gc<Object> {

@@ -314,6 +314,10 @@ pub fn generate() -> LayoutHeader {
     w.define_hex("OBJECT_FLAG_IS_GLOBAL_OBJECT", object_flag::IS_GLOBAL_OBJECT.into());
     w.define_hex("OBJECT_FLAG_HAS_UNIMPLEMENTED_PROPERTIES", object_flag::HAS_UNIMPLEMENTED_PROPERTIES.into());
     w.define_hex("OBJECT_FLAG_IS_HTMLDDA", object_flag::IS_HTMLDDA.into());
+    w.define_hex(
+        "OBJECT_FLAG_HAS_LAZY_NATIVE_LENGTH_AND_NAME",
+        object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME.into(),
+    );
 
     w.section("Shape");
     offset!(w, "SHAPE_REALM", Shape, realm);

@@ -8,10 +8,12 @@
 
 use ak::ScopeGuard;
 use core::ops::Deref;
+use core::ptr::NonNull;
 use libjs_abi::{ArgumentsKind, FunctionNamePrefix};
 
 use super::strict_at;
 use crate::bytecode::encoding::OptionalOperand;
+use crate::bytecode::executable::Executable;
 use crate::bytecode::op;
 use crate::bytecode::property_access::Strict;
 use crate::gc::class::cast_ref;
@@ -21,9 +23,12 @@ use crate::interpreter::runtime_functions::{
 };
 use crate::interpreter::slow_paths::feedback;
 use crate::interpreter::vm::{EvalMode, Vm};
+use crate::jit::code::{CompileState, EntryStatus};
+use crate::jit::entry_exit::{can_enter_jit_code, enter_jit_code};
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::feedback::CallFeedbackForwarding;
+use crate::layout::object::IndexedStorageKind;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     self, CallerMode, call_raw_native_function_fast, create_mapped_arguments_object, create_unmapped_arguments_object,
@@ -362,6 +367,303 @@ pub(crate) fn execute_asm_call(
     Ok(())
 }
 
+const SMALL_INLINE_CALL_STACK_ARGUMENTS: usize = 8;
+const MAX_INLINE_CALL_STACK_ARGUMENTS: usize = 64;
+
+fn caller_collects_call_feedback(vm: &Vm) -> bool {
+    if !vm.jit.collects_feedback() {
+        return false;
+    }
+    let executable = vm.current_executable();
+    executable.jit_compile_state() != CompileState::Installed && executable.feedback().is_some()
+}
+
+fn finish_pushed_inline_frame(
+    vm: &Vm,
+    callee_frame: NonNull<ExecutionContext>,
+    executable: Gc<Executable>,
+    return_pc: u32,
+    dst: &mut Value,
+    allow_jit_entry: bool,
+) -> SlowPathControl {
+    if allow_jit_entry && can_enter_jit_code(vm, &executable) {
+        let result = enter_jit_code(vm, callee_frame);
+        return match result.status {
+            EntryStatus::Returned => {
+                let mut value = Value::from_bits(result.value);
+                if value == Value::EMPTY {
+                    value = Value::UNDEFINED;
+                }
+                vm.return_from_running_frame(value);
+                *dst = value;
+                SlowPathControl::continue_at(return_pc)
+            }
+            EntryStatus::Resume => {
+                SlowPathControl::dispatch_at(vm.running_execution_context_ref().program_counter.get())
+            }
+            EntryStatus::ExitInterpreter => SlowPathControl::EXIT,
+        };
+    }
+    SlowPathControl::dispatch_at(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_push_inline_call(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst_raw: u32,
+    dst: &mut Value,
+    callee: Value,
+    this_value: Value,
+    arguments: &[Value],
+    allow_callback_feedback: bool,
+) -> Option<SlowPathControl> {
+    let caller_runs_jit = vm.running_execution_context_ref().runs_jit_code.get();
+    let caller_profiles = caller_collects_call_feedback(vm);
+    let allow_jit_entry = !caller_runs_jit && !caller_profiles;
+
+    if !caller_profiles
+        && let Some(callee_fn) = value_as_ecmascript_function_object(callee)
+        && callee_fn.kind() == FunctionKind::Normal
+        && !callee_fn.is_class_constructor()
+        && vm.is_in_current_realm(callee_fn.as_function_object_gc())
+    {
+        if vm.did_reach_stack_space_limit() {
+            return Some(throw_error(
+                vm,
+                pc,
+                ErrorKind::InternalError,
+                ErrorType::CallStackSizeExceeded,
+                &[],
+            ));
+        }
+        // NB: Stack traces show the caller at its program counter.
+        vm.running_execution_context_ref().program_counter.set(pc);
+        let executable = match callee_fn.compiled_executable(vm) {
+            Ok(executable) => executable,
+            Err(throw) => return Some(handle_asm_exception(vm, pc, throw.value())),
+        };
+        let Some(callee_frame) = vm.push_inline_frame(
+            callee_fn, executable, arguments, return_pc, dst_raw, this_value, None, false,
+        ) else {
+            return Some(throw_error(
+                vm,
+                pc,
+                ErrorKind::InternalError,
+                ErrorType::CallStackSizeExceeded,
+                &[],
+            ));
+        };
+        return Some(finish_pushed_inline_frame(
+            vm,
+            callee_frame,
+            executable,
+            return_pc,
+            dst,
+            allow_jit_entry,
+        ));
+    }
+
+    if let Some(builtin) = value_as_native_javascript_backed_function(callee)
+        && vm.is_in_current_realm(builtin.as_function_object_gc())
+        && let Some(executable) = builtin.inline_call_executable(vm)
+    {
+        if vm.did_reach_stack_space_limit() {
+            return Some(throw_error(
+                vm,
+                pc,
+                ErrorKind::InternalError,
+                ErrorType::CallStackSizeExceeded,
+                &[],
+            ));
+        }
+        if allow_callback_feedback {
+            record_callback(vm, vm.running_execution_context_ref(), pc, builtin, arguments);
+        }
+        // NB: Stack traces show the caller at its program counter.
+        vm.running_execution_context_ref().program_counter.set(pc);
+        if let Some(callee_frame) = vm.push_builtin_inline_frame(
+            builtin,
+            executable,
+            arguments,
+            argument_count_of(arguments.len()),
+            return_pc,
+            dst_raw,
+            this_value,
+        ) {
+            return Some(finish_pushed_inline_frame(
+                vm,
+                callee_frame,
+                executable,
+                return_pc,
+                dst,
+                allow_jit_entry,
+            ));
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_unwrapped_call(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst_raw: u32,
+    callee: Value,
+    this_value: Value,
+    arguments: &[Value],
+    dst: &mut Value,
+    allow_callback_feedback: bool,
+    allow_raw_native_fast: bool,
+) -> SlowPathControl {
+    if let Some(control) = try_push_inline_call(
+        vm,
+        pc,
+        return_pc,
+        dst_raw,
+        dst,
+        callee,
+        this_value,
+        arguments,
+        allow_callback_feedback,
+    ) {
+        return control;
+    }
+
+    if allow_raw_native_fast && callee.is_object() {
+        let callee_object = callee.as_object();
+        if callee_object.is_raw_native_function() {
+            let raw_native = Gc::from_ref(cast_ref::<Object, RawNativeFunction>(&callee_object));
+            vm.running_execution_context_ref().program_counter.set(pc);
+            *dst = asm_try!(
+                vm,
+                pc,
+                call_raw_native_function_fast(vm, raw_native, this_value, arguments)
+            );
+            return SlowPathControl::continue_at(return_pc);
+        }
+    }
+
+    asm_try!(
+        vm,
+        pc,
+        execute_asm_call(
+            CallType::Call,
+            vm,
+            callee,
+            this_value,
+            arguments,
+            dst,
+            strict_at(vm, pc)
+        )
+    );
+    SlowPathControl::continue_at(return_pc)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_bound_with_large_args(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst_raw: u32,
+    target: Value,
+    bound_this: Value,
+    bound: Gc<BoundFunction>,
+    bound_count: usize,
+    arguments: &[Value],
+    dst: &mut Value,
+) -> SlowPathControl {
+    let total = bound_count + arguments.len();
+    let mut arg_buf = [Value::UNDEFINED; MAX_INLINE_CALL_STACK_ARGUMENTS];
+    for (index, slot) in arg_buf[..bound_count].iter_mut().enumerate() {
+        *slot = bound.bound_argument(index);
+    }
+    arg_buf[bound_count..total].copy_from_slice(arguments);
+    finish_unwrapped_call(
+        vm,
+        pc,
+        return_pc,
+        dst_raw,
+        target,
+        bound_this,
+        &arg_buf[..total],
+        dst,
+        false,
+        true,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_bound_with_args(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst_raw: u32,
+    original_callee: Value,
+    original_this: Value,
+    target: Value,
+    bound: Gc<BoundFunction>,
+    arguments: &[Value],
+    dst: &mut Value,
+) -> SlowPathControl {
+    let bound_count = bound.bound_arguments_count();
+    if let Some(total) = bound_count.checked_add(arguments.len()) {
+        if total <= SMALL_INLINE_CALL_STACK_ARGUMENTS {
+            let mut arg_buf = [Value::UNDEFINED; SMALL_INLINE_CALL_STACK_ARGUMENTS];
+            for (index, slot) in arg_buf[..bound_count].iter_mut().enumerate() {
+                *slot = bound.bound_argument(index);
+            }
+            arg_buf[bound_count..total].copy_from_slice(arguments);
+            return finish_unwrapped_call(
+                vm,
+                pc,
+                return_pc,
+                dst_raw,
+                target,
+                bound.bound_this(),
+                &arg_buf[..total],
+                dst,
+                false,
+                true,
+            );
+        }
+        if total <= MAX_INLINE_CALL_STACK_ARGUMENTS {
+            return call_bound_with_large_args(
+                vm,
+                pc,
+                return_pc,
+                dst_raw,
+                target,
+                bound.bound_this(),
+                bound,
+                bound_count,
+                arguments,
+                dst,
+            );
+        }
+    }
+
+    asm_try!(
+        vm,
+        pc,
+        execute_asm_call(
+            CallType::Call,
+            vm,
+            original_callee,
+            original_this,
+            arguments,
+            dst,
+            strict_at(vm, pc)
+        )
+    );
+    SlowPathControl::continue_at(return_pc)
+}
+
 pub fn call(
     vm: &Vm,
     pc: u32,
@@ -369,57 +671,61 @@ pub fn call(
     values: &mut op::CallValues,
     arguments: &[Value],
 ) -> SlowPathControl {
+    let return_pc = pc + instruction.length();
+    let dst_raw: u32 = instruction.dst.0.into();
     if values.callee.is_object()
         && let Some(bound) = values.callee.as_object().downcast::<BoundFunction>()
     {
-        let target = Value::from_object(bound.bound_target_function()).as_cell();
-        let argument_count = bound.bound_arguments_count() + arguments.len();
+        let target = Value::from_object(bound.bound_target_function());
+        let bound_count = bound.bound_arguments_count();
         feedback::record_forwarded_call(
             vm,
             vm.running_execution_context_ref(),
             pc,
             values.callee.as_cell(),
-            target,
+            target.as_cell(),
             CallFeedbackForwarding::Bound,
-            argument_count,
+            bound_count + arguments.len(),
         );
-    }
-    if let Some(builtin) = value_as_native_javascript_backed_function(values.callee)
-        && vm.is_in_current_realm(builtin.as_function_object_gc())
-        && let Some(executable) = builtin.inline_call_executable(vm)
-    {
-        record_callback(vm, vm.running_execution_context_ref(), pc, builtin, arguments);
-        // NB: Stack traces show the caller at its program counter.
-        vm.running_execution_context_ref().program_counter.set(pc);
-        if vm
-            .push_builtin_inline_frame(
-                builtin,
-                executable,
+        if bound_count == 0 {
+            return finish_unwrapped_call(
+                vm,
+                pc,
+                return_pc,
+                dst_raw,
+                target,
+                bound.bound_this(),
                 arguments,
-                argument_count_of(arguments.len()),
-                pc + instruction.length(),
-                instruction.dst.0.into(),
-                values.this_value,
-            )
-            .is_some()
-        {
-            return SlowPathControl::dispatch_at(0);
+                &mut values.dst,
+                false,
+                true,
+            );
         }
-    }
-    asm_try!(
-        vm,
-        pc,
-        execute_asm_call(
-            CallType::Call,
+        return call_bound_with_args(
             vm,
+            pc,
+            return_pc,
+            dst_raw,
             values.callee,
             values.this_value,
+            target,
+            bound,
             arguments,
             &mut values.dst,
-            strict_at(vm, pc),
-        )
-    );
-    SlowPathControl::continue_at(pc + instruction.length())
+        );
+    }
+    finish_unwrapped_call(
+        vm,
+        pc,
+        return_pc,
+        dst_raw,
+        values.callee,
+        values.this_value,
+        arguments,
+        &mut values.dst,
+        true,
+        false,
+    )
 }
 
 fn call_direct_eval_impl(
@@ -605,12 +911,95 @@ fn call_with_argument_array_impl(
     Ok(())
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_with_large_argument_array(
+    vm: &Vm,
+    pc: u32,
+    return_pc: u32,
+    dst_raw: u32,
+    callee: Value,
+    this_value: Value,
+    argument_array: Gc<Array>,
+    len: usize,
+    dst: &mut Value,
+) -> SlowPathControl {
+    let mut arg_buf = [Value::UNDEFINED; MAX_INLINE_CALL_STACK_ARGUMENTS];
+    argument_array.copy_indexed_packed_elements(&mut arg_buf[..len]);
+    finish_unwrapped_call(
+        vm,
+        pc,
+        return_pc,
+        dst_raw,
+        callee,
+        this_value,
+        &arg_buf[..len],
+        dst,
+        true,
+        false,
+    )
+}
+
 pub fn call_with_argument_array(
     vm: &Vm,
     pc: u32,
-    _instruction: &op::CallWithArgumentArray,
+    instruction: &op::CallWithArgumentArray,
     values: &mut op::CallWithArgumentArrayValues,
 ) -> SlowPathControl {
+    if values.callee.is_object() {
+        let argument_array = as_array_exotic_object(values.arguments);
+        if !argument_array.may_interfere_with_indexed_property_access() {
+            let len = argument_array.indexed_array_like_size() as usize;
+            let return_pc = pc + op::CallWithArgumentArray::LENGTH;
+            let dst_raw: u32 = instruction.dst.0.into();
+            if len == 0 {
+                return finish_unwrapped_call(
+                    vm,
+                    pc,
+                    return_pc,
+                    dst_raw,
+                    values.callee,
+                    values.this_value,
+                    &[],
+                    &mut values.dst,
+                    true,
+                    false,
+                );
+            }
+            if len <= MAX_INLINE_CALL_STACK_ARGUMENTS
+                && argument_array.indexed_storage_kind() == IndexedStorageKind::Packed
+                && (argument_array.indexed_packed_elements_span_size() as usize) >= len
+            {
+                if len <= SMALL_INLINE_CALL_STACK_ARGUMENTS {
+                    let mut arg_buf = [Value::UNDEFINED; SMALL_INLINE_CALL_STACK_ARGUMENTS];
+                    argument_array.copy_indexed_packed_elements(&mut arg_buf[..len]);
+                    return finish_unwrapped_call(
+                        vm,
+                        pc,
+                        return_pc,
+                        dst_raw,
+                        values.callee,
+                        values.this_value,
+                        &arg_buf[..len],
+                        &mut values.dst,
+                        true,
+                        false,
+                    );
+                }
+                return call_with_large_argument_array(
+                    vm,
+                    pc,
+                    return_pc,
+                    dst_raw,
+                    values.callee,
+                    values.this_value,
+                    argument_array,
+                    len,
+                    &mut values.dst,
+                );
+            }
+        }
+    }
     asm_try!(
         vm,
         pc,

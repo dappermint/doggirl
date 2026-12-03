@@ -76,6 +76,17 @@ pub enum NativeFunctionType {
 pub const NATIVE_FUNCTION_TABLE_CAPACITY: usize = 1 << 16;
 pub const NATIVE_FUNCTION_TABLE_INDEX_MASK: u32 = (NATIVE_FUNCTION_TABLE_CAPACITY - 1) as u32;
 
+/// While `object_flag::HAS_LAZY_NATIVE_LENGTH_AND_NAME` is set on a `NativeFunction`, the upper 16 bits of
+/// `raw_native_function_index` store a 2-bit name prefix (`0 = None`, `1 = "get"`, `2 = "set"`) and the 14-bit
+/// non-negative function length.
+pub const NATIVE_FUNCTION_LAZY_PREFIX_SHIFT: u32 = 16;
+pub const NATIVE_FUNCTION_LAZY_PREFIX_MASK: u32 = 0b11;
+pub const NATIVE_FUNCTION_LAZY_PREFIX_NONE: u32 = 0;
+pub const NATIVE_FUNCTION_LAZY_PREFIX_GET: u32 = 1;
+pub const NATIVE_FUNCTION_LAZY_PREFIX_SET: u32 = 2;
+pub const NATIVE_FUNCTION_LAZY_LENGTH_SHIFT: u32 = 18;
+pub const NATIVE_FUNCTION_MAX_LAZY_LENGTH: i32 = (1 << 14) - 1;
+
 #[repr(C)]
 pub struct NativeFunctionTableEntry {
     pub function: RawNativeFunctionPointer,
