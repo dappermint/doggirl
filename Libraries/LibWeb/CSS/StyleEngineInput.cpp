@@ -999,9 +999,41 @@ static bool collect_pending_style_arrival_roots(DOM::Node& node, Vector<PendingA
     return waits_below;
 }
 
+static bool precedes_in_shadow_including_tree_order(DOM::Node const& a, DOM::Node const& b)
+{
+    if (&a == &b)
+        return false;
+    if (&a.root() == &b.root())
+        return a.is_before(b);
+
+    Vector<DOM::Node const*, 16> chain_a;
+    for (auto const* node = &a; node; node = node->parent_or_shadow_host())
+        chain_a.append(node);
+    Vector<DOM::Node const*, 16> chain_b;
+    for (auto const* node = &b; node; node = node->parent_or_shadow_host())
+        chain_b.append(node);
+
+    size_t ia = chain_a.size();
+    size_t ib = chain_b.size();
+    while (ia > 0 && ib > 0 && chain_a[ia - 1] == chain_b[ib - 1]) {
+        --ia;
+        --ib;
+    }
+    if (ia == 0)
+        return true;
+    if (ib == 0)
+        return false;
+    auto const* ca = chain_a[ia - 1];
+    auto const* cb = chain_b[ib - 1];
+    if (is<DOM::ShadowRoot>(*ca))
+        return true;
+    if (is<DOM::ShadowRoot>(*cb))
+        return false;
+    return ca->is_before(*cb);
+}
+
 // OPTIMIZATION: The subtrees waiting to arrive, found among the nodes marked since the last take-in rather than along the
-//               marks, which reach every child of each node on the path to one. Answers false, having found nothing,
-//               where the marks have to be walked: a node is in a shadow tree, whose tree order the walk follows.
+//               marks, which reach every child of each node on the path to one.
 static bool take_listed_arrival_roots(DOM::Document& document, GC::RootVector<GC::Ref<DOM::Node>> const& listed, GC::RootVector<PendingArrivalRoot, 16>& roots, HiddenChildArrivalDecision& decision)
 {
     GC::RootVector<GC::Ref<DOM::Node>> found;
@@ -1009,8 +1041,6 @@ static bool take_listed_arrival_roots(DOM::Document& document, GC::RootVector<GC
     for (auto node : listed) {
         if (!node->is_connected() || !node->style_arrival_pending() || &node->document() != &document || seen.set(node) != HashSetResult::InsertedNewEntry)
             continue;
-        if (is<DOM::ShadowRoot>(node->root()))
-            return false;
         // A node in a subtree waiting to arrive arrives with it.
         bool in_waiting_subtree = false;
         for (auto* ancestor = node->parent_or_shadow_host(); ancestor; ancestor = ancestor->parent_or_shadow_host()) {
@@ -1023,7 +1053,7 @@ static bool take_listed_arrival_roots(DOM::Document& document, GC::RootVector<GC
             found.append(node);
     }
     quick_sort(found, [](auto const& a, auto const& b) {
-        return (a->compare_document_position(b) & DOM::Node::DOCUMENT_POSITION_FOLLOWING) != 0;
+        return precedes_in_shadow_including_tree_order(*a, *b);
     });
     // The marks on the path to each subtree are cleared, and kept on the path to one whose children go on waiting.
     GC::RootVector<GC::Ref<DOM::Node>> waiting;

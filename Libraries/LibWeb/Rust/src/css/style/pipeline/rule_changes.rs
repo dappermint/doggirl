@@ -348,6 +348,13 @@ impl RuleIndexChanges {
         self.scopes.is_empty()
     }
 
+    /// Whether entries or their cascade ordering moved in a way that invalidates cached
+    /// declaration lookup answers. Attaching or detaching an already-indexed shadow scope group
+    /// leaves every indexed entry number and rule identity intact.
+    pub(super) fn invalidates_matched_declarations(&self) -> bool {
+        self.left_any || self.user_agent_moved || self.arrived_entries > 0 || !self.let_go.is_empty()
+    }
+
     /// What tells whether the changes reach an element no walk of the records finds, by what it matched.
     pub(super) fn moves_element<'a>(
         &'a self,

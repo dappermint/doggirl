@@ -28,7 +28,9 @@ use super::cascade::Winner;
 use super::compute::RootFontInputs;
 use super::matching::ElementMatch;
 use super::records::Record;
+use super::rules::ScopeKey;
 use crate::css::display::FfiDisplay;
+use crate::css::selector::Specificity;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -38,7 +40,7 @@ use std::sync::{Arc, OnceLock};
 const WAYS: usize = 5;
 
 /// The most buckets a cache holds, which bounds what it keeps alive.
-const MAX_BUCKETS: usize = 512;
+const MAX_BUCKETS: usize = 2048;
 
 /// The fewest buckets a cache holds.
 const MIN_BUCKETS: usize = 16;
@@ -75,8 +77,10 @@ pub(super) struct MatchedContext {
     pub(super) adjustment_facts: u32,
     pub(super) language: StyleAtomID,
     pub(super) directionality: StyleAtomID,
-    /// The tree scope of the element, which orders its own declarations among the rules it matched.
-    pub(super) tree_scope: TreeScopeID,
+    /// The equivalence key of the element's tree scope, shared across shadow trees in one group.
+    pub(super) scope_key: ScopeKey,
+    /// When the element hosts a shadow tree, the equivalence key of its shadow root's scope.
+    pub(super) host_shadow_scope: Option<Option<ScopeKey>>,
     /// The identity of the counter-style registry of the element's style scope, which its
     /// `list-style-type` or `content` may resolve counter styles against.
     pub(super) counter_style_environment: u64,
@@ -101,8 +105,60 @@ pub(super) struct MatchedKey<'a> {
     /// The hash of everything but what the element matched.
     context_hash: u64,
     context: MatchedContext,
+    pub(super) node_tree_scope: TreeScopeID,
+    pub(super) host_shadow_tree_scope: Option<TreeScopeID>,
     parent: &'a Arc<Record>,
     declares_own: bool,
+}
+
+/// How an [`ElementMatch::scope`] compares to the styled node's own tree scope (or its hosted
+/// shadow tree scope for `:host` rules), so equivalent rules matched inside distinct shadow tree
+/// instances normalize to the same key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NormalizedMatchScope {
+    Document,
+    Own,
+    HostShadow,
+    Other(TreeScopeID),
+}
+
+impl NormalizedMatchScope {
+    fn of(scope: TreeScopeID, node_tree_scope: TreeScopeID, host_shadow_tree_scope: Option<TreeScopeID>) -> Self {
+        if scope == TreeScopeID::DOCUMENT {
+            Self::Document
+        } else if scope == node_tree_scope {
+            Self::Own
+        } else if Some(scope) == host_shadow_tree_scope {
+            Self::HostShadow
+        } else {
+            Self::Other(scope)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct NormalizedMatch {
+    entry: u32,
+    rule: RuleID,
+    specificity: Specificity,
+    scope_proximity: u32,
+    pseudo_kind: u8,
+    context_depth: u32,
+    scope: NormalizedMatchScope,
+}
+
+impl NormalizedMatch {
+    fn of(matched: &ElementMatch, node_tree_scope: TreeScopeID, host_shadow_tree_scope: Option<TreeScopeID>) -> Self {
+        Self {
+            entry: matched.entry,
+            rule: matched.rule,
+            specificity: matched.specificity,
+            scope_proximity: matched.scope_proximity,
+            pseudo_kind: matched.pseudo_kind,
+            context_depth: matched.context_depth,
+            scope: NormalizedMatchScope::of(matched.scope, node_tree_scope, host_shadow_tree_scope),
+        }
+    }
 }
 
 /// What the computation of a record read beyond its key, which its entry answers only where it
@@ -114,10 +170,12 @@ pub(super) struct MatchedConditions {
     /// Whether the computation read the parent's value of a property that does not inherit, which
     /// only the same parent's record tells.
     pub(super) reads_parent_reset_values: bool,
+    /// Exact `(node_tree_scope, host_shadow_tree_scope)` required when a shadow sheet's `@keyframes` won.
+    pub(super) exact_scopes: Option<(TreeScopeID, Option<TreeScopeID>)>,
 }
 
 enum EntryDeclarations {
-    Matched(Box<[ElementMatch]>),
+    Matched(Box<[NormalizedMatch]>),
     Picked {
         winners: Box<[Winner]>,
         custom_winners: Box<[(CustomDeclaration, RetainedStyleValueData)]>,
@@ -177,11 +235,14 @@ pub(super) fn declares_own(state: &RetainedState, node: StyleNodeID) -> bool {
 
 impl<'a> MatchedKey<'a> {
     /// The key of `node`, which matched `matches`, under the parent whose record is `parent`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         state: &RetainedState,
         node: StyleNodeID,
         matches: &[ElementMatch],
         context: MatchedContext,
+        node_tree_scope: TreeScopeID,
+        host_shadow_tree_scope: Option<TreeScopeID>,
         parent: &'a Arc<Record>,
         declares_own: bool,
     ) -> Self {
@@ -202,18 +263,23 @@ impl<'a> MatchedKey<'a> {
         context.parent_custom_properties.hash(&mut hasher);
         context.adjustment_facts.hash(&mut hasher);
         context.pseudo_kind.hash(&mut hasher);
+        context.scope_key.hash(&mut hasher);
+        context.host_shadow_scope.hash(&mut hasher);
+        context.counter_style_environment.hash(&mut hasher);
         let context_hash = hasher.finish();
         for matched in matches
             .iter()
             .filter(|matched| matched.pseudo_kind == context.pseudo_kind)
         {
             hasher.write_u32(matched.entry);
-            matched.scope.hash(&mut hasher);
+            NormalizedMatchScope::of(matched.scope, node_tree_scope, host_shadow_tree_scope).hash(&mut hasher);
         }
         Self {
             hash: hasher.finish(),
             context_hash,
             context,
+            node_tree_scope,
+            host_shadow_tree_scope,
             parent,
             declares_own,
         }
@@ -366,6 +432,7 @@ impl Bucket {
 pub(super) struct MatchedDeclarationsCache {
     buckets: OnceLock<Box<[Bucket]>>,
     entries: AtomicU32,
+    evict_way: usize,
 }
 
 fn buckets_for(elements: usize) -> usize {
@@ -445,7 +512,9 @@ impl MatchedDeclarationsCache {
                     matches
                         .iter()
                         .filter(|matched| matched.pseudo_kind == key.context.pseudo_kind)
-                        .copied()
+                        .map(|matched| {
+                            NormalizedMatch::of(matched, key.node_tree_scope, key.host_shadow_tree_scope)
+                        })
                         .collect(),
                 ),
                 Declared::Picked {
@@ -497,8 +566,24 @@ impl MatchedDeclarationsCache {
         let buckets = self.buckets.get_or_init(|| new_buckets(buckets_for(elements)));
         let count = buckets.len();
         if entries * 4 > count * WAYS * 3 && count == MAX_BUCKETS {
-            self.forget();
-            self.buckets.get_or_init(|| new_buckets(MAX_BUCKETS));
+            let start_way = self.evict_way;
+            self.evict_way = (start_way + 2) % WAYS;
+            let buckets = self.buckets.get_mut().expect("the cache holds buckets");
+            let mut freed = 0_u32;
+            for bucket in buckets.iter_mut() {
+                for offset in 0..2 {
+                    let way = (start_way + offset) % WAYS;
+                    let entry = bucket.entries[way].load(Ordering::Relaxed);
+                    if !entry.is_null() {
+                        bucket.entries[way].store(std::ptr::null_mut(), Ordering::Relaxed);
+                        bucket.tags[way].store(0, Ordering::Relaxed);
+                        // SAFETY: The cache holds the entry alone, and is held exclusively.
+                        drop(unsafe { Box::from_raw(entry) });
+                        freed += 1;
+                    }
+                }
+            }
+            *self.entries.get_mut() -= freed;
             return;
         }
         let buckets = self.buckets.get_mut().expect("the cache just made its buckets");
@@ -565,11 +650,18 @@ impl Drop for MatchedDeclarationsCache {
 }
 
 impl EntryDeclarations {
-    fn are(&self, declared: Declared<'_>, pseudo_kind: u8) -> bool {
+    fn are(
+        &self,
+        declared: Declared<'_>,
+        pseudo_kind: u8,
+        node_tree_scope: TreeScopeID,
+        host_shadow_tree_scope: Option<TreeScopeID>,
+    ) -> bool {
         match (self, declared) {
-            (Self::Matched(held), Declared::Matched(matches)) => held
+            (Self::Matched(held), Declared::Matched(matches)) => held.iter().copied().eq(matches
                 .iter()
-                .eq(matches.iter().filter(|matched| matched.pseudo_kind == pseudo_kind)),
+                .filter(|matched| matched.pseudo_kind == pseudo_kind)
+                .map(|matched| NormalizedMatch::of(matched, node_tree_scope, host_shadow_tree_scope))),
             (
                 Self::Picked {
                     winners: held_winners,
@@ -601,7 +693,12 @@ impl Entry {
     fn is_of(&self, state: &RetainedState, node: StyleNodeID, declared: Declared<'_>, key: &MatchedKey<'_>) -> bool {
         self.hash == key.hash
             && self.context == key.context
-            && self.declarations.are(declared, key.context.pseudo_kind)
+            && self.declarations.are(
+                declared,
+                key.context.pseudo_kind,
+                key.node_tree_scope,
+                key.host_shadow_tree_scope,
+            )
             && self.declares_as(state, node, key.declares_own)
     }
 
@@ -617,6 +714,10 @@ impl Entry {
         self.is_of(state, node, declared, key)
             && self.conditions.root_font.is_none_or(|read| read == root_font)
             && (!self.conditions.reads_parent_reset_values || Arc::ptr_eq(&self.parent, key.parent))
+            && self
+                .conditions
+                .exact_scopes
+                .is_none_or(|scopes| scopes == (key.node_tree_scope, key.host_shadow_tree_scope))
     }
 
     /// Whether this entry answers wherever an entry of the element of `key` with `conditions` would.
@@ -672,8 +773,9 @@ impl MatchedDeclarationsCache {
 mod tests {
     use super::super::counters::StyleCounter;
     use super::super::test_support::{
-        add_class, add_rules, add_sheet, allocate_nodes, assert_live_matches_cold, document_with_children, live_record,
-        records_equal, relations, remove_class, run_style_update, set_tag, start_live, start_live_on,
+        add_class, add_feature, add_rules, add_sheet, allocate_nodes, assert_live_matches_cold,
+        attach_shadow_tree, atom, document_with_children, live_record, records_equal, relations, remove_class,
+        run_style_update, set_tag, start_live, start_live_on,
     };
     use super::*;
     use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
@@ -895,7 +997,8 @@ mod tests {
             adjustment_facts: index,
             language: facts.language(),
             directionality: facts.directionality(),
-            tree_scope: TreeScopeID::DOCUMENT,
+            scope_key: ScopeKey::DOCUMENT,
+            host_shadow_scope: None,
             counter_style_environment: 0,
         }
     }
@@ -954,6 +1057,8 @@ mod tests {
                 node,
                 &[],
                 stress_context(state, node, &parent, index),
+                TreeScopeID::DOCUMENT,
+                None,
                 &parent,
                 declares_own,
             );
@@ -984,6 +1089,7 @@ mod tests {
                                 MatchedConditions {
                                     root_font: None,
                                     reads_parent_reset_values: false,
+                                    exact_scopes: None,
                                 },
                                 record_of(index).clone(),
                                 &mut lookups,
@@ -1082,12 +1188,15 @@ mod tests {
                 nodes[2],
                 &[],
                 stress_context(state, nodes[2], &parent, index),
+                TreeScopeID::DOCUMENT,
+                None,
                 &parent,
                 false,
             );
             let conditions = MatchedConditions {
                 root_font,
                 reads_parent_reset_values: false,
+                exact_scopes: None,
             };
             cache.insert(
                 state,
@@ -1105,5 +1214,191 @@ mod tests {
         // An entry answering under other conditions does not answer for this one.
         assert_eq!(insert(0, Some(None)), 2);
         assert_eq!(insert(1, None), 3);
+    }
+
+    #[test]
+    fn shadow_trees_sharing_adopted_sheets_reuse_matched_declarations_and_sharing_cache() {
+        let (mut engine, nodes) = document_with_children(5);
+        let sheet = engine.add_sheet(CascadeOrigin::Author);
+        add_rules(
+            &mut engine,
+            sheet,
+            ".view { color: rgb(1, 2, 3); padding: 4px; } .leaf { width: 10px; }",
+        );
+
+        let scope_1 = TreeScopeID(1);
+        let s1 = attach_shadow_tree(&mut engine, nodes[1], scope_1, 2);
+        engine.attach_sheet(sheet, scope_1);
+        add_class(&mut engine, s1[1], "view");
+        add_class(&mut engine, s1[2], "leaf");
+
+        let scope_2 = TreeScopeID(2);
+        let s2 = attach_shadow_tree(&mut engine, nodes[2], scope_2, 2);
+        engine.attach_sheet(sheet, scope_2);
+        add_class(&mut engine, s2[1], "view");
+        add_class(&mut engine, s2[2], "leaf");
+
+        start_live(&mut engine, nodes[0]);
+        assert!(Arc::ptr_eq(&live_record(&engine, nodes[1]), &live_record(&engine, nodes[2])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[1]), &live_record(&engine, s2[1])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[2]), &live_record(&engine, s2[2])));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+
+        // Attaching more shadow trees adopting the same already-indexed sheet must keep
+        // MatchedDeclarationsCache warm and let new shadow trees reuse both caches.
+        let entries_before = matched_declarations(&engine).entry_count();
+        let reused_before = reused(&engine);
+        assert_ne!(entries_before, 0);
+
+        let scope_3 = TreeScopeID(3);
+        let s3 = attach_shadow_tree(&mut engine, nodes[3], scope_3, 2);
+        engine.attach_sheet(sheet, scope_3);
+        add_class(&mut engine, s3[1], "view");
+        add_class(&mut engine, s3[2], "leaf");
+
+        let scope_4 = TreeScopeID(4);
+        let s4 = attach_shadow_tree(&mut engine, nodes[4], scope_4, 2);
+        engine.attach_sheet(sheet, scope_4);
+        add_class(&mut engine, s4[1], "view");
+        add_class(&mut engine, s4[2], "leaf");
+
+        run_style_update(&mut engine, nodes[0]);
+        assert!(matched_declarations(&engine).entry_count() >= entries_before);
+        assert!(reused(&engine) > reused_before);
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[1]), &live_record(&engine, s3[1])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[2]), &live_record(&engine, s3[2])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s3[1]), &live_record(&engine, s4[1])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s3[2]), &live_record(&engine, s4[2])));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
+    fn shadow_trees_with_host_selector_or_keyframes_or_counter_style_do_not_falsely_share() {
+        let (mut engine, nodes) = document_with_children(4);
+        let flag_attr = atom(&mut engine, "data-flag");
+        let anim_name = atom(&mut engine, "spin");
+        let sheet = engine.add_sheet(CascadeOrigin::Author);
+        engine.add_keyframes_rule(sheet, None, anim_name);
+        add_rules(
+            &mut engine,
+            sheet,
+            ":host { padding: 2px; } :host(.active) { color: rgb(200, 0, 0); } \
+             :host([data-flag]) .child { width: 20px; } \
+             .item { display: list-item; list-style-type: lower-roman; } \
+             .anim { animation-name: spin; }",
+        );
+
+        let scope_1 = TreeScopeID(1);
+        let s1 = attach_shadow_tree(&mut engine, nodes[1], scope_1, 3);
+        engine.attach_sheet(sheet, scope_1);
+        add_class(&mut engine, nodes[1], "active");
+        add_class(&mut engine, s1[1], "child");
+        add_class(&mut engine, s1[2], "item");
+        add_class(&mut engine, s1[3], "anim");
+
+        let scope_2 = TreeScopeID(2);
+        let s2 = attach_shadow_tree(&mut engine, nodes[2], scope_2, 3);
+        engine.attach_sheet(sheet, scope_2);
+        add_feature(&mut engine, nodes[2], LocalFeatureKey::Attribute(flag_attr));
+        add_class(&mut engine, s2[1], "child");
+        add_class(&mut engine, s2[2], "item");
+        add_class(&mut engine, s2[3], "anim");
+
+        // Hosts differ on :host(.active) and [data-flag]; children differ on :host([data-flag]) .child
+        // and counter-style registries; .anim elements differ on animation_name_scope.
+        engine.retained.set_counter_style_environment_identity(scope_1, 10);
+        engine.retained.set_counter_style_environment_identity(scope_2, 20);
+        start_live(&mut engine, nodes[0]);
+        assert!(!Arc::ptr_eq(&live_record(&engine, nodes[1]), &live_record(&engine, nodes[2])));
+        assert!(!Arc::ptr_eq(&live_record(&engine, s1[1]), &live_record(&engine, s2[1])));
+        assert!(!Arc::ptr_eq(&live_record(&engine, s1[2]), &live_record(&engine, s2[2])));
+        assert_ne!(
+            live_record(&engine, s1[3]).rare().animation_name_scope,
+            live_record(&engine, s2[3]).rare().animation_name_scope
+        );
+        assert!(!Arc::ptr_eq(&live_record(&engine, s1[3]), &live_record(&engine, s2[3])));
+
+        // Adding a 3rd shadow host matching identical conditions as scope_1 shares cleanly except
+        // .anim (which carries DeclarationScope::Shadow(scope_3)).
+        let scope_3 = TreeScopeID(3);
+        let s3 = attach_shadow_tree(&mut engine, nodes[3], scope_3, 3);
+        engine.attach_sheet(sheet, scope_3);
+        add_class(&mut engine, nodes[3], "active");
+        add_class(&mut engine, s3[1], "child");
+        add_class(&mut engine, s3[2], "item");
+        add_class(&mut engine, s3[3], "anim");
+        engine.retained.set_counter_style_environment_identity(scope_3, 10);
+        run_style_update(&mut engine, nodes[0]);
+        assert!(Arc::ptr_eq(&live_record(&engine, nodes[1]), &live_record(&engine, nodes[3])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[1]), &live_record(&engine, s3[1])));
+        assert!(Arc::ptr_eq(&live_record(&engine, s1[2]), &live_record(&engine, s3[2])));
+        assert_ne!(
+            live_record(&engine, s1[3]).rare().animation_name_scope,
+            live_record(&engine, s3[3]).rare().animation_name_scope
+        );
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
+    fn prepare_evicts_partially_at_max_buckets_without_wiping_all_entries() {
+        let (mut engine, nodes) = document_with_children(3);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(&mut engine, sheet, ".item { width: 1px; }");
+        add_class(&mut engine, nodes[1], "item");
+        start_live(&mut engine, nodes[0]);
+        let parent = live_record(&engine, nodes[0]);
+        let record = live_record(&engine, nodes[1]);
+        let state = &engine.retained;
+
+        let mut cache = MatchedDeclarationsCache::default();
+        let mut lookups = OwnDeclarationLookups::default();
+        let threshold = MAX_BUCKETS * WAYS * 3 / 4;
+        cache.prepare(MAX_BUCKETS * WAYS * ELEMENTS_PER_ENTRY);
+        for index in 0..50_000_u32 {
+            if cache.entry_count() > threshold {
+                break;
+            }
+            let key = MatchedKey::new(
+                state,
+                nodes[2],
+                &[],
+                stress_context(state, nodes[2], &parent, index),
+                TreeScopeID::DOCUMENT,
+                None,
+                &parent,
+                false,
+            );
+            let conditions = MatchedConditions {
+                root_font: None,
+                reads_parent_reset_values: false,
+                exact_scopes: None,
+            };
+            cache.insert(
+                state,
+                nodes[2],
+                Declared::Matched(&[]),
+                key,
+                conditions,
+                record.clone(),
+                &mut lookups,
+            );
+        }
+        let before = cache.entry_count();
+        assert!(before * 4 > MAX_BUCKETS * WAYS * 3, "expected occupancy above 75%: {before}");
+
+        cache.prepare(MAX_BUCKETS * WAYS * ELEMENTS_PER_ENTRY);
+        let after = cache.entry_count();
+        assert!(after > 0 && after < before, "expected partial eviction: before={before} after={after}");
+        assert_eq!(*cache.entries.get_mut() as usize, after);
+        for bucket in cache.buckets.get().expect("buckets allocated") {
+            for (tag, entry) in bucket.tags.iter().zip(&bucket.entries) {
+                let tag = tag.load(Ordering::Relaxed);
+                let entry = entry.load(Ordering::Relaxed);
+                match unsafe { entry.as_ref() } {
+                    Some(entry) => assert_eq!(tag, tag_of(entry.hash)),
+                    None => assert_eq!(tag, 0),
+                }
+            }
+        }
     }
 }

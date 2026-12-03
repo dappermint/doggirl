@@ -428,7 +428,7 @@ struct MatchedDeclarationsInputs {
     preferred_color_scheme: u8,
     supported_color_schemes: Option<(u8, [u8; 4])>,
     custom_property_registration_generation: u64,
-    style_sheet_resource_contexts_version: u64,
+    resource_contexts_generation: u64,
 }
 
 impl MatchedDeclarationsInputs {
@@ -441,7 +441,7 @@ impl MatchedDeclarationsInputs {
         } == *other
     }
 
-    fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs) -> Self {
+    fn of(inputs: &super::super::bridge::FfiDocumentStyleComputationInputs, resource_contexts_generation: u64) -> Self {
         Self {
             initial_style: InitialStyleInputs::of(inputs),
             in_quirks_mode: inputs.in_quirks_mode,
@@ -452,7 +452,7 @@ impl MatchedDeclarationsInputs {
                 inputs.document_supported_scheme_codes,
             )),
             custom_property_registration_generation: inputs.custom_property_registration_generation,
-            style_sheet_resource_contexts_version: inputs.style_sheet_resource_contexts_version,
+            resource_contexts_generation,
         }
     }
 }
@@ -566,7 +566,8 @@ impl Live {
         }
         if transaction.restyles_everything
             || !transaction.environment.is_empty()
-            || !transaction.rule_changes.is_empty()
+            || !transaction.rule_changes.registrations.is_empty()
+            || !transaction.rule_changes.rules_with_moved_contents.is_empty()
         {
             self.scratch.matched_declarations.forget();
         }
@@ -825,7 +826,8 @@ impl Live {
     /// A record computed while its scope had no registry names none, though its style reads one,
     /// so what a record names is compared with what it would name now.
     fn note_counter_style_environment_moved(&mut self, state: &RetainedState) {
-        self.scratch.matched_declarations.forget();
+        // MatchedContext keys on `counter_style_environment`, so existing cached entries remain valid
+        // across identity mints for new or updated shadow scopes.
         self.kept_hidden_records.forget();
         self.restyle_records_where(state, |_, target, record| {
             record.rare().counter_style_environment_identity
@@ -2110,7 +2112,10 @@ impl Live {
         let changed_sheets = std::mem::take(&mut self.changed_sheets);
         let reordered_scopes = std::mem::take(&mut self.reordered_scopes);
         let layered_scopes = std::mem::take(&mut self.layered_scopes);
-        let matched_declarations_inputs = MatchedDeclarationsInputs::of(&state.document_style_computation_inputs);
+        let matched_declarations_inputs = MatchedDeclarationsInputs::of(
+            &state.document_style_computation_inputs,
+            state.document_resource_contexts.invalidation_generation(),
+        );
         if keyframes_moved.is_some()
             || self
                 .scratch
@@ -2120,7 +2125,7 @@ impl Live {
             self.kept_hidden_records.forget();
         }
         if rebuilds_index
-            || updates_index
+            || !changed_rule_contents.is_empty()
             || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
         {
             self.scratch.matched_declarations.forget();
@@ -2134,7 +2139,6 @@ impl Live {
             self.scratch.substitutions.clear();
             self.scratch.substitutions_inputs = Some(substitutions_inputs);
         }
-        self.scratch.matched_declarations.prepare(slot_count);
         if rebuilds_index {
             self.rebuild_index(state);
         } else if updates_index {
@@ -2152,6 +2156,9 @@ impl Live {
                     layered_scopes: &layered_scopes,
                 },
             );
+            if changes.invalidates_matched_declarations() || self.index.wants_compaction() {
+                self.scratch.matched_declarations.forget();
+            }
             self.counts.note_index_update(&self.index, changes.arrived_entries);
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
@@ -2198,6 +2205,7 @@ impl Live {
                 invalidation.update(&self.index, changes.died(), first_arrived..entries);
             }
         }
+        self.scratch.matched_declarations.prepare(slot_count);
         if hinted {
             self.mark_dirty_ancestors(&state.projection);
         }

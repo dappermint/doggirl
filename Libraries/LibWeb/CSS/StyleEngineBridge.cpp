@@ -87,7 +87,7 @@ void StyleEngine::trim_scratch()
 }
 
 // More nodes than this waiting to arrive at once are found along the marks instead.
-static constexpr size_t max_listed_arrivals = 4096;
+static constexpr size_t max_listed_arrivals = 16384;
 
 void StyleEngine::list_arrival(DOM::Node& node)
 {
@@ -689,6 +689,20 @@ Vector<CollectedStyleSheetResourceContext> collect_style_sheet_resource_contexts
     return move(collection.contexts);
 }
 
+bool resource_contexts_equal(Vector<CollectedStyleSheetResourceContext> const& a, Vector<CollectedStyleSheetResourceContext> const& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].source_identity != b[i].source_identity
+            || a[i].has_base_url != b[i].has_base_url
+            || a[i].origin_clean != b[i].origin_clean
+            || a[i].base_url != b[i].base_url)
+            return false;
+    }
+    return true;
+}
+
 }
 
 // What a style update's document computation inputs lend the engine for the call that takes them, which copies
@@ -713,24 +727,29 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         || m_style_sheet_resource_contexts->style_sheet_set_generation != document.style_sheet_set_generation()
         || m_style_sheet_resource_contexts->document_api_base_url != document_api_base_url) {
         auto contexts = collect_style_sheet_resource_contexts(document, document_api_base_url.to_string());
-        Vector<StyleEngineFFI::FfiStyleSheetResourceContextEntry> entries;
-        entries.ensure_capacity(contexts.size());
-        for (auto const& context : contexts) {
-            entries.unchecked_append({
-                .source_identity = context.source_identity,
-                .base_url = context.base_url.bytes().data(),
-                .base_url_length = context.base_url.bytes().size(),
-                .has_base_url = context.has_base_url,
-                .origin_clean = context.origin_clean,
-            });
+        if (m_style_sheet_resource_contexts.has_value() && resource_contexts_equal(m_style_sheet_resource_contexts->contexts, contexts)) {
+            m_style_sheet_resource_contexts->style_sheet_set_generation = document.style_sheet_set_generation();
+            m_style_sheet_resource_contexts->document_api_base_url = move(document_api_base_url);
+        } else {
+            Vector<StyleEngineFFI::FfiStyleSheetResourceContextEntry> entries;
+            entries.ensure_capacity(contexts.size());
+            for (auto const& context : contexts) {
+                entries.unchecked_append({
+                    .source_identity = context.source_identity,
+                    .base_url = context.base_url.bytes().data(),
+                    .base_url_length = context.base_url.bytes().size(),
+                    .has_base_url = context.has_base_url,
+                    .origin_clean = context.origin_clean,
+                });
+            }
+            m_style_sheet_resource_contexts = StyleSheetResourceContexts {
+                .contexts = move(contexts),
+                .entries = move(entries),
+                .style_sheet_set_generation = document.style_sheet_set_generation(),
+                .document_api_base_url = move(document_api_base_url),
+                .version = ++m_style_sheet_resource_contexts_version,
+            };
         }
-        m_style_sheet_resource_contexts = StyleSheetResourceContexts {
-            .contexts = move(contexts),
-            .entries = move(entries),
-            .style_sheet_set_generation = document.style_sheet_set_generation(),
-            .document_api_base_url = move(document_api_base_url),
-            .version = ++m_style_sheet_resource_contexts_version,
-        };
     }
     auto const viewport_rect = m_style_computer->viewport_rect_for_style_environment();
     auto const& media_environment = *m_style_computer->ensure_media_environment_for_style_update();

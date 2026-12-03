@@ -49,14 +49,14 @@ pub(super) use cache_audit::CacheAudit;
 pub(super) use cache_audit::mode_from_environment as cache_audit_mode_from_environment;
 
 /// How many elements a task hands to another at once.
-const WORK_UNIT: usize = 8;
+const WORK_UNIT: usize = 16;
 
 /// How many elements the calling thread keeps queued for itself before it hands work to the pool.
-const CALLING_THREAD_QUEUE_SIZE: usize = 12;
+const CALLING_THREAD_QUEUE_SIZE: usize = 24;
 
 /// How many elements a pass finds to style before the pool's threads join in. A pass styling fewer
 /// runs on the calling thread alone: starting the pool's threads costs more than they would save.
-const PARALLEL_PASS_SIZE: usize = 24;
+const PARALLEL_PASS_SIZE: usize = 48;
 
 /// The computed initial values every element's style starts from.
 pub(in crate::css::style) struct InitialStyle {
@@ -1189,12 +1189,23 @@ impl<'a> Scratch<'a> {
                         context.records.insert_container_reads(node, std::sync::Arc::new(reads));
                     }
                     // An element sharing this style takes its pseudo-elements' records too, so
-                    // neither may compute against the element itself, nor against the containers
-                    // above it.
+                    // neither may compute against the element itself, the containers above it,
+                    // or a shadow-scoped `@keyframes` rule.
                     if let (true, Some(key), false) = (
                         facts.is_some(),
                         key,
-                        computed.element_dependent || pseudo_elements_element_dependent || self.gated,
+                        computed.element_dependent
+                            || pseudo_elements_element_dependent
+                            || self.gated
+                            || record.rare().animation_name_scope != super::super::animations::DeclarationScope::Unscoped
+                            || context
+                                .records
+                                .pseudo_element_records(node)
+                                .iter()
+                                .any(|(_, record)| {
+                                    record.rare().animation_name_scope
+                                        != super::super::animations::DeclarationScope::Unscoped
+                                }),
                     ) {
                         let revalidation = super::sharing::revalidation_of(context.index, &self.matches);
                         self.sharing.insert(key, record, node, revalidation);
@@ -1751,7 +1762,13 @@ impl<'a> Scratch<'a> {
                 node,
                 Declared::Matched(matches),
                 matched_key,
-                matched_conditions(context, computed.reads),
+                matched_conditions(
+                    context,
+                    computed.reads,
+                    record.rare().animation_name_scope,
+                    matched_key.node_tree_scope,
+                    matched_key.host_shadow_tree_scope,
+                ),
                 record.clone(),
                 &mut self.own_declaration_lookups,
             );
@@ -2184,7 +2201,13 @@ impl<'a> Scratch<'a> {
         if let Some(key) = key
             && storable
         {
-            let conditions = matched_conditions(context, computed.reads);
+            let conditions = matched_conditions(
+                context,
+                computed.reads,
+                record.rare().animation_name_scope,
+                key.node_tree_scope,
+                key.host_shadow_tree_scope,
+            );
             let matches = match self.gated {
                 true => &self.applied,
                 false => &self.matches,
@@ -2314,6 +2337,17 @@ impl<'a> Scratch<'a> {
             true => &self.applied,
             false => &self.matches,
         };
+        let node_tree_scope = state.projection.tree_scope(node);
+        let host_shadow_tree_scope = state
+            .projection
+            .shadow_root_of(node)
+            .and_then(|shadow_root| state.scope_by_root.get(shadow_root));
+        let host_shadow_scope = state.projection.shadow_root_of(node).map(|shadow_root| {
+            state
+                .scope_by_root
+                .get(shadow_root)
+                .map(|inner| super::rules::ScopeKey::of(state, context.index, inner))
+        });
         Some(MatchedKey::new(
             state,
             node,
@@ -2332,9 +2366,12 @@ impl<'a> Scratch<'a> {
                 adjustment_facts: state.projection.adjustment_facts(node),
                 language: facts.language(),
                 directionality: facts.directionality(),
-                tree_scope: state.projection.tree_scope(node),
+                scope_key: super::rules::ScopeKey::of(state, context.index, node_tree_scope),
+                host_shadow_scope,
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
+            node_tree_scope,
+            host_shadow_tree_scope,
             parent_record,
             declares_own,
         ))
@@ -2367,6 +2404,17 @@ impl<'a> Scratch<'a> {
         {
             return None;
         }
+        let node_tree_scope = state.projection.tree_scope(node);
+        let host_shadow_tree_scope = state
+            .projection
+            .shadow_root_of(node)
+            .and_then(|shadow_root| state.scope_by_root.get(shadow_root));
+        let host_shadow_scope = state.projection.shadow_root_of(node).map(|shadow_root| {
+            state
+                .scope_by_root
+                .get(shadow_root)
+                .map(|inner| super::rules::ScopeKey::of(state, context.index, inner))
+        });
         Some(MatchedKey::new(
             state,
             node,
@@ -2385,9 +2433,12 @@ impl<'a> Scratch<'a> {
                 adjustment_facts: state.projection.adjustment_facts(node),
                 language: facts.language(),
                 directionality: facts.directionality(),
-                tree_scope: state.projection.tree_scope(node),
+                scope_key: super::rules::ScopeKey::of(state, context.index, node_tree_scope),
+                host_shadow_scope,
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
+            node_tree_scope,
+            host_shadow_tree_scope,
             inherited.record,
             false,
         ))
@@ -2451,10 +2502,18 @@ fn custom_store_identity(store: Option<&std::sync::Arc<crate::css::custom_proper
 
 /// What a computation that read `reads` needs to hold still for an entry of the matched declarations
 /// cache to answer for another element.
-fn matched_conditions(context: &PassContext<'_>, reads: super::records::ComputationReads) -> MatchedConditions {
+fn matched_conditions(
+    context: &PassContext<'_>,
+    reads: super::records::ComputationReads,
+    animation_name_scope: super::super::animations::DeclarationScope,
+    node_tree_scope: TreeScopeID,
+    host_shadow_tree_scope: Option<TreeScopeID>,
+) -> MatchedConditions {
     MatchedConditions {
         root_font: (reads.reads_root_font != RootFontReads::None).then(|| context.root_font()),
         reads_parent_reset_values: reads.parent_reset_groups != 0,
+        exact_scopes: (animation_name_scope != super::super::animations::DeclarationScope::Unscoped)
+            .then_some((node_tree_scope, host_shadow_tree_scope)),
     }
 }
 

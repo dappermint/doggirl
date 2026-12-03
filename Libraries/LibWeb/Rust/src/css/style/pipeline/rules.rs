@@ -53,6 +53,36 @@ impl ScopeGroupID {
     pub(super) const DOCUMENT: Self = Self(0);
 }
 
+/// What of an element's tree scope decides its rules and their cascade order: sibling shadow
+/// trees belonging to the same group, at the same shadow depth, and with matching document-sheet
+/// inheritance share one key so entries hit style caches across shadow instances.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct ScopeKey {
+    pub(super) group: Option<ScopeGroupID>,
+    pub(super) depth: u32,
+    pub(super) uses_document_sheets: bool,
+}
+
+impl ScopeKey {
+    pub(super) const DOCUMENT: Self = Self {
+        group: Some(ScopeGroupID::DOCUMENT),
+        depth: 0,
+        uses_document_sheets: true,
+    };
+
+    pub(super) fn of(state: &RetainedState, index: &RuleIndex, scope: TreeScopeID) -> Self {
+        if scope == TreeScopeID::DOCUMENT {
+            Self::DOCUMENT
+        } else {
+            Self {
+                group: index.group_of(scope),
+                depth: state.tree_scope_depth(scope),
+                uses_document_sheets: state.rules.scope_uses_document_sheets(scope),
+            }
+        }
+    }
+}
+
 /// The entries a group of shadow trees shares, with what the trees have alike.
 #[derive(Clone)]
 pub(super) struct ScopeGroup {

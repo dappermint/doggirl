@@ -126,7 +126,9 @@ impl MatchCounters {
 }
 
 struct CachedFamilySources<'a> {
-    scope: TreeScopeID,
+    is_document: bool,
+    scope_group: Option<super::rules::ScopeGroupID>,
+    uses_document_sheets: bool,
     family: Family,
     sources: SmallVec<[BucketSource<'a>; 8]>,
     present_kinds: u16,
@@ -382,9 +384,7 @@ impl<'a> Matcher<'a> {
             .shadow_root_of(node)
             .and_then(|shadow_root| state.scope_by_root.get(shadow_root))
             .filter(|&inner| inner != scope);
-        if let Some(inner_scope) = inner_scope
-            && !revalidation
-        {
+        if let Some(inner_scope) = inner_scope {
             let reach = Reach {
                 scope: inner_scope,
                 family: Family::Host,
@@ -478,12 +478,21 @@ impl<'a> Matcher<'a> {
         out: &mut Vec<ElementMatch>,
     ) -> Result<(), Incomplete> {
         let (scope, family) = (reach.scope, reach.family);
-        let cache_hit = self
-            .last_family_sources
-            .as_ref()
-            .is_some_and(|cached| cached.scope == scope && cached.family == family);
+        let index = self.buckets;
+        let is_document = scope == TreeScopeID::DOCUMENT;
+        let scope_group = if is_document {
+            Some(ScopeGroupID::DOCUMENT)
+        } else {
+            index.group_of(scope)
+        };
+        let uses_document_sheets = !is_document && self.state.rules.scope_uses_document_sheets(scope);
+        let cache_hit = self.last_family_sources.as_ref().is_some_and(|cached| {
+            cached.is_document == is_document
+                && cached.scope_group == scope_group
+                && cached.uses_document_sheets == uses_document_sheets
+                && cached.family == family
+        });
         if !cache_hit {
-            let index = self.buckets;
             // https://drafts.csswg.org/css-scoping-1/#shadow-cascading
             // NB: A shadow tree decides with the document's user agent and user sheets, and with its
             //     author sheets as well where it is built from the document's styles.
@@ -496,22 +505,19 @@ impl<'a> Matcher<'a> {
                     }
                 }
             };
-            match scope {
-                TreeScopeID::DOCUMENT => {
-                    push_non_empty(&mut sources, &mut index.bucket_sources(ScopeGroupID::DOCUMENT, false));
+            if is_document {
+                push_non_empty(&mut sources, &mut index.bucket_sources(ScopeGroupID::DOCUMENT, false));
+            } else {
+                if let Some(group) = scope_group {
+                    push_non_empty(&mut sources, &mut index.bucket_sources(group, false));
                 }
-                _ => {
-                    if let Some(group) = index.group_of(scope) {
-                        push_non_empty(&mut sources, &mut index.bucket_sources(group, false));
-                    }
-                    // NB: A tree built from the document's styles stands in for what they were written for, whose host they do
-                    //     not name.
-                    let non_author = family == Family::Host || !self.state.rules.scope_uses_document_sheets(scope);
-                    push_non_empty(
-                        &mut sources,
-                        &mut index.bucket_sources(ScopeGroupID::DOCUMENT, non_author),
-                    );
-                }
+                // NB: A tree built from the document's styles stands in for what they were written for, whose host they do
+                //     not name.
+                let non_author = family == Family::Host || !uses_document_sheets;
+                push_non_empty(
+                    &mut sources,
+                    &mut index.bucket_sources(ScopeGroupID::DOCUMENT, non_author),
+                );
             }
             if let Some(source) = index.user_agent_buckets()
                 && !source.buckets.family(family).is_empty()
@@ -522,7 +528,9 @@ impl<'a> Matcher<'a> {
                 .iter()
                 .fold(0_u16, |acc, s| acc | s.buckets.family(family).present_kinds());
             self.last_family_sources = Some(CachedFamilySources {
-                scope,
+                is_document,
+                scope_group,
+                uses_document_sheets,
                 family,
                 sources,
                 present_kinds,

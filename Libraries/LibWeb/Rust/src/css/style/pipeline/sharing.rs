@@ -20,18 +20,19 @@ use super::super::*;
 use super::matching::ElementMatch;
 use super::projection::ElementFacts;
 use super::records::Record;
-use super::rules::RuleIndex;
+use super::rules::{RuleIndex, ScopeKey};
 use smallvec::SmallVec;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// How many recently styled elements each thread keeps to share with.
-const CAPACITY: usize = 16;
+const CAPACITY: usize = 48;
 
 /// What two elements must agree on, besides their classes, custom states and parts, to share.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct SharingKey {
-    /// The sharing identity of the parent.
-    parent: StyleNodeID,
+    /// The sharing identity of the element's tree parent, or `None` when directly under a shadow root.
+    parent: Option<StyleNodeID>,
     /// The sharing identity of the inheritance parent, or the inheritance parent itself where the
     /// host composes its animations over its record: elements sharing a record do not share a
     /// composition.
@@ -45,7 +46,9 @@ pub(super) struct SharingKey {
     heading_level: u8,
     part_exposure: StyleAtomID,
     adjustment_facts: u32,
-    tree_scope: TreeScopeID,
+    scope_key: ScopeKey,
+    counter_style_environment: u64,
+    host_shadow_scope: Option<Option<ScopeKey>>,
     assigned_slot: Option<StyleNodeID>,
     /// The records of the highlight pseudo-elements of the inheritance parent, which those of the
     /// element inherit from.
@@ -66,8 +69,8 @@ pub(super) fn revalidation_of(index: &RuleIndex, matches: &[ElementMatch]) -> Re
 }
 
 /// The key `node` shares under, or none where it cannot share: it has an id a selector tests for,
-/// declarations of its own, a shadow tree or parts, a composition of its animations over its
-/// record, or a parent this pass did not style.
+/// declarations of its own, exposed parts, a composition of its animations over its record, or a
+/// parent this pass did not style.
 pub(super) fn key_of(
     state: &RetainedState,
     index: &RuleIndex,
@@ -86,7 +89,6 @@ pub(super) fn key_of(
         ]
         .into_iter()
         .any(|kind| !state.element_declarations.declared_properties(node, kind).is_empty())
-        || state.projection.shadow_root_of(node).is_some()
         || !state.projection.part_hosts_of(node).is_empty()
         // https://drafts.csswg.org/css-pseudo-4/#treelike
         // An element sharing a style takes the records of its pseudo-elements too, which inherit
@@ -99,11 +101,17 @@ pub(super) fn key_of(
     {
         return None;
     }
+    let raw_parent = state.projection.parent(node)?;
+    let parent = match state.projection.host_of(raw_parent) {
+        Some(_) => None,
+        None => Some(records.sharing_identity(raw_parent)?),
+    };
     let identity = |node: Option<StyleNodeID>| records.sharing_identity(node?);
     let inheritance_parent = state.projection.inheritance_parent(node);
     let inheritance_parent_composes = inheritance_parent.is_some_and(|parent| records.composition(parent).is_some());
+    let scope = state.projection.tree_scope(node);
     Some(SharingKey {
-        parent: identity(state.projection.parent(node))?,
+        parent,
         inheritance_parent: match inheritance_parent_composes {
             true => inheritance_parent?,
             false => identity(inheritance_parent)?,
@@ -117,7 +125,14 @@ pub(super) fn key_of(
         heading_level: facts.heading_level(),
         part_exposure: facts.part_exposure(),
         adjustment_facts: state.projection.adjustment_facts(node),
-        tree_scope: state.projection.tree_scope(node),
+        scope_key: ScopeKey::of(state, index, scope),
+        counter_style_environment: state.counter_style_environment_identity_of(node),
+        host_shadow_scope: state.projection.shadow_root_of(node).map(|shadow_root| {
+            state
+                .scope_by_root
+                .get(shadow_root)
+                .map(|inner| ScopeKey::of(state, index, inner))
+        }),
         assigned_slot: state.projection.assigned_slot_of(node),
         highlight_parents: {
             let parent_records = inheritance_parent.map_or(&[][..], |parent| records.pseudo_element_records(parent));
@@ -132,7 +147,14 @@ pub(super) fn key_of(
     })
 }
 
+fn key_hash_of(key: &SharingKey) -> u64 {
+    let mut hasher = crate::fast_hash::fast_hasher();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Candidate {
+    key_hash: u64,
     key: SharingKey,
     record: Arc<Record>,
     /// The element whose record the candidate holds, whose classes, custom states and parts the
@@ -158,9 +180,10 @@ impl SharingCache {
         facts: &ElementFacts,
         mut revalidate: impl FnMut() -> Option<Revalidation>,
     ) -> Option<(Arc<Record>, StyleNodeID)> {
+        let key_hash = key_hash_of(key);
         let mut revalidation = None;
         let position = self.candidates.iter().rposition(|candidate| {
-            if candidate.key != *key {
+            if candidate.key_hash != key_hash || candidate.key != *key {
                 return false;
             }
             let Some(held) = projection.facts(candidate.identity) else {
@@ -194,6 +217,7 @@ impl SharingCache {
             self.candidates.pop_front();
         }
         self.candidates.push_back(Candidate {
+            key_hash: key_hash_of(&key),
             key,
             record,
             identity,

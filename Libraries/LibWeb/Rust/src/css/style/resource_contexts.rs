@@ -26,6 +26,8 @@ pub(crate) struct DocumentResourceContexts {
     by_source: HashMap<u64, StyleSheetResourceContext>,
     /// Which collection of the contexts the host last lent, which `by_source` holds.
     version: u64,
+    /// Bumped only when the document base URL changes or an existing sheet context changes or leaves.
+    invalidation_generation: u64,
 }
 
 impl DocumentResourceContexts {
@@ -69,6 +71,7 @@ impl DocumentResourceContexts {
 
         if *self.document_base_url != *document_base_url {
             self.document_base_url = document_base_url.into();
+            self.invalidation_generation += 1;
         }
         if std::mem::replace(&mut self.version, inputs.style_sheet_resource_contexts_version)
             == inputs.style_sheet_resource_contexts_version
@@ -85,7 +88,7 @@ impl DocumentResourceContexts {
         if entries.len() == self.by_source.len() && entries.iter().all(held) {
             return;
         }
-        self.by_source = entries
+        let next: HashMap<u64, StyleSheetResourceContext> = entries
             .iter()
             .map(|entry| {
                 let context = StyleSheetResourceContext {
@@ -96,6 +99,18 @@ impl DocumentResourceContexts {
                 (entry.source_identity, context)
             })
             .collect();
+        let invalidated_existing = self
+            .by_source
+            .iter()
+            .any(|(source_identity, previous)| next.get(source_identity) != Some(previous));
+        if invalidated_existing {
+            self.invalidation_generation += 1;
+        }
+        self.by_source = next;
+    }
+
+    pub(crate) fn invalidation_generation(&self) -> u64 {
+        self.invalidation_generation
     }
 
     pub(crate) fn for_source(&self, source_identity: u64) -> Option<&StyleSheetResourceContext> {
@@ -179,5 +194,42 @@ mod tests {
         );
         lend(&mut contexts, "https://d/", &[(1, "https://c/one.css")]);
         assert_eq!(&*contexts.document_base_url, b"https://d/");
+    }
+
+    #[test]
+    fn invalidation_generation_ignores_identical_or_purely_added_sheets() {
+        let mut contexts = DocumentResourceContexts::default();
+        lend(&mut contexts, "https://a/", &[(1, "https://a/one.css")]);
+        let gen_after_init = contexts.invalidation_generation();
+
+        // Identical lend leaves generation unchanged.
+        lend(&mut contexts, "https://a/", &[(1, "https://a/one.css")]);
+        assert_eq!(contexts.invalidation_generation(), gen_after_init);
+
+        // Purely adding a new sheet leaves generation unchanged.
+        lend(
+            &mut contexts,
+            "https://a/",
+            &[(1, "https://a/one.css"), (2, "https://b/two.css")],
+        );
+        assert_eq!(contexts.invalidation_generation(), gen_after_init);
+
+        // Modifying an existing sheet's base URL bumps generation.
+        lend(
+            &mut contexts,
+            "https://a/",
+            &[(1, "https://c/one.css"), (2, "https://b/two.css")],
+        );
+        let gen_after_modify = contexts.invalidation_generation();
+        assert!(gen_after_modify > gen_after_init);
+
+        // Removing an existing sheet bumps generation.
+        lend(&mut contexts, "https://a/", &[(1, "https://c/one.css")]);
+        let gen_after_remove = contexts.invalidation_generation();
+        assert!(gen_after_remove > gen_after_modify);
+
+        // Changing document base URL bumps generation.
+        lend(&mut contexts, "https://d/", &[(1, "https://c/one.css")]);
+        assert!(contexts.invalidation_generation() > gen_after_remove);
     }
 }
