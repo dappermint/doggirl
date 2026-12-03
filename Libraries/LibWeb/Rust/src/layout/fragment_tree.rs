@@ -171,9 +171,27 @@ pub(crate) struct SvgPayload {
 }
 
 pub(crate) struct CommittedSvgPath {
-    pub(crate) path: libgfx_rust::path::Path,
+    backing: CommittedSvgPathBacking,
     latest_stroke_outline: std::sync::Mutex<Option<StrokeOutline>>,
 }
+
+enum CommittedSvgPathBacking {
+    Path {
+        path: libgfx_rust::path::Path,
+        bounding_box: std::sync::OnceLock<[f32; 4]>,
+    },
+    LazyGlyphRuns {
+        runs: Vec<libgfx_rust::path::GlyphRun>,
+        glyph_scale: f32,
+        bounding_box: [f32; 4],
+        materialized: std::sync::OnceLock<libgfx_rust::path::Path>,
+    },
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CommittedSvgPath>();
+};
 
 struct StrokeOutline {
     style_it_was_built_for: libgfx_rust::path::StrokeStyle,
@@ -183,8 +201,75 @@ struct StrokeOutline {
 impl CommittedSvgPath {
     pub(crate) fn new(path: libgfx_rust::path::Path) -> Self {
         Self {
-            path,
+            backing: CommittedSvgPathBacking::Path {
+                path,
+                bounding_box: std::sync::OnceLock::new(),
+            },
             latest_stroke_outline: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn from_lazy_glyph_runs(
+        runs: Vec<libgfx_rust::path::GlyphRun>,
+        glyph_scale: f32,
+        bounding_box: [f32; 4],
+    ) -> Self {
+        Self {
+            backing: CommittedSvgPathBacking::LazyGlyphRuns {
+                runs,
+                glyph_scale,
+                bounding_box,
+                materialized: std::sync::OnceLock::new(),
+            },
+            latest_stroke_outline: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn as_path(&self) -> &libgfx_rust::path::Path {
+        match &self.backing {
+            CommittedSvgPathBacking::Path { path, .. } => path,
+            CommittedSvgPathBacking::LazyGlyphRuns {
+                runs,
+                glyph_scale,
+                materialized,
+                ..
+            } => materialized.get_or_init(|| libgfx_rust::path::Path::from_glyph_runs_scaled(runs, *glyph_scale, 1.0, 1.0)),
+        }
+    }
+
+    pub(crate) fn bounding_box(&self) -> [f32; 4] {
+        match &self.backing {
+            CommittedSvgPathBacking::Path { path, bounding_box } => *bounding_box.get_or_init(|| path.bounding_box()),
+            CommittedSvgPathBacking::LazyGlyphRuns { bounding_box, .. } => *bounding_box,
+        }
+    }
+
+    pub(crate) fn copy_transformed(&self, affine_values: [f32; 6]) -> libgfx_rust::path::Path {
+        match &self.backing {
+            CommittedSvgPathBacking::Path { path, .. } => path.copy_transformed(affine_values),
+            CommittedSvgPathBacking::LazyGlyphRuns {
+                runs,
+                glyph_scale,
+                materialized,
+                ..
+            } => {
+                if let Some(path) = materialized.get() {
+                    return path.copy_transformed(affine_values);
+                }
+                if affine_values[1] == 0.0
+                    && affine_values[2] == 0.0
+                    && affine_values[4] == 0.0
+                    && affine_values[5] == 0.0
+                {
+                    return libgfx_rust::path::Path::from_glyph_runs_scaled(
+                        runs,
+                        *glyph_scale,
+                        affine_values[0],
+                        affine_values[3],
+                    );
+                }
+                self.as_path().copy_transformed(affine_values)
+            }
         }
     }
 
@@ -197,7 +282,7 @@ impl CommittedSvgPath {
             Some(stroke_outline) if stroke_outline.style_it_was_built_for == *style => stroke_outline,
             _ => StrokeOutline {
                 style_it_was_built_for: style.clone(),
-                outline: self.path.stroke_to_fill(style),
+                outline: self.as_path().stroke_to_fill(style),
             },
         };
         latest_stroke_outline
@@ -207,23 +292,46 @@ impl CommittedSvgPath {
     }
 }
 
+impl Default for CommittedSvgPath {
+    fn default() -> Self {
+        Self::new(libgfx_rust::path::Path::new())
+    }
+}
+
 impl std::ops::Deref for CommittedSvgPath {
     type Target = libgfx_rust::path::Path;
 
     fn deref(&self) -> &libgfx_rust::path::Path {
-        &self.path
+        self.as_path()
     }
 }
 
 impl PartialEq for CommittedSvgPath {
     fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
+        if let (
+            CommittedSvgPathBacking::LazyGlyphRuns {
+                runs: a_runs,
+                glyph_scale: a_scale,
+                ..
+            },
+            CommittedSvgPathBacking::LazyGlyphRuns {
+                runs: b_runs,
+                glyph_scale: b_scale,
+                ..
+            },
+        ) = (&self.backing, &other.backing)
+            && a_scale.to_bits() == b_scale.to_bits()
+            && a_runs == b_runs
+        {
+            return true;
+        }
+        self.as_path() == other.as_path()
     }
 }
 
 impl std::fmt::Debug for CommittedSvgPath {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.path.fmt(formatter)
+        self.as_path().fmt(formatter)
     }
 }
 

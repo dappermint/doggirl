@@ -289,7 +289,7 @@ impl ParsedPath {
     }
 
     pub(crate) fn to_gfx_path(&self) -> Path {
-        let mut path = Path::new();
+        let mut path = Path::with_capacity(self.instructions.len(), self.instructions.len());
         let mut current_point = [0.0, 0.0];
         let mut subpath_start = [0.0, 0.0];
         let mut previous_control_point = None;

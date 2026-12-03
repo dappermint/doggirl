@@ -9,6 +9,8 @@ use std::sync::{Arc, OnceLock};
 struct PathData {
     parsed: crate::svg::ParsedPath,
     serialized: OnceLock<Vec<u16>>,
+    committed_nonzero: OnceLock<Arc<crate::layout::fragment_tree::CommittedSvgPath>>,
+    committed_evenodd: OnceLock<Arc<crate::layout::fragment_tree::CommittedSvgPath>>,
 }
 
 /// Shared parsed path instructions, with serialization produced only when requested.
@@ -27,6 +29,8 @@ impl CssPath {
             raw: Arc::into_raw(Arc::new(PathData {
                 parsed,
                 serialized: OnceLock::new(),
+                committed_nonzero: OnceLock::new(),
+                committed_evenodd: OnceLock::new(),
             })) as usize,
         }
     }
@@ -62,8 +66,49 @@ impl CssPath {
         self.data().parsed.write_content_hash(hasher);
     }
 
+    pub(crate) fn committed_svg_path(
+        &self,
+        fill_rule: libgfx_rust::WindingRule,
+    ) -> Arc<crate::layout::fragment_tree::CommittedSvgPath> {
+        if self.raw == 0 {
+            return Arc::new(crate::layout::fragment_tree::CommittedSvgPath::new(
+                libgfx_rust::path::Path::new(),
+            ));
+        }
+        let data = self.data();
+        match fill_rule {
+            libgfx_rust::WindingRule::Nonzero => Arc::clone(data.committed_nonzero.get_or_init(|| {
+                let mut path = data.parsed.to_gfx_path();
+                path.set_fill_rule(libgfx_rust::WindingRule::Nonzero);
+                Arc::new(crate::layout::fragment_tree::CommittedSvgPath::new(path))
+            })),
+            libgfx_rust::WindingRule::EvenOdd => Arc::clone(data.committed_evenodd.get_or_init(|| {
+                let mut path = data
+                    .committed_nonzero
+                    .get()
+                    .map_or_else(|| data.parsed.to_gfx_path(), |nz| nz.as_path().clone());
+                path.set_fill_rule(libgfx_rust::WindingRule::EvenOdd);
+                Arc::new(crate::layout::fragment_tree::CommittedSvgPath::new(path))
+            })),
+        }
+    }
+
+    pub(crate) fn as_gfx_path(&self) -> &libgfx_rust::path::Path {
+        let data = self.data();
+        data.committed_nonzero
+            .get_or_init(|| {
+                let mut path = data.parsed.to_gfx_path();
+                path.set_fill_rule(libgfx_rust::WindingRule::Nonzero);
+                Arc::new(crate::layout::fragment_tree::CommittedSvgPath::new(path))
+            })
+            .as_path()
+    }
+
     pub(crate) fn to_gfx_path(&self) -> libgfx_rust::path::Path {
-        self.data().parsed.to_gfx_path()
+        if self.raw == 0 {
+            return libgfx_rust::path::Path::new();
+        }
+        self.as_gfx_path().clone()
     }
 }
 
@@ -129,5 +174,27 @@ mod tests {
         let shared = path.clone();
         let serialized = std::thread::spawn(move || shared.units().to_vec()).join().unwrap();
         assert_eq!(path.units(), serialized);
+    }
+
+    #[test]
+    fn caches_committed_svg_path_per_fill_rule() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PathData>();
+        let source: Vec<_> = "M0 0 L30 40 L60 0 Z".encode_utf16().collect();
+        let path = CssPath::new(crate::svg::parse_utf16_path(&source, false).unwrap());
+        let shared = path.clone();
+
+        let nz1 = path.committed_svg_path(libgfx_rust::WindingRule::Nonzero);
+        let nz2 = shared.committed_svg_path(libgfx_rust::WindingRule::Nonzero);
+        assert!(Arc::ptr_eq(&nz1, &nz2));
+
+        let eo1 = path.committed_svg_path(libgfx_rust::WindingRule::EvenOdd);
+        let eo2 = shared.committed_svg_path(libgfx_rust::WindingRule::EvenOdd);
+        assert!(Arc::ptr_eq(&eo1, &eo2));
+        assert!(!Arc::ptr_eq(&nz1, &eo1));
+
+        let expected = path.data().parsed.to_gfx_path();
+        assert_eq!(path.to_gfx_path(), expected);
+        assert_eq!(nz1.as_path(), &expected);
     }
 }

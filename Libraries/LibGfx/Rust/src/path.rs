@@ -37,6 +37,7 @@ unsafe extern "C" {
 }
 
 /// A shaped run of glyphs in one font, as the path operations below take one.
+#[derive(Clone, PartialEq)]
 pub struct GlyphRun {
     pub font: crate::font::FontHandle,
     pub glyphs: crate::text_layout::GlyphBuffer,
@@ -44,10 +45,56 @@ pub struct GlyphRun {
 
 const GLYPH_OUTLINE_CACHE_SIZE: usize = 1024;
 
+#[derive(Clone, Copy, Default)]
+enum CachedGlyphBounds {
+    #[default]
+    Empty,
+    NonFinite,
+    Finite {
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+    },
+    /// Rare outline ending in `PathVerb::Move`; caller falls back to exact path build.
+    TrailingMove,
+}
+
+impl CachedGlyphBounds {
+    fn from_outline(verbs: &[PathVerb], points: &[FloatPoint]) -> Self {
+        if verbs.is_empty() || points.is_empty() {
+            return Self::Empty;
+        }
+        if verbs.last() == Some(&PathVerb::Move) {
+            return Self::TrailingMove;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for point in points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return Self::NonFinite;
+            }
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        Self::Finite {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct CachedGlyphOutline {
     font_id: u64,
     glyph_id: u16,
+    bounds: CachedGlyphBounds,
     verbs: Vec<PathVerb>,
     points: Vec<FloatPoint>,
     conic_weights: Vec<f32>,
@@ -94,6 +141,7 @@ unsafe extern "C" fn collect_missing_glyph_outline(
         sink.fetched.push(CachedGlyphOutline {
             font_id: sink.font_id,
             glyph_id: sink.glyphs[glyph_index].glyph_id,
+            bounds: CachedGlyphBounds::from_outline(verbs, points),
             verbs: verbs.to_vec(),
             points: points.to_vec(),
             conic_weights: conic_weights.to_vec(),
@@ -101,14 +149,15 @@ unsafe extern "C" fn collect_missing_glyph_outline(
     }
 }
 
-/// Core cache lookup and append helper, factored out so collision behavior can be unit tested without FFI.
-fn append_glyph_outlines_with_cache(
+/// Core cache lookup and visit helper, factored out so collision behavior can be unit tested without FFI.
+fn visit_glyph_outlines_with_cache<State>(
     cache: &mut [CachedGlyphOutline],
-    geometry: &mut PathGeometry,
+    state: &mut State,
     font_id: u64,
     glyphs: &[crate::text_layout::DrawGlyph],
     fetch_missing: impl FnOnce(&[crate::text_layout::DrawGlyph], &mut Vec<CachedGlyphOutline>),
-    mut append_one: impl FnMut(&mut PathGeometry, usize, &[PathVerb], &[FloatPoint], &[f32]),
+    reserve_on_all_hit: impl FnOnce(&mut State, usize, usize, usize),
+    mut visit_one: impl FnMut(&mut State, usize, &CachedGlyphOutline),
 ) {
     if glyphs.is_empty() {
         return;
@@ -116,6 +165,9 @@ fn append_glyph_outlines_with_cache(
 
     // Fast path: check whether every glyph in this run is already cached so we avoid any allocations or FFI.
     let mut all_hit = true;
+    let mut total_verbs = 0usize;
+    let mut total_points = 0usize;
+    let mut total_conic_weights = 0usize;
     for glyph in glyphs {
         let slot = glyph_outline_cache_slot(font_id, glyph.glyph_id);
         let entry = &cache[slot];
@@ -123,11 +175,15 @@ fn append_glyph_outlines_with_cache(
             all_hit = false;
             break;
         }
+        total_verbs += entry.verbs.len();
+        total_points += entry.points.len();
+        total_conic_weights += entry.conic_weights.len();
     }
     if all_hit {
+        reserve_on_all_hit(state, total_verbs, total_points, total_conic_weights);
         for (index, glyph) in glyphs.iter().enumerate() {
             let entry = &cache[glyph_outline_cache_slot(font_id, glyph.glyph_id)];
-            append_one(geometry, index, &entry.verbs, &entry.points, &entry.conic_weights);
+            visit_one(state, index, entry);
         }
         return;
     }
@@ -150,22 +206,22 @@ fn append_glyph_outlines_with_cache(
         fetch_missing(&missing_glyphs, &mut fetched);
     }
 
-    // Append every glyph BEFORE writing `fetched` into `cache`, so a newly fetched glyph that hashes to the same
+    // Visit every glyph BEFORE writing `fetched` into `cache`, so a newly fetched glyph that hashes to the same
     // direct-mapped slot as an already-cached glyph in this run cannot evict it before it is read.
     for (index, glyph) in glyphs.iter().enumerate() {
         let slot = glyph_outline_cache_slot(font_id, glyph.glyph_id);
         let entry = &cache[slot];
         if entry.font_id == font_id && entry.glyph_id == glyph.glyph_id {
-            append_one(geometry, index, &entry.verbs, &entry.points, &entry.conic_weights);
+            visit_one(state, index, entry);
         } else if let Some(item) = fetched.iter().find(|item| item.glyph_id == glyph.glyph_id) {
-            append_one(geometry, index, &item.verbs, &item.points, &item.conic_weights);
+            visit_one(state, index, item);
         } else {
             debug_assert!(
                 false,
                 "glyph {} missing from both cache and fetched outlines",
                 glyph.glyph_id
             );
-            append_one(geometry, index, &[], &[], &[]);
+            visit_one(state, index, &CachedGlyphOutline::default());
         }
     }
 
@@ -173,6 +229,50 @@ fn append_glyph_outlines_with_cache(
     for item in fetched {
         let slot = glyph_outline_cache_slot(font_id, item.glyph_id);
         cache[slot] = item;
+    }
+}
+
+fn append_glyph_outlines_with_cache(
+    cache: &mut [CachedGlyphOutline],
+    geometry: &mut PathGeometry,
+    font_id: u64,
+    glyphs: &[crate::text_layout::DrawGlyph],
+    fetch_missing: impl FnOnce(&[crate::text_layout::DrawGlyph], &mut Vec<CachedGlyphOutline>),
+    mut append_one: impl FnMut(&mut PathGeometry, usize, &[PathVerb], &[FloatPoint], &[f32]),
+) {
+    visit_glyph_outlines_with_cache(
+        cache,
+        geometry,
+        font_id,
+        glyphs,
+        fetch_missing,
+        |geometry, verbs, points, conic_weights| geometry.reserve(verbs, points, conic_weights),
+        |geometry, index, outline| {
+            append_one(geometry, index, &outline.verbs, &outline.points, &outline.conic_weights);
+        },
+    );
+}
+
+fn fetch_missing_glyph_outlines(
+    font: &crate::font::FontHandle,
+    font_id: u64,
+    missing_glyphs: &[crate::text_layout::DrawGlyph],
+    fetched: &mut Vec<CachedGlyphOutline>,
+) {
+    let mut sink = MissingGlyphOutlineSink {
+        font_id,
+        glyphs: missing_glyphs,
+        fetched,
+    };
+    // SAFETY: `font` keeps the Gfx::Font live and `missing_glyphs`/`sink` stay valid for the synchronous call.
+    unsafe {
+        ladybird_gfx_font_glyph_outlines(
+            font.as_raw(),
+            missing_glyphs.as_ptr(),
+            missing_glyphs.len(),
+            collect_missing_glyph_outline,
+            (&raw mut sink).cast(),
+        );
     }
 }
 
@@ -194,26 +294,116 @@ fn append_glyph_outlines_cached(
             geometry,
             font_id,
             glyphs,
-            |missing_glyphs, fetched| {
-                let mut sink = MissingGlyphOutlineSink {
-                    font_id,
-                    glyphs: missing_glyphs,
-                    fetched,
-                };
-                // SAFETY: `font` keeps the Gfx::Font live and `missing_glyphs`/`sink` stay valid for the synchronous call.
-                unsafe {
-                    ladybird_gfx_font_glyph_outlines(
-                        font.as_raw(),
-                        missing_glyphs.as_ptr(),
-                        missing_glyphs.len(),
-                        collect_missing_glyph_outline,
-                        (&raw mut sink).cast(),
-                    );
-                }
-            },
+            |missing_glyphs, fetched| fetch_missing_glyph_outlines(font, font_id, missing_glyphs, fetched),
             append_one,
         );
     });
+}
+
+/// Invokes `visit_one` for every cached/fetched outline in `glyphs` in order without copying contours.
+fn visit_glyph_outlines_cached<State>(
+    state: &mut State,
+    font: &crate::font::FontHandle,
+    glyphs: &[crate::text_layout::DrawGlyph],
+    visit_one: impl FnMut(&mut State, usize, &CachedGlyphOutline),
+) {
+    if glyphs.is_empty() {
+        return;
+    }
+    let font_id = font.id().0;
+    GLYPH_OUTLINE_CACHE.with(|cache_cell| {
+        let mut cache = cache_cell.borrow_mut();
+        visit_glyph_outlines_with_cache(
+            &mut cache,
+            state,
+            font_id,
+            glyphs,
+            |missing_glyphs, fetched| fetch_missing_glyph_outlines(font, font_id, missing_glyphs, fetched),
+            |_, _, _, _| {},
+            visit_one,
+        );
+    });
+}
+
+#[derive(Clone, Copy)]
+struct GlyphBoundsAccumulator {
+    has_points: bool,
+    all_finite: bool,
+    saw_trailing_move: bool,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Default for GlyphBoundsAccumulator {
+    fn default() -> Self {
+        Self {
+            has_points: false,
+            all_finite: true,
+            saw_trailing_move: false,
+            left: f32::INFINITY,
+            top: f32::INFINITY,
+            right: f32::NEG_INFINITY,
+            bottom: f32::NEG_INFINITY,
+        }
+    }
+}
+
+impl GlyphBoundsAccumulator {
+    fn push_outline(&mut self, bounds: CachedGlyphBounds, dx: f32, dy: f32, glyph_scale: f32) {
+        if self.saw_trailing_move || !self.all_finite {
+            return;
+        }
+        match bounds {
+            CachedGlyphBounds::Empty => {}
+            CachedGlyphBounds::NonFinite => {
+                self.all_finite = false;
+            }
+            CachedGlyphBounds::TrailingMove => {
+                self.saw_trailing_move = true;
+            }
+            CachedGlyphBounds::Finite {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            } => {
+                let (raw_x0, raw_x1) = if glyph_scale < 0.0 {
+                    (max_x + dx, min_x + dx)
+                } else {
+                    (min_x + dx, max_x + dx)
+                };
+                let x0 = raw_x0 * glyph_scale;
+                let x1 = raw_x1 * glyph_scale;
+                let y0 = min_y + dy;
+                let y1 = max_y + dy;
+                if !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+                    self.all_finite = false;
+                    return;
+                }
+                if self.has_points {
+                    self.left = self.left.min(x0);
+                    self.top = self.top.min(y0);
+                    self.right = self.right.max(x1);
+                    self.bottom = self.bottom.max(y1);
+                } else {
+                    self.has_points = true;
+                    self.left = x0;
+                    self.top = y0;
+                    self.right = x1;
+                    self.bottom = y1;
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> [f32; 4] {
+        if !self.has_points || !self.all_finite {
+            return [0.0; 4];
+        }
+        [self.left, self.top, self.right - self.left, self.bottom - self.top]
+    }
 }
 
 /// Adds the outline of each glyph, in pixels with its origin on the baseline, mapped by the transform at the same
@@ -273,6 +463,10 @@ impl std::fmt::Debug for Path {
 impl Path {
     pub fn new() -> Self {
         Self::from_geometry(PathGeometry::new())
+    }
+
+    pub fn with_capacity(verbs: usize, points: usize) -> Self {
+        Self::from_geometry(PathGeometry::with_capacity(verbs, points))
     }
 
     fn from_geometry(geometry: PathGeometry) -> Self {
@@ -444,8 +638,35 @@ impl Path {
         Self::from_geometry(encoding::decode(bytes).unwrap_or_default())
     }
 
-    /// The outlines of the given glyphs, as one path.
-    pub fn from_glyph_runs(runs: &[GlyphRun]) -> Path {
+    /// The exact contour bounding box of the given glyph runs, scaled horizontally by `glyph_scale`, without
+    /// constructing a combined `PathGeometry`.
+    pub fn bounding_box_of_glyph_runs(runs: &[GlyphRun], glyph_scale: f32) -> [f32; 4] {
+        if !glyph_scale.is_finite() {
+            return [0.0; 4];
+        }
+        let mut acc = GlyphBoundsAccumulator::default();
+        for run in runs {
+            if run.font.is_invisible() || run.glyphs.is_empty() {
+                continue;
+            }
+            let ascent = run.font.facts().ascent;
+            let mut placed = run.glyphs.placed();
+            visit_glyph_outlines_cached(&mut acc, &run.font, &run.glyphs, |acc, _index, outline| {
+                let placed_glyph = placed.next().expect("placed glyphs match glyph count");
+                acc.push_outline(outline.bounds, placed_glyph.x, placed_glyph.y + ascent, glyph_scale);
+            });
+            if acc.saw_trailing_move {
+                return Self::from_glyph_runs_scaled(runs, glyph_scale, 1.0, 1.0).bounding_box();
+            }
+            if !acc.all_finite {
+                return [0.0; 4];
+            }
+        }
+        acc.finish()
+    }
+
+    /// The outlines of the given glyphs, scaled horizontally by `glyph_scale` and then by `(scale_x, scale_y)`.
+    pub fn from_glyph_runs_scaled(runs: &[GlyphRun], glyph_scale: f32, scale_x: f32, scale_y: f32) -> Path {
         let mut geometry = PathGeometry::new();
         for run in runs {
             if run.font.is_invisible() || run.glyphs.is_empty() {
@@ -461,15 +682,37 @@ impl Path {
                     let placed_glyph = placed.next().expect("placed glyphs match glyph count");
                     let dx = placed_glyph.x;
                     let dy = placed_glyph.y + ascent;
-                    geometry.append_mapped_contours(verbs, points, conic_weights, |point| FloatPoint {
-                        x: point.x + dx,
-                        y: point.y + dy,
-                    });
+                    if glyph_scale == 1.0 && scale_x == 1.0 && scale_y == 1.0 {
+                        geometry.append_mapped_contours(verbs, points, conic_weights, |point| FloatPoint {
+                            x: point.x + dx,
+                            y: point.y + dy,
+                        });
+                    } else if glyph_scale == 1.0 {
+                        geometry.append_mapped_contours(verbs, points, conic_weights, |point| FloatPoint {
+                            x: (point.x + dx) * scale_x,
+                            y: (point.y + dy) * scale_y,
+                        });
+                    } else if scale_x == 1.0 && scale_y == 1.0 {
+                        geometry.append_mapped_contours(verbs, points, conic_weights, |point| FloatPoint {
+                            x: (point.x + dx) * glyph_scale,
+                            y: point.y + dy,
+                        });
+                    } else {
+                        geometry.append_mapped_contours(verbs, points, conic_weights, |point| FloatPoint {
+                            x: ((point.x + dx) * glyph_scale) * scale_x,
+                            y: (point.y + dy) * scale_y,
+                        });
+                    }
                 },
             );
         }
         geometry.update_state_from_contours();
         Self::from_geometry(geometry)
+    }
+
+    /// The outlines of the given glyphs, as one path.
+    pub fn from_glyph_runs(runs: &[GlyphRun]) -> Path {
+        Self::from_glyph_runs_scaled(runs, 1.0, 1.0, 1.0)
     }
 
     /// The outlines of the given glyphs, laid along the first subpath of this path that has length, as SVG lays out
@@ -756,12 +999,17 @@ mod tests {
             .find(|&candidate| glyph_outline_cache_slot(font_id, candidate) == slot_a)
             .expect("direct-mapped 1024-entry cache has a colliding glyph id");
 
-        let make_outline = |glyph_id: u16, x: f32| CachedGlyphOutline {
-            font_id,
-            glyph_id,
-            verbs: vec![PathVerb::Move],
-            points: vec![point(x, 0.0)],
-            conic_weights: Vec::new(),
+        let make_outline = |glyph_id: u16, x: f32| {
+            let verbs = vec![PathVerb::Move];
+            let points = vec![point(x, 0.0)];
+            CachedGlyphOutline {
+                font_id,
+                glyph_id,
+                bounds: CachedGlyphBounds::from_outline(&verbs, &points),
+                verbs,
+                points,
+                conic_weights: Vec::new(),
+            }
         };
 
         let mut cache = vec![CachedGlyphOutline::default(); GLYPH_OUTLINE_CACHE_SIZE];
@@ -794,5 +1042,112 @@ mod tests {
         assert_eq!(fetched_ids, vec![glyph_b]);
         assert_eq!(appended_xs, vec![(0, 10.0), (1, 20.0)]);
         assert_eq!(cache[slot_a].glyph_id, glyph_b);
+    }
+
+    #[test]
+    fn cached_glyph_bounds_classify_outlines_accurately() {
+        assert!(matches!(CachedGlyphBounds::from_outline(&[], &[]), CachedGlyphBounds::Empty));
+        assert!(matches!(
+            CachedGlyphBounds::from_outline(&[PathVerb::Move], &[point(1.0, 2.0)]),
+            CachedGlyphBounds::TrailingMove
+        ));
+        assert!(matches!(
+            CachedGlyphBounds::from_outline(
+                &[PathVerb::Move, PathVerb::Line, PathVerb::Close],
+                &[point(0.0, f32::NAN), point(2.0, 3.0)]
+            ),
+            CachedGlyphBounds::NonFinite
+        ));
+        assert!(matches!(
+            CachedGlyphBounds::from_outline(
+                &[PathVerb::Move, PathVerb::Line, PathVerb::Close],
+                &[point(1.5, -2.0), point(4.5, 6.0)]
+            ),
+            CachedGlyphBounds::Finite {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            } if min_x == 1.5 && min_y == -2.0 && max_x == 4.5 && max_y == 6.0
+        ));
+    }
+
+    #[test]
+    fn copy_transformed_matches_clone_then_transform() {
+        let mut path = Path::new();
+        path.move_to(point(1.0, -2.0));
+        path.line_to(point(5.0, 3.0));
+        path.quadratic_bezier_curve_to(point(7.0, 4.0), point(9.0, -1.0));
+        path.close();
+        path.move_to(point(25.0, 30.0));
+
+        let scale = [0.75, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let affine = [1.2, 0.35, -0.4, 0.9, 12.5, -7.25];
+        for matrix in [scale, affine, [f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0]] {
+            let mut expected = path.geometry.clone();
+            expected.transform(AffineTransform { values: matrix });
+            let actual = path.copy_transformed(matrix);
+            assert!(actual.geometry.has_same_contours(&expected));
+            assert_eq!(actual.bounding_box(), Path::from_geometry(expected).bounding_box());
+        }
+    }
+
+    #[test]
+    fn glyph_bounds_accumulator_matches_materialized_geometry() {
+        let make_closed_box = |glyph_id: u16, x0: f32, y0: f32, x1: f32, y1: f32| {
+            let verbs = vec![PathVerb::Move, PathVerb::Line, PathVerb::Line, PathVerb::Close];
+            let points = vec![point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)];
+            CachedGlyphOutline {
+                font_id: 7,
+                glyph_id,
+                bounds: CachedGlyphBounds::from_outline(&verbs, &points),
+                verbs,
+                points,
+                conic_weights: Vec::new(),
+            }
+        };
+        let empty = CachedGlyphOutline {
+            font_id: 7,
+            glyph_id: 1,
+            bounds: CachedGlyphBounds::from_outline(&[], &[]),
+            verbs: Vec::new(),
+            points: Vec::new(),
+            conic_weights: Vec::new(),
+        };
+        let g1 = make_closed_box(2, 1.0, -8.0, 5.0, 2.0);
+        let g2 = make_closed_box(3, -0.5, -10.0, 6.5, 0.5);
+        let trailing = CachedGlyphOutline {
+            font_id: 7,
+            glyph_id: 4,
+            bounds: CachedGlyphBounds::from_outline(&[PathVerb::Move], &[point(40.0, -20.0)]),
+            verbs: vec![PathVerb::Move],
+            points: vec![point(40.0, -20.0)],
+            conic_weights: Vec::new(),
+        };
+
+        for glyph_scale in [1.0f32, 0.65, -0.5] {
+            let placements = [
+                (&empty, 0.0f32, 12.0f32),
+                (&g1, 10.0, 12.0),
+                (&g2, 22.0, 10.5),
+            ];
+            let mut acc = GlyphBoundsAccumulator::default();
+            let mut geometry = PathGeometry::new();
+            for (outline, dx, dy) in placements {
+                acc.push_outline(outline.bounds, dx, dy, glyph_scale);
+                geometry.append_mapped_contours(&outline.verbs, &outline.points, &[], |p| FloatPoint {
+                    x: (p.x + dx) * glyph_scale,
+                    y: p.y + dy,
+                });
+            }
+            geometry.update_state_from_contours();
+            assert!(!acc.saw_trailing_move);
+            assert_eq!(acc.finish(), geometry.bounding_box());
+
+            let mut trailing_acc = GlyphBoundsAccumulator::default();
+            trailing_acc.push_outline(g1.bounds, 0.0, 10.0, glyph_scale);
+            trailing_acc.push_outline(trailing.bounds, 5.0, 10.0, glyph_scale);
+            assert!(trailing_acc.saw_trailing_move);
+        }
     }
 }

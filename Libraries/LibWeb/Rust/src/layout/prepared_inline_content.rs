@@ -242,6 +242,16 @@ impl InlineContentPreparationBuffers {
         u16::try_from(index).expect("inline content is set in fewer than 65536 fonts")
     }
 
+    pub(super) fn clear(&mut self) {
+        self.items.clear();
+        self.box_events.clear();
+        self.fonts.clear();
+        self.tab_stops.clear();
+        self.tab_stop_items.clear();
+        self.soft_wraps.clear();
+        self.box_stack.clear();
+    }
+
     pub(super) fn take_prepared_inline_content(&mut self, validity: FcRunCacheValidity) -> PreparedInlineContent {
         self.box_stack.clear();
         PreparedInlineContent {

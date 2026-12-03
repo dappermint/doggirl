@@ -752,8 +752,8 @@ fn view_box_transform(
 /// What laying out a <text>, a <tspan>, or an <a> inside one yields.
 #[derive(Default)]
 struct SvgTextBoxContents {
-    /// The glyph outlines of the element's own text nodes.
-    path: libgfx_rust::path::Path,
+    /// The glyph outlines of the element's own text nodes, lazily materialized when one contour path suffices.
+    path: fragment_tree::CommittedSvgPath,
     /// Those outlines split by the child elements between them, where text follows a child element.
     segments: Option<Vec<fragment_tree::SvgTextSegment>>,
     /// The cells the glyphs of the element's own text nodes occupy.
@@ -1686,23 +1686,45 @@ impl SvgShapeGeometry {
         }
     }
 
-    /// The `d` property's path. It is already a shared, immutable blob on the computed style, so
-    /// the pass only has to realize it as geometry and stamp the shape's fill rule onto it.
-    fn svg_path_element_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
-        let Some(shape) = style
+    /// The `d` property's path as a shared `Arc<CommittedSvgPath>`, cached directly on `CssPath`.
+    fn svg_path_element_committed_path(
+        &self,
+        style: StyleValues<'_>,
+    ) -> Option<std::sync::Arc<fragment_tree::CommittedSvgPath>> {
+        let shape = style
             .svg_reset()
             .d
             .style_value()
-            .and_then(crate::css::style_value::StyleValueData::basic_shape)
-        else {
-            return libgfx_rust::path::Path::new();
-        };
+            .and_then(crate::css::style_value::StyleValueData::basic_shape)?;
         // The C++ BasicShape variant `d` holds is a path().
         const BASIC_SHAPE_PATH: u8 = 6;
         debug_assert_eq!(shape.kind, BASIC_SHAPE_PATH, "the d property holds a path()");
-        let mut path = shape.path.to_gfx_path();
-        path.set_fill_rule(libgfx_rust::WindingRule::from_raw(i32::from(shape.fill_rule)));
-        path
+        Some(
+            shape
+                .path
+                .committed_svg_path(libgfx_rust::WindingRule::from_raw(i32::from(shape.fill_rule))),
+        )
+    }
+
+    fn committed_path(
+        &self,
+        attributes: &FfiSvgAttributeFacts,
+        style: StyleValues<'_>,
+        points: Option<&[FfiFloatPoint]>,
+    ) -> std::sync::Arc<fragment_tree::CommittedSvgPath> {
+        if attributes.geometry_kind == SVG_GEOMETRY_KIND_PATH {
+            return self.svg_path_element_committed_path(style).unwrap_or_else(|| {
+                std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(libgfx_rust::path::Path::new()))
+            });
+        }
+        std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(self.path(attributes, style, points)))
+    }
+
+    /// The `d` property's path. It is already a shared, immutable blob on the computed style, so
+    /// the pass only has to realize it as geometry and stamp the shape's fill rule onto it.
+    fn svg_path_element_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
+        self.svg_path_element_committed_path(style)
+            .map_or_else(libgfx_rust::path::Path::new, |committed| committed.as_path().clone())
     }
 }
 
@@ -1737,7 +1759,8 @@ impl FfiSvgGeometryElementShape {
         };
         // SAFETY: Guaranteed by the caller.
         let style = StyleValues::new(unsafe { style.view() });
-        measure(&shape_geometry.path(&self.geometry, style, Some(points)), style)
+        let committed = shape_geometry.committed_path(&self.geometry, style, Some(points));
+        measure(committed.as_path(), style)
     }
 }
 
@@ -1929,7 +1952,7 @@ impl<'pass> SvgFormattingContext<'pass> {
     }
 
     /// The geometry a shape element draws, in the user units of the viewport it sits in.
-    fn svg_geometry_path(&self, node: Node) -> libgfx_rust::path::Path {
+    fn svg_geometry_committed_path(&self, node: Node) -> std::sync::Arc<fragment_tree::CommittedSvgPath> {
         let attributes = self.svg_attributes(node);
         let points = matches!(
             attributes.geometry_kind,
@@ -1938,7 +1961,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         .then(|| self.run.pass.arena().svg_points(node))
         .flatten();
         self.shape_geometry()
-            .path(attributes, self.style(node), points.as_deref())
+            .committed_path(attributes, self.style(node), points.as_deref())
     }
 
     /// The pixel value one of the text positioning attributes resolves to. A relative length is
@@ -2974,43 +2997,50 @@ impl<'pass> SvgFormattingContext<'pass> {
         self.last_text_subtree_spans = spans;
 
         // NB: The element's path is the outlines of its glyphs alone. Where that's all there is to paint, and nothing
-        //     has to paint between two parts of it, the path paints as it is.
+        //     has to paint between two parts of it, keep the glyph runs lazy so layout only computes contour bounds
+        //     and paint materializes scaled contours directly once.
         let paints_as_one_path = paint_parts.are_one_path();
-        let mut glyph_outlines = libgfx_rust::path::Path::new();
-        let mut color_glyph_cells = libgfx_rust::path::Path::new();
-        let mut segments = Vec::new();
-        for (after_child, part) in paint_parts.parts {
-            let mut color_glyph_runs = Vec::new();
-            let path = match part {
-                SvgTextPaintPart::Glyphs(runs) => {
-                    let path = libgfx_rust::path::Path::from_glyph_runs(&runs);
-                    if paints_as_one_path {
-                        glyph_outlines = path;
-                        break;
-                    }
-                    glyph_outlines.append_path(&path);
-                    path
+        if paints_as_one_path {
+            contents.path = match paint_parts.parts.into_iter().next() {
+                Some((_, SvgTextPaintPart::Glyphs(runs))) => {
+                    let bounding_box = libgfx_rust::path::Path::bounding_box_of_glyph_runs(&runs, glyph_scale);
+                    fragment_tree::CommittedSvgPath::from_lazy_glyph_runs(runs, glyph_scale, bounding_box)
                 }
-                SvgTextPaintPart::ColorGlyphs(runs) => {
-                    // NB: A glyph without an outline takes hits anywhere in its cell.
-                    for run in &runs {
-                        color_glyph_cells.append_path(&path_of_rects(&[run.bounds]));
-                    }
-                    color_glyph_runs = runs;
-                    libgfx_rust::path::Path::new()
-                }
-                SvgTextPaintPart::DecorationLines(lines) => lines,
+                None => fragment_tree::CommittedSvgPath::new(libgfx_rust::path::Path::new()),
+                _ => unreachable!("are_one_path() only permits empty or leading Glyphs"),
             };
-            segments.push(fragment_tree::SvgTextSegment {
-                after_child,
-                path: scale_glyphs(path),
-                color_glyph_runs,
-            });
-        }
-        contents.path = scale_glyphs(glyph_outlines);
-        // NB: The cells of the color glyphs are where 'textLength' moves the glyphs to already.
-        contents.path.append_path(&color_glyph_cells);
-        if !paints_as_one_path {
+        } else {
+            let mut glyph_outlines = libgfx_rust::path::Path::new();
+            let mut color_glyph_cells = libgfx_rust::path::Path::new();
+            let mut segments = Vec::new();
+            for (after_child, part) in paint_parts.parts {
+                let mut color_glyph_runs = Vec::new();
+                let path = match part {
+                    SvgTextPaintPart::Glyphs(runs) => {
+                        let path = libgfx_rust::path::Path::from_glyph_runs(&runs);
+                        glyph_outlines.append_path(&path);
+                        path
+                    }
+                    SvgTextPaintPart::ColorGlyphs(runs) => {
+                        // NB: A glyph without an outline takes hits anywhere in its cell.
+                        for run in &runs {
+                            color_glyph_cells.append_path(&path_of_rects(&[run.bounds]));
+                        }
+                        color_glyph_runs = runs;
+                        libgfx_rust::path::Path::new()
+                    }
+                    SvgTextPaintPart::DecorationLines(lines) => lines,
+                };
+                segments.push(fragment_tree::SvgTextSegment {
+                    after_child,
+                    path: scale_glyphs(path),
+                    color_glyph_runs,
+                });
+            }
+            let mut final_path = scale_glyphs(glyph_outlines);
+            // NB: The cells of the color glyphs are where 'textLength' moves the glyphs to already.
+            final_path.append_path(&color_glyph_cells);
+            contents.path = fragment_tree::CommittedSvgPath::new(final_path);
             contents.segments = Some(segments);
         }
         self.current_text_position.x *= glyph_scale / parent_scale;
@@ -4213,8 +4243,8 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut text_segments = None;
         let mut text_children_bounding_box = SvgCssPixelRect::default();
         let mut own_character_cells = None;
-        let (path, glyph_cells, character_cells) = match kind {
-            NodeKind::SVGGeometryBox => (self.svg_geometry_path(graphics_box), None, None),
+        let (committed_path, glyph_cells, character_cells) = match kind {
+            NodeKind::SVGGeometryBox => (self.svg_geometry_committed_path(graphics_box), None, None),
             NodeKind::SVGTextBox if self.text_on_path_glyphs.borrow().contains_key(&graphics_box) => {
                 let (path, cells) = self
                     .text_on_path_glyphs
@@ -4222,7 +4252,11 @@ impl<'pass> SvgFormattingContext<'pass> {
                     .remove(&graphics_box)
                     .expect("the element's glyphs on the path");
                 text_children_bounding_box = self.layout_text_content_children_on_path(run, graphics_box);
-                (path, None, Some(cells))
+                (
+                    std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(path)),
+                    None,
+                    Some(cells),
+                )
             }
             NodeKind::SVGTextBox => {
                 let contents = self.layout_svg_text_box_contents(run, graphics_box);
@@ -4230,7 +4264,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 text_children_bounding_box = contents.children_bounding_box;
                 own_character_cells = Some(std::sync::Arc::new(contents.own_character_cells));
                 (
-                    contents.path,
+                    std::sync::Arc::new(contents.path),
                     Some(contents.glyph_cells),
                     Some(contents.character_cells),
                 )
@@ -4239,9 +4273,17 @@ impl<'pass> SvgFormattingContext<'pass> {
                 let (path, character_cells, segments) = self.svg_text_path_box_path(graphics_box);
                 text_segments = segments;
                 text_children_bounding_box = self.layout_text_content_children_on_path(run, graphics_box);
-                (path, None, Some(character_cells))
+                (
+                    std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(path)),
+                    None,
+                    Some(character_cells),
+                )
             }
-            _ => (libgfx_rust::path::Path::new(), None, None),
+            _ => (
+                std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(libgfx_rust::path::Path::new())),
+                None,
+                None,
+            ),
         };
 
         // https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
@@ -4249,7 +4291,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         // cells corresponding to the text within the elements otherwise.
         // NB: A text content element's box is its bounding box: The box getBBox() and getBoundingClientRect() report.
         let is_text_content_box = matches!(kind, NodeKind::SVGTextBox | NodeKind::SVGTextPathBox);
-        let path_bounding_box = FloatRect::from_array(path.bounding_box());
+        let path_bounding_box = FloatRect::from_array(committed_path.bounding_box());
         let mut bounding_box = float_rect_to_css_pixels(path_bounding_box);
         // AD-HOC: The spec's fill-shape for text is just its glyph cells. We follow what other engines do: Cover the
         //         glyph outlines, so a glyph that overflows its cell (an italic's overhang, e.g.) stays within the box.
@@ -4275,7 +4317,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             _ => false,
         };
         self.update_svg_payload_of(graphics_box, |svg| {
-            svg.path = Some(std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(path)));
+            svg.path = Some(committed_path);
             svg.text_segments = text_segments.map(std::sync::Arc::new);
             svg.text_character_cells = character_cells;
             svg.text_own_character_cells = own_character_cells;

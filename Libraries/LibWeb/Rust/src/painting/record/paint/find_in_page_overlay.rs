@@ -271,7 +271,7 @@ fn collect_svg_text_matches<O: Observer>(
                             glyphs.append_path(&segment.path);
                         }
                     } else if let Some(path) = paintable_geometry::committed_svg_path(source, text_box) {
-                        glyphs.append_path(&path.path);
+                        glyphs.append_path(path.as_path());
                     }
                     Some((glyphs.copy_transformed(to_holes.values), text_color))
                 })

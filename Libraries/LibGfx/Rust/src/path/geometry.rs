@@ -137,6 +137,24 @@ impl PathGeometry {
         }
     }
 
+    pub fn with_capacity(verbs: usize, points: usize) -> Self {
+        Self {
+            verbs: Vec::with_capacity(verbs),
+            points: Vec::with_capacity(points),
+            conic_weights: Vec::new(),
+            fill_rule: WindingRule::Nonzero,
+            has_only_finite_points: true,
+            has_current_point: false,
+            last_move_to: FloatPoint::default(),
+        }
+    }
+
+    pub fn reserve(&mut self, verbs: usize, points: usize, conic_weights: usize) {
+        self.verbs.reserve(verbs);
+        self.points.reserve(points);
+        self.conic_weights.reserve(conic_weights);
+    }
+
     pub fn verbs(&self) -> &[PathVerb] {
         &self.verbs
     }
@@ -510,9 +528,27 @@ impl PathGeometry {
 
     /// A copy with every point mapped by the transform. Conics keep their weights.
     pub fn copy_transformed(&self, transform: AffineTransform) -> PathGeometry {
-        let mut copy = self.clone();
-        copy.transform(transform);
-        copy
+        let mut points = Vec::with_capacity(self.points.len());
+        let mut has_only_finite_points = true;
+        for &point in &self.points {
+            let mapped = transform.map_point(point);
+            has_only_finite_points &= is_finite_point(mapped);
+            points.push(mapped);
+        }
+        let last_move_to = if self.has_current_point {
+            transform.map_point(self.last_move_to)
+        } else {
+            self.last_move_to
+        };
+        PathGeometry {
+            verbs: self.verbs.clone(),
+            points,
+            conic_weights: self.conic_weights.clone(),
+            fill_rule: self.fill_rule,
+            has_only_finite_points,
+            has_current_point: self.has_current_point,
+            last_move_to,
+        }
     }
 
     pub fn transform(&mut self, transform: AffineTransform) {

@@ -1246,6 +1246,7 @@ struct InlineContentPreparer<'pass> {
     text_node_context: Option<TextNodeContext<'pass>>,
     bidi: bidi::InlineContent,
     is_unidirectional_left_to_right: bool,
+    detected_bidi: bool,
     walks_within_item: bool,
     previous_chunk_can_break_after: bool,
     /// The text of the text node before the current one, when nothing but inline box boundaries and out-of-flow
@@ -1318,19 +1319,19 @@ impl PreparedInlineContent {
         if !context.atomic_items_are_right_to_left {
             context.bidi_paragraphs = self.bidi_paragraphs();
         }
-        let (entered_box_model_nodes, empty_inline_boxes, items) = RunItemResolver {
+        let (entered_box_model_nodes, mut empty_inline_boxes, items) = RunItemResolver {
             context,
             prepared: &self,
             atomic_sizing,
-            pending_inline_edges: Vec::new(),
-            closed_bidi_empty_boxes: Vec::new(),
-            box_model_node_stack: Vec::new(),
+            pending_inline_edges: smallvec::SmallVec::new(),
+            closed_bidi_empty_boxes: smallvec::SmallVec::new(),
+            box_model_node_stack: smallvec::SmallVec::new(),
             entered_box_model_nodes: Vec::new(),
             in_flow_item_count: 0,
             item_count: 0,
             empty_inline_boxes: Vec::new(),
-            empty_inline_boxes_after_item: Vec::new(),
-            inline_boxes_ending_with_item: Vec::new(),
+            empty_inline_boxes_after_item: smallvec::SmallVec::new(),
+            inline_boxes_ending_with_item: smallvec::SmallVec::new(),
             accumulated_inline_size_for_tabs: CssPixels::default(),
             next_box_event: 0,
             next_tab_stop: 0,
@@ -1338,15 +1339,12 @@ impl PreparedInlineContent {
         }
         .resolve();
         let item_count = items.len();
+        for empty_box in &mut empty_inline_boxes {
+            empty_box.position = item_count - empty_box.position;
+        }
         InlineLevelIterator {
             entered_box_model_nodes,
-            empty_inline_boxes: empty_inline_boxes
-                .into_iter()
-                .map(|empty_box| EmptyInlineBox {
-                    position: item_count - empty_box.position,
-                    ..empty_box
-                })
-                .collect(),
+            empty_inline_boxes: empty_inline_boxes.into(),
             items: ItemQueue::Owned(items.into_iter()),
             items_kept_for_looking_ahead: 0,
             prepared: self,
@@ -1356,15 +1354,27 @@ impl PreparedInlineContent {
 
 impl<'pass> InlineContentPreparer<'pass> {
     fn prepare(pass: LayoutPass<'pass>, block_container: Node, inline_basis: CssPixels) -> PreparedInlineContent {
+        let mut initial_next_node = pass.first_child(block_container);
+        if !initial_next_node.is_invalid() && NodeFacts::new(&pass, initial_next_node).is_svg_resource_box() {
+            initial_next_node = pass.next_sibling(initial_next_node);
+        }
+        let container_style = StyleValues::for_node(&pass, block_container);
+        let container_is_ltr = container_style.direction() != direction::RTL
+            && !matches!(
+                container_style.unicode_bidi(),
+                unicode_bidi::PLAINTEXT | unicode_bidi::BIDI_OVERRIDE | unicode_bidi::ISOLATE_OVERRIDE
+            );
+
         let mut preparer = Self {
             pass,
             block_container,
             buffers: pass.take_inline_content_preparation_buffers(),
-            next_node: pass.first_child(block_container),
+            next_node: initial_next_node,
             current_node: NodeSlotId::INVALID,
             text_node_context: None,
             bidi: bidi::InlineContent::default(),
-            is_unidirectional_left_to_right: false,
+            is_unidirectional_left_to_right: container_is_ltr,
+            detected_bidi: false,
             walks_within_item: false,
             previous_chunk_can_break_after: false,
             previous_text: None,
@@ -1375,18 +1385,43 @@ impl<'pass> InlineContentPreparer<'pass> {
             code_unit_before_previous_text: None,
             code_unit_before_text: None,
         };
-        if !preparer.next_node.is_invalid() && preparer.facts(preparer.next_node).is_svg_resource_box() {
-            preparer.next_node = pass.next_sibling(preparer.next_node);
-        }
-        preparer.is_unidirectional_left_to_right = preparer.compute_is_unidirectional_left_to_right();
-        if !preparer.is_unidirectional_left_to_right {
+
+        let run_pass = |preparer: &mut Self| {
+            preparer.skip_to_next();
+            let mut follows_collapsible_space = false;
+            while let Some(mut item) = preparer.prepare_next_item() {
+                if preparer.detected_bidi {
+                    break;
+                }
+                preparer.collapse_into_preceding_space(&mut item, &mut follows_collapsible_space);
+                preparer.buffers.items.push(item);
+            }
+        };
+
+        if container_is_ltr {
+            run_pass(&mut preparer);
+            if preparer.detected_bidi {
+                preparer.buffers.clear();
+                preparer.next_node = initial_next_node;
+                preparer.current_node = NodeSlotId::INVALID;
+                preparer.text_node_context = None;
+                preparer.is_unidirectional_left_to_right = false;
+                preparer.detected_bidi = false;
+                preparer.walks_within_item = false;
+                preparer.previous_chunk_can_break_after = false;
+                preparer.previous_text = None;
+                preparer.previous_node = None;
+                preparer.previous_text_breaks_all = false;
+                preparer.previous_text_regional_indicators = 0;
+                preparer.regional_indicators_before_text = 0;
+                preparer.code_unit_before_previous_text = None;
+                preparer.code_unit_before_text = None;
+                preparer.bidi = bidi::InlineContent::resolve(&pass, block_container, inline_basis);
+                run_pass(&mut preparer);
+            }
+        } else {
             preparer.bidi = bidi::InlineContent::resolve(&pass, block_container, inline_basis);
-        }
-        preparer.skip_to_next();
-        let mut follows_collapsible_space = false;
-        while let Some(mut item) = preparer.prepare_next_item() {
-            preparer.collapse_into_preceding_space(&mut item, &mut follows_collapsible_space);
-            preparer.buffers.items.push(item);
+            run_pass(&mut preparer);
         }
         let bidi_positions = if preparer.bidi.paragraphs.is_empty() {
             Box::default()
@@ -1472,47 +1507,6 @@ impl<'pass> InlineContentPreparer<'pass> {
 
     fn is_out_of_flow(&self, node: Node) -> bool {
         self.facts(node).is_floating_or_absolutely_positioned()
-    }
-
-    fn compute_is_unidirectional_left_to_right(&mut self) -> bool {
-        let containing_block = self.block_container;
-        let style = self.style(containing_block);
-        if style.direction() == direction::RTL
-            || matches!(
-                style.unicode_bidi(),
-                unicode_bidi::PLAINTEXT | unicode_bidi::BIDI_OVERRIDE | unicode_bidi::ISOLATE_OVERRIDE
-            )
-        {
-            return false;
-        }
-
-        let mut node = self.next_node;
-        while !node.is_invalid() {
-            let facts = self.facts(node);
-            if !facts.is_text_node() {
-                let style = self.style(node);
-                if style.direction() == direction::RTL || style.unicode_bidi() != unicode_bidi::NORMAL {
-                    return false;
-                }
-            } else if self.pass.text_content(node).may_require_bidi_processing {
-                return false;
-            }
-
-            loop {
-                node = self.next_inline_node_in_pre_order(node, containing_block);
-                if !node.is_invalid() && self.facts(node).is_svg_resource_box() {
-                    node = self.pass.next_sibling(node);
-                }
-                if node.is_invalid() {
-                    break;
-                }
-                let facts = self.facts(node);
-                if facts.is_inline() || self.is_out_of_flow(node) || facts.is_inline_flow_interrupting_block() {
-                    break;
-                }
-            }
-        }
-        true
     }
 
     fn inline_box_event_position(&self) -> u32 {
@@ -1602,13 +1596,33 @@ impl<'pass> InlineContentPreparer<'pass> {
     fn skip_to_next(&mut self) {
         if !self.next_node.is_invalid() {
             let facts = self.facts(self.next_node);
+            let mut cached_style = None;
+            if self.is_unidirectional_left_to_right {
+                let needs_bidi = if facts.is_text_node() {
+                    self.pass.text_content(self.next_node).may_require_bidi_processing
+                } else {
+                    let style = self.style(self.next_node);
+                    let needs = style.direction() == direction::RTL || style.unicode_bidi() != unicode_bidi::NORMAL;
+                    cached_style = Some(style);
+                    needs
+                };
+                if needs_bidi {
+                    self.detected_bidi = true;
+                    self.current_node = NodeSlotId::INVALID;
+                    self.next_node = NodeSlotId::INVALID;
+                    return;
+                }
+            }
             if facts.is_inline()
                 && facts.has_box_model_metrics()
                 && !facts.is_break_node()
                 && !facts.is_word_break_opportunity_node()
-                && self.style(self.next_node).display().is_flow_inside()
                 && !self.is_out_of_flow(self.next_node)
                 && !facts.is_atomic_inline()
+                && cached_style
+                    .unwrap_or_else(|| self.style(self.next_node))
+                    .display()
+                    .is_flow_inside()
             {
                 self.enter_node_with_box_model_metrics(self.next_node);
             }
@@ -2016,7 +2030,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         // A node that produces no item moves on to the next one in this loop rather than in a call: a line of ten
         // thousand empty spans would otherwise take ten thousand frames of the stack.
         loop {
-            if self.current_node.is_invalid() {
+            if self.current_node.is_invalid() || self.detected_bidi {
                 return None;
             }
             let node = self.current_node;
@@ -2113,18 +2127,18 @@ struct RunItemResolver<'resolver, 'context> {
     context: &'resolver mut inline_formatting_context::InlineFormattingContext<'context>,
     prepared: &'resolver PreparedInlineContent,
     atomic_sizing: AtomicInlineSizing,
-    pending_inline_edges: Vec<PendingInlineEdge>,
-    closed_bidi_empty_boxes: Vec<Node>,
+    pending_inline_edges: smallvec::SmallVec<[PendingInlineEdge; 4]>,
+    closed_bidi_empty_boxes: smallvec::SmallVec<[Node; 4]>,
     /// The inline boxes the resolver is inside, each with the number of in-flow items there were when it began.
-    box_model_node_stack: Vec<(Node, usize)>,
+    box_model_node_stack: smallvec::SmallVec<[(Node, usize); 4]>,
     entered_box_model_nodes: Vec<Node>,
     in_flow_item_count: usize,
     item_count: usize,
     empty_inline_boxes: Vec<EmptyInlineBox>,
     /// The inline boxes that hold no in-flow item and come right after the item being resolved.
-    empty_inline_boxes_after_item: Vec<EmptyInlineBox>,
+    empty_inline_boxes_after_item: smallvec::SmallVec<[EmptyInlineBox; 2]>,
     /// The inline boxes that end with the item about to be resolved, and hold no in-flow item before it.
-    inline_boxes_ending_with_item: Vec<EmptyInlineBox>,
+    inline_boxes_ending_with_item: smallvec::SmallVec<[EmptyInlineBox; 2]>,
     accumulated_inline_size_for_tabs: CssPixels,
     next_box_event: usize,
     next_tab_stop: usize,
@@ -2166,7 +2180,8 @@ impl<'context> RunItemResolver<'_, 'context> {
                     // Whitespace at a line end disappears, but its inline box edges still belong on that line.
                     self.apply_inline_box_events_at(index, true);
                     self.append_bidi_empty_inline_edges(&mut items, true);
-                    self.empty_inline_boxes.append(&mut self.empty_inline_boxes_after_item);
+                    self.empty_inline_boxes
+                        .extend(self.empty_inline_boxes_after_item.drain(..));
                     self.keep_inline_boxes_ending_with_item_as_empty();
                     continue;
                 }
@@ -2228,7 +2243,8 @@ impl<'context> RunItemResolver<'_, 'context> {
 
     /// The item that these inline boxes end with isn't in-flow content, so they hold none.
     fn keep_inline_boxes_ending_with_item_as_empty(&mut self) {
-        self.empty_inline_boxes.append(&mut self.inline_boxes_ending_with_item);
+        self.empty_inline_boxes
+            .extend(self.inline_boxes_ending_with_item.drain(..));
     }
 
     fn append_bidi_empty_inline_edges(&mut self, items: &mut Vec<Item>, whitespace_is_absent: bool) {
@@ -2865,7 +2881,7 @@ impl InlineLevelIterator {
             }
             return Self {
                 entered_box_model_nodes: entered_box_model_nodes.to_vec(),
-                empty_inline_boxes,
+                empty_inline_boxes: empty_inline_boxes.into(),
                 items: ItemQueue::Shared { items, next: 0 },
                 items_kept_for_looking_ahead: 0,
                 prepared,
@@ -3013,7 +3029,7 @@ impl InlineLevelIterator {
         };
         Self {
             entered_box_model_nodes: self.entered_box_model_nodes.clone(),
-            empty_inline_boxes,
+            empty_inline_boxes: empty_inline_boxes.into(),
             items: ItemQueue::Owned(items.into_iter()),
             items_kept_for_looking_ahead: look_ahead_end - range.end,
             prepared: self.prepared.clone(),

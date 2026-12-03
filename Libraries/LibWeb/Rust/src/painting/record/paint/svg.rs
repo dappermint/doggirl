@@ -569,7 +569,7 @@ fn paint_path_parts<O: Observer>(
         FloatRect,
         &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
     );
-    let parts: Vec<Part<'_>> = match &segments {
+    let parts: smallvec::SmallVec<[Part<'_>; 1]> = match &segments {
         Some(segments) => {
             let range = match path_parts {
                 PathParts::BeforeChildren => {
@@ -591,7 +591,7 @@ fn paint_path_parts<O: Observer>(
                 })
                 .collect()
         }
-        None => vec![(
+        None => smallvec::smallvec![(
             computed_path.copy_transformed(paint_transform),
             FloatRect::from_array(computed_path.bounding_box()),
             &[][..],
