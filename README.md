@@ -4,7 +4,7 @@
 
 doggirl is [dappermint](https://github.com/dappermint)'s hard fork of [ladybird](https://github.com/LadybirdBrowser/ladybird), an independent web browser built around its own standards-based engine. the fork focuses on browser performance and interaction latency. it keeps ladybird's [multi-process architecture](Documentation/ProcessArchitecture.md) and works on hot paths in the javascript engine, layout, style and rendering
 
-v0.4.3 merges upstream ladybird up to `f51c0b9eae`, restores the fork's gc, dom, style and layout fast paths, and adds aarch64 jit, render sync, paint preparation, svg text path and inline layout optimisations. [release history](https://github.com/dappermint/doggirl/releases)
+v0.5.0 adds shared DOM element allocators, JavaScript JIT fast paths and cuts copies during display list recording. [release history](https://github.com/dappermint/doggirl/releases)
 
 > [!IMPORTANT]
 > doggirl is pre-alpha. expect compatibility gaps and crashes
@@ -14,13 +14,13 @@ v0.4.3 merges upstream ladybird up to `f51c0b9eae`, restores the fork's gc, dom,
 the nix flake installs a prebuilt macOS bundle on `aarch64-darwin` using a SHA-256 pin. try the release without installing it
 
 ```sh
-nix run github:dappermint/doggirl/v0.4.3#doggirl
+nix run github:dappermint/doggirl/v0.5.0#doggirl
 ```
 
 install the same release in your user profile
 
 ```sh
-nix profile install github:dappermint/doggirl/v0.4.3#doggirl
+nix profile install github:dappermint/doggirl/v0.5.0#doggirl
 doggirl
 ```
 
@@ -29,7 +29,7 @@ doggirl
 pin the release in your `flake.nix` inputs
 
 ```nix
-inputs.doggirl.url = "github:dappermint/doggirl/v0.4.3";
+inputs.doggirl.url = "github:dappermint/doggirl/v0.5.0";
 ```
 
 add `doggirl` to your `outputs` arguments. add the module and option below to your existing `nix-darwin` configuration's `modules` list
@@ -45,6 +45,13 @@ modules = [
 apply your configuration with `sudo darwin-rebuild switch --flake .#my-mac`, using your configuration name in place of `my-mac`. the module installs the prebuilt bundle and exposes settings for profiles and launch flags. [nix module options](Documentation/Nix.md)
 
 for a package list, use `doggirl.packages.aarch64-darwin.doggirl` in `environment.systemPackages` or `home.packages`
+
+## v0.5.0 test results
+
+- LibWeb passed 20,954 tests and skipped 118. two tests failed with identical output on the baseline
+- LibJS runtime passed 9,313 tests with three expected failures. all 101 AST and 171 bytecode files passed
+
+[full test results](https://github.com/dappermint/doggirl/releases/download/v0.5.0/test-results.json)
 
 ## v0.4.3 test results
 
