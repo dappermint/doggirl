@@ -126,11 +126,21 @@ pub struct ElementObjectHooks {
     pub destroy: unsafe extern "C" fn(element: &NodeCell),
 }
 
+const SHELL_HTML_ELEMENT: u8 = 0;
+const SHELL_MATHML_ELEMENT: u8 = 1;
+const SHELL_ELEMENT: u8 = 2;
+const SHELL_ALLOCATOR_COUNT: usize = 3;
+
+enum ElementAllocator {
+    Shell(u8),
+    Dedicated(CachedAllocator),
+}
+
 /// A class of elements whose objects Rust defines: its vtable pointers, its allocator, the payload Rust defines for it,
 /// if any, and its creation steps, if any.
 struct ElementClass {
     vtables: ElementClassVtables,
-    allocator: CachedAllocator,
+    allocator: ElementAllocator,
     payload: Option<&'static PayloadClass>,
     creation_steps: Option<CreationStep>,
 }
@@ -140,15 +150,21 @@ pub(super) fn clear_local_free_lists() {
     let Some(objects) = (unsafe { (*ELEMENT_OBJECTS.0.get()).as_ref() }) else {
         return;
     };
+    for allocator in &objects.shell_allocators {
+        allocator.clear_local_free_list();
+    }
     for class in &objects.classes {
-        class.allocator.clear_local_free_list();
+        if let ElementAllocator::Dedicated(allocator) = &class.allocator {
+            allocator.clear_local_free_list();
+        }
     }
 }
 
-/// The hooks C++ registers, and the classes, which live for the rest of the process.
+/// The hooks C++ registers, the shared shell allocators, and the classes, which live for the rest of the process.
 struct ElementObjects {
     hooks: &'static ElementObjectHooks,
     null_weak_impl: u64,
+    shell_allocators: [CachedAllocator; SHELL_ALLOCATOR_COUNT],
     classes: [ElementClass; CLASS_COUNT],
 }
 
@@ -524,6 +540,10 @@ struct ElementTypeInfos(UnsafeCell<MaybeUninit<[CellTypeInfo; CLASS_COUNT]>>);
 // SAFETY: The type infos are written once, before any node exists, and only read after that.
 unsafe impl Sync for ElementTypeInfos {}
 
+static SHELL_HTML_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<HTMLElementObject>();
+static SHELL_MATHML_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<MathMLElementObject>();
+static SHELL_ELEMENT_TYPE_INFO: CellTypeInfo = type_info_of::<ElementObject>();
+
 static ELEMENT_TYPE_INFOS: ElementTypeInfos = ElementTypeInfos(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// Registers the hooks of the elements whose objects Rust defines, checks the probe of each class against what Rust
@@ -550,6 +570,30 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             type_info_of_class(class_id, layout)
         }))
     };
+    // SAFETY: Each shell type info lives for the rest of the process, at an address distinct from every dedicated
+    //         class type info. Guaranteed called once on the main thread before any node exists.
+    let shell_allocators = unsafe {
+        [
+            CachedAllocator::new(allocator_of_class(
+                &SHELL_HTML_ELEMENT_TYPE_INFO,
+                "HTML::HTMLElement (shell)",
+                0,
+                Some(cell::destroy_dead_cells::<HTMLElementObject>),
+            )),
+            CachedAllocator::new(allocator_of_class(
+                &SHELL_MATHML_ELEMENT_TYPE_INFO,
+                "MathML::MathMLElement (shell)",
+                0,
+                Some(cell::destroy_dead_cells::<MathMLElementObject>),
+            )),
+            CachedAllocator::new(allocator_of_class(
+                &SHELL_ELEMENT_TYPE_INFO,
+                "DOM::Element (shell)",
+                0,
+                Some(cell::destroy_dead_cells::<ElementObject>),
+            )),
+        ]
+    };
     let classes = core::array::from_fn(|index| {
         let vtables = vtables[index];
         let (class_id, layout, name) = RUST_OWNED_ELEMENT_CLASSES[index];
@@ -568,8 +612,27 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
                 "C++ writes the vtable pointers of {name}"
             );
         }
-        let destroy_dead_cells =
-            if flags & NODE_OBJECT_HAS_PAYLOAD == 0 && element_steps::payload_class(class_id).is_none() {
+        let payload = element_steps::payload_class(class_id);
+        let (shell_index, layout_size) = match layout {
+            NodeClassId::HTMLElement => (SHELL_HTML_ELEMENT, size_of::<HTMLElementObject>()),
+            NodeClassId::MathMLElement => (SHELL_MATHML_ELEMENT, size_of::<MathMLElementObject>()),
+            _ => {
+                debug_assert!(layout == NodeClassId::Element);
+                (SHELL_ELEMENT, size_of::<ElementObject>())
+            }
+        };
+        let allocator = if flags
+            & (NODE_OBJECT_HAS_PAYLOAD
+                | NODE_OBJECT_PAYLOAD_HAS_EDGES
+                | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY
+                | NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE)
+            == 0
+            && payload.is_none()
+            && (class_id.facts().cell_size as usize) == layout_size
+        {
+            ElementAllocator::Shell(shell_index)
+        } else {
+            let destroy_dead_cells = if flags & NODE_OBJECT_HAS_PAYLOAD == 0 && payload.is_none() {
                 Some(match layout {
                     NodeClassId::HTMLElement => cell::destroy_dead_cells::<HTMLElementObject> as capi::GCDestroyDeadCells,
                     NodeClassId::MathMLElement => cell::destroy_dead_cells::<MathMLElementObject>,
@@ -581,12 +644,15 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             } else {
                 None
             };
-        // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
-        let allocator = CachedAllocator::new(unsafe { allocator_of_class(&type_infos[index], name, flags, destroy_dead_cells) });
+            // SAFETY: The type info lives for the rest of the process, at an address unique to the class.
+            ElementAllocator::Dedicated(CachedAllocator::new(unsafe {
+                allocator_of_class(&type_infos[index], name, flags, destroy_dead_cells)
+            }))
+        };
         ElementClass {
             vtables,
             allocator,
-            payload: element_steps::payload_class(class_id),
+            payload,
             creation_steps: element_steps::creation_steps(class_id),
         }
     });
@@ -595,6 +661,7 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
         *ELEMENT_OBJECTS.0.get() = Some(ElementObjects {
             hooks,
             null_weak_impl,
+            shell_allocators,
             classes,
         });
     }
@@ -715,19 +782,23 @@ pub(super) fn create_element(
             vtables.form_associated_element.addr() as u64,
         )
     };
+    let allocator = match &class.allocator {
+        ElementAllocator::Shell(shell_index) => &objects.shell_allocators[usize::from(*shell_index)],
+        ElementAllocator::Dedicated(allocator) => allocator,
+    };
     let new_element = match (layout, class.payload) {
-        (_, Some(payload)) => (payload.allocate)(main_thread, document, &class.allocator, &html_element),
+        (_, Some(payload)) => (payload.allocate)(main_thread, document, allocator, &html_element),
         (NodeClassId::HTMLElement, None) => {
-            allocate(main_thread, document, &class.allocator, |node| HTMLElementObject {
+            allocate(main_thread, document, allocator, |node| HTMLElementObject {
                 html_element: html_element(node),
             })
         }
         (NodeClassId::MathMLElement, None) => {
-            allocate(main_thread, document, &class.allocator, |node| MathMLElementObject {
+            allocate(main_thread, document, allocator, |node| MathMLElementObject {
                 mathml_element: MathMLElementPrefix::new(element(node), vtables.global_event_handlers.addr() as u64),
             })
         }
-        _ => allocate(main_thread, document, &class.allocator, |node| ElementObject {
+        _ => allocate(main_thread, document, allocator, |node| ElementObject {
             element: element(node),
         }),
     };
