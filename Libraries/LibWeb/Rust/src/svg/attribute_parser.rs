@@ -75,7 +75,12 @@ fn parse_number_optional_number(input: Input<'_>) -> Option<(f32, Option<f32>)> 
 fn parse_points(input: Input<'_>) -> Vec<[f32; 2]> {
     let mut parser = Parser::new(input);
     parser.parse_whitespace();
-    let mut points = Vec::new();
+    let estimated = match input {
+        Input::Latin1(bytes) => bytes.len() / 8,
+        Input::Utf16(units) => units.len() / 8,
+    }
+    .min(1024);
+    let mut points = Vec::with_capacity(estimated);
     while !parser.done() {
         let Ok(x) = parser.parse_number() else {
             return Vec::new();
@@ -97,8 +102,8 @@ fn parse_points(input: Input<'_>) -> Vec<[f32; 2]> {
     points
 }
 
-fn token(parser: &mut Parser<'_>) -> Vec<u16> {
-    let mut token = Vec::new();
+fn token(parser: &mut Parser<'_>) -> smallvec::SmallVec<[u16; 24]> {
+    let mut token = smallvec::SmallVec::new();
     while !parser.done() && !parser.current().is_some_and(is_whitespace) {
         token.push(parser.consume());
     }
@@ -205,9 +210,9 @@ fn parse_optional_comma_whitespace_number(parser: &mut Parser<'_>) -> Result<Opt
     Ok(parser.parse_number().ok())
 }
 
-fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
+fn parse_transform(input: Input<'_>) -> Option<smallvec::SmallVec<[Transform; 4]>> {
     let mut parser = Parser::new(input);
-    let mut transforms = Vec::new();
+    let mut transforms = smallvec::SmallVec::new();
     parser.parse_whitespace();
     while !parser.done() {
         let (kind, defaults, parameter_count) = if parser.consume_specific(b"translate") {
@@ -436,15 +441,15 @@ pub unsafe extern "C" fn rust_parse_svg_points(
     context: *mut c_void,
     set_points: unsafe extern "C" fn(*mut c_void, *const FfiSvgPoint, usize),
 ) {
+    const _: () = assert!(
+        size_of::<FfiSvgPoint>() == size_of::<[f32; 2]>()
+            && align_of::<FfiSvgPoint>() == align_of::<[f32; 2]>()
+            && core::mem::offset_of!(FfiSvgPoint, x) == 0
+            && core::mem::offset_of!(FfiSvgPoint, y) == 4
+    );
     let points = with_input(input, parse_points).unwrap_or_default();
-    let points: Vec<_> = points
-        .into_iter()
-        .map(|point| FfiSvgPoint {
-            x: point[0],
-            y: point[1],
-        })
-        .collect();
-    unsafe { set_points(context, points.as_ptr(), points.len()) };
+    // SAFETY: `FfiSvgPoint` is `#[repr(C)] { x: f32, y: f32 }`, layout-identical to `[f32; 2]`.
+    unsafe { set_points(context, points.as_ptr().cast::<FfiSvgPoint>(), points.len()) };
 }
 
 /// # Safety
@@ -458,7 +463,7 @@ pub unsafe extern "C" fn rust_parse_svg_transform(
     let Some(transforms) = with_input(input, parse_transform).flatten() else {
         return false;
     };
-    let transforms: Vec<_> = transforms
+    let transforms: smallvec::SmallVec<[FfiSvgTransform; 4]> = transforms
         .into_iter()
         .map(|transform| FfiSvgTransform {
             kind: transform.kind,

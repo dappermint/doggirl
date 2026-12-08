@@ -1268,7 +1268,7 @@ impl<'a> Parser<'a> {
             first = false;
             visit(self, coordinate);
             self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_comma_whitespace() && !self.lexer.matches_coordinate() {
+            if !self.lexer.matches_coordinate() {
                 break;
             }
         }
@@ -1286,7 +1286,7 @@ impl<'a> Parser<'a> {
             first = false;
             visit(self, pair);
             self.lexer.parse_optional_comma_whitespace();
-            if !self.lexer.matches_comma_whitespace() && !self.lexer.matches_coordinate() {
+            if !self.lexer.matches_coordinate() {
                 break;
             }
         }

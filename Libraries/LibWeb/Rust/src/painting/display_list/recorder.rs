@@ -37,9 +37,9 @@ impl CommandPayloadBuilder {
         self.inline_payload
     }
 
-    pub fn append_path(&mut self, path: &libgfx_rust::path::Path) -> DisplayListDataSpan {
+    pub fn append_path_scaled(&mut self, path: &libgfx_rust::path::Path, scale: f32) -> DisplayListDataSpan {
         let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
-        path.serialize_append_to(&mut self.inline_payload);
+        path.serialize_scaled_append_to(scale, &mut self.inline_payload);
         self.data_span_from(payload_relative_offset)
     }
 
@@ -724,12 +724,29 @@ impl DisplayListRecorder {
     }
 
     pub fn fill_path(&mut self, params: FillPathParams<'_>) {
+        self.fill_path_scaled(params, 1.0, None);
+    }
+
+    pub fn fill_path_scaled(
+        &mut self,
+        params: FillPathParams<'_>,
+        scale: f32,
+        unscaled_bounding_box: Option<[f32; 4]>,
+    ) {
         if let PaintStyleOrColor::Color(color) = &params.paint_style_or_color
             && color.alpha() == 0
         {
             return;
         }
-        let path_bounding_rect = FloatRect::from_array(params.path.bounding_box());
+        let mut bbox = unscaled_bounding_box.unwrap_or_else(|| params.path.bounding_box());
+        if scale != 1.0 {
+            if scale > 0.0 && scale.is_finite() {
+                bbox = [bbox[0] * scale, bbox[1] * scale, bbox[2] * scale, bbox[3] * scale];
+            } else {
+                bbox = [0.0; 4];
+            }
+        }
+        let path_bounding_rect = FloatRect::from_array(bbox);
         if path_bounding_rect.is_empty() {
             return;
         }
@@ -737,7 +754,7 @@ impl DisplayListRecorder {
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let scratch = std::mem::take(&mut self.scratch_inline_payload);
         let mut payload = CommandPayloadBuilder::new_with_buffer::<FillPath>(&self.builder, scratch);
-        let path_data = payload.append_path(params.path);
+        let path_data = payload.append_path_scaled(params.path, scale);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = FillPath {
             path_bounding_rect,
@@ -754,6 +771,15 @@ impl DisplayListRecorder {
     }
 
     pub fn stroke_path(&mut self, params: StrokePathParams<'_>) {
+        self.stroke_path_scaled(params, 1.0, None);
+    }
+
+    pub fn stroke_path_scaled(
+        &mut self,
+        params: StrokePathParams<'_>,
+        scale: f32,
+        unscaled_bounding_box: Option<[f32; 4]>,
+    ) {
         // Skia treats zero thickness as a special case and will draw a hairline, while we want to
         // draw nothing.
         if params.thickness == 0.0 {
@@ -764,7 +790,15 @@ impl DisplayListRecorder {
         {
             return;
         }
-        let mut path_bounding_rect = FloatRect::from_array(params.path.bounding_box());
+        let mut bbox = unscaled_bounding_box.unwrap_or_else(|| params.path.bounding_box());
+        if scale != 1.0 {
+            if scale > 0.0 && scale.is_finite() {
+                bbox = [bbox[0] * scale, bbox[1] * scale, bbox[2] * scale, bbox[3] * scale];
+            } else {
+                bbox = [0.0; 4];
+            }
+        }
+        let mut path_bounding_rect = FloatRect::from_array(bbox);
         // Increase path bounding box by `thickness` to account for stroke.
         path_bounding_rect = path_bounding_rect.inflated(params.thickness, params.thickness);
         if path_bounding_rect.is_empty() {
@@ -774,7 +808,7 @@ impl DisplayListRecorder {
         let resolved_paint = resolved.as_ref().unwrap_or(&params.paint_style_or_color);
         let scratch = std::mem::take(&mut self.scratch_inline_payload);
         let mut payload = CommandPayloadBuilder::new_with_buffer::<StrokePath>(&self.builder, scratch);
-        let path_data = payload.append_path(params.path);
+        let path_data = payload.append_path_scaled(params.path, scale);
         let dash_array = payload.append_f32s(params.dash_array);
         let (paint_kind, color, paint_style) = Self::resolve_paint(&mut payload, resolved_paint);
         let command = StrokePath {

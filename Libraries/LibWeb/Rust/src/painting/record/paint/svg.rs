@@ -25,7 +25,7 @@ use crate::painting::svg_paint_resources::{
     PublishedSvgGradient, PublishedSvgPaintServer, PublishedSvgPattern, SvgPaintResourceKind,
 };
 use crate::svg::stroke_style::{SvgStrokeStyle, svg_stroke_style_for_percentage_basis};
-use libgfx_rust::{AffineTransform, CapStyle, Color, FloatRect, JoinStyle, ShouldAntiAlias, WindingRule};
+use libgfx_rust::{AffineTransform, Color, FloatRect, ShouldAntiAlias, WindingRule};
 
 #[derive(Clone, Copy, Default)]
 struct SvgPaintFacts {
@@ -37,26 +37,17 @@ struct SvgPaintFacts {
     fill_color: Option<u32>,
     stroke_color: Option<u32>,
     stroke_opacity: f32,
-    cap_style: CapStyle,
-    join_style: JoinStyle,
-    miter_limit: f32,
-    stroke_width: f32,
-    stroke_dashoffset: f32,
-    non_scaling_stroke: bool,
     paint_order: [u8; 3],
     paint_order_count: u32,
     references_paint_server: bool,
 }
 
-fn svg_paint_facts<O: Observer>(
-    recorder: &mut PaintRecorder<'_, O>,
-    paintable: NodeSlotId,
-) -> (SvgPaintFacts, Vec<f32>) {
+fn svg_paint_facts<O: Observer>(recorder: &mut PaintRecorder<'_, O>, paintable: NodeSlotId) -> SvgPaintFacts {
     use crate::css::css_enums::fill_rule;
     let layout_arena = recorder.source;
     let mut facts = SvgPaintFacts::default();
     let Some(style) = layout_arena.node_style_if_live(paintable) else {
-        return (facts, Vec::new());
+        return facts;
     };
     let svg = style.inherited_svg();
 
@@ -83,19 +74,7 @@ fn svg_paint_facts<O: Observer>(
     facts.references_paint_server = svg.fill.kind == SVG_PAINT_URL || svg.stroke.kind == SVG_PAINT_URL;
     facts.paint_order = svg.paint_order;
     facts.paint_order_count = 3;
-    let dash_array = if facts.stroke_color.is_some() || facts.references_paint_server {
-        let stroke = svg_stroke_style(layout_arena, paintable, &style);
-        facts.cap_style = stroke.cap_style;
-        facts.join_style = stroke.join_style;
-        facts.miter_limit = stroke.miter_limit;
-        facts.non_scaling_stroke = stroke.non_scaling_stroke;
-        facts.stroke_width = stroke.width;
-        facts.stroke_dashoffset = stroke.dash_offset;
-        stroke.dash_array
-    } else {
-        Vec::new()
-    };
-    (facts, dash_array)
+    facts
 }
 
 pub(crate) fn svg_stroke_style(
@@ -558,7 +537,7 @@ fn paint_path_parts<O: Observer>(
     else {
         return;
     };
-    let (facts, dash_array) = svg_paint_facts(recorder, paintable);
+    let facts = svg_paint_facts(recorder, paintable);
     // A pattern tile is rendered from the pattern's own subtree, and a textPath follows another
     // element's geometry; neither stamps this shape when it changes. A gradient is
     // published by the paint resource sync, which stamps the shapes using it.
@@ -586,33 +565,19 @@ fn paint_path_parts<O: Observer>(
 
     // Content below the viewport transform node records in user units scaled by the device pixel
     // ratio; the visual context tree applies the viewport and element transforms at replay.
+    // Scaling happens directly during wire serialization so we avoid cloning and transforming the
+    // `Path` on every repaint at non-1.0 device pixel ratios.
     let device_scale = recorder.inputs.device_pixels_per_css_pixel as f32;
-    let needs_scale = device_scale != 1.0;
     let paint_transform = [device_scale, 0.0, 0.0, device_scale, 0.0, 0.0];
     let need_paint_context = !recorder.draws_clip_path_geometry() && facts.references_paint_server;
     let segments = crate::painting::paintable_geometry::committed_svg_text_segments(recorder.source, paintable);
-    // Each part of the path to paint, with its bounding box in user units when needed for a paint server, and the
-    // glyphs of color fonts that paint along with it.
+    // Each part of the path to paint, with its cached unscaled bounding box and the glyphs of color
+    // fonts that paint along with it.
     type Part<'a> = (
-        std::borrow::Cow<'a, libgfx_rust::path::Path>,
-        Option<FloatRect>,
+        &'a libgfx_rust::path::Path,
+        [f32; 4],
         &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
     );
-    fn make_part<'a>(
-        raw_path: &'a libgfx_rust::path::Path,
-        color_glyph_runs: &'a [crate::layout::fragment_tree::SvgColorGlyphRun],
-        needs_scale: bool,
-        paint_transform: [f32; 6],
-        need_paint_context: bool,
-    ) -> Part<'a> {
-        let path = if needs_scale {
-            std::borrow::Cow::Owned(raw_path.copy_transformed(paint_transform))
-        } else {
-            std::borrow::Cow::Borrowed(raw_path)
-        };
-        let bounds = need_paint_context.then(|| FloatRect::from_array(raw_path.bounding_box()));
-        (path, bounds, color_glyph_runs)
-    }
     let parts: smallvec::SmallVec<[Part<'_>; 1]> = match &segments {
         Some(segments) => {
             let range = match path_parts {
@@ -627,23 +592,15 @@ fn paint_path_parts<O: Observer>(
             segments[range]
                 .iter()
                 .map(|segment| {
-                    make_part(
-                        &segment.path,
-                        segment.color_glyph_runs.as_slice(),
-                        needs_scale,
-                        paint_transform,
-                        need_paint_context,
-                    )
+                    let bbox = segment.path.bounding_box();
+                    (&segment.path, bbox, segment.color_glyph_runs.as_slice())
                 })
                 .collect()
         }
-        None => smallvec::smallvec![make_part(
-            &computed_path,
-            &[],
-            needs_scale,
-            paint_transform,
-            need_paint_context
-        )],
+        None => {
+            let bbox = computed_path.bounding_box();
+            smallvec::smallvec![(computed_path.as_path(), bbox, &[][..])]
+        }
     };
     let anti_alias = should_anti_alias(facts.should_anti_alias);
 
@@ -651,15 +608,19 @@ fn paint_path_parts<O: Observer>(
         // https://drafts.fxtf.org/css-masking/#ClipPathElement: the raw geometry of each child
         // element, exclusive of rendering properties, defines a 1-bit mask.
         // AD-HOC: The glyphs of a color font have no outlines, so they're left out of the clipping path.
-        for (path, _, _) in &parts {
-            recorder.recorder.fill_path(FillPathParams {
-                force_dark_role: ForceDarkRole::Svg,
-                path,
-                opacity: 1.0,
-                paint_style_or_color: PaintStyleOrColor::Color(Color::from_rgb(0, 0, 0)),
-                winding_rule: WindingRule::from_raw(facts.clip_rule_winding),
-                should_anti_alias: anti_alias,
-            });
+        for &(path, bbox, _) in &parts {
+            recorder.recorder.fill_path_scaled(
+                FillPathParams {
+                    force_dark_role: ForceDarkRole::Svg,
+                    path,
+                    opacity: 1.0,
+                    paint_style_or_color: PaintStyleOrColor::Color(Color::from_rgb(0, 0, 0)),
+                    winding_rule: WindingRule::from_raw(facts.clip_rule_winding),
+                    should_anti_alias: anti_alias,
+                },
+                device_scale,
+                Some(bbox),
+            );
         }
         return;
     }
@@ -679,12 +640,14 @@ fn paint_path_parts<O: Observer>(
         None
     };
 
-    for (path, path_bounding_box, color_glyph_runs) in &parts {
+    let mut stroke_style_cache: Option<Option<SvgStrokeStyle>> = None;
+
+    for &(path, bbox, color_glyph_runs) in &parts {
         // NB: A paint server is placed from the bounding box of the path it paints, so each part is painted with its
         //     own.
         let paint_context = paint_server_env.map(|(viewport, object_bounding_box, content_scale)| SvgPaintContext {
             viewport,
-            path_bounding_box: path_bounding_box.expect("computed whenever need_paint_context is true"),
+            path_bounding_box: FloatRect::from_array(bbox),
             object_bounding_box,
             paint_transform: affine(paint_transform),
             content_scale,
@@ -714,51 +677,70 @@ fn paint_path_parts<O: Observer>(
                         }
                     }
                     if let Some(paint_style) = fill_paint_style {
-                        recorder.recorder.fill_path(FillPathParams {
-                            force_dark_role: svg_role,
-                            path,
-                            opacity: fill_opacity,
-                            paint_style_or_color: PaintStyleOrColor::PaintStyle(paint_style),
-                            winding_rule: fill_winding,
-                            should_anti_alias: anti_alias,
-                        });
+                        recorder.recorder.fill_path_scaled(
+                            FillPathParams {
+                                force_dark_role: svg_role,
+                                path,
+                                opacity: fill_opacity,
+                                paint_style_or_color: PaintStyleOrColor::PaintStyle(paint_style),
+                                winding_rule: fill_winding,
+                                should_anti_alias: anti_alias,
+                            },
+                            device_scale,
+                            Some(bbox),
+                        );
                     } else if let Some(fill_color) = facts.fill_color {
-                        recorder.recorder.fill_path(FillPathParams {
-                            force_dark_role: svg_role,
-                            path,
-                            opacity: 1.0,
-                            paint_style_or_color: PaintStyleOrColor::Color(
-                                Color(fill_color).with_opacity(fill_opacity),
-                            ),
-                            winding_rule: fill_winding,
-                            should_anti_alias: anti_alias,
-                        });
+                        recorder.recorder.fill_path_scaled(
+                            FillPathParams {
+                                force_dark_role: svg_role,
+                                path,
+                                opacity: 1.0,
+                                paint_style_or_color: PaintStyleOrColor::Color(
+                                    Color(fill_color).with_opacity(fill_opacity),
+                                ),
+                                winding_rule: fill_winding,
+                                should_anti_alias: anti_alias,
+                            },
+                            device_scale,
+                            Some(bbox),
+                        );
                     }
                 }
                 paint_order::STROKE => {
-                    if (facts.stroke_color.is_none() && !facts.references_paint_server) || facts.stroke_width == 0.0 {
+                    if facts.stroke_color.is_none() && !facts.references_paint_server {
+                        continue;
+                    }
+                    let Some(stroke) = stroke_style_cache.get_or_insert_with(|| {
+                        recorder
+                            .source
+                            .node_style_if_live(paintable)
+                            .map(|style| svg_stroke_style(recorder.source, paintable, &style))
+                    }) else {
+                        continue;
+                    };
+                    if stroke.width == 0.0 {
                         continue;
                     }
                     // https://svgwg.org/svg2-draft/painting.html#PaintingVectorEffects
                     // With the non-scaling-stroke vector effect, stroke outline shall be calculated in
                     // the "host" coordinate space instead of user coordinate system.
                     let mut stroke_scale = device_scale;
-                    if facts.non_scaling_stroke {
+                    if stroke.non_scaling_stroke {
                         let accumulated_scale = recorder.own_accumulated_2d_scale(paintable);
                         let accumulated_scale_area = accumulated_scale.width * accumulated_scale.height;
                         if accumulated_scale_area > 0.0 {
                             stroke_scale = device_scale / accumulated_scale_area.sqrt();
                         }
                     }
-                    let stroke_thickness = facts.stroke_width * stroke_scale;
-                    let scaled_dash_array: Vec<f32>;
-                    let stroke_dasharray: &[f32] = if dash_array.is_empty() || stroke_scale == 1.0 {
-                        &dash_array
+                    let stroke_thickness = stroke.width * stroke_scale;
+                    let scaled_dash_array: smallvec::SmallVec<[f32; 8]>;
+                    let stroke_dasharray: &[f32] = if stroke.dash_array.is_empty() || stroke_scale == 1.0 {
+                        &stroke.dash_array
                     } else {
-                        scaled_dash_array = dash_array.iter().map(|value| value * stroke_scale).collect();
+                        scaled_dash_array = stroke.dash_array.iter().map(|value| value * stroke_scale).collect();
                         &scaled_dash_array
                     };
-                    let stroke_dashoffset = facts.stroke_dashoffset * stroke_scale;
+                    let stroke_dashoffset = stroke.dash_offset * stroke_scale;
                     let stroke_opacity = facts.stroke_opacity;
                     let stroke_paint_style = paint_context
                         .as_ref()
@@ -779,35 +761,43 @@ fn paint_path_parts<O: Observer>(
                     }
 
                     if let Some(paint_style) = stroke_paint_style {
-                        recorder.recorder.stroke_path(StrokePathParams {
-                            force_dark_role: svg_role,
-                            cap_style: facts.cap_style,
-                            join_style: facts.join_style,
-                            miter_limit: facts.miter_limit,
-                            dash_array: stroke_dasharray,
-                            dash_offset: stroke_dashoffset,
-                            path,
-                            opacity: stroke_opacity,
-                            paint_style_or_color: PaintStyleOrColor::PaintStyle(paint_style),
-                            thickness: stroke_thickness,
-                            should_anti_alias: anti_alias,
-                        });
+                        recorder.recorder.stroke_path_scaled(
+                            StrokePathParams {
+                                force_dark_role: svg_role,
+                                cap_style: stroke.cap_style,
+                                join_style: stroke.join_style,
+                                miter_limit: stroke.miter_limit,
+                                dash_array: stroke_dasharray,
+                                dash_offset: stroke_dashoffset,
+                                path,
+                                opacity: stroke_opacity,
+                                paint_style_or_color: PaintStyleOrColor::PaintStyle(paint_style),
+                                thickness: stroke_thickness,
+                                should_anti_alias: anti_alias,
+                            },
+                            device_scale,
+                            Some(bbox),
+                        );
                     } else if let Some(stroke_color) = facts.stroke_color {
-                        recorder.recorder.stroke_path(StrokePathParams {
-                            force_dark_role: svg_role,
-                            cap_style: facts.cap_style,
-                            join_style: facts.join_style,
-                            miter_limit: facts.miter_limit,
-                            dash_array: stroke_dasharray,
-                            dash_offset: stroke_dashoffset,
-                            path,
-                            opacity: 1.0,
-                            paint_style_or_color: PaintStyleOrColor::Color(
-                                Color(stroke_color).with_opacity(stroke_opacity),
-                            ),
-                            thickness: stroke_thickness,
-                            should_anti_alias: anti_alias,
-                        });
+                        recorder.recorder.stroke_path_scaled(
+                            StrokePathParams {
+                                force_dark_role: svg_role,
+                                cap_style: stroke.cap_style,
+                                join_style: stroke.join_style,
+                                miter_limit: stroke.miter_limit,
+                                dash_array: stroke_dasharray,
+                                dash_offset: stroke_dashoffset,
+                                path,
+                                opacity: 1.0,
+                                paint_style_or_color: PaintStyleOrColor::Color(
+                                    Color(stroke_color).with_opacity(stroke_opacity),
+                                ),
+                                thickness: stroke_thickness,
+                                should_anti_alias: anti_alias,
+                            },
+                            device_scale,
+                            Some(bbox),
+                        );
                     }
                 }
                 // FIXME: Implement marker painting

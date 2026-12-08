@@ -788,7 +788,8 @@ struct SvgTextBoxContents {
     /// The glyph cell of each character in the element's subtree, in document order.
     character_cells: Vec<FfiSvgTextCharacterCell>,
     /// The glyph cell of each character of the element's own text nodes, in document order.
-    own_character_cells: Vec<FfiSvgTextCharacterCell>,
+    /// Kept `None` while the element has no child text-content elements, so `character_cells` can be shared.
+    own_character_cells: Option<Vec<FfiSvgTextCharacterCell>>,
     /// The union of the boxes of the element's text content child elements.
     children_bounding_box: SvgCssPixelRect,
 }
@@ -2033,6 +2034,28 @@ impl<'pass> SvgFormattingContext<'pass> {
             }
             root = parent;
         }
+        // Fast path: standalone <text> with a single direct Text child, no coordinate-list attributes, and no
+        // text-transform/text-security (the overwhelming case for SVG chart labels and ticks).
+        if root == self.parent(text_node)
+            && self.first_child(root) == text_node
+            && self.next_sibling(text_node).is_invalid()
+            && self.run.pass.arena().svg_text_positions(root).is_none()
+        {
+            let style = self.style(root);
+            let inherited_text = style.inherited_text();
+            if inherited_text.text_transform == crate::css::css_enums::text_transform::NONE
+                || inherited_text.text_security != crate::css::css_enums::text_security::NONE
+            {
+                let mut source = Vec::new();
+                self.append_svg_source_text(text_node, &mut source);
+                let mut text = Vec::with_capacity(source.len());
+                let sources = [(source.as_slice(), style.white_space_collapse())];
+                for_each_processed_svg_text_code_unit(&sources, |_, _, unit| text.push(unit));
+                let arc: std::sync::Arc<[u16]> = std::sync::Arc::from(text);
+                self.processed_svg_text.borrow_mut().insert(text_node, arc.clone());
+                return arc;
+            }
+        }
         let mut text_nodes = Vec::new();
         self.for_each_svg_text_node(root, |node| text_nodes.push(node));
         let sources: Vec<(Vec<u16>, u8)> = text_nodes
@@ -2255,6 +2278,9 @@ impl<'pass> SvgFormattingContext<'pass> {
         cells: &[FfiSvgTextCharacterCell],
     ) -> (Vec<SvgTextPosition>, FfiFloatPoint) {
         let mut positions = self.svg_text_run_positions(node);
+        if positions.is_empty() {
+            return (positions, FfiFloatPoint::default());
+        }
         let mut pending = FfiFloatPoint::default();
         for (position, cell) in positions.iter_mut().zip(cells) {
             if cell.starts_typographic_character {
@@ -2317,7 +2343,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         shaped.glyph_cells = SvgCssPixelRect::default();
         for (index, cell) in shaped.character_cells.iter_mut().enumerate() {
             if cell.starts_typographic_character {
-                let position = positions[index];
+                let position = positions.get(index).copied().unwrap_or_default();
                 self.current_text_position = FfiFloatPoint {
                     x: cell.x + shift.x,
                     y: origin.y + shift.y,
@@ -2633,10 +2659,11 @@ impl<'pass> SvgFormattingContext<'pass> {
             && self.next_sibling(node).is_invalid()
             && !self.text_chunks.borrow().contains_key(&(root, 0))
             && let Some(first_index) = precomputed_cells.iter().position(|c| c.starts_typographic_character)
-            && !precomputed_positions[first_index + 1..]
-                .iter()
-                .zip(&precomputed_cells[first_index + 1..])
-                .any(|(position, cell)| cell.starts_typographic_character && position.starts_chunk())
+            && (precomputed_positions.is_empty()
+                || !precomputed_positions[first_index + 1..]
+                    .iter()
+                    .zip(&precomputed_cells[first_index + 1..])
+                    .any(|(position, cell)| cell.starts_typographic_character && position.starts_chunk()))
         {
             let mut chunk = SvgTextChunkMeasurement {
                 anchor: svg_text_anchor_in_direction(self.style(text_box)),
@@ -2648,7 +2675,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                     continue;
                 }
                 if index > first_index
-                    && let Some(dx) = precomputed_positions[index].dx
+                    && let Some(dx) = precomputed_positions.get(index).and_then(|p| p.dx)
                 {
                     position += dx * self.svg_text_dx_scale(node, index, false) / precomputed_scale;
                 }
@@ -2678,7 +2705,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                                 if !cell.starts_typographic_character {
                                     continue;
                                 }
-                                let adjustment = precomputed_positions[index];
+                                let adjustment = precomputed_positions.get(index).copied().unwrap_or_default();
                                 if chunk_start.is_none() || adjustment.starts_chunk() {
                                     if let Some(start) = chunk_start {
                                         chunks.insert(start, chunk);
@@ -2717,7 +2744,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                             if !cell.starts_typographic_character {
                                 continue;
                             }
-                            let adjustment = positions[index];
+                            let adjustment = positions.get(index).copied().unwrap_or_default();
                             if chunk_start.is_none() || adjustment.starts_chunk() {
                                 if let Some(start) = chunk_start {
                                     chunks.insert(start, chunk);
@@ -2960,12 +2987,15 @@ impl<'pass> SvgFormattingContext<'pass> {
                 contents.glyph_cells.unite(shaped.glyph_cells);
                 let first_own_cell = contents.character_cells.len();
                 self.append_svg_run_dom_cells(child, shaped.character_cells, &mut contents.character_cells);
-                contents
-                    .own_character_cells
-                    .extend_from_slice(&contents.character_cells[first_own_cell..]);
+                if let Some(own) = &mut contents.own_character_cells {
+                    own.extend_from_slice(&contents.character_cells[first_own_cell..]);
+                }
             } else if matches!(kind, NodeKind::SVGTextBox | NodeKind::SVGTextPathBox) {
                 // <text> and <tspan> elements can contain more text elements, whose glyph cells count toward this
                 // box too.
+                if contents.own_character_cells.is_none() {
+                    contents.own_character_cells = Some(contents.character_cells.clone());
+                }
                 self.last_text_subtree_spans.clear();
                 let was_inside_text_box = self.inside_text_box;
                 self.inside_text_box = true;
@@ -3177,7 +3207,13 @@ impl<'pass> SvgFormattingContext<'pass> {
                     return;
                 }
                 if found_first && let Some(first) = self.first_rendered_svg_text_node(element) {
-                    let position = self.text_positions.borrow()[&first][0];
+                    let position = self
+                        .text_positions
+                        .borrow()
+                        .get(&first)
+                        .and_then(|values| values.first())
+                        .copied()
+                        .unwrap_or_default();
                     measurement.advance += position.dx.unwrap_or(0.0);
                 }
                 found_first = true;
@@ -3200,7 +3236,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 if !cell.starts_typographic_character {
                     continue;
                 }
-                let position = positions[index];
+                let position = positions.get(index).copied().unwrap_or_default();
                 // NB: The 'textLength' adjustment happens before an 'x' or a 'y' starts a new chunk, so every 'dx' but
                 //     the first character's is part of the length, at the start of a chunk too.
                 if found_first {
@@ -3322,7 +3358,8 @@ impl<'pass> SvgFormattingContext<'pass> {
             let (positions, trailing_shift) = self.svg_text_character_positions(node, &shaped.character_cells);
             let mut shift = FfiFloatPoint::default();
             let mut shifts = Vec::with_capacity(shaped.character_cells.len());
-            for (position, cell) in positions.iter().zip(&mut shaped.character_cells) {
+            for (index, cell) in shaped.character_cells.iter_mut().enumerate() {
+                let position = positions.get(index).copied().unwrap_or_default();
                 if cell.starts_typographic_character {
                     if let Some(x) = position.x {
                         shift.x = x - cell.x;
@@ -4259,7 +4296,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 let contents = self.layout_svg_text_box_contents(run, graphics_box);
                 text_segments = contents.segments;
                 text_children_bounding_box = contents.children_bounding_box;
-                own_character_cells = Some(std::sync::Arc::new(contents.own_character_cells));
+                own_character_cells = contents.own_character_cells.map(std::sync::Arc::new);
                 (
                     std::sync::Arc::new(contents.path),
                     Some(contents.glyph_cells),
@@ -4305,6 +4342,9 @@ impl<'pass> SvgFormattingContext<'pass> {
         bounding_box.unite(text_children_bounding_box);
 
         let character_cells = character_cells.map(std::sync::Arc::new);
+        if kind == NodeKind::SVGTextBox && own_character_cells.is_none() {
+            own_character_cells = character_cells.clone();
+        }
         self.last_text_subtree_cells = character_cells.clone();
         let subtree_is_reusable_in_same_viewport = match kind {
             NodeKind::SVGGeometryBox => self.first_child(graphics_box).is_invalid(),

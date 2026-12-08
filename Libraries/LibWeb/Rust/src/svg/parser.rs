@@ -163,28 +163,28 @@ impl<'a> Parser<'a> {
             }
             _ => 1.0,
         };
-        Ok(sign * self.parse_nonnegative_number()?)
+        Ok(sign * self.parse_nonnegative_number_impl::<true>()?)
     }
 
     // https://svgwg.org/svg2-draft/types.html#syntax
     // A <number> as CSS defines it, which unlike a number in path data does not allow a dot that is not followed by a digit.
     pub(super) fn parse_css_number(&mut self) -> Result<f32, ()> {
-        let start = self.position;
-        let number = self.parse_number()?;
-        let dot = u16::from(b'.');
-        let is_digit = |unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&unit);
-        for index in start..self.position {
-            if self.input.code_unit_at(index) == dot
-                && (index + 1 == self.position || !is_digit(self.input.code_unit_at(index + 1)))
-            {
-                return Err(());
+        let sign = match self.current_ascii() {
+            Some(b'-') => {
+                self.consume();
+                -1.0
             }
-        }
-        Ok(number)
+            Some(b'+') => {
+                self.consume();
+                1.0
+            }
+            _ => 1.0,
+        };
+        Ok(sign * self.parse_nonnegative_number_impl::<false>()?)
     }
 
     // https://www.w3.org/TR/SVG11/paths.html#PathDataBNF
-    pub(super) fn parse_nonnegative_number(&mut self) -> Result<f32, ()> {
+    fn parse_nonnegative_number_impl<const ALLOW_TRAILING_DOT: bool>(&mut self) -> Result<f32, ()> {
         // Every entry 10^0..=10^10 is exact in binary32 (5^10 = 9,765,625 < 2^24).
         const POW10_F32: [f32; 11] = [
             1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
@@ -236,6 +236,9 @@ impl<'a> Parser<'a> {
                     }
                     fractional_digits += 1;
                     pos += 1;
+                }
+                if !ALLOW_TRAILING_DOT && fractional_digits == 0 {
+                    return Err(());
                 }
             }
             if integer_digits == 0 && fractional_digits == 0 {
@@ -319,6 +322,9 @@ impl<'a> Parser<'a> {
                     }
                     fractional_digits += 1;
                     pos += 1;
+                }
+                if !ALLOW_TRAILING_DOT && fractional_digits == 0 {
+                    return Err(());
                 }
             }
             if integer_digits == 0 && fractional_digits == 0 {

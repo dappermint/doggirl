@@ -75,6 +75,73 @@ pub fn encode_into(geometry: &PathGeometry, bytes: &mut Vec<u8>) {
     }
 }
 
+/// Appends the bytes of `geometry` uniformly scaled by `scale` directly to `bytes`, producing the
+/// exact wire format of `geometry.copy_transformed([scale, 0, 0, scale, 0, 0])` without allocating
+/// an intermediate transformed `PathGeometry`.
+pub fn encode_into_scaled(geometry: &PathGeometry, scale: f32, bytes: &mut Vec<u8>) {
+    if scale == 1.0 {
+        encode_into(geometry, bytes);
+        return;
+    }
+    let start = bytes.len();
+    let empty = PathGeometry::new();
+    if !geometry.has_geometry() || !scale.is_finite() {
+        encode_into(&empty, bytes);
+        return;
+    }
+    let verbs = geometry.verbs();
+    let points = geometry.points();
+    let conic_weights = geometry.conic_weights();
+
+    let padded_verbs = padded_to_four(verbs.len());
+    let total_len = HEADER_SIZE + padded_verbs + points.len() * 8 + conic_weights.len() * 4;
+    bytes.reserve(total_len);
+    bytes.extend_from_slice(&[VERSION, geometry.fill_rule() as u8, 0, 0]);
+    for count in [verbs.len(), points.len(), conic_weights.len()] {
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        const _: () = assert!(size_of::<PathVerb>() == 1);
+        // SAFETY: `PathVerb` is `#[repr(u8)]`.
+        unsafe {
+            bytes.extend_from_slice(ak::slice_from_raw_parts(verbs.as_ptr().cast::<u8>(), verbs.len()));
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        bytes.extend(verbs.iter().map(|verb| *verb as u8));
+    }
+    bytes.resize(start + HEADER_SIZE + padded_verbs, 0);
+    for point in points {
+        let sx = point.x * scale;
+        let sy = point.y * scale;
+        if !(sx.is_finite() && sy.is_finite()) {
+            bytes.truncate(start);
+            encode_into(&empty, bytes);
+            return;
+        }
+        bytes.extend_from_slice(&sx.to_le_bytes());
+        bytes.extend_from_slice(&sy.to_le_bytes());
+    }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` is little-endian IEEE 754 matching the wire format.
+        unsafe {
+            bytes.extend_from_slice(ak::slice_from_raw_parts(
+                conic_weights.as_ptr().cast::<u8>(),
+                conic_weights.len() * 4,
+            ));
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for weight in conic_weights {
+            bytes.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+}
+
 /// Encodes the outline of a rectangle directly onto `bytes` in the exact wire format of a `Path`
 /// built with `move_to(x, y)`, four `line_to` calls clockwise around `(width, height)`, and an
 /// optional `close()`.
@@ -300,5 +367,37 @@ mod tests {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn encode_into_scaled_matches_copy_transformed() {
+        let mut geom = PathGeometry::new();
+        geom.move_to(FloatPoint { x: 1.5, y: -2.25 });
+        geom.line_to(FloatPoint { x: 10.0, y: 20.5 });
+        geom.contour_conic_to(FloatPoint { x: 15.0, y: 25.0 }, FloatPoint { x: 20.0, y: 10.0 }, 0.7071);
+        geom.close();
+
+        for scale in [1.0f32, 2.0, 0.5, 3.0, f32::INFINITY, f32::NAN] {
+            let mut actual = Vec::new();
+            encode_into_scaled(&geom, scale, &mut actual);
+            let transformed = geom.copy_transformed(crate::matrix::AffineTransform {
+                values: [scale, 0.0, 0.0, scale, 0.0, 0.0],
+            });
+            let mut expected = Vec::new();
+            encode_into(&transformed, &mut expected);
+            assert_eq!(actual, expected, "mismatch for scale {scale}");
+        }
+
+        let mut huge = PathGeometry::new();
+        huge.move_to(FloatPoint { x: 1e38, y: 1.0 });
+        huge.line_to(FloatPoint { x: 2e38, y: 2.0 });
+        let mut actual_overflow = Vec::new();
+        encode_into_scaled(&huge, 10.0, &mut actual_overflow);
+        let transformed_overflow = huge.copy_transformed(crate::matrix::AffineTransform {
+            values: [10.0, 0.0, 0.0, 10.0, 0.0, 0.0],
+        });
+        let mut expected_overflow = Vec::new();
+        encode_into(&transformed_overflow, &mut expected_overflow);
+        assert_eq!(actual_overflow, expected_overflow);
     }
 }

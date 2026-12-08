@@ -659,6 +659,10 @@ impl Path {
         encoding::encode_into(&self.geometry, bytes);
     }
 
+    pub fn serialize_scaled_append_to(&self, scale: f32, bytes: &mut Vec<u8>) {
+        encoding::encode_into_scaled(&self.geometry, scale, bytes);
+    }
+
     pub fn serialize_rect_append_to(x: f32, y: f32, width: f32, height: f32, closed: bool, bytes: &mut Vec<u8>) {
         encoding::encode_rect_append_to(x, y, width, height, closed, bytes);
     }
