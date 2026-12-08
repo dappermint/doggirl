@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    const CACHEABLE = { "Content-Type": "text/javascript", "Cache-Control": "max-age=60" };
+
+    function createFrame() {
+        const iframe = document.createElement("iframe");
+        document.body.appendChild(iframe);
+        return iframe;
+    }
+
+    function loadScript(frame, url) {
+        return new Promise((resolve, reject) => {
+            const script = frame.document.createElement("script");
+            script.src = url;
+            script.onload = resolve;
+            script.onerror = reject;
+            frame.document.body.appendChild(script);
+        });
+    }
+
+    function tick(ms = 20) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function warmUp(fn) {
+        for (let i = 0; i < 4000; ++i)
+            fn(i);
+        await tick(25);
+        for (let i = 0; i < 200; ++i)
+            fn(i);
+    }
+
+    async function testCrossRealmRelinkAndGc(server) {
+        const url = await server.createEcho("GET", "/jit-template-cross-realm/core", {
+            status: 200,
+            headers: CACHEABLE,
+            body: `
+                (function () {
+                    const table = { scale: 3, bias: 7 };
+                    function leafAdd(x, y) { return x + y; }
+                    function makeBigCallee(a, b) {
+                        let s = a + b;
+                        for (let i = 0; i < 4; ++i) s += (i * 2) ^ a;
+                        return s + table.bias;
+                    }
+                    class Point {
+                        constructor(x, y) { this.x = x; this.y = y; }
+                        score() { return this.x * table.scale + this.y; }
+                    }
+
+                    globalThis.makePair = function (n) {
+                        return { obj: { a: n, b: n + 1 }, arr: [n, n + 2] };
+                    };
+
+                    globalThis.makeClosure = function (base) {
+                        return function (delta) { return base + delta + table.bias; };
+                    };
+
+                    globalThis.computeWithInlining = function (n) {
+                        const p = new Point(n, n + 1);
+                        return leafAdd(p.score(), makeBigCallee(n, 2));
+                    };
+
+                    globalThis.sumForOf = function (arr) {
+                        let total = 0;
+                        for (const x of arr) total += x;
+                        return total;
+                    };
+
+                    globalThis.useGlobalMath = function (n) {
+                        return Math.max(n, 10) + Array(2).length;
+                    };
+
+                    globalThis.Point = Point;
+                })();
+            `,
+        });
+
+        let iframe1 = createFrame();
+        let win1 = iframe1.contentWindow;
+        await loadScript(win1, url);
+
+        // Warm every function in Realm 1 so background JIT compiles finish and capture templates.
+        const win1Arr = win1.eval("[1, 2, 3, 4]");
+        await warmUp(i => win1.makePair(i));
+        await warmUp(i => win1.makeClosure(i)(3));
+        await warmUp(i => win1.computeWithInlining(i));
+        await warmUp(() => win1.sumForOf(win1Arr));
+        await warmUp(i => win1.useGlobalMath(i));
+
+        const refPair = win1.makePair(5);
+        const refClosure = win1.makeClosure(10)(4);
+        const refCompute = win1.computeWithInlining(6);
+        const refSum = win1.sumForOf(win1Arr);
+        const refMath = win1.useGlobalMath(4);
+
+        // Load into Realm 2 (shares ExecutableData & JitTemplates).
+        const iframe2 = createFrame();
+        const win2 = iframe2.contentWindow;
+        await loadScript(win2, url);
+
+        println(`Shares code across realms: ${internals.functionsShareCode(win1.computeWithInlining, win2.computeWithInlining)}`);
+
+        // Destroy Realm 1 completely and trigger multiple collections before running Realm 2.
+        iframe1.remove();
+        iframe1 = null;
+        win1 = null;
+        for (let i = 0; i < 4; ++i)
+            internals.gc();
+
+        // Run in Realm 2 across zero-warmup (call 1) and cache-guided (calls 1..10) relinking.
+        const win2Arr = win2.eval("[1, 2, 3, 4]");
+        let realm2Ok = true;
+        for (let i = 0; i < 20; ++i) {
+            const p = win2.makePair(5);
+            if (p.obj.a !== refPair.obj.a || p.obj.b !== refPair.obj.b || p.arr[0] !== 5 || p.arr[1] !== 7)
+                realm2Ok = false;
+            if (Object.getPrototypeOf(p.obj) !== win2.Object.prototype)
+                realm2Ok = false;
+            if (Object.getPrototypeOf(p.arr) !== win2.Array.prototype)
+                realm2Ok = false;
+
+            const fn = win2.makeClosure(10);
+            if (Object.getPrototypeOf(fn) !== win2.Function.prototype || fn(4) !== refClosure)
+                realm2Ok = false;
+
+            if (win2.computeWithInlining(6) !== refCompute)
+                realm2Ok = false;
+
+            if (win2.sumForOf(win2Arr) !== refSum)
+                realm2Ok = false;
+
+            if (win2.useGlobalMath(4) !== refMath)
+                realm2Ok = false;
+        }
+        println(`Realm 2 relinked results & prototypes after Realm 1 GC: ${realm2Ok}`);
+
+        // Trigger moving GC while Realm 2's relinked JIT code is installed, then re-verify.
+        for (let i = 0; i < 4; ++i)
+            internals.gc();
+
+        const win2Arr2 = win2.eval("[2, 3, 5]");
+        const postGcOk =
+            win2.makePair(5).obj.b === 6 &&
+            Object.getPrototypeOf(win2.makePair(5).arr) === win2.Array.prototype &&
+            win2.makeClosure(10)(4) === refClosure &&
+            win2.computeWithInlining(6) === refCompute &&
+            win2.sumForOf(win2Arr2) === 10 &&
+            win2.useGlobalMath(4) === refMath;
+        println(`Realm 2 relinked code survives post-relink GC: ${postGcOk}`);
+
+        // Realm 3: monkey-patch Array.prototype[Symbol.iterator] and global Math/Array BEFORE running shared functions.
+        const iframe3 = createFrame();
+        const win3 = iframe3.contentWindow;
+        await loadScript(win3, url);
+
+        const win3Array = win3.eval("[1, 2, 3]");
+        win3.Array.prototype[win3.Symbol.iterator] = function* () {
+            yield 100;
+            yield 23;
+        };
+        win3.Math = { max: () => 500 };
+        win3.Array = function () { return { length: 7 }; };
+
+        let patchedOk = true;
+        for (let i = 0; i < 20; ++i) {
+            if (win3.sumForOf(win3Array) !== 123)
+                patchedOk = false;
+            if (win3.useGlobalMath(4) !== 507)
+                patchedOk = false;
+        }
+        println(`Realm 3 monkey-patched intrinsics and globals respected: ${patchedOk}`);
+
+        // Realm 4: lexical global shadowing (`let Math = ...`) in a classic script before calling shared function.
+        const iframe4 = createFrame();
+        const win4 = iframe4.contentWindow;
+        await loadScript(win4, url);
+        const shadowScript = win4.document.createElement("script");
+        shadowScript.textContent = "let Math = { max: () => 900 };";
+        win4.document.head.appendChild(shadowScript);
+
+        let shadowedOk = true;
+        for (let i = 0; i < 20; ++i) {
+            if (win4.useGlobalMath(4) !== 902)
+                shadowedOk = false;
+        }
+        println(`Realm 4 lexical global shadow respected: ${shadowedOk}`);
+    }
+
+    asyncTest(async done => {
+        const httpMemoryCacheWasEnabled = internals.setHttpMemoryCacheEnabled(true);
+        const server = httpTestServer();
+
+        await testCrossRealmRelinkAndGc(server);
+
+        internals.setHttpMemoryCacheEnabled(httpMemoryCacheWasEnabled);
+        done();
+    });
+</script>

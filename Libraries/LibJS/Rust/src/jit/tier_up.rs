@@ -29,6 +29,7 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::executable::ExecutableHead;
 use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::EcmascriptFunctionObject;
+use crate::layout::realm::Realm;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::realm_watchpoints;
@@ -57,6 +58,12 @@ pub fn initial_tier_up_budget(jit: &JitState) -> i32 {
     randomized_budget(jit, threshold_budget(&jit.options))
 }
 
+fn hot_shared_budget(options: &Options) -> i32 {
+    let full = threshold_budget(options);
+    let min_hot = 16i32.saturating_mul(tier_up_costs::FUNCTION_ENTRY);
+    (full / 4).max(min_hot).min(full)
+}
+
 /// The interpreter tier and the tier-up budget a new executable starts with. While the JIT is on, new executables warm
 /// up before the interpreter collects feedback for them, unless there is no warmup or this shared bytecode has already
 /// proven hot enough to JIT-compile in an earlier realm.
@@ -64,16 +71,23 @@ pub fn initial_tier(jit: &JitState, executable: &Executable) -> (InterpreterTier
     if jit.options.collects_feedback() && jit.options.warmup == 0 {
         (InterpreterTier::Profiling, initial_tier_up_budget(jit))
     } else if jit.options.collects_feedback()
+        && uses_jit_templates(&jit.options, false)
+        && executable.code().has_jit_template()
+    {
+        let budget = if executable.code().jit_template_requires_profiling() {
+            6i32.saturating_mul(tier_up_costs::FUNCTION_ENTRY)
+        } else {
+            4i32.saturating_mul(tier_up_costs::FUNCTION_ENTRY)
+        };
+        (InterpreterTier::Profiling, budget)
+    } else if jit.options.collects_feedback()
         && jit.options.enabled
         && !jit.options.random_thresholds
         && !jit.options.sync
         && !jit.options.dump_feedback
         && executable.code().was_jit_compiled()
     {
-        let full = threshold_budget(&jit.options);
-        let min_hot = 16i32.saturating_mul(tier_up_costs::FUNCTION_ENTRY);
-        let hot_budget = (full / 4).max(min_hot).min(full);
-        (InterpreterTier::Profiling, hot_budget)
+        (InterpreterTier::Profiling, hot_shared_budget(&jit.options))
     } else if jit.options.collects_feedback() {
         (InterpreterTier::WarmingUp, warmup_budget(jit))
     } else {
@@ -360,6 +374,33 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
         refuse_jit_compile(vm, &executable, RefusalReason::NeverCompiled);
         return;
     };
+    if uses_jit_templates(options, false)
+        && let Some(function) = code.function()
+        && executable.code().has_jit_template()
+    {
+        let attempts = executable.jit_state().template_relink_attempts.get();
+        if attempts == 0
+            && let Some(template) = executable.code().jit_template()
+        {
+            let realm = function.realm().expect("an ECMAScript function has a realm");
+            if super::template::try_relink_and_install(
+                vm,
+                executable,
+                function,
+                realm,
+                &template,
+                compile_wait_budget(options),
+            ) {
+                return;
+            }
+            executable.jit_state().template_relink_attempts.set(1);
+            let remaining = hot_shared_budget(options)
+                .saturating_sub(6i32.saturating_mul(tier_up_costs::FUNCTION_ENTRY))
+                .max(tier_up_costs::FUNCTION_ENTRY);
+            super::hints::replace_profiling_budget(&executable, remaining);
+            return;
+        }
+    }
     if let Some(function) = code.function() {
         function.shared_data().note_jit_compile(vm);
     }
@@ -408,13 +449,17 @@ fn should_install(vm: &Vm, result: &CompileResult) -> bool {
     }) && !vm.debugging_enabled()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install(
     vm: &Vm,
     executable: Gc<Executable>,
+    compiled_function: Option<Gc<EcmascriptFunctionObject>>,
+    realm: Gc<Realm>,
     compiled: Compiled,
     memory: ExecutableMemory,
     snapshot: SnapshotExecutables,
     sample_slots: SampleSlots,
+    sync: bool,
     live_interpreted_frames: Option<&[(*const ExecutionContext, Gc<ExecutableHead>)]>,
     defer_gc: &DeferGc<'_>,
 ) {
@@ -428,6 +473,23 @@ fn install(
             }
         })
         .collect();
+    if uses_jit_templates(&vm.jit.options, sync)
+        && let Some(function) = compiled_function
+        && std::sync::Arc::strong_count(executable.code()) > 1
+        && !executable.code().has_jit_template()
+        && !executable.code().jit_template_skipped()
+        && let Some(template) = super::template::capture_template(
+            vm,
+            executable,
+            function,
+            realm,
+            &compiled,
+            &embedded_cells,
+            &snapshot,
+        )
+    {
+        executable.code().set_jit_template(template);
+    }
     let id = vm.jit.next_code_id();
     let mut code = JitCode::new(
         memory,
@@ -474,10 +536,13 @@ fn install(
 fn finish_compile(
     vm: &Vm,
     executable: Gc<Executable>,
+    compiled_function: Option<Gc<EcmascriptFunctionObject>>,
+    realm: Gc<Realm>,
     result: CompileResult,
     memory: Option<ExecutableMemory>,
     snapshot_executables: SnapshotExecutables,
     sample_slots: SampleSlots,
+    sync: bool,
     live_interpreted_frames: Option<&[(*const ExecutionContext, Gc<ExecutableHead>)]>,
     defer_gc: &DeferGc<'_>,
 ) {
@@ -519,10 +584,13 @@ fn finish_compile(
         install(
             vm,
             executable,
+            compiled_function,
+            realm,
             compiled,
             memory,
             snapshot_executables,
             sample_slots,
+            sync,
             live_interpreted_frames,
             defer_gc,
         );
@@ -539,6 +607,16 @@ fn finish_compile(
 /// deterministic tests and diagnostics observe per-executable behaviour in isolation.
 pub(crate) fn uses_shared_jit_learning(options: &Options, sync: bool) -> bool {
     !sync && !options.sync && !options.dump_feedback && !options.random_thresholds && options.stress_exits == 0
+}
+
+/// Whether cross-realm relinkable `JitTemplate` capture and installation are enabled.
+pub(crate) fn uses_jit_templates(options: &Options, sync: bool) -> bool {
+    options.enabled
+        && uses_shared_jit_learning(options, sync)
+        && !options.dump_ir
+        && !options.dump_passes
+        && !options.dump_asm
+        && options.coverage.is_none()
 }
 
 /// Compiles `executable`, whose frames run `function`, or top-level code without one, in the running frame:
@@ -596,10 +674,13 @@ fn compile(
         finish_compile(
             vm,
             executable,
+            function,
+            realm,
             result,
             memory,
             snapshot_executables.into_inner(),
             sample_slots.into_inner(),
+            true,
             None,
             &defer_gc,
         );
@@ -610,6 +691,8 @@ fn compile(
     let job_id = vm.jit.add_job(
         CompileJob {
             executable,
+            compiled_function: function,
+            realm,
             cells: cells.into_inner(),
             snapshot_executables: snapshot_executables.into_inner(),
             sample_slots: sample_slots.into_inner(),
@@ -725,10 +808,13 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
         finish_compile(
             vm,
             job.executable,
+            job.compiled_function,
+            job.realm,
             result,
             memory,
             job.snapshot_executables,
             job.sample_slots,
+            false,
             None,
             defer_gc,
         );
@@ -782,10 +868,13 @@ fn install_compile_results(vm: &Vm, results: Vec<(u64, CompileResult)>, defer_gc
         finish_compile(
             vm,
             job.executable,
+            job.compiled_function,
+            job.realm,
             result,
             memory,
             job.snapshot_executables,
             job.sample_slots,
+            false,
             Some(&live_interpreted_frames),
             defer_gc,
         );

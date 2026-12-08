@@ -363,6 +363,22 @@ fn run_stages<M: asm::PortableMacroAssembler>(
     compiled.entry_offset = generated.entry_offset;
     compiled.site_index_frame_offset = generated.site_index_frame_offset;
     compiled.register_dump_frame_offset = generated.register_dump_frame_offset;
+    compiled.non_relinkable_reasons = graph.non_relinkable_reasons
+        | generated.non_relinkable_reasons
+        | if !graph.typed_array_constants.is_empty() {
+            code::non_relinkable::TYPED_ARRAY_CONSTANT
+        } else {
+            0
+        };
+    compiled.has_array_iterator_watchpoints = graph.has_array_iterator_watchpoints;
+    compiled.direct_call_entries.clear();
+    for &(offset, exec_cell) in &*generated.direct_call_entries {
+        if let Some(cell_idx) = embedded.index_of(exec_cell) {
+            compiled.direct_call_entries.push((offset, cell_idx.0));
+        } else {
+            compiled.non_relinkable_reasons |= code::non_relinkable::DIRECT_CALL_ENTRY;
+        }
+    }
     compiled.layout = layout;
     Ok(())
 }

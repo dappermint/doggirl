@@ -1538,6 +1538,11 @@ impl Executable {
         }
     }
 
+    #[inline]
+    pub fn mark_property_lookup_caches_dirty(&self) {
+        self.mark_caches_dirty(DIRTY_PROPERTY_LOOKUP_CACHES);
+    }
+
     pub fn property_lookup_cache(&self, index: usize) -> &PropertyLookupCache {
         self.mark_caches_dirty(DIRTY_PROPERTY_LOOKUP_CACHES);
         &self.head.property_lookup_caches[index]
@@ -1597,15 +1602,14 @@ impl Executable {
 
     /// Forgets the cells the inline caches remember that died in this collection.
     pub fn remove_dead_cells(&self, sweep: &Sweep<'_>, ran_since_last_gc: bool, fold_value_feedback: bool) {
+        // NB: Dirty bits stay sticky once a cache family has been touched. Clearing them during a GC that runs
+        //     between acquiring a cache reference (e.g. `property_lookup_cache()`) and writing to it after an
+        //     allocating slow path (such as a shape transition) would leave freshly populated entries unswept on
+        //     later collections.
         let dirty = self.head.dirty_caches.get();
-        let mut next_dirty = 0u8;
         if dirty & DIRTY_PROPERTY_LOOKUP_CACHES != 0 {
-            let mut any_live = false;
             for cache in &self.head.property_lookup_caches {
-                any_live |= cache.remove_dead_entries(sweep);
-            }
-            if any_live {
-                next_dirty |= DIRTY_PROPERTY_LOOKUP_CACHES;
+                cache.remove_dead_entries(sweep);
             }
         }
         if dirty & DIRTY_GLOBAL_VARIABLE_CACHES != 0 {
@@ -1613,52 +1617,30 @@ impl Executable {
                 .rare_data
                 .get()
                 .and_then(|rare_data| rare_data.dynamic_global_variable_caches.get());
-            let mut any_live = false;
             for cache in self
                 .head
                 .global_variable_caches
                 .iter()
                 .chain(dynamic_global_variable_caches.into_iter().flatten())
             {
-                any_live |= cache.entry.clear_if_it_has_a_dead_cell(sweep);
-            }
-            if any_live {
-                next_dirty |= DIRTY_GLOBAL_VARIABLE_CACHES;
+                cache.entry.clear_if_it_has_a_dead_cell(sweep);
             }
         }
         if ran_since_last_gc || (dirty & DIRTY_CALL_CACHES != 0) {
-            let mut any_live = false;
             for cache in self.call_caches() {
-                if cache.callee.get() == CALL_CACHE_EMPTY_CALLEE {
-                    continue;
-                }
-                if cache.has_dead_cell(sweep) {
+                if cache.callee.get() != CALL_CACHE_EMPTY_CALLEE && cache.has_dead_cell(sweep) {
                     cache.clear();
-                } else {
-                    any_live = true;
                 }
-            }
-            if any_live {
-                next_dirty |= DIRTY_CALL_CACHES;
             }
         }
         if dirty & DIRTY_OBJECT_SHAPE_CACHES != 0 {
-            let mut any_live = false;
             for cache in &self.object_shape_caches {
-                if let Some(shape) = cache.shape.get() {
-                    if sweep.is_dead_or_moving(shape) {
-                        cache.shape.set(None);
-                    } else {
-                        any_live = true;
-                    }
+                if let Some(shape) = cache.shape.get()
+                    && sweep.is_dead_or_moving(shape)
+                {
+                    cache.shape.set(None);
                 }
             }
-            if any_live {
-                next_dirty |= DIRTY_OBJECT_SHAPE_CACHES;
-            }
-        }
-        if next_dirty != dirty {
-            self.head.dirty_caches.set(next_dirty);
         }
         if let Some(feedback) = self.feedback() {
             feedback.remove_dead_cells(sweep, fold_value_feedback);

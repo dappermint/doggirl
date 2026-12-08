@@ -25,6 +25,7 @@ use super::super::Width::W32;
 use super::super::Width::W64;
 use super::super::relocation::CellConstant;
 use super::super::relocation::CellEncoding;
+use super::super::relocation::CellId;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::RelocationKind;
@@ -57,6 +58,8 @@ pub struct MacroAssembler<'a> {
     constants128: ZoneMap<'a, u128, Label>,
     /// The cells of `PortableMacroAssembler::move_cell()` and its kind, in the same pool.
     cell_constants: ZoneMap<'a, CellConstant, Label>,
+    /// Direct-call entry-table slot addresses paired with their target executable cell, in the same pool.
+    direct_call_entries: ZoneMap<'a, (CellId, u64), Label>,
     /// See `PortableMacroAssembler::forbid_untyped_cells()`: how cells are encoded, the addresses of the cells,
     /// sorted, and whether an immediate of plain bits was one of them.
     cell_encoding: Option<CellEncoding>,
@@ -433,6 +436,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
             constants: ZoneMap::new_in(work),
             constants128: ZoneMap::new_in(work),
             cell_constants: ZoneMap::new_in(work),
+            direct_call_entries: ZoneMap::new_in(work),
             cell_encoding: None,
             forbidden_cells: ZoneVec::new_in(work),
             has_untyped_cell: false,
@@ -468,7 +472,19 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         JumpPatch::new(&[0xe9, b0, b1, b2, b3])
     }
 
-    fn finish(mut self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
+    fn finish(self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
+        struct Sink;
+        impl core::iter::Extend<(u32, CellId)> for Sink {
+            fn extend<T: IntoIterator<Item = (u32, CellId)>>(&mut self, _: T) {}
+        }
+        self.finish_with_direct_calls(cells, &mut Sink)
+    }
+
+    fn finish_with_direct_calls(
+        mut self,
+        cells: &mut impl Extend<(u32, RelocationKind)>,
+        direct_call_entries: &mut impl Extend<(u32, CellId)>,
+    ) -> Result<usize, AsmError> {
         if self.has_untyped_cell {
             return Err(AsmError::UntypedCell);
         }
@@ -500,6 +516,17 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
                 self.assembler.data_u64(cell.bits());
             }
         }
+        if !self.direct_call_entries.is_empty() {
+            self.assembler.align_data(8);
+            for (&(executable, entry), label) in self.direct_call_entries.iter() {
+                self.assembler.bind(*label);
+                direct_call_entries.extend([(
+                    u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
+                    executable,
+                )]);
+                self.assembler.data_u64(entry);
+            }
+        }
         self.assembler.finish()?;
         Ok(data_offset)
     }
@@ -529,6 +556,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn move_cell(&mut self, dst: Gpr, cell: CellConstant) {
         let label = self.cell_constant(cell);
+        self.assembler.mov_r_label(dst, label);
+    }
+
+    fn move_direct_call_entry(&mut self, dst: Gpr, executable: CellId, entry: u64) {
+        let label = *self
+            .direct_call_entries
+            .entry((executable, entry))
+            .or_insert_with(|| self.assembler.new_label());
         self.assembler.mov_r_label(dst, label);
     }
 

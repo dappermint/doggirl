@@ -584,7 +584,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::ArrayIterator
         | BranchCondition::GeneratorObject
         | BranchCondition::ProxyObject
-        | BranchCondition::HoldsValidWatchpointSet
+        | BranchCondition::HoldsValidWatchpointSet { .. }
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)
         | BranchCondition::Int32Value

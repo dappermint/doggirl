@@ -19,6 +19,7 @@ use super::GprSet;
 use super::Label;
 use super::NegativeZero;
 use super::relocation::CellConstant;
+use super::relocation::CellId;
 use super::relocation::CompressedCell;
 use super::relocation::EmbeddedCells;
 use super::relocation::RelocationKind;
@@ -148,6 +149,13 @@ pub trait PortableMacroAssembler: Sized {
     /// data they load (a constant pool) begins. Fails if a referenced label is unbound, a branch does not reach, or the
     /// code holds a cell as plain bits (see `forbid_untyped_cells()`).
     fn finish(self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError>;
+    /// Like `finish()`, and also adds `(offset, callee_executable)` for every direct-call entry pool slot emitted by
+    /// `move_direct_call_entry()`.
+    fn finish_with_direct_calls(
+        self,
+        cells: &mut impl Extend<(u32, RelocationKind)>,
+        direct_call_entries: &mut impl Extend<(u32, CellId)>,
+    ) -> Result<usize, AsmError>;
     /// Has `finish()` fail if a 64-bit immediate of an operation that takes plain bits is one of `cells`, as an address
     /// or as a value: the runtime would not patch it when the cell moves. Such an immediate is almost always a cell
     /// passed as plain bits by mistake, and failing the compile is safe in either case. (`CellId` and `CompressedCell`
@@ -164,6 +172,9 @@ pub trait PortableMacroAssembler: Sized {
     fn move_imm64(&mut self, dst: Gpr, imm: u64);
     /// Moves `cell`, which the code holds where `finish()` lists it.
     fn move_cell(&mut self, dst: Gpr, cell: CellConstant);
+    /// Moves the direct-call JIT entry table slot address `entry` for `executable` from a dedicated constant-pool slot
+    /// so cross-realm template relinking can patch it without runtime overhead.
+    fn move_direct_call_entry(&mut self, dst: Gpr, executable: CellId, entry: u64);
     /// Zero-extends.
     fn move_imm32(&mut self, dst: Gpr, imm: u32);
     fn sign_extend32_to_64(&mut self, dst: Gpr, src: Gpr);

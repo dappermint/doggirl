@@ -823,8 +823,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // that are inputs are no longer needed, so the argument registers
         // are free.
         self.masm.move64(registers[1], callee_frame);
-        self.masm.move_imm64(other, target.entry);
         let entry = registers[5];
+        self.masm.move_direct_call_entry(other, target.executable, target.entry);
         self.masm.load64(entry, &Address::new(other, 0));
         self.masm.move64(registers[0], vm);
         self.masm.call_register(entry);

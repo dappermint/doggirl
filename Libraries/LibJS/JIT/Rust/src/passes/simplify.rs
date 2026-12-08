@@ -307,7 +307,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::ProxyObject
         | BranchCondition::PlainArrayPrototypeChain
         | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
-        | BranchCondition::HoldsValidWatchpointSet
+        | BranchCondition::HoldsValidWatchpointSet { .. }
         | BranchCondition::Shape(_) => None,
     }
 }

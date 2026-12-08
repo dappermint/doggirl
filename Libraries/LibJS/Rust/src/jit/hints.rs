@@ -96,6 +96,48 @@ pub(crate) fn print_stats(jit: &super::JitState, when: &str) {
         stats.early_compiles.get(),
         stats.early_compiles_discarded.get(),
     );
+    let t = &jit.template_stats;
+    ak::warnln!(
+        "JIT template stats ({when}): captured {} (zero-warmup {}, cache-guided {}), skip [non-relinkable {} (global {}, direct-call {}, closure {}, typed-array {}), size {}, builtin {}, inlined {}, cell {} (shape {}, obj {}, jsfn {}, natfn {}, sfd {}, exec {}, env {}, ws {}, other {}), dep {}], relink attempts {}, hits {} (zero-warmup {}, cache-guided {}), miss [flags {}, inlined {}, cell {}, dep {} (stable {}, ws {}, htmldda {}, aux {}, g-shadow {}, g-lookup {}, g-val {}, g-assign {})]",
+        t.captured.get(),
+        t.captured_zero_warmup.get(),
+        t.captured_cache_guided.get(),
+        t.skip_non_relinkable.get(),
+        t.skip_global_spec.get(),
+        t.skip_direct_call.get(),
+        t.skip_closure_sample.get(),
+        t.skip_typed_array.get(),
+        t.skip_size_limit.get(),
+        t.skip_inlined_builtin.get(),
+        t.skip_inlined_unresolved.get(),
+        t.skip_cell_unresolved.get(),
+        t.skip_cell_shape.get(),
+        t.skip_cell_object.get(),
+        t.skip_cell_js_fn.get(),
+        t.skip_cell_native_fn.get(),
+        t.skip_cell_sfd.get(),
+        t.skip_cell_exec.get(),
+        t.skip_cell_env.get(),
+        t.skip_cell_ws.get(),
+        t.skip_cell_other.get(),
+        t.skip_dep_unresolved.get(),
+        t.relink_attempts.get(),
+        t.relink_hits.get(),
+        t.relink_hits_zero_warmup.get(),
+        t.relink_hits_cache_guided.get(),
+        t.relink_miss_flags.get(),
+        t.relink_miss_inlined.get(),
+        t.relink_miss_cell.get(),
+        t.relink_miss_dep.get(),
+        t.miss_dep_stable.get(),
+        t.miss_dep_watchpoint.get(),
+        t.miss_dep_htmldda.get(),
+        t.miss_dep_aux.get(),
+        t.miss_dep_global_shadow.get(),
+        t.miss_dep_global_lookup.get(),
+        t.miss_dep_global_val.get(),
+        t.miss_dep_global_assigned.get(),
+    );
 }
 
 /// How an executable finds the hint of its function, and what it learns for it while it runs.
@@ -673,6 +715,9 @@ fn start_megamorphic_caches(executable: &Executable, hint: &ExecutableHint, stor
         if caches.get(index).is_some_and(PropertyLookupCache::start_megamorphic) {
             started |= 1 << index;
         }
+    }
+    if started != 0 {
+        executable.mark_property_lookup_caches_dirty();
     }
     hint.started_megamorphic_caches.set(started);
 }

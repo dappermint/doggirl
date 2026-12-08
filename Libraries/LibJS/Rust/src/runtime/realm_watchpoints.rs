@@ -174,6 +174,11 @@ unsafe impl Trace for WatchedCondition {
 }
 
 impl WatchedCondition {
+    /// Byte offset of `set` inside `WatchedCondition`.
+    pub(crate) const fn set_offset() -> usize {
+        core::mem::offset_of!(Self, set)
+    }
+
     /// Whether the condition holds. `watch` gives a new set that stays valid while it holds, if it holds.
     #[inline]
     fn holds(&self, vm: &Vm, realm: Gc<Realm>, watch: fn(&Vm, Gc<Realm>) -> Option<Gc<WatchpointSet>>) -> bool {
@@ -189,12 +194,9 @@ impl WatchedCondition {
         set.is_some()
     }
 
-    /// The address of the cell that holds the set that stays valid while the condition holds, if that set is valid.
-    fn valid_set_address(&self) -> Option<u64> {
-        self.set
-            .get()
-            .is_some_and(|set| set.is_valid())
-            .then_some(self.set.as_ptr() as u64)
+    /// Whether the condition currently holds a valid watchpoint set.
+    fn has_valid_set(&self) -> bool {
+        self.set.get().is_some_and(|set| set.is_valid())
     }
 }
 
@@ -287,21 +289,29 @@ pub fn arrays_have_builtin_iterator_method(vm: &Vm, realm: Gc<Realm>) -> bool {
         .holds(vm, realm, watch_array_iterator_method)
 }
 
-/// The address of the cell of the realm that holds the set that stays valid while %Array.prototype%[@@iterator] of the
-/// realm is its %Array.prototype.values%, if it holds a valid one. JIT code reads the cell to tell whether that held
-/// when the realm last found out (see `arrays_have_builtin_iterator_method()`).
-pub fn array_iterator_method_watchpoint_set_address(realm: Gc<Realm>) -> Option<u64> {
-    realm.storage.array_iterator_method.valid_set_address()
+/// Whether the realm currently holds a valid watchpoint set for `%Array.prototype%[@@iterator]`.
+pub fn has_valid_array_iterator_method_watchpoint_set(realm: Gc<Realm>) -> bool {
+    realm.storage.array_iterator_method.has_valid_set()
 }
 
-/// The address of the cell of the realm that holds the set that stays valid while array iterators of the realm have its
-/// builtin `next` method, if it holds a valid one. JIT code reads the cell to tell whether they had it when the realm
-/// last found out (see `array_iterators_have_builtin_next()`).
-pub fn array_iterator_next_watchpoint_set_address(realm: Gc<Realm>) -> Option<u64> {
-    let cell = &realm.array_iterator_next_watchpoint_set;
-    cell.get()
+/// Byte offset inside `Realm` of `storage.array_iterator_method.set`.
+pub const fn array_iterator_method_watchpoint_set_offset() -> usize {
+    core::mem::offset_of!(Realm, storage)
+        + core::mem::offset_of!(crate::runtime::realm::RealmStorage, array_iterator_method)
+        + WatchedCondition::set_offset()
+}
+
+/// Whether the realm currently holds a valid watchpoint set for `%ArrayIteratorPrototype%.next`.
+pub fn has_valid_array_iterator_next_watchpoint_set(realm: Gc<Realm>) -> bool {
+    realm
+        .array_iterator_next_watchpoint_set
+        .get()
         .is_some_and(|set| set.is_valid())
-        .then_some(cell.as_ptr() as u64)
+}
+
+/// Byte offset inside `Realm` of `array_iterator_next_watchpoint_set`.
+pub const fn array_iterator_next_watchpoint_set_offset() -> usize {
+    core::mem::offset_of!(Realm, array_iterator_next_watchpoint_set)
 }
 
 /// The set that stays valid while %Array.prototype%[@@iterator] of the realm is its %Array.prototype.values%, if it is.

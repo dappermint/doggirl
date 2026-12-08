@@ -16,6 +16,18 @@ use crate::artifact::Layout;
 use crate::artifact::MAX_WORDS;
 use crate::snapshot::{CellId, SampleSlot};
 
+/// Reasons a compiled code artifact cannot be relinked verbatim across realms (`CompiledCode::non_relinkable_reasons`).
+pub mod non_relinkable {
+    /// Speculated on a lexical global binding index, global `const` value, or mutable global object property offset.
+    pub const GLOBAL_SPECULATION: u8 = 1 << 0;
+    /// Emitted a raw `&jit_entry_table[callee_slot]` pointer for a `DirectCallTarget`.
+    pub const DIRECT_CALL_ENTRY: u8 = 1 << 1;
+    /// Emitted a raw closure `SampleSlot` pointer.
+    pub const CLOSURE_SAMPLE_SLOT: u8 = 1 << 2;
+    /// Baked a fixed-length typed array constant from a captured/global binding.
+    pub const TYPED_ARRAY_CONSTANT: u8 = 1 << 3;
+}
+
 /// Compiled machine code for one executable, not yet installed. The code and its tables are in memory that comes
 /// straight from the system, and that serves the next compile into this, so they are no blocks of the heap.
 #[derive(Debug)]
@@ -38,6 +50,13 @@ pub struct CompiledCode {
     /// `ValueLocation::Register`) that exits, leaves and publications fill,
     /// which holds the values of a publication while its slow path runs.
     pub register_dump_frame_offset: i32,
+    /// Bitmask of `non_relinkable::*` flags preventing cross-realm template relinking (`0` = relinkable).
+    pub non_relinkable_reasons: u8,
+    /// Whether the compiled code checks the realm's array iterator watchpoint sets inline.
+    pub has_array_iterator_watchpoints: bool,
+    /// Constant-pool `(code_byte_offset, embedded_cell_index)` entries holding direct-call JIT entry-table slot
+    /// addresses so cross-realm template relinking can patch them with zero runtime overhead.
+    pub direct_call_entries: Column<(u32, u32)>,
     /// The tables of the code (see `artifact()`), which have `layout`.
     pub words: Column<u32>,
     pub layout: Layout,
@@ -57,6 +76,9 @@ impl CompiledCode {
     /// The most bytes the code of one compile can have. A compile that needs more fails.
     const MAX_CODE_BYTES: usize = 1 << 27;
 
+    /// The most direct-call entry relocations one compile can have.
+    const MAX_DIRECT_CALL_ENTRIES: usize = 1 << 20;
+
     /// What a compile writes its code into (see `compile()`). It takes no memory before then.
     pub fn new() -> Self {
         Self {
@@ -65,6 +87,9 @@ impl CompiledCode {
             entry_offset: 0,
             site_index_frame_offset: 0,
             register_dump_frame_offset: 0,
+            non_relinkable_reasons: 0,
+            has_array_iterator_watchpoints: false,
+            direct_call_entries: Column::new(Self::MAX_DIRECT_CALL_ENTRIES, c"JIT direct call entries"),
             words: Column::new(MAX_WORDS, c"JIT compiled tables"),
             layout: Layout::default(),
             dump: None,
@@ -81,6 +106,9 @@ impl CompiledCode {
         self.code.clear();
         self.words.clear();
         self.layout = Layout::default();
+        self.non_relinkable_reasons = 0;
+        self.has_array_iterator_watchpoints = false;
+        self.direct_call_entries.clear();
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.clear();
         }
@@ -116,6 +144,7 @@ impl CompiledCode {
     pub fn trim(&mut self, code_bytes: usize, words: usize) {
         self.code.trim(code_bytes);
         self.words.trim(words);
+        self.direct_call_entries.trim(0);
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.trim(0);
         }

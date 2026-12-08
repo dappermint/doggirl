@@ -24,6 +24,7 @@ pub mod hints;
 pub mod intrinsics;
 pub mod runtime_info;
 pub mod snapshot;
+pub(crate) mod template;
 pub mod testing;
 pub mod tier_up;
 pub mod translate;
@@ -46,6 +47,8 @@ use crate::interpreter::dispatch_tables::DispatchTable;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ExecutionContext;
+use crate::layout::function_object::EcmascriptFunctionObject;
+use crate::layout::realm::Realm;
 use code::DetachedJitCode;
 use code::EntryTrampoline;
 use code::SnapshotExecutables;
@@ -157,6 +160,8 @@ impl InterpreterTier {
 #[derive(Trace)]
 pub struct CompileJob {
     pub executable: Gc<Executable>,
+    pub compiled_function: Option<Gc<EcmascriptFunctionObject>>,
+    pub realm: Gc<Realm>,
     pub cells: Vec<Gc<CellHeader>>,
     pub snapshot_executables: SnapshotExecutables,
     #[gc(untraced = "the cells keep the samples alive and in place until the code is installed")]
@@ -266,6 +271,10 @@ pub struct JitState {
     pub(crate) htmldda_objects_exist: Cell<bool>,
     /// What the hints did, unless the "no-hints" option is given (see `hints`).
     pub(crate) hint_stats: hints::HintStats,
+    /// Counters for cross-realm relinkable JIT templates (see `template`).
+    pub(crate) template_stats: template::TemplateStats,
+    /// Per-VM scratch caches for cross-realm template capture and relinking (cleared on every GC).
+    pub(crate) template_caches: RefCell<template::TemplateCaches>,
 }
 
 impl JitState {
@@ -327,6 +336,8 @@ impl JitState {
             next_code_id: Cell::new(1),
             htmldda_objects_exist: Cell::new(false),
             hint_stats: hints::HintStats::default(),
+            template_stats: template::TemplateStats::default(),
+            template_caches: RefCell::default(),
         }
     }
 
@@ -337,6 +348,13 @@ impl JitState {
 
     pub(crate) fn htmldda_objects_exist(&self) -> bool {
         self.htmldda_objects_exist.get()
+    }
+
+    /// Clears GC-sensitive raw-address caches used by cross-realm template capture and relinking.
+    pub(crate) fn clear_template_caches(&self) {
+        if let Ok(mut caches) = self.template_caches.try_borrow_mut() {
+            caches.clear_gc_entries();
+        }
     }
 
     /// An id for code to be installed, which no other code of the VM has.

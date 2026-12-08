@@ -1693,6 +1693,18 @@ impl Shape {
             })
     }
 
+    /// The slot offset watched by `target` on this prototype shape, if any.
+    pub fn find_watched_slot_offset(&self, target: Gc<WatchpointSet>) -> Option<u32> {
+        if !self.has_watched_slots() {
+            return None;
+        }
+        let rare = self.rare_data();
+        let rare_data = rare.as_ref()?;
+        rare_data.watched_slots.iter().find_map(|(&offset, slot)| {
+            matches!(slot, WatchedSlot::Watched(watchpoint_set) if *watchpoint_set == target).then_some(offset)
+        })
+    }
+
     /// Whether the value in slot `offset` of the object of this prototype shape changed while something relied on it,
     /// which compiled code takes as a sign that it may change again, rather than rely on it once more.
     pub fn was_slot_replaced(&self, offset: u32) -> bool {
@@ -1775,6 +1787,10 @@ impl Shape {
         self.prototype.get()
     }
 
+    pub(crate) fn previous(&self) -> Option<Gc<Shape>> {
+        self.previous.get()
+    }
+
     #[inline]
     pub fn property_count(&self) -> u32 {
         self.property_count.get()
@@ -1799,6 +1815,20 @@ impl Shape {
                 .copied();
         }
         self.descriptors()?.metadata_at_offset(offset, self.property_count())
+    }
+
+    /// Returns the property key at `offset` in this shape, if any.
+    pub fn property_key_at_offset(&self, offset: u32) -> Option<PropertyKey> {
+        let mut found = None;
+        self.for_each_property_in_insertion_order(|key, metadata| {
+            if metadata.offset == offset {
+                found = Some(key.clone());
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        found
     }
 
     /// Calls `callback` with each property in insertion order, until it breaks. The shape stays borrowed meanwhile, so

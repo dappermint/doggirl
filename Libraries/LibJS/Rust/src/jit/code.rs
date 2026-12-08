@@ -936,6 +936,10 @@ pub struct ExecutableJitState {
     pub(crate) captured_binding_accesses: OnceCell<std::sync::Arc<CapturedBindingAccesses>>,
     /// The `CompileQueue` job id currently queued for this executable, used to check targeted completion.
     pub(crate) queued_job_id: Cell<u64>,
+    /// Number of cross-realm template relink attempts made for this executable (`2` disables further attempts).
+    pub(crate) template_relink_attempts: Cell<u8>,
+    /// Whether the currently installed `JitCode` came from a cross-realm `JitTemplate`.
+    pub(crate) template_installed: Cell<bool>,
     /// How the executable finds the hint of its function and what it learns for it, unless the "no-hints" option is given (see
     /// `jit::hints`).
     pub(crate) hint: OnceCell<Box<super::hints::ExecutableHint>>,
@@ -1427,6 +1431,7 @@ impl Executable {
         if let Some(reason) = state.uncounted_discard.take()
             && !state.refused_once_detached.get()
         {
+            state.template_installed.set(false);
             vm.jit.count_coverage(reason.coverage_key());
             self.set_jit_compile_state(CompileState::None);
             self.head
@@ -1434,10 +1439,16 @@ impl Executable {
                 .set(super::tier_up::initial_tier_up_budget(&vm.jit));
             return;
         }
+        if state.template_installed.replace(false) {
+            state.template_relink_attempts.set(2);
+        }
         vm.jit.count_coverage("discard");
         let discard_count = state.discard_count.get() + 1;
         state.discard_count.set(discard_count);
         let learned_exit_site = state.learned_exit_site.replace(false);
+        if learned_exit_site && super::tier_up::uses_shared_jit_learning(&vm.jit.options, false) {
+            self.code().clear_jit_template();
+        }
         super::hints::note_discard(vm, self, learned_exit_site);
         if vm.jit.options.log_exits {
             ak::warnln!(

@@ -126,7 +126,9 @@ impl fmt::Display for ConditionText {
             BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => {
                 "ArrayWithRealmArrayPrototypeAndNoNamedProperties"
             }
-            BranchCondition::HoldsValidWatchpointSet => "HoldsValidWatchpointSet",
+            BranchCondition::HoldsValidWatchpointSet { offset } => {
+                return write!(f, "HoldsValidWatchpointSet +{offset}");
+            }
             BranchCondition::Shape(shape) => {
                 f.write_str("Shape ")?;
                 return write_shapes(f, core::slice::from_ref(&shape));

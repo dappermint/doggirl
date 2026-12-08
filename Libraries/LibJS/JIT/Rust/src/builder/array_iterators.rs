@@ -63,23 +63,27 @@ impl<'a> GraphBuilder<'a, '_> {
         if hint != SYNC_HINT || !fast_array_mode_allowed {
             return Ok(None);
         }
-        let (Some(next_watchpoint_set_address), Some(iterator_method_watchpoint_set_address)) = (
-            self.runtime.array_iterator_next_watchpoint_set_address,
-            self.runtime.array_iterator_method_watchpoint_set_address,
-        ) else {
+        if !self.runtime.has_array_iterator_next_watchpoint_set
+            || !self.runtime.has_array_iterator_method_watchpoint_set
+        {
             return Ok(None);
-        };
+        }
         let iterable = self.read(iterable)?;
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         let first_index = self.constant(value::int32(0));
         let not_done = self.constant(value::FALSE);
+        self.graph.has_array_iterator_watchpoints = true;
         self.embed(self.runtime.realm);
-        for watchpoint_set_address in [next_watchpoint_set_address, iterator_method_watchpoint_set_address] {
-            let watchpoint_set_address = self.typed_constant(watchpoint_set_address, Repr::Pointer);
+        // SAFETY: `self.runtime.realm` is embedded above, so codegen emits a relocated cell load.
+        let realm = self.typed_constant(unsafe { self.runtime.realm.address() }, Repr::Pointer);
+        for offset in [
+            self.runtime.offsets.realm_array_iterator_next_watchpoint_set,
+            self.runtime.offsets.realm_array_iterator_method_watchpoint_set,
+        ] {
             self.branch_to_next_case(
                 &mut slow_paths,
-                BranchCondition::HoldsValidWatchpointSet,
-                &[watchpoint_set_address],
+                BranchCondition::HoldsValidWatchpointSet { offset },
+                &[realm],
                 true,
             );
         }

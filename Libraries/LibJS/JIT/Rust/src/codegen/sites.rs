@@ -203,7 +203,8 @@ impl SiteSource<'_> {
         &self,
         scratch: &mut SiteScratch<'_>,
         artifact: &mut ArtifactWriter<'_>,
-    ) -> Result<(), CompileFailure> {
+    ) -> Result<bool, CompileFailure> {
+        let mut uses_closure_sample_slot = false;
         let graph = self.graph;
         let frame_state = graph.node(self.node).frame_state.expect("the node has a frame state");
         let frame = scratch.frame_record(graph, frame_state, artifact)?;
@@ -218,7 +219,10 @@ impl SiteSource<'_> {
                     VirtualObjectKind::Object { shape } => VirtualObjectDescriptorKind::Object {
                         shape: self.embedded.index_of(shape).ok_or(CompileFailure::CodeGeneration)?,
                     },
-                    VirtualObjectKind::Closure { sample_slot } => VirtualObjectDescriptorKind::Closure { sample_slot },
+                    VirtualObjectKind::Closure { sample_slot } => {
+                        uses_closure_sample_slot = true;
+                        VirtualObjectDescriptorKind::Closure { sample_slot }
+                    }
                 };
                 let property_count = u32::try_from(graph.node(*object).inputs.len()).expect("inputs fit in u32");
                 descriptors.push((kind, allocation.0, property_count));
@@ -267,7 +271,7 @@ impl SiteSource<'_> {
             _ => 0,
         };
         artifact.add_site(self.kind, frame, start, inlined_frame_bytes)?;
-        Ok(())
+        Ok(uses_closure_sample_slot)
     }
 
     /// Makes `values` the slots of the values of the compiled function's frame at the site and where the values are,

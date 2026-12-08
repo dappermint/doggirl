@@ -295,11 +295,15 @@ pub struct GeneratedCode<'a> {
     /// Where the code holds the cells it embeds, and how (see `PortableMacroAssembler::finish()`), for
     /// `relocations()`.
     pub cell_places: ZoneVec<'a, (u32, RelocationKind)>,
+    /// Constant-pool offsets of direct-call JIT entry-table slot addresses paired with their target executable cell.
+    pub direct_call_entries: ZoneVec<'a, (u32, crate::snapshot::CellId)>,
     pub cell_encoding: CellEncoding,
     /// See `CompiledCode::site_index_frame_offset`.
     pub site_index_frame_offset: i32,
     /// See `CompiledCode::register_dump_frame_offset`.
     pub register_dump_frame_offset: i32,
+    /// Bitmask of codegen-level `non_relinkable::*` flags.
+    pub non_relinkable_reasons: u8,
 }
 
 /// What a run of generated code is for, so `dump-asm` can label it.
@@ -443,6 +447,8 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     emitting: Option<NodeId>,
     /// How many temps each node's lowering took (see `temp()`).
     requested_temps: &'a [core::cell::Cell<u8>],
+    /// Bitmask of codegen-level `non_relinkable::*` flags emitted into machine code.
+    non_relinkable_reasons: u8,
     /// The nodes whose code used the saves area without declaring it.
     undeclared_saves_area_uses: core::cell::RefCell<ZoneVec<'a, NodeId>>,
 }
@@ -581,6 +587,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         verify: verify || cfg!(debug_assertions),
         emitting: None,
         requested_temps: work.alloc_slice_from_iter(graph.nodes.iter().map(|_| core::cell::Cell::new(0))),
+        non_relinkable_reasons: 0,
         undeclared_saves_area_uses: core::cell::RefCell::new(ZoneVec::new_in(work)),
     };
     codegen.lay_out_frame()?;
@@ -603,8 +610,14 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     }
 
     let mut sites = SiteScratch::new_in(graph, work)?;
+    let mut uses_closure_sample_slot = false;
     for (node, kind) in &*codegen.sites {
-        codegen.with_site_source(*node, *kind, |site| site.write(&mut sites, artifact))?;
+        if codegen.with_site_source(*node, *kind, |site| site.write(&mut sites, artifact))? {
+            uses_closure_sample_slot = true;
+        }
+    }
+    if uses_closure_sample_slot {
+        codegen.non_relinkable_reasons |= crate::code::non_relinkable::CLOSURE_SAMPLE_SLOT;
     }
     let annotations = codegen.annotations.take();
     let mut invalidation_patches = ZoneVec::with_capacity_in(codegen.invalidation_points.len(), work);
@@ -618,7 +631,11 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     let site_index_frame_offset = codegen.local_frame_pointer_offset(codegen.locals.exit_index);
     let register_dump_frame_offset = codegen.local_frame_pointer_offset(codegen.locals.dump);
     let mut cell_places = ZoneVec::new_in(work);
-    let data_offset = codegen.masm.finish(&mut cell_places).map_err(assembly_failure)?;
+    let mut direct_call_entries = ZoneVec::new_in(work);
+    let data_offset = codegen
+        .masm
+        .finish_with_direct_calls(&mut cell_places, &mut direct_call_entries)
+        .map_err(assembly_failure)?;
     let data_offset = u32::try_from(data_offset).expect("code fits in 4 GiB");
     Ok(GeneratedCode {
         data_offset,
@@ -627,9 +644,11 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         osr_entries,
         invalidation_patches,
         cell_places,
+        direct_call_entries,
         cell_encoding,
         site_index_frame_offset,
         register_dump_frame_offset,
+        non_relinkable_reasons: codegen.non_relinkable_reasons,
     })
 }
 
@@ -2834,10 +2853,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     node, input, target, invert,
                 );
             }
-            BranchCondition::HoldsValidWatchpointSet => {
+            BranchCondition::HoldsValidWatchpointSet { offset } => {
                 let other = self.masm.new_label();
                 let fail = if invert { target } else { other };
-                self.masm.load64(scratch, &Address::new(input, 0));
+                self.masm.load64(scratch, &Address::new(input, offset as i32));
                 self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, fail);
                 self.branch_unless_prototype_chain_valid(scratch, fail);
                 if !invert {

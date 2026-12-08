@@ -1979,6 +1979,8 @@ impl Vm {
         self.assign_plan_cache.remove_dead_entries(sweep);
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
+        #[cfg(feature = "jit")]
+        self.jit.clear_template_caches();
     }
 
     /// Calls `f` with every executable of the VM, which must not make or drop any meanwhile.

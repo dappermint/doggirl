@@ -2392,10 +2392,10 @@ pub fn capture_snapshot<'d>(
             );
             // NB: Code that reads the cells of the realm embeds the realm.
             builder.cell(realm);
-            runtime.array_iterator_next_watchpoint_set_address =
-                realm_watchpoints::array_iterator_next_watchpoint_set_address(realm);
-            runtime.array_iterator_method_watchpoint_set_address =
-                realm_watchpoints::array_iterator_method_watchpoint_set_address(realm);
+            runtime.has_array_iterator_next_watchpoint_set =
+                realm_watchpoints::has_valid_array_iterator_next_watchpoint_set(realm);
+            runtime.has_array_iterator_method_watchpoint_set =
+                realm_watchpoints::has_valid_array_iterator_method_watchpoint_set(realm);
             let SnapshotBuilder {
                 bytecode_owners,
                 cells,

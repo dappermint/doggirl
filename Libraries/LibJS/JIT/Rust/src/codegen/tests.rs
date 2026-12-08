@@ -78,6 +78,8 @@ fn offsets() -> RuntimeOffsets {
         object_class_bits: 40,
         ecmascript_function_flag_has_rare_data: 8,
         vm_execution_generation: 8 * VM_EXECUTION_GENERATION_WORD as u32,
+        realm_array_iterator_next_watchpoint_set: 0,
+        realm_array_iterator_method_watchpoint_set: 8,
     }
 }
 

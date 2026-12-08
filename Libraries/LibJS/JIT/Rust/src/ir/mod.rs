@@ -166,9 +166,9 @@ pub enum BranchCondition {
     /// shape has the realm's `%Array.prototype%` as its prototype and no
     /// named properties, so that it has no own `@@iterator`?
     ArrayWithRealmArrayPrototypeAndNoNamedProperties,
-    /// The input is the `Repr::Pointer` address of a cell that holds an
-    /// optional watchpoint set: does it hold one that is still valid?
-    HoldsValidWatchpointSet,
+    /// The input is the `Repr::Pointer` of a `Realm` (or struct holding a `Cell<Option<Gc<WatchpointSet>>>` at
+    /// `offset`): does the watchpoint set at `input + offset` hold one that is still valid?
+    HoldsValidWatchpointSet { offset: u32 },
     /// Input 0 is an object and input 1 its address: does it have the
     /// shape, like `Op::ShapeSwitch` cases test it? Only the refinements of
     /// those cases have this condition; no branch does.
@@ -1787,6 +1787,10 @@ pub struct Graph<'z> {
     /// stores to them (the verifier enforces this), so the register allocator reloads what was loaded from them from
     /// there (see `regalloc::frame_home()`).
     pub unwritten_slots: ak::ZoneBitSet<'z>,
+    /// Bitmask of reasons the compiled machine code cannot be relinked across realms (`0` = relinkable).
+    pub non_relinkable_reasons: u8,
+    /// Whether the compiled code checks the realm's array iterator watchpoints inline.
+    pub has_array_iterator_watchpoints: bool,
 }
 
 impl<'z> Graph<'z> {
@@ -1813,6 +1817,8 @@ impl<'z> Graph<'z> {
             legacy_arguments: 0..0,
             legacy_arguments_guards: ZoneVec::new_in(zone),
             unwritten_slots: ak::ZoneBitSet::new_in(0, zone),
+            non_relinkable_reasons: 0,
+            has_array_iterator_watchpoints: false,
         }
     }
 
@@ -1842,6 +1848,8 @@ impl<'z> Graph<'z> {
             legacy_arguments,
             legacy_arguments_guards,
             unwritten_slots,
+            non_relinkable_reasons,
+            has_array_iterator_watchpoints,
         } = self;
         let list = |values: &[NodeId]| ZoneVec::from_slice_in(values, zone);
         let mut unwritten = ak::ZoneBitSet::new_in(unwritten_slots.capacity(), zone);
@@ -1905,6 +1913,8 @@ impl<'z> Graph<'z> {
                 zone,
             ),
             unwritten_slots: unwritten,
+            non_relinkable_reasons: *non_relinkable_reasons,
+            has_array_iterator_watchpoints: *has_array_iterator_watchpoints,
         }
     }
 

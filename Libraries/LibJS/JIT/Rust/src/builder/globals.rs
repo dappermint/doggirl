@@ -93,13 +93,17 @@ impl GraphBuilder<'_, '_> {
                 mutable: false,
                 value: Some(value),
                 ..
-            } => self.global_constant(value),
+            } => {
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
+                self.global_constant(value)
+            }
             GlobalCacheSnapshot::Binding {
                 index,
                 assigned: false,
                 value: Some(value),
                 ..
             } => {
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let environment = globals.declarative_environment;
                 self.embed(environment);
                 self.assume(Dependency::GlobalBindingUnassigned { environment, index });
@@ -109,6 +113,7 @@ impl GraphBuilder<'_, '_> {
                 if !self.may_speculate(ExitKind::BadShape) {
                     return Ok(false);
                 }
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let environment = globals.declarative_environment;
                 self.embed(environment);
                 let loaded = self.emit_checked(Op::LoadGlobalBinding { environment, index }, &[], Some(Repr::Tagged));
@@ -141,6 +146,7 @@ impl GraphBuilder<'_, '_> {
                 if !self.may_speculate(ExitKind::BadShape) {
                     return Ok(false);
                 }
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let object = self.global_object(globals);
                 let shape = ShapeCheck {
                     shape,
@@ -168,6 +174,7 @@ impl GraphBuilder<'_, '_> {
             GlobalCacheSnapshot::Binding {
                 index, mutable: true, ..
             } => {
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let environment = globals.declarative_environment;
                 self.embed(environment);
                 let value = self.read(src)?;
@@ -180,6 +187,7 @@ impl GraphBuilder<'_, '_> {
                 writes_data_property: true,
                 ..
             } => {
+                self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let object = self.global_object(globals);
                 let shape = ShapeCheck {
                     shape,
@@ -223,6 +231,7 @@ impl GraphBuilder<'_, '_> {
             };
             self.check_shapes(object, &[shape]);
         }
+        self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
         let found = self.constant(TRUE);
         self.write(dst, found)?;
         Ok(true)

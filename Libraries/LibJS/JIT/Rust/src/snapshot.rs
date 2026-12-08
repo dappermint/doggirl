@@ -1547,17 +1547,13 @@ pub struct RuntimeInfo {
     /// Code that depends on it must list it in
     /// `CompiledCode::embedded_cells`.
     pub array_iterator_return_watchpoint_set: Option<CellId>,
-    /// The address of the cell of the realm of the compiled code that holds
-    /// the watchpoint set that stays valid while `%ArrayIteratorPrototype%`
-    /// has its builtin `next` method, if it held a valid one. Once the set
-    /// fired, the realm watches the method anew with a new set the next
-    /// time it asks, as long as it is the builtin one, and holds none from
-    /// when it is not. Code that reads the cell must list the realm in
-    /// `CompiledCode::embedded_cells`.
-    pub array_iterator_next_watchpoint_set_address: Option<u64>,
-    /// Likewise for the watchpoint set that stays valid while
-    /// `%Array.prototype%[@@iterator]` is its `%Array.prototype.values%`.
-    pub array_iterator_method_watchpoint_set_address: Option<u64>,
+    /// Whether the realm of the compiled code held a valid watchpoint set for `%ArrayIteratorPrototype%.next`
+    /// when the snapshot was taken. Code checks the set through `realm` at
+    /// `RuntimeOffsets::realm_array_iterator_next_watchpoint_set` and must list `realm` in `embedded_cells`.
+    pub has_array_iterator_next_watchpoint_set: bool,
+    /// Likewise for the watchpoint set that stays valid while `%Array.prototype%[@@iterator]` is
+    /// `%Array.prototype.values%`, read at `RuntimeOffsets::realm_array_iterator_method_watchpoint_set`.
+    pub has_array_iterator_method_watchpoint_set: bool,
     /// The realm of the compiled code.
     pub realm: CellId,
     /// `%Array.prototype%` and `%Object.prototype%` of the realm of the
@@ -2009,6 +2005,10 @@ pub struct RuntimeOffsets {
     pub ecmascript_function_flag_has_rare_data: u32,
     /// `VmHead::execution_generation` (u32).
     pub vm_execution_generation: u32,
+    /// Byte offset inside `Realm` of `array_iterator_next_watchpoint_set` (`Cell<Option<Gc<WatchpointSet>>>`).
+    pub realm_array_iterator_next_watchpoint_set: u32,
+    /// Byte offset inside `Realm` of `storage.array_iterator_method`'s `Cell<Option<Gc<WatchpointSet>>>`.
+    pub realm_array_iterator_method_watchpoint_set: u32,
 }
 
 /// How much one compile job inlines, in bytecode instructions of the callees.

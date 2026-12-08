@@ -1596,3 +1596,464 @@ impl Intrinsics {
         self.realm
     }
 }
+
+/// Identifies a well-known intrinsic object on a `Realm`'s `Intrinsics` for cross-realm JIT template relinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RealmIntrinsicObjectId {
+    GlobalObject,
+    ObjectPrototype,
+    ObjectConstructor,
+    ArrayPrototype,
+    ArrayConstructor,
+    FunctionPrototype,
+    FunctionConstructor,
+    StringPrototype,
+    StringConstructor,
+    NumberPrototype,
+    NumberConstructor,
+    BooleanPrototype,
+    BooleanConstructor,
+    SymbolPrototype,
+    SymbolConstructor,
+    BigIntPrototype,
+    BigIntConstructor,
+    RegExpPrototype,
+    RegExpConstructor,
+    MapPrototype,
+    MapConstructor,
+    SetPrototype,
+    SetConstructor,
+    WeakMapPrototype,
+    WeakMapConstructor,
+    WeakSetPrototype,
+    WeakSetConstructor,
+    WeakRefPrototype,
+    WeakRefConstructor,
+    DatePrototype,
+    DateConstructor,
+    ErrorPrototype,
+    ErrorConstructor,
+    TypeErrorPrototype,
+    TypeErrorConstructor,
+    RangeErrorPrototype,
+    RangeErrorConstructor,
+    ReferenceErrorPrototype,
+    ReferenceErrorConstructor,
+    SyntaxErrorPrototype,
+    SyntaxErrorConstructor,
+    PromisePrototype,
+    PromiseConstructor,
+    ArrayBufferPrototype,
+    ArrayBufferConstructor,
+    DataViewPrototype,
+    DataViewConstructor,
+    TypedArrayPrototype,
+    TypedArrayConstructor,
+    Uint8ArrayPrototype,
+    Uint8ArrayConstructor,
+    Uint8ClampedArrayPrototype,
+    Uint8ClampedArrayConstructor,
+    Uint16ArrayPrototype,
+    Uint16ArrayConstructor,
+    Uint32ArrayPrototype,
+    Uint32ArrayConstructor,
+    Int8ArrayPrototype,
+    Int8ArrayConstructor,
+    Int16ArrayPrototype,
+    Int16ArrayConstructor,
+    Int32ArrayPrototype,
+    Int32ArrayConstructor,
+    Float32ArrayPrototype,
+    Float32ArrayConstructor,
+    Float64ArrayPrototype,
+    Float64ArrayConstructor,
+    ArrayIteratorPrototype,
+    IteratorPrototype,
+    StringIteratorPrototype,
+    MapIteratorPrototype,
+    SetIteratorPrototype,
+    GeneratorPrototype,
+    MathObject,
+    JSONObject,
+    ReflectObject,
+    ConsoleObject,
+    ProxyConstructor,
+    EvalFunction,
+    IsFiniteFunction,
+    IsNaNFunction,
+    ParseFloatFunction,
+    ParseIntFunction,
+    DecodeURIFunction,
+    DecodeURIComponentFunction,
+    EncodeURIFunction,
+    EncodeURIComponentFunction,
+    ArrayPrototypeValuesFunction,
+    DateConstructorNowFunction,
+    GeneratorPrototypeNextFunction,
+    JSONParseFunction,
+    JSONStringifyFunction,
+    ObjectPrototypeToStringFunction,
+}
+
+/// Identifies a premade intrinsic `Shape` on a `Realm`'s `Intrinsics` for cross-realm JIT template relinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RealmIntrinsicShapeId {
+    EmptyObject,
+    NewObject,
+    NewArray,
+    NewRegExpObject,
+    BoundFunction,
+    IteratorResultObject,
+    NormalFunctionPrototype,
+    NormalFunction,
+    NormalConstructorFunction,
+    AsyncFunction,
+    GeneratorFunction,
+    AsyncGeneratorFunction,
+    NativeFunction,
+    NativeFunctionLazy,
+    UnmappedArgumentsObject,
+    MappedArgumentsObject,
+    RegExpBuiltinExecArray,
+}
+
+impl Intrinsics {
+    /// Returns the `RealmIntrinsicObjectId` of `cell` if it is an already-created intrinsic object of this realm
+    /// (never triggers lazy creation).
+    pub(crate) fn find_intrinsic_object(&self, cell: Gc<CellHeader>) -> Option<RealmIntrinsicObjectId> {
+        use RealmIntrinsicObjectId as Id;
+        let ptr = cell.as_ptr();
+        if self.realm.global_object().upcast::<CellHeader>().as_ptr() == ptr {
+            return Some(Id::GlobalObject);
+        }
+        macro_rules! check_slot {
+            ($($slot:ident => $id:ident,)*) => {
+                $(
+                    if let Some(obj) = self.$slot.get()
+                        && obj.upcast::<CellHeader>().as_ptr() == ptr
+                    {
+                        return Some(Id::$id);
+                    }
+                )*
+            };
+        }
+        check_slot! {
+            object_prototype => ObjectPrototype,
+            object_constructor => ObjectConstructor,
+            array_prototype => ArrayPrototype,
+            array_constructor => ArrayConstructor,
+            function_prototype => FunctionPrototype,
+            function_constructor => FunctionConstructor,
+            string_prototype => StringPrototype,
+            string_constructor => StringConstructor,
+            number_prototype => NumberPrototype,
+            number_constructor => NumberConstructor,
+            boolean_prototype => BooleanPrototype,
+            boolean_constructor => BooleanConstructor,
+            symbol_prototype => SymbolPrototype,
+            symbol_constructor => SymbolConstructor,
+            bigint_prototype => BigIntPrototype,
+            bigint_constructor => BigIntConstructor,
+            regexp_prototype => RegExpPrototype,
+            regexp_constructor => RegExpConstructor,
+            map_prototype => MapPrototype,
+            map_constructor => MapConstructor,
+            set_prototype => SetPrototype,
+            set_constructor => SetConstructor,
+            weak_map_prototype => WeakMapPrototype,
+            weak_map_constructor => WeakMapConstructor,
+            weak_set_prototype => WeakSetPrototype,
+            weak_set_constructor => WeakSetConstructor,
+            weak_ref_prototype => WeakRefPrototype,
+            weak_ref_constructor => WeakRefConstructor,
+            date_prototype => DatePrototype,
+            date_constructor => DateConstructor,
+            error_prototype => ErrorPrototype,
+            error_constructor => ErrorConstructor,
+            type_error_prototype => TypeErrorPrototype,
+            type_error_constructor => TypeErrorConstructor,
+            range_error_prototype => RangeErrorPrototype,
+            range_error_constructor => RangeErrorConstructor,
+            reference_error_prototype => ReferenceErrorPrototype,
+            reference_error_constructor => ReferenceErrorConstructor,
+            syntax_error_prototype => SyntaxErrorPrototype,
+            syntax_error_constructor => SyntaxErrorConstructor,
+            promise_prototype => PromisePrototype,
+            promise_constructor => PromiseConstructor,
+            array_buffer_prototype => ArrayBufferPrototype,
+            array_buffer_constructor => ArrayBufferConstructor,
+            data_view_prototype => DataViewPrototype,
+            data_view_constructor => DataViewConstructor,
+            typed_array_prototype => TypedArrayPrototype,
+            typed_array_constructor => TypedArrayConstructor,
+            uint8_array_prototype => Uint8ArrayPrototype,
+            uint8_array_constructor => Uint8ArrayConstructor,
+            uint8_clamped_array_prototype => Uint8ClampedArrayPrototype,
+            uint8_clamped_array_constructor => Uint8ClampedArrayConstructor,
+            uint16_array_prototype => Uint16ArrayPrototype,
+            uint16_array_constructor => Uint16ArrayConstructor,
+            uint32_array_prototype => Uint32ArrayPrototype,
+            uint32_array_constructor => Uint32ArrayConstructor,
+            int8_array_prototype => Int8ArrayPrototype,
+            int8_array_constructor => Int8ArrayConstructor,
+            int16_array_prototype => Int16ArrayPrototype,
+            int16_array_constructor => Int16ArrayConstructor,
+            int32_array_prototype => Int32ArrayPrototype,
+            int32_array_constructor => Int32ArrayConstructor,
+            float32_array_prototype => Float32ArrayPrototype,
+            float32_array_constructor => Float32ArrayConstructor,
+            float64_array_prototype => Float64ArrayPrototype,
+            float64_array_constructor => Float64ArrayConstructor,
+            array_iterator_prototype => ArrayIteratorPrototype,
+            iterator_prototype => IteratorPrototype,
+            string_iterator_prototype => StringIteratorPrototype,
+            map_iterator_prototype => MapIteratorPrototype,
+            set_iterator_prototype => SetIteratorPrototype,
+            generator_prototype => GeneratorPrototype,
+            math_object => MathObject,
+            json_object => JSONObject,
+            reflect_object => ReflectObject,
+            console_object => ConsoleObject,
+            proxy_constructor => ProxyConstructor,
+            eval_function => EvalFunction,
+            is_finite_function => IsFiniteFunction,
+            is_nan_function => IsNaNFunction,
+            parse_float_function => ParseFloatFunction,
+            parse_int_function => ParseIntFunction,
+            decode_uri_function => DecodeURIFunction,
+            decode_uri_component_function => DecodeURIComponentFunction,
+            encode_uri_function => EncodeURIFunction,
+            encode_uri_component_function => EncodeURIComponentFunction,
+            array_prototype_values_function => ArrayPrototypeValuesFunction,
+            date_constructor_now_function => DateConstructorNowFunction,
+            generator_prototype_next_function => GeneratorPrototypeNextFunction,
+            json_parse_function => JSONParseFunction,
+            json_stringify_function => JSONStringifyFunction,
+            object_prototype_to_string_function => ObjectPrototypeToStringFunction,
+        }
+        None
+    }
+
+    /// Resolves `id` on this realm's `Intrinsics`, creating lazy intrinsics on demand if needed.
+    pub(crate) fn resolve_intrinsic_object(&self, vm: &Vm, id: RealmIntrinsicObjectId) -> Option<Gc<Object>> {
+        use RealmIntrinsicObjectId as Id;
+        Some(match id {
+            Id::GlobalObject => self.realm.global_object(),
+            Id::ObjectPrototype => self.object_prototype(vm),
+            Id::ObjectConstructor => self.object_constructor(vm).upcast(),
+            Id::ArrayPrototype => self.array_prototype(vm),
+            Id::ArrayConstructor => self.array_constructor(vm).upcast(),
+            Id::FunctionPrototype => self.function_prototype(vm),
+            Id::FunctionConstructor => self.function_constructor(vm).upcast(),
+            Id::StringPrototype => self.string_prototype(vm),
+            Id::StringConstructor => self.string_constructor(vm).upcast(),
+            Id::NumberPrototype => self.number_prototype(vm),
+            Id::NumberConstructor => self.number_constructor(vm).upcast(),
+            Id::BooleanPrototype => self.boolean_prototype(vm),
+            Id::BooleanConstructor => self.boolean_constructor(vm).upcast(),
+            Id::SymbolPrototype => self.symbol_prototype(vm),
+            Id::SymbolConstructor => self.symbol_constructor(vm).upcast(),
+            Id::BigIntPrototype => self.bigint_prototype(vm),
+            Id::BigIntConstructor => self.bigint_constructor(vm).upcast(),
+            Id::RegExpPrototype => self.regexp_prototype(vm),
+            Id::RegExpConstructor => self.regexp_constructor(vm).upcast(),
+            Id::MapPrototype => self.map_prototype(vm),
+            Id::MapConstructor => self.map_constructor(vm).upcast(),
+            Id::SetPrototype => self.set_prototype(vm),
+            Id::SetConstructor => self.set_constructor(vm).upcast(),
+            Id::WeakMapPrototype => self.weak_map_prototype(vm),
+            Id::WeakMapConstructor => self.weak_map_constructor(vm).upcast(),
+            Id::WeakSetPrototype => self.weak_set_prototype(vm),
+            Id::WeakSetConstructor => self.weak_set_constructor(vm).upcast(),
+            Id::WeakRefPrototype => self.weak_ref_prototype(vm),
+            Id::WeakRefConstructor => self.weak_ref_constructor(vm).upcast(),
+            Id::DatePrototype => self.date_prototype(vm),
+            Id::DateConstructor => self.date_constructor(vm).upcast(),
+            Id::ErrorPrototype => self.error_prototype(vm),
+            Id::ErrorConstructor => self.error_constructor(vm).upcast(),
+            Id::TypeErrorPrototype => self.type_error_prototype(vm),
+            Id::TypeErrorConstructor => self.type_error_constructor(vm).upcast(),
+            Id::RangeErrorPrototype => self.range_error_prototype(vm),
+            Id::RangeErrorConstructor => self.range_error_constructor(vm).upcast(),
+            Id::ReferenceErrorPrototype => self.reference_error_prototype(vm),
+            Id::ReferenceErrorConstructor => self.reference_error_constructor(vm).upcast(),
+            Id::SyntaxErrorPrototype => self.syntax_error_prototype(vm),
+            Id::SyntaxErrorConstructor => self.syntax_error_constructor(vm).upcast(),
+            Id::PromisePrototype => self.promise_prototype(vm),
+            Id::PromiseConstructor => self.promise_constructor(vm).upcast(),
+            Id::ArrayBufferPrototype => self.array_buffer_prototype(vm),
+            Id::ArrayBufferConstructor => self.array_buffer_constructor(vm).upcast(),
+            Id::DataViewPrototype => self.data_view_prototype(vm),
+            Id::DataViewConstructor => self.data_view_constructor(vm).upcast(),
+            Id::TypedArrayPrototype => self.typed_array_prototype(vm),
+            Id::TypedArrayConstructor => self.typed_array_constructor(vm).upcast(),
+            Id::Uint8ArrayPrototype => self.uint8_array_prototype(vm),
+            Id::Uint8ArrayConstructor => self.uint8_array_constructor(vm).upcast(),
+            Id::Uint8ClampedArrayPrototype => self.uint8_clamped_array_prototype(vm),
+            Id::Uint8ClampedArrayConstructor => self.uint8_clamped_array_constructor(vm).upcast(),
+            Id::Uint16ArrayPrototype => self.uint16_array_prototype(vm),
+            Id::Uint16ArrayConstructor => self.uint16_array_constructor(vm).upcast(),
+            Id::Uint32ArrayPrototype => self.uint32_array_prototype(vm),
+            Id::Uint32ArrayConstructor => self.uint32_array_constructor(vm).upcast(),
+            Id::Int8ArrayPrototype => self.int8_array_prototype(vm),
+            Id::Int8ArrayConstructor => self.int8_array_constructor(vm).upcast(),
+            Id::Int16ArrayPrototype => self.int16_array_prototype(vm),
+            Id::Int16ArrayConstructor => self.int16_array_constructor(vm).upcast(),
+            Id::Int32ArrayPrototype => self.int32_array_prototype(vm),
+            Id::Int32ArrayConstructor => self.int32_array_constructor(vm).upcast(),
+            Id::Float32ArrayPrototype => self.float32_array_prototype(vm),
+            Id::Float32ArrayConstructor => self.float32_array_constructor(vm).upcast(),
+            Id::Float64ArrayPrototype => self.float64_array_prototype(vm),
+            Id::Float64ArrayConstructor => self.float64_array_constructor(vm).upcast(),
+            Id::ArrayIteratorPrototype => self.array_iterator_prototype(),
+            Id::IteratorPrototype => self.iterator_prototype(vm),
+            Id::StringIteratorPrototype => self.string_iterator_prototype(),
+            Id::MapIteratorPrototype => self.map_iterator_prototype(),
+            Id::SetIteratorPrototype => self.set_iterator_prototype(),
+            Id::GeneratorPrototype => self.generator_prototype(),
+            Id::MathObject => self.math_object(vm),
+            Id::JSONObject => self.json_object(vm),
+            Id::ReflectObject => self.reflect_object(vm),
+            Id::ConsoleObject => self.console_object.get()?.upcast(),
+            Id::ProxyConstructor => self.proxy_constructor().upcast(),
+            Id::EvalFunction => self.eval_function().upcast(),
+            Id::IsFiniteFunction => self.is_finite_function().upcast(),
+            Id::IsNaNFunction => self.is_nan_function().upcast(),
+            Id::ParseFloatFunction => self.parse_float_function().upcast(),
+            Id::ParseIntFunction => self.parse_int_function().upcast(),
+            Id::DecodeURIFunction => self.decode_uri_function().upcast(),
+            Id::DecodeURIComponentFunction => self.decode_uri_component_function().upcast(),
+            Id::EncodeURIFunction => self.encode_uri_function().upcast(),
+            Id::EncodeURIComponentFunction => self.encode_uri_component_function().upcast(),
+            Id::ArrayPrototypeValuesFunction => self.array_prototype_values_function().upcast(),
+            Id::DateConstructorNowFunction => self.date_constructor_now_function().upcast(),
+            Id::GeneratorPrototypeNextFunction => self.generator_prototype_next_function().upcast(),
+            Id::JSONParseFunction => self.json_parse_function().upcast(),
+            Id::JSONStringifyFunction => self.json_stringify_function().upcast(),
+            Id::ObjectPrototypeToStringFunction => self.object_prototype_to_string_function().upcast(),
+        })
+    }
+
+    /// Visits every already-created intrinsic holder object (prototypes, constructors, namespaces) without triggering
+    /// lazy creation, stopping early if `callback` returns `Some(T)`.
+    pub(crate) fn find_in_created_intrinsic_holders<T>(
+        &self,
+        mut callback: impl FnMut(RealmIntrinsicObjectId, Gc<Object>) -> Option<T>,
+    ) -> Option<T> {
+        use RealmIntrinsicObjectId as Id;
+        macro_rules! visit_slot {
+            ($($slot:ident => $id:ident,)*) => {
+                $(
+                    if let Some(obj) = self.$slot.get()
+                        && let Some(found) = callback(Id::$id, obj.upcast())
+                    {
+                        return Some(found);
+                    }
+                )*
+            };
+        }
+        visit_slot! {
+            object_prototype => ObjectPrototype,
+            array_prototype => ArrayPrototype,
+            string_prototype => StringPrototype,
+            function_prototype => FunctionPrototype,
+            number_prototype => NumberPrototype,
+            boolean_prototype => BooleanPrototype,
+            regexp_prototype => RegExpPrototype,
+            map_prototype => MapPrototype,
+            set_prototype => SetPrototype,
+            weak_map_prototype => WeakMapPrototype,
+            weak_set_prototype => WeakSetPrototype,
+            date_prototype => DatePrototype,
+            error_prototype => ErrorPrototype,
+            promise_prototype => PromisePrototype,
+            typed_array_prototype => TypedArrayPrototype,
+            array_iterator_prototype => ArrayIteratorPrototype,
+            iterator_prototype => IteratorPrototype,
+            object_constructor => ObjectConstructor,
+            array_constructor => ArrayConstructor,
+            string_constructor => StringConstructor,
+            number_constructor => NumberConstructor,
+            math_object => MathObject,
+            json_object => JSONObject,
+            reflect_object => ReflectObject,
+            date_constructor => DateConstructor,
+            symbol_constructor => SymbolConstructor,
+            symbol_prototype => SymbolPrototype,
+            bigint_prototype => BigIntPrototype,
+            bigint_constructor => BigIntConstructor,
+            array_buffer_prototype => ArrayBufferPrototype,
+            array_buffer_constructor => ArrayBufferConstructor,
+            data_view_prototype => DataViewPrototype,
+            promise_constructor => PromiseConstructor,
+            console_object => ConsoleObject,
+        }
+        callback(Id::GlobalObject, self.realm.global_object())
+    }
+
+    /// Returns the `RealmIntrinsicShapeId` of `shape` if it is one of this realm's premade intrinsic shapes.
+    pub(crate) fn find_intrinsic_shape(&self, shape: Gc<Shape>) -> Option<RealmIntrinsicShapeId> {
+        use RealmIntrinsicShapeId as Id;
+        macro_rules! check_shape {
+            ($($slot:ident => $id:ident,)*) => {
+                $(
+                    if self.$slot.get() == Some(shape) {
+                        return Some(Id::$id);
+                    }
+                )*
+            };
+        }
+        check_shape! {
+            empty_object_shape => EmptyObject,
+            new_object_shape => NewObject,
+            new_array_shape => NewArray,
+            new_regexp_object_shape => NewRegExpObject,
+            bound_function_shape => BoundFunction,
+            iterator_result_object_shape => IteratorResultObject,
+            normal_function_prototype_shape => NormalFunctionPrototype,
+            normal_function_shape => NormalFunction,
+            normal_constructor_function_shape => NormalConstructorFunction,
+            async_function_shape => AsyncFunction,
+            generator_function_shape => GeneratorFunction,
+            async_generator_function_shape => AsyncGeneratorFunction,
+            native_function_shape => NativeFunction,
+            native_function_lazy_shape => NativeFunctionLazy,
+            unmapped_arguments_object_shape => UnmappedArgumentsObject,
+            mapped_arguments_object_shape => MappedArgumentsObject,
+            regexp_builtin_exec_array_shape => RegExpBuiltinExecArray,
+        }
+        None
+    }
+
+    /// Resolves `id` to its premade intrinsic `Shape` on this realm.
+    pub(crate) fn resolve_intrinsic_shape(&self, vm: &Vm, id: RealmIntrinsicShapeId) -> Option<Gc<Shape>> {
+        use RealmIntrinsicShapeId as Id;
+        Some(match id {
+            Id::EmptyObject => self.empty_object_shape(),
+            Id::NewObject => self.new_object_shape(),
+            Id::NewArray => self.new_array_shape_if_created()?,
+            Id::NewRegExpObject => self.new_regexp_object_shape(vm),
+            Id::BoundFunction => self.bound_function_shape(vm),
+            Id::IteratorResultObject => self.iterator_result_object_shape(),
+            Id::NormalFunctionPrototype => self.normal_function_prototype_shape(),
+            Id::NormalFunction => self.normal_function_shape(),
+            Id::NormalConstructorFunction => self.normal_constructor_function_shape(),
+            Id::AsyncFunction => self.async_function_shape(),
+            Id::GeneratorFunction => self.generator_function_shape(),
+            Id::AsyncGeneratorFunction => self.async_generator_function_shape(),
+            Id::NativeFunction => self.native_function_shape(),
+            Id::NativeFunctionLazy => self.native_function_lazy_shape(),
+            Id::UnmappedArgumentsObject => self.unmapped_arguments_object_shape(),
+            Id::MappedArgumentsObject => self.mapped_arguments_object_shape(),
+            Id::RegExpBuiltinExecArray => self.regexp_builtin_exec_array_shape(),
+        })
+    }
+
+    pub(crate) fn is_throw_type_error_accessor(&self, cell: Gc<CellHeader>) -> bool {
+        self.throw_type_error_accessor
+            .get()
+            .is_some_and(|acc| acc.upcast::<CellHeader>() == cell)
+    }
+}

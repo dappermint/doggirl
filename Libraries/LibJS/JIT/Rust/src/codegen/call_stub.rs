@@ -263,6 +263,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             verify: false,
             emitting: None,
             requested_temps: &[],
+            non_relinkable_reasons: 0,
             undeclared_saves_area_uses: core::cell::RefCell::new(ZoneVec::new_in(&zone)),
         };
         codegen.emit_call_stub(kind)?;

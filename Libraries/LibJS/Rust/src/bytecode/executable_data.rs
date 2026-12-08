@@ -228,6 +228,7 @@ pub(crate) struct SharedJitLearning {
     pub call_value: Vec<u16>,
     pub max_property_cache_sizes: Vec<u8>,
     pub captured_binding_accesses: Option<Arc<crate::jit::code::CapturedBindingAccesses>>,
+    pub jit_template: Option<Arc<crate::jit::template::JitTemplate>>,
 }
 
 #[cfg(all(not(test), feature = "jit"))]
@@ -388,6 +389,7 @@ impl SharedJitLearning {
             + self.call_flags.capacity() * size_of::<u8>()
             + self.call_value.capacity() * size_of::<u16>()
             + self.max_property_cache_sizes.capacity() * size_of::<u8>()
+            + self.jit_template.as_ref().map_or(0, |t| t.memory_size())
     }
 }
 
@@ -593,6 +595,9 @@ impl ExecutableData {
 
     const JIT_FLAG_WAS_COMPILED: u8 = 1 << 0;
     const JIT_FLAG_CAPTURED_BINDINGS_EMPTY: u8 = 1 << 1;
+    const JIT_FLAG_HAS_TEMPLATE: u8 = 1 << 2;
+    const JIT_FLAG_TEMPLATE_REQUIRES_PROFILING: u8 = 1 << 3;
+    const JIT_FLAG_TEMPLATE_SKIPPED: u8 = 1 << 4;
     const INSTRUCTION_COUNT_EXACT_BIT: u16 = 1 << 15;
     const INSTRUCTION_COUNT_MASK: u16 = !Self::INSTRUCTION_COUNT_EXACT_BIT;
 
@@ -729,6 +734,78 @@ impl ExecutableData {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         learning.merge_feedback(feedback, caches_to_merge);
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn has_jit_template(&self) -> bool {
+        self.jit_flags.load(Ordering::Acquire) & Self::JIT_FLAG_HAS_TEMPLATE != 0
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn jit_template_requires_profiling(&self) -> bool {
+        self.jit_flags.load(Ordering::Acquire) & Self::JIT_FLAG_TEMPLATE_REQUIRES_PROFILING != 0
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn jit_template_skipped(&self) -> bool {
+        self.jit_flags.load(Ordering::Relaxed) & Self::JIT_FLAG_TEMPLATE_SKIPPED != 0
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn mark_jit_template_skipped(&self) {
+        self.jit_flags
+            .fetch_or(Self::JIT_FLAG_TEMPLATE_SKIPPED, Ordering::Relaxed);
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn jit_template(&self) -> Option<Arc<crate::jit::template::JitTemplate>> {
+        if !self.has_jit_template() {
+            return None;
+        }
+        let mutex = self.shared_jit_learning()?;
+        let learning = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        learning.jit_template.clone()
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn set_jit_template(&self, template: Arc<crate::jit::template::JitTemplate>) {
+        let requires_profiling = template.requires_profiling_calls();
+        {
+            let mut learning = self
+                .ensure_shared_jit_learning()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            learning.jit_template = Some(template);
+        }
+        let mut current = self.jit_flags.load(Ordering::Relaxed);
+        loop {
+            let mut next = (current | Self::JIT_FLAG_HAS_TEMPLATE) & !Self::JIT_FLAG_TEMPLATE_REQUIRES_PROFILING;
+            if requires_profiling {
+                next |= Self::JIT_FLAG_TEMPLATE_REQUIRES_PROFILING;
+            }
+            match self
+                .jit_flags
+                .compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(all(not(test), feature = "jit"))]
+    pub(crate) fn clear_jit_template(&self) {
+        if !self.has_jit_template() {
+            return;
+        }
+        self.jit_flags.fetch_and(
+            !(Self::JIT_FLAG_HAS_TEMPLATE | Self::JIT_FLAG_TEMPLATE_REQUIRES_PROFILING),
+            Ordering::AcqRel,
+        );
+        if let Some(mutex) = self.shared_jit_learning() {
+            let mut learning = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            learning.jit_template = None;
+        }
     }
 
     #[cfg(all(not(test), feature = "jit"))]

@@ -879,7 +879,7 @@ impl BranchCondition {
             | BranchCondition::ProxyObject
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
-            | BranchCondition::HoldsValidWatchpointSet
+            | BranchCondition::HoldsValidWatchpointSet { .. }
             | BranchCondition::ResolvedString
             | BranchCondition::BindingMutable { .. }
             | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],

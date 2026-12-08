@@ -181,6 +181,12 @@ fn runtime_offsets() -> RuntimeOffsets {
         object_class_bits: offset(offset_of!(Object, class_bits)),
         ecmascript_function_flag_has_rare_data: ecmascript_function_flags::HAS_RARE_DATA.into(),
         vm_execution_generation: offset(offset_of!(VmHead, execution_generation)),
+        realm_array_iterator_next_watchpoint_set: offset(
+            crate::runtime::realm_watchpoints::array_iterator_next_watchpoint_set_offset(),
+        ),
+        realm_array_iterator_method_watchpoint_set: offset(
+            crate::runtime::realm_watchpoints::array_iterator_method_watchpoint_set_offset(),
+        ),
     }
 }
 
@@ -539,8 +545,8 @@ pub(crate) fn build_cached_runtime_info(vm: &Vm) -> RuntimeInfo {
         // NB: Filled in by capture_snapshot(), which lists the cells as embedded cells.
         array_iterator_next: None,
         array_iterator_return_watchpoint_set: None,
-        array_iterator_next_watchpoint_set_address: None,
-        array_iterator_method_watchpoint_set_address: None,
+        has_array_iterator_next_watchpoint_set: false,
+        has_array_iterator_method_watchpoint_set: false,
         jit_exit: jit_function_address!(super::entry_exit::libjs_jit_exit),
         to_boolean: addresses.to_boolean,
         primitive_to_string: jit_function_address!(super::calls::libjs_jit_primitive_to_string),

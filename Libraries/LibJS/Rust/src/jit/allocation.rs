@@ -841,19 +841,28 @@ pub extern "C" fn libjs_jit_allocate_array(vm: &Vm, count: u32) -> *mut Array {
     array.as_ptr()
 }
 
-/// `ECMAScriptFunctionObject* libjs_jit_clone_function(VM*, Value const* sample_slot, Environment*,
-/// PrivateEnvironment*)`: a closure like the sample of a closure template, with the given environments.
+/// `ECMAScriptFunctionObject* libjs_jit_clone_function(VM*, SharedFunctionInstanceData*, Environment*,
+/// PrivateEnvironment*)`: a closure of `shared_data` in the running realm, with the given environments.
 ///
-/// JIT code calls this with its VM, a slot that holds a sample, which the code keeps (see `SampleSlots`), and live
-/// environments (or null private environment).
+/// JIT code calls this with its VM, a live shared function data cell, and live environments (or null private
+/// environment).
 #[jit_abi]
 pub extern "C" fn libjs_jit_clone_function(
     vm: &Vm,
-    sample_slot: &Value,
+    shared_data: Gc<SharedFunctionInstanceData>,
     environment: Option<Gc<Environment>>,
     private_environment: Option<Gc<PrivateEnvironment>>,
 ) -> *mut EcmascriptFunctionObject {
-    clone_function(vm, sample_in(sample_slot), environment, private_environment).as_ptr()
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    EcmascriptFunctionObject::create_from_function_data_with_prototype(
+        vm,
+        realm,
+        shared_data,
+        environment,
+        private_environment,
+        realm.function_prototype(),
+    )
+    .as_ptr()
 }
 
 /// The sample a slot of `SampleSlots` holds.
