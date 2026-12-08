@@ -1054,14 +1054,16 @@ impl Executable {
     pub fn free_jit_entry_slot(&self, vm: &Vm, sweep: &Sweep<'_>) {
         let has_dirty_property_caches = self.has_dirty_property_lookup_caches();
         if (self.feedback().is_some() || has_dirty_property_caches)
-            && Arc::strong_count(self.code()) > 1
             && super::tier_up::uses_shared_jit_learning(&vm.jit.options, false)
         {
-            self.code().merge_shared_jit_feedback(
-                self.feedback(),
-                self.property_lookup_caches(),
-                has_dirty_property_caches,
-            );
+            let code = self.code();
+            if !code.has_jit_template() && Arc::strong_count(code) > 1 {
+                code.merge_shared_jit_feedback(
+                    self.feedback(),
+                    self.property_lookup_caches(),
+                    has_dirty_property_caches,
+                );
+            }
         }
         let Some(table) = vm.jit.entry_table.as_ref() else {
             return;

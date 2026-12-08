@@ -573,6 +573,7 @@ void Heap::free_weak_blocks()
     };
     free_blocks(m_usable_weak_blocks);
     free_blocks(m_full_weak_blocks);
+    free_blocks(m_empty_weak_blocks);
 }
 
 void Heap::enable_stats()
@@ -2294,18 +2295,24 @@ void Heap::finalize_unmarked_cells()
 
 void Heap::sweep_weak_blocks()
 {
+    Vector<WeakBlock&> now_empty_weak_blocks;
     for (auto& weak_block : m_usable_weak_blocks) {
         weak_block.sweep();
+        if (weak_block.is_empty())
+            now_empty_weak_blocks.append(weak_block);
     }
     Vector<WeakBlock&> now_usable_weak_blocks;
     for (auto& weak_block : m_full_weak_blocks) {
         weak_block.sweep();
-        if (weak_block.can_allocate())
+        if (weak_block.is_empty())
+            now_empty_weak_blocks.append(weak_block);
+        else if (weak_block.can_allocate())
             now_usable_weak_blocks.append(weak_block);
     }
-    for (auto& weak_block : now_usable_weak_blocks) {
+    for (auto& weak_block : now_usable_weak_blocks)
         m_usable_weak_blocks.append(weak_block);
-    }
+    for (auto& weak_block : now_empty_weak_blocks)
+        m_empty_weak_blocks.append(weak_block);
 }
 
 void Heap::sweep_dead_cells(bool print_report, Core::ElapsedTimer const& measurement_timer)
@@ -2408,8 +2415,6 @@ void Heap::start_incremental_sweep()
         incremental_sweep_stats().timer.start();
 
     // Populate each allocator's pending sweep list with its current blocks.
-    // Blocks allocated during incremental sweep won't be on these lists
-    // and don't need sweeping.
     size_t total_blocks = 0;
     for (auto& allocator : m_all_cell_allocators) {
         auto blocks = FFI::rust_gc_allocator_start_incremental_sweep(allocator.rust_allocator({}));
@@ -2422,6 +2427,11 @@ void Heap::start_incremental_sweep()
     m_blocks_swept = 0;
 
     dbgln_if(INCREMENTAL_SWEEP_DEBUG, "[sweep] {} blocks to sweep", total_blocks);
+
+    if (total_blocks == 0) {
+        finish_incremental_sweep();
+        return;
+    }
 
     start_incremental_sweep_timer();
 }
@@ -2818,7 +2828,9 @@ WeakImpl* Heap::create_weak_impl(void* ptr)
         return &WeakImpl::the_null_weak_impl;
 
     if (m_usable_weak_blocks.is_empty()) {
-        auto* weak_block = WeakBlock::create();
+        auto* weak_block = m_empty_weak_blocks.take_first();
+        if (!weak_block)
+            weak_block = WeakBlock::create();
         m_usable_weak_blocks.append(*weak_block);
     }
 

@@ -874,8 +874,12 @@ struct CellConstructionHook<T> {
             flags |= NODE_OBJECT_PAYLOAD_HAS_EDGES;
         if (!IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>)
             flags |= NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY;
-        if (!IsSame<decltype(&T::finalize), decltype(&L::finalize)>)
-            flags |= NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
+        if (!IsSame<decltype(&T::finalize), decltype(&L::finalize)>) {
+            if constexpr (GC::CellTypeThunks::has_conditional_finalize<T>())
+                flags |= NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE;
+            else
+                flags |= NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
+        }
         return flags;
     }
 

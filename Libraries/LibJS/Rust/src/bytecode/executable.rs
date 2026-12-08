@@ -24,7 +24,7 @@ use crate::bytecode::executable_data::{ExecutableData, LocalVariableMetadata};
 use crate::bytecode::feedback::{ExecutableFeedback, FeedbackSlotCounts};
 use crate::bytecode::operand::UNCACHED_SITE;
 use crate::bytecode::source_map::{SourceMapEntries, SourceMapEntry, SourceOffset};
-use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::gc::sweep::Sweep;
@@ -1268,7 +1268,7 @@ pub struct ObjectPropertyIteratorCacheDataStorage {
     properties: Box<[PropertyKey]>,
 }
 
-define_cell!(ObjectPropertyIteratorCacheData, Other, finalize: finalize);
+define_cell!(ObjectPropertyIteratorCacheData, Other);
 
 const _: () = assert!(size_of::<ObjectPropertyIteratorCacheData>() == 72);
 
@@ -1277,14 +1277,14 @@ unsafe impl Trace for ObjectPropertyIteratorCacheData {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.shape.trace(visitor);
         self.prototype_chain_validity.trace(visitor);
-        // SAFETY: The values are written once, when the cell is made, and only its finalizer frees them.
+        // SAFETY: The values are written once, when the cell is made, and only its destructor frees them.
         unsafe { self.property_values.trace_owned(visitor) };
         self.storage.trace(visitor);
     }
 }
 
-impl Finalize for ObjectPropertyIteratorCacheData {
-    fn finalize(&self) {
+impl Drop for ObjectPropertyIteratorCacheData {
+    fn drop(&mut self) {
         self.property_values.clear();
     }
 }

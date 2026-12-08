@@ -8,7 +8,7 @@ use core::ops::Deref;
 
 use libgc_api::Trace;
 
-use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::vm::Vm;
@@ -35,7 +35,6 @@ define_cell!(
     Set,
     Object,
     extends: [Object],
-    finalize: finalize,
     external_memory_size: external_memory_size
 );
 
@@ -50,12 +49,6 @@ impl Deref for Set {
 
     fn deref(&self) -> &Object {
         &self.base
-    }
-}
-
-impl Finalize for Set {
-    fn finalize(&self) {
-        Storage::release(&self.storage);
     }
 }
 

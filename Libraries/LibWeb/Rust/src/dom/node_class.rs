@@ -253,8 +253,10 @@ pub const NODE_OBJECT_HAS_PAYLOAD: u32 = 1 << 0;
 pub const NODE_OBJECT_PAYLOAD_HAS_EDGES: u32 = 1 << 1;
 /// Whether the payload holds memory outside the heap, which only the external_memory_size() of the class measures.
 pub const NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY: u32 = 1 << 2;
-/// Whether the class finalizes its payload, in a finalize() of its own.
+/// Whether the class finalizes its payload unconditionally, in a finalize() of its own.
 pub const NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE: u32 = 1 << 3;
+/// Whether the class overrides finalize() for its payload, but opts into conditional finalization per cell.
+pub const NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE: u32 = 1 << 4;
 
 #[cfg(not(test))]
 #[allow(non_upper_case_globals, reason = "the table is named as in C++")]

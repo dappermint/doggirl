@@ -10,7 +10,7 @@ use ak::Utf16FlyString;
 use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
-use crate::gc::class::{Finalize, GcCell, define_cell};
+use crate::gc::class::{GcCell, define_cell};
 use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::buffer::InterpreterBuffer;
@@ -26,15 +26,15 @@ pub struct EnvironmentShapeStorage {
     binding_indices: HashMap<Utf16FlyString, usize, foldhash::fast::RandomState>,
 }
 
-define_cell!(EnvironmentShape, Other, finalize: finalize);
+define_cell!(EnvironmentShape, Other);
 
 // SAFETY: A shape holds binding names and flags, and no cells.
 unsafe impl Trace for EnvironmentShape {
     fn trace(&self, _: &mut Visitor) {}
 }
 
-impl Finalize for EnvironmentShape {
-    fn finalize(&self) {
+impl Drop for EnvironmentShape {
+    fn drop(&mut self) {
         self.binding_flags.clear();
     }
 }

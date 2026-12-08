@@ -88,15 +88,29 @@ void WeakBlock::sweep()
         return;
     for (size_t word = 0; word < BITMAP_WORDS; ++word) {
         u64 bits = m_allocated_bitmap[word];
+        if (bits == 0)
+            continue;
+        u64 freed_mask = 0;
+        size_t freed_count = 0;
+        auto* word_impls = &m_impls[word * 64];
         while (bits != 0) {
             auto bit = static_cast<size_t>(count_trailing_zeroes(bits));
             bits &= bits - 1;
-            auto& impl = m_impls[word * 64 + bit];
-            auto* cell = static_cast<Cell*>(impl.ptr());
-            if (!cell || !GC::is_marked(cell))
+            auto& impl = word_impls[bit];
+            if (impl.ref_count() == 0) {
+                impl.set_ptr({}, m_freelist);
+                impl.set_state(WeakImpl::State::Freelist);
+                m_freelist = &impl;
+                freed_mask |= 1ULL << bit;
+                ++freed_count;
+                continue;
+            }
+            if (auto* cell = static_cast<Cell*>(impl.ptr()); cell && !GC::is_marked(cell))
                 impl.set_ptr({}, nullptr);
-            if (impl.ref_count() == 0)
-                deallocate(&impl);
+        }
+        if (freed_mask != 0) {
+            m_allocated_bitmap[word] &= ~freed_mask;
+            m_allocated_count -= freed_count;
         }
     }
 }

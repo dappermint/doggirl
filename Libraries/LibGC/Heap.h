@@ -470,6 +470,7 @@ private:
 
     WeakBlock::List m_usable_weak_blocks;
     WeakBlock::List m_full_weak_blocks;
+    WeakBlock::List m_empty_weak_blocks;
 
     bool m_incremental_sweep_active { false };
     size_t m_blocks_to_sweep { 0 };

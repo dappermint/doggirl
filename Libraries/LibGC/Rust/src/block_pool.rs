@@ -418,9 +418,18 @@ impl BlockPool {
     }
 
     fn deallocate_run(self: &Arc<Self>, start: usize, blocks: usize, defer_decommit: bool) {
-        let run = Run { start, blocks };
-        sanitizer::poison(start, run.size());
-        sanitizer::unregister_root_region(start, run.size());
+        self.deallocate_runs(&[(start, blocks)], defer_decommit);
+    }
+
+    fn deallocate_runs(self: &Arc<Self>, runs: &[(usize, usize)], defer_decommit: bool) {
+        if runs.is_empty() {
+            return;
+        }
+        for &(start, blocks) in runs {
+            let size = blocks * BLOCK_SIZE;
+            sanitizer::poison(start, size);
+            sanitizer::unregister_root_region(start, size);
+        }
         let needs_registering = {
             let mut state = lock(&self.state);
             #[cfg(target_os = "macos")]
@@ -428,7 +437,12 @@ impl BlockPool {
                 state.last_aged_at = Some(Instant::now());
             }
             let join = state.joins_runs;
-            state.freshly_freed.add(run, join);
+            if !join {
+                state.freshly_freed.single_blocks.reserve(runs.len());
+            }
+            for &(start, blocks) in runs {
+                state.freshly_freed.add(Run { start, blocks }, join);
+            }
             defer_decommit && !core::mem::replace(&mut state.in_decommit_registry, true)
         };
         if needs_registering {
@@ -739,6 +753,20 @@ pub(crate) unsafe fn deallocate_run_of(pool: *const BlockPool, start: usize, blo
     // SAFETY: The caller passes a live pool, whose reference count the Arc it came from keeps up.
     let pool = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(pool) });
     pool.deallocate_run(start, blocks, defer_decommit);
+}
+
+/// Puts a batch of `(start, blocks)` runs back into the pool they came from under a single lock acquisition.
+///
+/// # Safety
+///
+/// `pool` must be a live pool from rust_gc_block_pool_create(), and every run one that it handed out that nothing uses.
+pub(crate) unsafe fn deallocate_runs_of(pool: *const BlockPool, runs: &[(usize, usize)], defer_decommit: bool) {
+    if runs.is_empty() {
+        return;
+    }
+    // SAFETY: The caller passes a live pool, whose reference count the Arc it came from keeps up.
+    let pool = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(pool) });
+    pool.deallocate_runs(runs, defer_decommit);
 }
 
 /// # Safety

@@ -25,6 +25,7 @@ public:
     void deallocate(WeakImpl*);
 
     bool can_allocate() const { return m_freelist != nullptr; }
+    bool is_empty() const { return m_allocated_count == 0; }
     bool has_referenced_impls() const;
 
     void sweep();

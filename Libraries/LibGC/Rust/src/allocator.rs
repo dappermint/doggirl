@@ -336,7 +336,12 @@ impl Allocator {
     }
 
     /// Gives `block` back to the pool, with the later blocks of its run, and returns how many blocks went back.
-    fn release_block(&self, block: usize, defer_decommit: bool) -> usize {
+    fn release_block(
+        &self,
+        block: usize,
+        defer_decommit: bool,
+        batched_freed: Option<&mut Vec<(usize, usize)>>,
+    ) -> usize {
         let descriptor = self.descriptor(block);
         {
             let mut lists = self.lists.borrow_mut();
@@ -361,8 +366,12 @@ impl Allocator {
         }
         let blocks = self.release_tails(block);
         self.block_bytes.set(self.block_bytes.get() - blocks * BLOCK_SIZE);
-        // SAFETY: The blocks came from this pool, and nothing uses them any more.
-        unsafe { block_pool::deallocate_run_of(self.config.pool, block, blocks, defer_decommit) };
+        if let Some(batched_freed) = batched_freed {
+            batched_freed.push((block, blocks));
+        } else {
+            // SAFETY: The blocks came from this pool, and nothing uses them any more.
+            unsafe { block_pool::deallocate_run_of(self.config.pool, block, blocks, defer_decommit) };
+        }
         blocks
     }
 
@@ -528,9 +537,8 @@ impl Allocator {
         unused_bytes
     }
 
-    /// Makes blocks pending sweep after a collection marked them. When `skip_fully_live` is set, non-empty blocks
-    /// with zero dead cells have their mark bits cleared immediately and skip the pending-sweep list (returning
-    /// partially full ones directly to `usable`).
+    /// Makes blocks pending sweep after a collection marked them. When `skip_fully_live` is set, full blocks with zero
+    /// dead cells have their mark bits cleared immediately and skip the pending-sweep list.
     fn start_sweep_inner(&self, skip_fully_live: bool) -> usize {
         // NB: The local free cells not handed out yet are no cells the sweep may free. The collection gave them back
         //     already, and nothing allocates during one, so this only makes sure.
@@ -566,7 +574,7 @@ impl Allocator {
                     }
                     live += (alloc & mark).count_ones() as usize;
                 }
-                if !has_dead && live > 0 {
+                if !has_dead && live == self.cell_count {
                     for word in 0..word_count {
                         let mark_word = self.mark_word(block, word);
                         if mark_word.load(Ordering::Relaxed) != 0 {
@@ -574,14 +582,7 @@ impl Allocator {
                         }
                     }
                     // SAFETY: Only the owner thread accesses descriptor flags during sweep setup.
-                    unsafe {
-                        (*descriptor).pending_sweep = false;
-                        if live < self.cell_count {
-                            (*descriptor).next_free_word = (self.first_cell_index / 64) as u8;
-                            (*descriptor).usable = true;
-                            usable.push(block);
-                        }
-                    }
+                    unsafe { (*descriptor).pending_sweep = false };
                     continue;
                 }
             }
@@ -612,12 +613,17 @@ impl Allocator {
 
     fn sweep_blocks(&self, max_blocks: usize, defer_decommit: bool, stats: &mut SweepStats) -> usize {
         let mut swept = 0usize;
+        let mut freed_runs = Vec::new();
         while swept < max_blocks {
             let Some(block) = self.lists.borrow_mut().pending_sweep.pop() else {
                 break;
             };
-            self.sweep_block(block, defer_decommit, stats);
+            self.sweep_block_inner(block, defer_decommit, stats, Some(&mut freed_runs));
             swept += 1;
+        }
+        if !freed_runs.is_empty() {
+            // SAFETY: Every run came from this pool, and nothing uses them any more.
+            unsafe { block_pool::deallocate_runs_of(self.config.pool, &freed_runs, defer_decommit) };
         }
         swept
     }
@@ -636,6 +642,16 @@ impl Allocator {
 
     /// Frees the cells of `block` that are allocated and not marked, after taking it off the list of pending blocks.
     fn sweep_block(&self, block: usize, defer_decommit: bool, stats: &mut SweepStats) {
+        self.sweep_block_inner(block, defer_decommit, stats, None);
+    }
+
+    fn sweep_block_inner(
+        &self,
+        block: usize,
+        defer_decommit: bool,
+        stats: &mut SweepStats,
+        mut batched_freed: Option<&mut Vec<(usize, usize)>>,
+    ) {
         struct SweepDepthGuard(*mut usize);
         impl SweepDepthGuard {
             fn enter(counter: *mut usize) -> Self {
@@ -702,7 +718,7 @@ impl Allocator {
             }
             stats.swept_blocks += 1;
             if live == 0 {
-                stats.freed_blocks += self.release_block(block, defer_decommit);
+                stats.freed_blocks += self.release_block(block, defer_decommit, batched_freed);
                 return;
             }
             stats.live_cells += live;
@@ -808,7 +824,7 @@ impl Allocator {
             }
             stats.swept_blocks += 1;
             if live == 0 {
-                stats.freed_blocks += self.release_block(block, defer_decommit);
+                stats.freed_blocks += self.release_block(block, defer_decommit, batched_freed);
                 return;
             }
             stats.live_cells += live;
@@ -821,6 +837,13 @@ impl Allocator {
             && self.config.cell_state_offset != 0
             && let Some(destroy_cell) = self.config.destroy_cell
         {
+            if let Some(freed_runs) = batched_freed.as_deref_mut()
+                && !freed_runs.is_empty()
+            {
+                // SAFETY: Flush empty runs before a re-entrant C++ destructor may allocate from the pool.
+                unsafe { block_pool::deallocate_runs_of(self.config.pool, freed_runs, defer_decommit) };
+                freed_runs.clear();
+            }
             // SAFETY: Only the owner thread accesses the heap's moved-hash state.
             let check_moved_hash = self.config.movable && unsafe { has_cells_moved_since_hashed(self.config.heap) };
             let state_offset = self.config.cell_state_offset as usize;
@@ -865,6 +888,13 @@ impl Allocator {
                 }
             }
         } else {
+            if let Some(freed_runs) = batched_freed.as_deref_mut()
+                && !freed_runs.is_empty()
+            {
+                // SAFETY: Flush empty runs before a re-entrant destructor may allocate from the pool.
+                unsafe { block_pool::deallocate_runs_of(self.config.pool, freed_runs, defer_decommit) };
+                freed_runs.clear();
+            }
             // SAFETY: Only the owner thread accesses the heap's moved-hash state.
             let check_moved_hash = self.config.movable && unsafe { has_cells_moved_since_hashed(self.config.heap) };
             for word in 0..word_count {
@@ -907,7 +937,7 @@ impl Allocator {
             .sum();
         self.clear_marks(block);
         if live == 0 {
-            stats.freed_blocks += self.release_block(block, defer_decommit);
+            stats.freed_blocks += self.release_block(block, defer_decommit, batched_freed);
             return;
         }
         stats.live_cells += live;
@@ -1909,6 +1939,7 @@ mod tests {
         assert_eq!(stats.collected_cells, 2);
 
         // Now mark only the 2 surviving cells in block 3 (which is partially full with 0 dead cells) and all in 1 & 2.
+        // Full 100%-live blocks are skipped immediately while partially full blocks stay pending sweep.
         heap.allocator().give_back_local_free_cells();
         for &cell in full_block_cells
             .iter()
@@ -1920,11 +1951,23 @@ mod tests {
         heap.mark(dead_block_cells[0]);
         heap.mark(dead_block_cells[2]);
         let pending = heap.allocator().start_incremental_sweep();
-        assert_eq!(pending, 0);
-        // Partially full block 3 must have been returned to `usable` so the next allocation reuses it without creating a new block.
-        assert_eq!(heap.allocator().lists.borrow().blocks.len(), 3);
-        let reused = heap.allocate();
-        assert_eq!(reused & !(BLOCK_SIZE - 1), dead_block_cells[0] & !(BLOCK_SIZE - 1));
-        assert_eq!(heap.allocator().lists.borrow().blocks.len(), 3);
+        assert_eq!(pending, 1);
+
+        // Sweeping multiple all-dead blocks in a batch via `sweep_blocks` returns all empty runs in one batch.
+        let batch_heap = TestHeap::with_options(64, false, true, true, false);
+        let batch_cell_count = batch_heap.allocator().cell_count;
+        let _dead1: Vec<usize> = (0..batch_cell_count).map(|_| batch_heap.allocate()).collect();
+        let _dead2: Vec<usize> = (0..batch_cell_count).map(|_| batch_heap.allocate()).collect();
+        let survivor = batch_heap.allocate();
+        batch_heap.allocator().give_back_local_free_cells();
+        assert_eq!(batch_heap.allocator().lists.borrow().blocks.len(), 3);
+        batch_heap.mark(survivor);
+        let batch_pending = batch_heap.allocator().start_incremental_sweep();
+        assert_eq!(batch_pending, 3);
+        let mut batch_stats = SweepStats::default();
+        let swept = batch_heap.allocator().sweep_blocks(16, true, &mut batch_stats);
+        assert_eq!(swept, 3);
+        assert_eq!(batch_stats.freed_blocks, 2);
+        assert_eq!(batch_heap.allocator().lists.borrow().blocks.len(), 1);
     }
 }

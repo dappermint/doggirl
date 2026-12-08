@@ -46,6 +46,7 @@ use super::element_steps;
 use super::element_steps::CreationStep;
 use super::node::NodeCell;
 use super::node_class::NODE_OBJECT_HAS_PAYLOAD;
+use super::node_class::NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE;
 use super::node_class::NODE_OBJECT_PAYLOAD_HAS_EDGES;
 use super::node_class::NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY;
 use super::node_class::NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE;
@@ -330,6 +331,7 @@ impl<P: RustPayload> HTMLElementObjectWithPayload<P> {
 /// A class of HTML elements whose payload Rust defines: the type info of its elements, and how to allocate one.
 pub(crate) struct PayloadClass {
     type_info: CellTypeInfo,
+    destroy_dead_cells: capi::GCDestroyDeadCells,
     allocate: fn(&mut MainThread<'_>, NodeRef, &CachedAllocator, &dyn Fn(NodePointer) -> HTMLElementPrefix) -> NodeRef,
 }
 
@@ -341,6 +343,7 @@ pub(crate) const fn payload_class<P: RustPayload>() -> PayloadClass {
     );
     PayloadClass {
         type_info: type_info_of::<HTMLElementObjectWithPayload<P>>(),
+        destroy_dead_cells: cell::destroy_dead_cells::<HTMLElementObjectWithPayload<P>>,
         allocate: allocate_with_payload::<P>,
     }
 }
@@ -453,7 +456,9 @@ unsafe extern "C" fn traced_on_owner_thread(cell: *const c_void) -> bool {
 unsafe extern "C" fn finalize(cell: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     unsafe {
-        if class_flags(cell) & NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE != 0 || element_at(cell).needs_cxx_finalize() {
+        if class_flags(cell) & (NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE | NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE) != 0
+            || element_at(cell).needs_cxx_finalize()
+        {
             (element_objects().hooks.finalize)(&*cell.cast::<NodeCell>());
         }
     }
@@ -628,14 +633,17 @@ pub unsafe extern "C" fn rust_dom_register_element_objects(hooks: &'static Eleme
             & (NODE_OBJECT_HAS_PAYLOAD
                 | NODE_OBJECT_PAYLOAD_HAS_EDGES
                 | NODE_OBJECT_PAYLOAD_HAS_EXTERNAL_MEMORY
-                | NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE)
+                | NODE_OBJECT_PAYLOAD_NEEDS_FINALIZE
+                | NODE_OBJECT_PAYLOAD_CONDITIONAL_FINALIZE)
             == 0
             && payload.is_none()
             && (class_id.facts().cell_size as usize) == layout_size
         {
             ElementAllocator::Shell(shell_index)
         } else {
-            let destroy_dead_cells = if flags & NODE_OBJECT_HAS_PAYLOAD == 0 && payload.is_none() {
+            let destroy_dead_cells = if let Some(payload) = payload {
+                Some(payload.destroy_dead_cells)
+            } else if flags & NODE_OBJECT_HAS_PAYLOAD == 0 {
                 Some(match layout {
                     NodeClassId::HTMLElement => cell::destroy_dead_cells::<HTMLElementObject> as capi::GCDestroyDeadCells,
                     NodeClassId::MathMLElement => cell::destroy_dead_cells::<MathMLElementObject>,

@@ -10,7 +10,7 @@ use core::ops::Deref;
 use hashbrown::HashTable;
 use libgc_api::Trace;
 
-use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
+use crate::gc::class::{ExternalMemorySize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::visitor::Visitor;
@@ -215,17 +215,6 @@ impl<V: StoredValue> Storage<V> {
             next_insertion_id: 0,
             generation: 0,
         }
-    }
-
-    /// Frees the entries of a collection that is finalized.
-    pub(crate) fn release(storage: &GcRefCell<Self>) {
-        drop(storage.replace(Self {
-            entries: Vec::new(),
-            indices: None,
-            removed_entry_count: 0,
-            next_insertion_id: 0,
-            generation: 0,
-        }));
     }
 
     /// Changes the storage of a collection, and tells the heap how much the memory of the storage changed.
@@ -545,7 +534,6 @@ define_cell!(
     Map,
     Object,
     extends: [Object],
-    finalize: finalize,
     external_memory_size: external_memory_size
 );
 
@@ -560,12 +548,6 @@ impl Deref for Map {
 
     fn deref(&self) -> &Object {
         &self.base
-    }
-}
-
-impl Finalize for Map {
-    fn finalize(&self) {
-        Storage::release(&self.storage);
     }
 }
 
