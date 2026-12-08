@@ -498,7 +498,7 @@ impl RuleIndexChanges {
             }
             return;
         }
-        const ELEMENTS_PER_TASK: usize = 128;
+        const ELEMENTS_PER_TASK: usize = 512;
         let elements: Vec<StyleNodeID> = roots
             .iter()
             .flat_map(|&root| state.projection.style_preorder(root))

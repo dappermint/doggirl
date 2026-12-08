@@ -627,13 +627,17 @@ impl CodeAllocator {
             }
             return;
         }
-        // NB: Only the freed code's pages are released, as the free ones around it were released when they were freed.
-        let block = self.free_blocks[merged_index];
-        let page_mask = !(page_size() - 1);
-        let release_start = (start as usize & page_mask).max(align_up(block.start as usize, page_size()));
-        let release_end = align_up(start as usize + size, page_size()).min(block.end() as usize & page_mask);
-        if release_start < release_end {
-            self.chunks[chunk].release_pages(release_start, release_end);
+        // NB: Keep the single warm chunk resident without churning MADV_FREE_REUSABLE/MADV_FREE_REUSE across
+        //     back-to-back navigations and GC cycles; release pages back to the OS once more than one chunk is mapped.
+        if self.chunks.len() > 1 {
+            // NB: Only the freed code's pages are released, as the free ones around it were released when they were freed.
+            let block = self.free_blocks[merged_index];
+            let page_mask = !(page_size() - 1);
+            let release_start = (start as usize & page_mask).max(align_up(block.start as usize, page_size()));
+            let release_end = align_up(start as usize + size, page_size()).min(block.end() as usize & page_mask);
+            if release_start < release_end {
+                self.chunks[chunk].release_pages(release_start, release_end);
+            }
         }
     }
 

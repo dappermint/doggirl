@@ -1698,8 +1698,10 @@ impl Live {
         let moves = &*moves;
         let new_previous_siblings = &*new_previous_siblings;
         let relations_moved = &*relations_moved;
-        const MOVES_PER_TASK: usize = 4;
-        const CHANGES_PER_TASK: usize = 2;
+        const MOVES_PER_TASK: usize = 16;
+        const PARALLEL_MOVES_THRESHOLD: usize = 64;
+        const CHANGES_PER_TASK: usize = 8;
+        const PARALLEL_CHANGES_THRESHOLD: usize = 32;
         let pool = state.style_layout_pool.as_ref().and_then(|pool| pool.started());
 
         let follow_moves = |chunk: &[(StyleNodeID, bool, Option<StyleNodeID>)]| {
@@ -1912,30 +1914,71 @@ impl Live {
             (follower.visits, follower.tests)
         };
 
-        let needs_pool = moves.len() > MOVES_PER_TASK
-            || new_previous_siblings.len() > MOVES_PER_TASK
-            || changes.len() > CHANGES_PER_TASK;
+        let moves_work: Vec<(StyleNodeID, bool, Option<StyleNodeID>)>;
+        let moves_for_follow: &[(StyleNodeID, bool, Option<StyleNodeID>)] = if moves.len() >= PARALLEL_MOVES_THRESHOLD {
+            moves_work = moves
+                .iter()
+                .copied()
+                .filter(|&(node, left, _)| {
+                    let parent = relations_moved
+                        .get(&node)
+                        .and_then(|&(old, new)| if left { old } else { new })
+                        .and_then(|relations| relations.parent);
+                    !parent.is_some_and(|parent| {
+                        !projection
+                            .structural_flags(parent)
+                            .contains(StructuralFlags::CHILDREN_READ_SIBLINGS)
+                    })
+                })
+                .collect();
+            &moves_work
+        } else {
+            moves
+        };
+        let new_previous_work: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>;
+        let new_previous_for_follow: &[(StyleNodeID, [Option<StyleNodeID>; 2])] =
+            if new_previous_siblings.len() >= PARALLEL_MOVES_THRESHOLD {
+                new_previous_work = new_previous_siblings
+                    .iter()
+                    .copied()
+                    .filter(|&(node, _)| {
+                        !tree.is_live(node)
+                            || !projection.parent(node).is_some_and(|parent| {
+                                !projection
+                                    .structural_flags(parent)
+                                    .contains(StructuralFlags::CHILDREN_READ_PREVIOUS_SIBLING)
+                            })
+                    })
+                    .collect();
+                &new_previous_work
+            } else {
+                new_previous_siblings
+            };
+
+        let needs_pool = moves_for_follow.len() >= PARALLEL_MOVES_THRESHOLD
+            || new_previous_for_follow.len() >= PARALLEL_MOVES_THRESHOLD
+            || changes.len() >= PARALLEL_CHANGES_THRESHOLD;
         let (followed_visits, followed_tests) = match pool.as_deref() {
             Some(pool) if needs_pool => {
                 use rayon::prelude::*;
                 pool.install(|| {
-                    let m = if moves.len() > MOVES_PER_TASK {
-                        moves
+                    let m = if moves_for_follow.len() >= PARALLEL_MOVES_THRESHOLD {
+                        moves_for_follow
                             .par_chunks(MOVES_PER_TASK)
                             .map(follow_moves)
                             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
                     } else {
-                        follow_moves(moves)
+                        follow_moves(moves_for_follow)
                     };
-                    let n = if new_previous_siblings.len() > MOVES_PER_TASK {
-                        new_previous_siblings
+                    let n = if new_previous_for_follow.len() >= PARALLEL_MOVES_THRESHOLD {
+                        new_previous_for_follow
                             .par_chunks(MOVES_PER_TASK)
                             .map(follow_new_previous)
                             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
                     } else {
-                        follow_new_previous(new_previous_siblings)
+                        follow_new_previous(new_previous_for_follow)
                     };
-                    let c = if changes.len() > CHANGES_PER_TASK {
+                    let c = if changes.len() >= PARALLEL_CHANGES_THRESHOLD {
                         changes
                             .par_chunks(CHANGES_PER_TASK)
                             .map(follow_all)
@@ -1947,8 +1990,8 @@ impl Live {
                 })
             }
             _ => {
-                let m = follow_moves(moves);
-                let n = follow_new_previous(new_previous_siblings);
+                let m = follow_moves(moves_for_follow);
+                let n = follow_new_previous(new_previous_for_follow);
                 let c = follow_all(changes);
                 (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
             }

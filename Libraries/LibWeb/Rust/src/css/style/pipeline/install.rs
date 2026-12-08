@@ -239,7 +239,7 @@ impl RetainedState {
     /// What moving each of `elements` from the record assigned it to the one `live` holds for it damages, on the threads
     /// of the pool where many move. Installing an element reads only its own records, which none of this changes.
     fn element_move_damages(&self, live: &Live, elements: &[StyleNodeID]) -> Vec<u32> {
-        const ELEMENTS_PER_TASK: usize = 64;
+        const ELEMENTS_PER_TASK: usize = 128;
         let moves = |&(index, new): &(usize, &Arc<Record>)| {
             let node = elements[index];
             let old = self.computed_group_sets.assigned_style_record(node);
