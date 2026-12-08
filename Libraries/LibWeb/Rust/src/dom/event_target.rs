@@ -94,6 +94,9 @@ pub const WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE: u8 = 1 << 2;
 /// wrapper in the main world is preserved: the wrappable keeps it alive, see Libraries/LibWeb/Bindings/Wrappable.h.
 pub const WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED: u8 = 1 << 0;
 
+/// Sticky embedder flag set if a wrappable has ever been given a wrapper in a non-main wrapper world.
+pub const WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER: u8 = 1 << 3;
+
 /// The state of an event target that dispatch reads, which C++ embeds in DOM::EventTarget as its only storage of it.
 ///
 /// The listener type summaries say which event types the target may have listeners for: a type whose bit is clear has

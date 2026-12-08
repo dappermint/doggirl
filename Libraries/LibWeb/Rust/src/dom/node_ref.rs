@@ -65,6 +65,7 @@ use super::prefix::ElementPrefix;
 use super::prefix::HTMLElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
+use super::prefix::WrappablePrefix;
 use super::prefix::prefix_of;
 use super::slots::ShadowRootCore;
 use super::slots::SlotCore;
@@ -223,6 +224,14 @@ impl NodeRef {
         // SAFETY: Every node starts with a NodePrefix, which Node.h asserts, and the node is alive for as long as the
         //         reference is held.
         &unsafe { prefix_of::<NodePrefix, _>(self.pinned_cell()) }.rare_data
+    }
+
+    /// The node's wrappable prefix, read for as long as the reference is borrowed, during which nothing may call into C++.
+    #[inline(always)]
+    pub(super) fn wrappable_prefix(&self) -> &WrappablePrefix {
+        // SAFETY: Every node starts with a WrappablePrefix, which Node.h asserts, and the node is alive for as long as
+        //         the reference is held.
+        unsafe { prefix_of::<WrappablePrefix, _>(self.pinned_cell()) }
     }
 
     /// The node's core, read for as long as the reference is borrowed, during which nothing may call into C++.

@@ -684,6 +684,11 @@ static void pin_bound_box_style_records_for_detachment(Node& node)
     });
 }
 
+static bool element_has_list_item_display(Element const& element)
+{
+    return element.has_style() && CSS::display_from_ffi_display(element.style_group<CSS::ComputedValues::BoxValues>()->display).is_list_item();
+}
+
 // NB: The items a list holds are those below it in the flat tree, which layout builds lists from: those in the shadow
 //     tree of a host, and those assigned to a slot that has assigned nodes, in place of its own children.
 static bool flat_tree_descendants_hold_list_item(Element const& parent)
@@ -692,8 +697,7 @@ static bool flat_tree_descendants_hold_list_item(Element const& parent)
         auto const* element = as_if<Element>(node);
         if (!element)
             return false;
-        auto style = element->computed_style();
-        return element->is_html_li_element() || (style && style->display().is_list_item()) || flat_tree_descendants_hold_list_item(*element);
+        return element->is_html_li_element() || element_has_list_item_display(*element) || flat_tree_descendants_hold_list_item(*element);
     };
     if (auto const* slot = as_if<HTML::HTMLSlotElement>(parent); slot && !HTML::assigned_nodes_internal(*slot).is_empty())
         return any_of(HTML::assigned_nodes_internal(*slot), [&](auto const& node) { return holds_list_item(*node); });
@@ -710,23 +714,28 @@ bool Node::schedule_list_item_renumber_for_removal()
     auto* element = as_if<Element>(*this);
     if (!element)
         return false;
-    auto style = element->computed_style();
+    Element* list_owner = nullptr;
+    for (auto* ancestor = flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
+        if (ancestor->is_html_ol_ul_menu_element()) {
+            list_owner = ancestor;
+            break;
+        }
+    }
+    if (!list_owner)
+        return false;
     // A removed list item can renumber the list-item counter for its list owner's whole list. Removing the final item
     // from a forward counter does not change any surviving counter value.
-    if ((is_html_li_element() || (style && style->display().is_list_item()))
-        && !final_direct_list_item_does_not_renumber_existing_content(*element)) {
-        element->schedule_list_item_renumber_for_list_owner();
-        return true;
+    if (is_html_li_element() || element_has_list_item_display(*element)) {
+        if (!final_direct_list_item_does_not_renumber_existing_content(*element)) {
+            document().schedule_list_item_renumber(*list_owner);
+            return true;
+        }
+        return false;
     }
     // An element in a list that holds list items renumbers the list as removing each of them would.
-    bool is_in_list = false;
-    for (auto ancestor = flat_tree_parent_element(); ancestor && !is_in_list; ancestor = ancestor->flat_tree_parent_element())
-        is_in_list = ancestor->is_html_ol_ul_menu_element();
-    if (!is_in_list)
-        return false;
     if (!flat_tree_descendants_hold_list_item(*element))
         return false;
-    element->schedule_list_item_renumber_for_list_owner();
+    document().schedule_list_item_renumber(*list_owner);
     return true;
 }
 
@@ -2872,6 +2881,23 @@ public:
         children_removal.document_accessibility_interested = document.page().accessibility_interested();
         children_removal.keyboard_scroll_tracks_document = document.page().keyboard_scroll_tracks_document(document);
         children_removal.focused_area = reinterpret_cast<size_t>(document.focused_area().ptr());
+        // OPTIMIZATION: If `parent` is not a shadow host and has no inclusive flat-tree list owner (ol/ul/menu),
+        //               no removed child can renumber any list, so mark renumbering done upfront and let remove.rs
+        //               take the zero-FFI loop for all subsequent element children.
+        auto* parent_element = as_if<Element>(parent);
+        if (!(parent_element && parent_element->is_shadow_host())) {
+            bool has_list_owner = parent_element && parent_element->is_html_ol_ul_menu_element();
+            if (!has_list_owner) {
+                for (auto* ancestor = parent->flat_tree_parent_element(); ancestor; ancestor = ancestor->flat_tree_parent_element()) {
+                    if (ancestor->is_html_ol_ul_menu_element()) {
+                        has_list_owner = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_list_owner)
+                children_removal.list_owner_renumber_scheduled = true;
+        }
         return children_removal;
     }
 

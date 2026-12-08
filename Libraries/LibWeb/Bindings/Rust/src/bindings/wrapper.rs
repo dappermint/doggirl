@@ -238,6 +238,8 @@ unsafe fn remember_wrapper(vm: &Vm, wrapper_world: WrapperWorld, wrappable: NonN
     if !wrapper_world.is_main_world() {
         // SAFETY: Guaranteed by the caller.
         let cell = unsafe { cell_header(wrappable) };
+        // SAFETY: Guaranteed by the caller.
+        unsafe { dom_bindings::mark_wrappable_has_non_main_world_wrapper(wrappable) };
         realm_data(vm, wrapper.shape().realm())
             .world_wrappers
             .set_wrapper(vm, cell, wrapper);

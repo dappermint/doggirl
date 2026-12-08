@@ -623,6 +623,11 @@ impl DocumentCore {
         self.style_flags.get() & DOCUMENT_STYLE_IN_QUIRKS_MODE != 0
     }
 
+    #[inline(always)]
+    pub(super) fn style_flags(&self) -> u8 {
+        self.style_flags.get()
+    }
+
     /// Whether the document's custom element registry is a global custom element registry.
     #[inline(always)]
     pub(super) fn custom_element_registry_is_global(&self) -> bool {

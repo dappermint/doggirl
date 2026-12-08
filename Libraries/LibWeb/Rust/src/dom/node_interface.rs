@@ -10,9 +10,18 @@
 use super::attr::attr_value;
 use super::attr::set_an_existing_attribute_value;
 use super::character_data::replace_data;
+use super::event_target::WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER;
 use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node::heap_region_base_copy;
+use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
+use super::node_class::NodeClassId;
+use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
+use super::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
+use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
+use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
+use super::node_core::DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY;
+use super::node_core::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
 use super::node_core::NodeType;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
@@ -105,6 +114,52 @@ pub(super) fn text_content(main_thread: &mut MainThread<'_>, node: NodeRef) -> O
     }
 }
 
+/// Whether `set_text_content` on `node` with non-empty `value` can replace its sole `Text` child's data in place
+/// without any observable difference from `string_replace_all`.
+#[inline]
+fn sole_replaceable_text_child(node: NodeRef, value: BorrowedString) -> Option<NodeRef> {
+    if node.node_type() != NodeType::ELEMENT_NODE || value.units().is_empty() {
+        return None;
+    }
+    let child = node.first_child()?;
+    if child.next_sibling().is_some() || child.class_id() != NodeClassId::Text {
+        return None;
+    }
+    if node.class_id().steps() & NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS != 0 || node.shadow_root().is_some() {
+        return None;
+    }
+    let doc_core = node.document_core();
+    if doc_core.flags()
+        & (DOCUMENT_OBSERVES_CHILD_LIST
+            | DOCUMENT_OBSERVES_CHARACTER_DATA
+            | DOCUMENT_HAS_MUTATION_LISTENER
+            | DOCUMENT_HAS_EDITING_HISTORY)
+        != 0
+    {
+        return None;
+    }
+    if doc_core.style_flags()
+        & (DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY | DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT)
+        != 0
+    {
+        return None;
+    }
+    if !doc_core.live_ranges().is_empty() || !doc_core.node_iterators().is_empty() {
+        return None;
+    }
+    if child.core().has_registered_observers() || !child.rare_data().is_null() || child.node_directory_slot().get() != 0
+    {
+        return None;
+    }
+    // SAFETY: `child` is a live Text node.
+    let prefix = child.wrappable_prefix();
+    // SAFETY: `child` is a live Wrappable.
+    if unsafe { prefix.main_world_wrapper().is_some() || prefix.has_preservation_flag(WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER) } {
+        return None;
+    }
+    Some(child)
+}
+
 /// https://dom.spec.whatwg.org/#dom-node-textcontent
 ///
 /// Answers false where setting the value of an Attr node threw, whose exception `exception` then holds. Can run script.
@@ -127,7 +182,14 @@ pub(super) fn set_text_content(
             if node.first_child().is_none() && value.units().is_empty() {
                 return true;
             }
-            string_replace_all(main_thread, node, value, list);
+            // OPTIMIZATION: When an element's sole child is an unreferenced Text node and nothing can observe
+            //               node replacement vs in-place data replacement, update the existing Text node directly
+            //               to avoid Text allocation, DOM unlink/relink, and layout/style node teardown.
+            if let Some(child) = sole_replaceable_text_child(node, value) {
+                replace_all_data(main_thread, child, value);
+            } else {
+                string_replace_all(main_thread, node, value, list);
+            }
         }
         // Attr
         //     Set an existing attribute value with this and the given value.

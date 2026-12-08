@@ -115,12 +115,15 @@ pub struct FfiDomIdLookup {
     /// The raw identity of the id, or zero for `FfiDomIdLookupKind::None`.
     pub id: usize,
     pub kind: FfiDomIdLookupKind,
+    /// Whether the entire query is a bare `#id` selector, so ID-map hits match without re-evaluating the selector.
+    pub is_simple_id: bool,
 }
 
 impl FfiDomIdLookup {
     const NONE: Self = Self {
         id: 0,
         kind: FfiDomIdLookupKind::None,
+        is_simple_id: false,
     };
 
     /// The id the one selector of a query names nearest its subject, as long as only descendant, child and sibling
@@ -144,6 +147,7 @@ impl FfiDomIdLookup {
             return Self {
                 id,
                 kind: FfiDomIdLookupKind::Subject,
+                is_simple_id: false,
             };
         }
         let mut current = selector;
@@ -157,7 +161,11 @@ impl FfiDomIdLookup {
                 return Self::NONE;
             }
             if let Some(id) = id_of(left) {
-                return Self { id, kind };
+                return Self {
+                    id,
+                    kind,
+                    is_simple_id: false,
+                };
             }
             current = left;
         }
@@ -203,6 +211,108 @@ type DescendantList = (
     Option<Box<[SubjectNames]>>,
 );
 
+/// A single-compound selector simple enough to evaluate directly against an element without `DomQuery` /
+/// `SelectorEvaluator` (in non-quirks mode).
+#[derive(Clone, Copy)]
+enum SimpleMatchKind {
+    None,
+    Tag(usize),
+    Class(usize),
+    Id(usize),
+    TagAndClass { local_name: usize, class: usize },
+    AttrExists(usize),
+}
+
+impl SimpleMatchKind {
+    fn of(selectors: &[crate::css::selector::SelectorRef]) -> Self {
+        use crate::css::selector::{AttributeMatchType, NamespaceType};
+        let [selector] = selectors else {
+            return Self::None;
+        };
+        let selector = selector.view();
+        if selector.left().is_some() {
+            return Self::None;
+        }
+        let mut simples = selector.first_compound().simple_selectors.iter();
+        let Some(first) = simples.next() else {
+            return Self::None;
+        };
+        let second = simples.next();
+        if simples.next().is_some() {
+            return Self::None;
+        }
+        let tag_raw = |simple: &SimpleSelector<'_>| match simple {
+            SimpleSelector::TagName(name)
+                if name.name_is_ascii_lowercase
+                    && matches!(name.namespace_type, NamespaceType::Default | NamespaceType::Any) =>
+            {
+                let raw = raw_of(name.name);
+                (raw != 0).then_some(raw)
+            }
+            _ => None,
+        };
+        let class_raw = |simple: &SimpleSelector<'_>| match simple {
+            SimpleSelector::Class(name) => {
+                let raw = raw_of(name.name);
+                (raw != 0).then_some(raw)
+            }
+            _ => None,
+        };
+        match (first, second) {
+            (simple, None) => {
+                if let Some(local_name) = tag_raw(&simple) {
+                    Self::Tag(local_name)
+                } else if let Some(class) = class_raw(&simple) {
+                    Self::Class(class)
+                } else if let SimpleSelector::Id(name) = simple {
+                    let raw = raw_of(name.name);
+                    if raw != 0 { Self::Id(raw) } else { Self::None }
+                } else if let SimpleSelector::Attribute(attr) = simple
+                    && attr.match_type == AttributeMatchType::HasAttribute
+                    && names_a_filtered_attribute(&attr)
+                {
+                    let raw = raw_of(attr.qualified_name.name);
+                    if raw != 0 { Self::AttrExists(raw) } else { Self::None }
+                } else {
+                    Self::None
+                }
+            }
+            (a, Some(b)) => {
+                if let (Some(local_name), Some(class)) = (tag_raw(&a), class_raw(&b)) {
+                    Self::TagAndClass { local_name, class }
+                } else if let (Some(class), Some(local_name)) = (class_raw(&a), tag_raw(&b)) {
+                    Self::TagAndClass { local_name, class }
+                } else {
+                    Self::None
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn matches(self, element: Element<'_>) -> Result<bool, StyleAttributeIsDirty> {
+        match self {
+            Self::None => unreachable!(),
+            Self::Tag(local_name) => Ok(element.local_name().raw_identity() == local_name),
+            Self::Class(class) => Ok(element.classes().iter().any(|c| c.raw_identity() == class)),
+            Self::Id(id) => Ok(element.id().is_some_and(|el_id| el_id.raw_identity() == id)),
+            Self::TagAndClass { local_name, class } => Ok(element.local_name().raw_identity() == local_name
+                && element.classes().iter().any(|c| c.raw_identity() == class)),
+            Self::AttrExists(attr_name) => {
+                if element.core().style_attribute_is_dirty() {
+                    return Err(StyleAttributeIsDirty {
+                        element: NonNull::from(element.node().cell()),
+                    });
+                }
+                Ok(element.attributes().iter().any(|attr| {
+                    attr.name().local_name().raw_identity() == attr_name
+                        && attr.name().namespace().is_none_or(FlyStringField::is_empty)
+                }))
+            }
+        }
+    }
+}
+
 /// A selector query compiled for one kind of document, as the host caches it with the query.
 pub struct DomSelectorProgram {
     /// The raw identity of each name the selectors compare, by its atom, in an open-addressed table at most half full,
@@ -229,6 +339,8 @@ pub struct DomSelectorProgram {
     descendant_lists: Box<[DescendantList]>,
     /// The id a query of one selector finds its matches by.
     id_lookup: FfiDomIdLookup,
+    /// Direct fast-path matcher for single-compound Tag / Class / Id / TagAndClass / AttrExists selectors.
+    simple_match: SimpleMatchKind,
     /// The selectors the query matches by, and the HTML namespace's atom.
     sources: Box<[crate::css::selector::SelectorRef]>,
     html_namespace: Option<crate::css::style::AtomLease>,
@@ -505,11 +617,15 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         .iter()
         .map(|selector| names_in_the_tree_of(selector.view()))
         .collect();
+    let simple_match = SimpleMatchKind::of(&selectors);
     // NB: Of several selectors, each could find its matches by another id, which the walk does better than lookups.
-    let id_lookup = match selectors.as_slice() {
+    let mut id_lookup = match selectors.as_slice() {
         [selector] => FfiDomIdLookup::of(selector.view(), raw_of),
         _ => FfiDomIdLookup::NONE,
     };
+    if matches!(simple_match, SimpleMatchKind::Id(_)) && id_lookup.kind == FfiDomIdLookupKind::Subject {
+        id_lookup.is_simple_id = true;
+    }
     // SAFETY: The caller passes zero or the raw identity of a live fly string.
     let html_namespace = (html_namespace != 0).then(|| unsafe {
         crate::css::style::AtomLease::acquire_raw(crate::css::style::process_atoms(), html_namespace)
@@ -532,6 +648,7 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         lone_match_repeats_questions,
         descendant_lists: descendant_lists.into_boxed_slice(),
         id_lookup,
+        simple_match,
         sources: selectors.into_boxed_slice(),
         html_namespace,
         required_name_bits_cache: std::cell::Cell::new(None),
@@ -1299,6 +1416,15 @@ unsafe fn query_matches(
     main_thread: &MainThread<'static>,
 ) -> Result<bool, StyleAttributeIsDirty> {
     // SAFETY: Guaranteed by the caller.
+    let program = unsafe { &*query.program };
+    if !query.ids_and_classes_ignore_case && !matches!(program.simple_match, SimpleMatchKind::None) {
+        // SAFETY: Guaranteed by the caller.
+        let element = unsafe { Node::from_cell(element, main_thread) }
+            .as_element()
+            .expect("a selector matches an element");
+        return program.simple_match.matches(element);
+    }
+    // SAFETY: Guaranteed by the caller.
     let mut query_run = unsafe { DomQuery::new(query, main_thread, true) };
     // SAFETY: Guaranteed by the caller.
     query_run.matches(unsafe { Node::from_cell(element, main_thread) })
@@ -1340,19 +1466,54 @@ unsafe fn query_closest(
     main_thread: &MainThread<'static>,
 ) -> Result<*const NodeCell, (StyleAttributeIsDirty, NonNull<NodeCell>)> {
     // SAFETY: Guaranteed by the caller.
+    let program = unsafe { &*query.program };
+    if !query.ids_and_classes_ignore_case && !matches!(program.simple_match, SimpleMatchKind::None) {
+        // SAFETY: Guaranteed by the caller.
+        let shadow_root = unsafe { optional_node(query.shadow_root.0, main_thread) };
+        let tree = DomTree {
+            nodes: core::marker::PhantomData,
+        };
+        // SAFETY: Guaranteed by the caller.
+        let mut candidate = Some(unsafe { Node::from_cell(from.as_ref(), main_thread) });
+        while let Some(current) = candidate
+            && Some(current) != shadow_root
+        {
+            if let Some(element) = current.as_element() {
+                match program.simple_match.matches(element) {
+                    Ok(true) => return Ok(current.cell()),
+                    Ok(false) => {}
+                    Err(stopped) => return Err((stopped, NonNull::from(current.cell()))),
+                }
+            }
+            candidate = tree.parent(current);
+        }
+        return Ok(std::ptr::null());
+    }
+    // SAFETY: Guaranteed by the caller.
     let mut query_run = unsafe { DomQuery::new(query, main_thread, false) };
     let tree = query_run.evaluator.subject.tree();
     let shadow_root = query_run.evaluator.bindings.scope_shadow_root;
+    let local_name = program.subject_local_name;
+    let class_name = match query.ids_and_classes_ignore_case {
+        true => 0,
+        false => program.subject_classes.first().copied().unwrap_or(0),
+    };
     // SAFETY: Guaranteed by the caller.
     let mut candidate = Some(unsafe { Node::from_cell(from.as_ref(), main_thread) });
     // The walk up ends at the root of the element's tree, which is not an element when it is a shadow root.
     while let Some(current) = candidate
         && Some(current) != shadow_root
     {
-        match query_run.matches(current) {
-            Ok(true) => return Ok(current.cell()),
-            Ok(false) => {}
-            Err(stopped) => return Err((stopped, NonNull::from(current.cell()))),
+        let prefilter_ok = current.as_element().is_some_and(|element| {
+            (local_name == 0 || element.local_name().raw_identity() == local_name)
+                && (class_name == 0 || element.classes().iter().any(|c| c.raw_identity() == class_name))
+        });
+        if prefilter_ok {
+            match query_run.matches(current) {
+                Ok(true) => return Ok(current.cell()),
+                Ok(false) => {}
+                Err(stopped) => return Err((stopped, NonNull::from(current.cell()))),
+            }
         }
         candidate = tree.parent(current);
     }
@@ -1402,18 +1563,18 @@ unsafe fn query_subtree(
     main_thread: &MainThread<'static>,
 ) -> Result<(), (StyleAttributeIsDirty, NonNull<NodeCell>)> {
     // SAFETY: Guaranteed by the caller.
-    let mut query_run = unsafe { DomQuery::new(query, main_thread, false) };
+    let program = unsafe { &*query.program };
     // A query whose every selector matches nothing needs no walk.
-    if query_run.query.sources.is_empty() {
+    if program.sources.is_empty() {
         return Ok(());
     }
     // SAFETY: Guaranteed by the caller.
     let root = unsafe { Node::from_cell(root, main_thread) };
     // A tree lacking a name of every selector holds no match. A class compared ignoring case can be written in another
     // case than the element's.
-    let ignore_case = query_run.evaluator.subject.ids_and_classes_ignore_case;
+    let ignore_case = query.ids_and_classes_ignore_case;
     let tree_names = tree_name_filter(root);
-    if query_run.query.tree_filter_masks().iter().all(|&(sensitive, insensitive)| {
+    if program.tree_filter_masks().iter().all(|&(sensitive, insensitive)| {
         let required = if ignore_case { insensitive } else { sensitive };
         tree_names & required != required
     }) {
@@ -1421,20 +1582,43 @@ unsafe fn query_subtree(
     }
     // Only an element with the local name and the class every match has can match, and a subtree whose name filter
     // lacks an attribute name or a class each match carries holds no match.
-    let local_name = query_run.query.subject_local_name;
+    let local_name = program.subject_local_name;
     // NB: A class compared ignoring case can be written in another case than the element's.
-    let class_name = match query_run.evaluator.subject.ids_and_classes_ignore_case {
+    let class_name = match ignore_case {
         true => 0,
-        false => query_run.query.subject_classes.first().copied().unwrap_or(0),
+        false => program.subject_classes.first().copied().unwrap_or(0),
     };
-    let required_attr_name = query_run.query.required_attribute_names.first().copied().unwrap_or(0);
-    let names = query_run.query.required_name_bits(ignore_case);
+    let required_attr_name = program.required_attribute_names.first().copied().unwrap_or(0);
+    let names = program.required_name_bits(ignore_case);
     let next = |node| next_element_in_subtree(node, root, local_name, class_name, required_attr_name, names);
     let mut candidate = match from {
         // SAFETY: Guaranteed by the caller.
         Some(from) => unsafe { Node::from_cell(from.as_ref(), main_thread) }.as_element(),
         None => next(root),
     };
+    if !ignore_case && !matches!(program.simple_match, SimpleMatchKind::None) {
+        let prefilter_exact = matches!(
+            program.simple_match,
+            SimpleMatchKind::Tag(_) | SimpleMatchKind::Class(_) | SimpleMatchKind::TagAndClass { .. }
+        );
+        while let Some(element) = candidate {
+            let matched = if prefilter_exact {
+                true
+            } else {
+                match program.simple_match.matches(element) {
+                    Ok(matched) => matched,
+                    Err(stopped) => return Err((stopped, NonNull::from(element.node().cell()))),
+                }
+            };
+            if matched && unsafe { found(context, element.node().cell()) } {
+                return Ok(());
+            }
+            candidate = next(element.node());
+        }
+        return Ok(());
+    }
+    // SAFETY: Guaranteed by the caller.
+    let mut query_run = unsafe { DomQuery::new(query, main_thread, false) };
     while let Some(element) = candidate {
         match query_run.matches(element.node()) {
             Ok(true) => {

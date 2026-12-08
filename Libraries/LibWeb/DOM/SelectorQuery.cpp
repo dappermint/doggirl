@@ -244,7 +244,7 @@ private:
             if (candidates.size() > 1)
                 quick_sort(candidates, [](auto const& a, auto const& b) { return a->is_before(*b); });
             for (auto& element : candidates) {
-                if (matches(*element) && callback(*element))
+                if ((lookup.is_simple_id || matches(*element)) && callback(*element))
                     return;
             }
             return;

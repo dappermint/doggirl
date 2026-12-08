@@ -643,6 +643,21 @@ pub unsafe fn preserve_wrappable_main_world_wrapper(wrappable: NonNull<c_void>) 
     }
 }
 
+/// Notes that the Bindings::Wrappable whose cell starts at `wrappable` has been given a wrapper in a non-main world.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable, and the call made on the thread that owns
+/// its heap.
+#[inline]
+pub unsafe fn mark_wrappable_has_non_main_world_wrapper(wrappable: NonNull<c_void>) {
+    // SAFETY: As in wrappable_main_world_wrapper(), and guaranteed by the caller.
+    unsafe {
+        prefix_of::<WrappablePrefix, _>(wrappable.as_ptr())
+            .set_preservation_flag(crate::dom::event_target::WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER);
+    }
+}
+
 /// The node, as the steps of a member of an interface it implements hold it.
 ///
 /// # Safety

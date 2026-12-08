@@ -635,6 +635,18 @@ pub(super) fn children_changed_steps_do_nothing(parent: NodeRef) -> bool {
     !has_ancestor_of_class(parent, &[NodeClassId::HTMLOptionElement])
 }
 
+/// Whether the children changed steps for `parent` have nothing to do for a CharacterData data replacement
+/// (which does not add or remove any child, so sibling counts and flown child-count snapshots are unaffected).
+pub(super) fn character_data_children_changed_steps_do_nothing(parent: NodeRef) -> bool {
+    if parent.class_id().steps() & NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS != 0 {
+        return false;
+    }
+    if parent.element_core().is_none() {
+        return true;
+    }
+    !has_ancestor_of_class(parent, &[NodeClassId::HTMLOptionElement])
+}
+
 /// Whether `node` is an element with a list owner, an ol, ul or menu element among its ancestors, whose list the
 /// removal of the element may renumber. Without one, removing the element schedules no renumbering.
 pub(super) fn element_has_list_owner(node: NodeRef) -> bool {

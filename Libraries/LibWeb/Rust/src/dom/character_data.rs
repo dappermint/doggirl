@@ -162,7 +162,9 @@ pub(crate) fn replace_data(
     let mut steps = 0;
 
     // 12. If node's parent is non-null, then run the children changed steps for node's parent.
-    if node.parent().is_some() {
+    if let Some(parent) = node.parent()
+        && !super::steps::character_data_children_changed_steps_do_nothing(parent)
+    {
         steps |= CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
     }
 
