@@ -118,6 +118,7 @@ fn run_callee_frame_from_jit(vm: &Vm, site: &JitCallSite, callee_frame: NonNull<
             .get()
             .expect("the callee frame runs an executable"),
     );
+    super::tier_up::try_install_ready_compile_for(vm, &executable);
     if can_enter_jit_code(vm, &executable) {
         let result = enter_jit_code(vm, callee_frame);
         match result.status {
@@ -1086,7 +1087,28 @@ fn finish_direct_call_frames(
         );
     }
     if status != EntryStatus::ExitInterpreter as u64 {
-        if running_ref.program_counter.get() == 0 {
+        if running_ref.caller_frame.get() == frame.as_ptr()
+            && running_ref.program_counter.get() == 0
+            && !running_ref.frame_initialized.get()
+        {
+            let callee_executable = super::executable_of(running_ref);
+            super::tier_up::try_install_ready_compile_for(vm, &callee_executable);
+            if can_enter_jit_code(vm, &callee_executable) {
+                let result = enter_jit_code(vm, running);
+                match result.status {
+                    EntryStatus::Returned => {
+                        vm.return_from_running_frame(Value::from_bits(result.value));
+                        return finish_call_from_jit(vm, frame, site.pc, site.return_pc);
+                    }
+                    EntryStatus::ExitInterpreter => {
+                        return finish_call_from_jit(vm, frame, site.pc, site.return_pc);
+                    }
+                    EntryStatus::Resume => {}
+                }
+            } else {
+                super::tier_up::charge_call_from_compiled_code(vm, &callee_executable);
+            }
+        } else if running_ref.program_counter.get() == 0 {
             super::tier_up::charge_call_from_compiled_code(vm, &super::executable_of(running_ref));
         }
         vm.run_running_frame_in_interpreter();

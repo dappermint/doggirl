@@ -24,6 +24,7 @@ use crate::interpreter::slow_paths::feedback;
 use crate::interpreter::vm::{EvalMode, Vm};
 use crate::jit::code::{CompileState, EntryStatus};
 use crate::jit::entry_exit::{can_enter_jit_code, enter_jit_code};
+use crate::jit::tier_up::try_install_ready_compile_for;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::feedback::CallFeedbackForwarding;
@@ -378,23 +379,26 @@ fn finish_pushed_inline_frame(
     dst: &mut Value,
     allow_jit_entry: bool,
 ) -> SlowPathControl {
-    if allow_jit_entry && can_enter_jit_code(vm, &executable) {
-        let result = enter_jit_code(vm, callee_frame);
-        return match result.status {
-            EntryStatus::Returned => {
-                let mut value = Value::from_bits(result.value);
-                if value == Value::EMPTY {
-                    value = Value::UNDEFINED;
+    if allow_jit_entry {
+        try_install_ready_compile_for(vm, &executable);
+        if can_enter_jit_code(vm, &executable) {
+            let result = enter_jit_code(vm, callee_frame);
+            return match result.status {
+                EntryStatus::Returned => {
+                    let mut value = Value::from_bits(result.value);
+                    if value == Value::EMPTY {
+                        value = Value::UNDEFINED;
+                    }
+                    vm.return_from_running_frame(value);
+                    *dst = value;
+                    SlowPathControl::continue_at(return_pc)
                 }
-                vm.return_from_running_frame(value);
-                *dst = value;
-                SlowPathControl::continue_at(return_pc)
-            }
-            EntryStatus::Resume => {
-                SlowPathControl::dispatch_at(vm.running_execution_context_ref().program_counter.get())
-            }
-            EntryStatus::ExitInterpreter => SlowPathControl::EXIT,
-        };
+                EntryStatus::Resume => {
+                    SlowPathControl::dispatch_at(vm.running_execution_context_ref().program_counter.get())
+                }
+                EntryStatus::ExitInterpreter => SlowPathControl::EXIT,
+            };
+        }
     }
     SlowPathControl::dispatch_at(0)
 }
@@ -413,10 +417,9 @@ fn try_push_inline_call(
 ) -> Option<SlowPathControl> {
     let caller_runs_jit = vm.running_execution_context_ref().runs_jit_code.get();
     let caller_profiles = caller_collects_call_feedback(vm);
-    let allow_jit_entry = !caller_runs_jit && !caller_profiles;
+    let allow_jit_entry = !caller_runs_jit;
 
-    if !caller_profiles
-        && let Some(callee_fn) = value_as_ecmascript_function_object(callee)
+    if let Some(callee_fn) = value_as_ecmascript_function_object(callee)
         && callee_fn.kind() == FunctionKind::Normal
         && !callee_fn.is_class_constructor()
         && vm.is_in_current_realm(callee_fn.as_function_object_gc())
@@ -436,25 +439,31 @@ fn try_push_inline_call(
             Ok(executable) => executable,
             Err(throw) => return Some(handle_asm_exception(vm, pc, throw.value())),
         };
-        let Some(callee_frame) = vm.push_inline_frame(
-            callee_fn, executable, arguments, return_pc, dst_raw, this_value, None, false,
-        ) else {
-            return Some(throw_error(
+        if allow_jit_entry {
+            try_install_ready_compile_for(vm, &executable);
+        }
+        let enter_jit = allow_jit_entry && can_enter_jit_code(vm, &executable);
+        if !caller_profiles || enter_jit {
+            let Some(callee_frame) = vm.push_inline_frame(
+                callee_fn, executable, arguments, return_pc, dst_raw, this_value, None, false,
+            ) else {
+                return Some(throw_error(
+                    vm,
+                    pc,
+                    ErrorKind::InternalError,
+                    ErrorType::CallStackSizeExceeded,
+                    &[],
+                ));
+            };
+            return Some(finish_pushed_inline_frame(
                 vm,
-                pc,
-                ErrorKind::InternalError,
-                ErrorType::CallStackSizeExceeded,
-                &[],
+                callee_frame,
+                executable,
+                return_pc,
+                dst,
+                enter_jit,
             ));
-        };
-        return Some(finish_pushed_inline_frame(
-            vm,
-            callee_frame,
-            executable,
-            return_pc,
-            dst,
-            allow_jit_entry,
-        ));
+        }
     }
 
     if let Some(builtin) = value_as_native_javascript_backed_function(callee)

@@ -936,8 +936,6 @@ pub struct ExecutableJitState {
     pub(crate) captured_binding_accesses: OnceCell<std::sync::Arc<CapturedBindingAccesses>>,
     /// The `CompileQueue` job id currently queued for this executable, used to check targeted completion.
     pub(crate) queued_job_id: Cell<u64>,
-    /// How many non-loop queued tier-up checks saw `queued_job_id` ready before forcing a small-batch install.
-    pub(crate) queued_ready_polls: Cell<u8>,
     /// How the executable finds the hint of its function and what it learns for it, unless the "no-hints" option is given (see
     /// `jit::hints`).
     pub(crate) hint: OnceCell<Box<super::hints::ExecutableHint>>,

@@ -126,6 +126,27 @@ pub fn charge_call_from_compiled_code(vm: &Vm, executable: &Executable) {
     budget.set(budget.get().saturating_sub(extra));
 }
 
+/// If `executable`'s queued background compile job has already finished, installs finished compiles right away so the
+/// caller can enter JIT code on this invocation instead of interpreting extra calls while waiting for a poll window.
+#[inline]
+pub fn try_install_ready_compile_for(vm: &Vm, executable: &Executable) {
+    if executable.jit_compile_state() != CompileState::Queued {
+        return;
+    }
+    let job_id = executable.jit_state().queued_job_id.get();
+    let ready = vm.jit.options.stress_install
+        || vm
+            .jit
+            .started_compile_queue()
+            .is_some_and(|queue| queue.is_job_ready(job_id));
+    if ready {
+        install_finished_compiles_with_min_batch(vm, INSTALL_BATCH_MIN, Some(job_id));
+        if executable.jit_compile_state() == CompileState::Installed {
+            executable.head.tier_up_budget.set(compile_wait_budget(&vm.jit.options));
+        }
+    }
+}
+
 /// What the running frame's executable is compiled for.
 #[derive(Clone, Copy)]
 enum CompileTarget {
@@ -237,25 +258,17 @@ pub fn on_budget_exhausted(vm: &Vm, pc: u32, is_loop: bool) {
     if executable.jit_compile_state() == CompileState::Queued {
         let jit_state = executable.jit_state();
         let job_id = jit_state.queued_job_id.get();
-        let ready_job_id = if vm.jit.options.stress_install {
-            Some(job_id)
-        } else if let Some(queue) = vm.jit.started_compile_queue()
-            && queue.is_job_ready(job_id)
+        let ready_job_id = if vm.jit.options.stress_install
+            || vm
+                .jit
+                .started_compile_queue()
+                .is_some_and(|queue| queue.is_job_ready(job_id))
         {
-            if is_loop {
-                Some(job_id)
-            } else {
-                let polls = jit_state.queued_ready_polls.get().saturating_add(1);
-                jit_state.queued_ready_polls.set(polls);
-                if polls >= 2 || queue.finished_count() >= 4 {
-                    Some(job_id)
-                } else {
-                    None
-                }
-            }
+            Some(job_id)
         } else {
             None
         };
+        let _ = is_loop;
         install_finished_compiles_with_min_batch(vm, INSTALL_BATCH_MIN, ready_job_id);
         match executable.jit_compile_state() {
             CompileState::Queued => executable.head.tier_up_budget.set(QUEUED_BUDGET),
@@ -605,7 +618,6 @@ fn compile(
     );
     let jit_state = executable.jit_state();
     jit_state.queued_job_id.set(job_id);
-    jit_state.queued_ready_polls.set(0);
     drop(defer_gc);
     vm.jit.compile_queue().submit(job_id, snapshot, bytecode_owners);
 }
