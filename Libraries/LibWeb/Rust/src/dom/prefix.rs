@@ -636,8 +636,7 @@ impl ElementPrefix {
     }
 
     /// Whether the element holds memory outside the heap that only C++ measures, on the main thread: its event target
-    /// data, its rare data, or the declarations of its style attribute, which its data keeps, and whose block only the
-    /// main thread may read.
+    /// data or its rare data. Inline declarations are measured directly by Rust during parallel STW marking.
     ///
     /// # Safety
     ///
@@ -647,7 +646,7 @@ impl ElementPrefix {
         let node = &self.parent_node.node;
         // SAFETY: Guaranteed by the caller.
         let has_event_target_data = unsafe { !node.event_target.data.is_null() };
-        has_event_target_data || !node.rare_data.is_null() || self.core.data().inline_declarations().is_some()
+        has_event_target_data || !node.rare_data.is_null()
     }
 
     /// Whether DOM::Element::finalize() has anything to do for the dead element: its animations to destroy.

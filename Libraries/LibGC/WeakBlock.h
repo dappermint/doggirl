@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/BuiltinWrappers.h>
 #include <AK/IntrusiveList.h>
 #include <LibGC/Forward.h>
 #include <LibGC/Weak.h>
@@ -15,6 +16,7 @@ namespace GC {
 class GC_API WeakBlock {
 public:
     static constexpr size_t BLOCK_SIZE = 16 * KiB;
+    static constexpr size_t BITMAP_WORDS = 11;
 
     static WeakBlock* create();
     static void destroy(WeakBlock*);
@@ -32,11 +34,19 @@ public:
     template<typename Callback>
     void update_moved_cells(Callback forwarding_address)
     {
-        for (auto& impl : m_impls) {
-            if (impl.state() != WeakImpl::State::Allocated || !impl.ptr())
-                continue;
-            if (auto* moved_to = forwarding_address(impl.ptr()))
-                impl.set_ptr({}, moved_to);
+        if (m_allocated_count == 0)
+            return;
+        for (size_t word = 0; word < BITMAP_WORDS; ++word) {
+            u64 bits = m_allocated_bitmap[word];
+            while (bits != 0) {
+                auto bit = static_cast<size_t>(count_trailing_zeroes(bits));
+                bits &= bits - 1;
+                auto& impl = m_impls[word * 64 + bit];
+                if (!impl.ptr())
+                    continue;
+                if (auto* moved_to = forwarding_address(impl.ptr()))
+                    impl.set_ptr({}, moved_to);
+            }
         }
     }
 
@@ -51,10 +61,16 @@ public:
 
     WeakImpl* m_freelist { nullptr };
 
-    static constexpr size_t IMPL_COUNT = (BLOCK_SIZE - sizeof(m_list_node) - sizeof(WeakImpl*)) / sizeof(WeakImpl);
+private:
+    size_t m_allocated_count { 0 };
+    u64 m_allocated_bitmap[BITMAP_WORDS] {};
+
+public:
+    static constexpr size_t IMPL_COUNT = (BLOCK_SIZE - sizeof(m_list_node) - sizeof(m_freelist) - sizeof(m_allocated_count) - sizeof(m_allocated_bitmap)) / sizeof(WeakImpl);
     WeakImpl m_impls[IMPL_COUNT];
 };
 
+static_assert(WeakBlock::IMPL_COUNT <= WeakBlock::BITMAP_WORDS * 64);
 static_assert(sizeof(WeakBlock) <= WeakBlock::BLOCK_SIZE);
 
 }

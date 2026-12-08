@@ -370,15 +370,73 @@ struct ElementDataHeader {
     /// block to the style engine, which can share the block's state with it, so the block is never changed in place,
     /// see take_inline_declarations().
     inline_declarations_were_adopted: Cell<bool>,
-    _padding: [u8; 2],
+    /// Cached sum of `attribute.value.external_memory_size()` across all attributes, or `u16::MAX` when the sum
+    /// reached or exceeded `u16::MAX` (falling back to summing the attributes directly). Only written on the main
+    /// thread; read read-only by parallel STW GC marker threads.
+    attr_values_external_bytes: Cell<u16>,
     /// The value of the element's id attribute, or none where it has none or an empty one.
     id: OptionalFlyStringField,
     /// The tokens of the element's class attribute.
     classes: ClassNamesField,
     /// The declarations of the element's style attribute, which the list owns until the CSSOM object of the element's
-    /// inline style takes them over, or null. Only the main thread reads, writes or drops the block, whose state only
-    /// one thread may touch.
+    /// inline style takes them over, or null. Only the main thread mutates or drops the block; parallel STW GC marker
+    /// threads may measure its external memory size read-only.
     inline_declarations: Cell<*mut DeclarationBlock>,
+}
+
+const ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW: u16 = u16::MAX;
+
+impl ElementDataHeader {
+    #[inline(always)]
+    fn add_attr_value_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let current = self.attr_values_external_bytes.get();
+        if current == ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW {
+            return;
+        }
+        let next = usize::from(current).saturating_add(bytes);
+        self.attr_values_external_bytes.set(
+            if next >= usize::from(ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW) {
+                ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW
+            } else {
+                next as u16
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn replace_attr_value_bytes(&self, old_bytes: usize, new_bytes: usize) {
+        if old_bytes == new_bytes {
+            return;
+        }
+        let current = self.attr_values_external_bytes.get();
+        if current == ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW {
+            return;
+        }
+        let next = usize::from(current).saturating_sub(old_bytes).saturating_add(new_bytes);
+        self.attr_values_external_bytes.set(
+            if next >= usize::from(ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW) {
+                ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW
+            } else {
+                next as u16
+            },
+        );
+    }
+
+    #[inline(always)]
+    fn remove_attr_value_bytes(&self, old_bytes: usize) {
+        if old_bytes == 0 {
+            return;
+        }
+        let current = self.attr_values_external_bytes.get();
+        if current == ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW {
+            return;
+        }
+        self.attr_values_external_bytes
+            .set(usize::from(current).saturating_sub(old_bytes) as u16);
+    }
 }
 
 const _: () = assert!(size_of::<ElementDataHeader>() == 40 && align_of::<ElementDataHeader>() == 8);
@@ -387,6 +445,7 @@ const _: () = assert!(offset_of!(ElementDataHeader, capacity) == 4);
 const _: () = assert!(offset_of!(ElementDataHeader, reference_count) == 8);
 const _: () = assert!(offset_of!(ElementDataHeader, inline_declarations_are_shareable) == 12);
 const _: () = assert!(offset_of!(ElementDataHeader, inline_declarations_were_adopted) == 13);
+const _: () = assert!(offset_of!(ElementDataHeader, attr_values_external_bytes) == 14);
 const _: () = assert!(offset_of!(ElementDataHeader, id) == 16);
 const _: () = assert!(offset_of!(ElementDataHeader, classes) == 24);
 const _: () = assert!(offset_of!(ElementDataHeader, inline_declarations) == 32);
@@ -510,7 +569,7 @@ impl ElementDataField {
                 reference_count: Cell::new(1),
                 inline_declarations_are_shareable: Cell::new(false),
                 inline_declarations_were_adopted: Cell::new(false),
-                _padding: [0; 2],
+                attr_values_external_bytes: Cell::new((*old_list).attr_values_external_bytes.get()),
                 id: OptionalFlyStringField::from_owned((*old_list).id.get().map(FlyStringField::to_fly_string)),
                 classes,
                 inline_declarations: Cell::new(inline_declarations),
@@ -693,23 +752,46 @@ impl ElementDataField {
     }
 
     /// The size of the memory outside the heap that the list holds, as DOM::Element::external_memory_size() measures
-    /// it: the list's allocation, and the storage of each attribute's value.
+    /// it: the list's allocation, the storage of each attribute's value, and any inline style declarations.
     ///
-    /// NB: C++ measures the declarations of a style attribute, on the main thread, see
-    ///     ElementPrefix::has_cxx_external_memory(), so this never measures a list that has them.
+    /// NB: Called during STW GC marking when no thread mutates the list or its declarations, so marker threads can
+    ///     measure both cached attribute value bytes and inline declarations read-only in parallel.
     pub(super) fn external_memory_size(&self) -> usize {
-        if self.header().is_null() {
+        let list = self.header();
+        if list.is_null() {
             return 0;
         }
-        let allocation_size = if self.has_prefix() { ELEMENT_DATA_PREFIX_SIZE } else { 0 }
-            + size_of::<ElementDataHeader>()
-            + self.capacity() * size_of::<Attribute>();
-        let size = self.as_slice().iter().fold(allocation_size, |size, attribute| {
-            size.saturating_add(attribute.value.external_memory_size())
-        });
-        // NB: Each holder of a list answers for its share of it.
-        // SAFETY: The list is live.
-        size / unsafe { (*self.header()).reference_count.get() } as usize
+        // SAFETY: The list is live and immutable during STW GC marking.
+        unsafe {
+            let cap_raw = *(*list).capacity.get();
+            let has_prefix = cap_raw & ELEMENT_DATA_HAS_ATTRIBUTE_MAP != 0;
+            let capacity = (cap_raw & !ELEMENT_DATA_HAS_ATTRIBUTE_MAP) as usize;
+            let mut size = if has_prefix { ELEMENT_DATA_PREFIX_SIZE } else { 0 }
+                + size_of::<ElementDataHeader>()
+                + capacity * size_of::<Attribute>();
+            let cached_attr_bytes = (*list).attr_values_external_bytes.get();
+            let attr_bytes = if cached_attr_bytes != ATTR_VALUES_EXTERNAL_BYTES_OVERFLOW {
+                debug_assert_eq!(
+                    usize::from(cached_attr_bytes),
+                    self.as_slice().iter().fold(0usize, |sum, attribute| {
+                        sum.saturating_add(attribute.value.external_memory_size())
+                    })
+                );
+                usize::from(cached_attr_bytes)
+            } else {
+                self.as_slice().iter().fold(0usize, |sum, attribute| {
+                    sum.saturating_add(attribute.value.external_memory_size())
+                })
+            };
+            size = size.saturating_add(attr_bytes);
+            let inline_declarations = (*list).inline_declarations.get();
+            if !inline_declarations.is_null() {
+                size = size.saturating_add((*inline_declarations).external_memory_size_during_gc());
+            }
+            // NB: Each holder of a list answers for its share of it.
+            let holders = (*list).reference_count.get() as usize;
+            if holders > 1 { size / holders } else { size }
+        }
     }
 
     /// The number of attributes the list has room for.
@@ -785,22 +867,25 @@ impl ElementDataField {
             }
             // NB: The ID, the classes and the declarations each are a word that holds what it owns, which moves with
             //     the word.
-            let (id, classes, inline_declarations, are_shareable, were_adopted) = match old_list.is_null() {
-                true => (
-                    OptionalFlyStringField::from_owned(None),
-                    ClassNamesField::new(),
-                    core::ptr::null_mut(),
-                    false,
-                    false,
-                ),
-                false => (
-                    (&raw const (*old_list).id).read(),
-                    (&raw const (*old_list).classes).read(),
-                    (*old_list).inline_declarations.get(),
-                    (*old_list).inline_declarations_are_shareable.get(),
-                    (*old_list).inline_declarations_were_adopted.get(),
-                ),
-            };
+            let (id, classes, inline_declarations, are_shareable, were_adopted, attr_values_external_bytes) =
+                match old_list.is_null() {
+                    true => (
+                        OptionalFlyStringField::from_owned(None),
+                        ClassNamesField::new(),
+                        core::ptr::null_mut(),
+                        false,
+                        false,
+                        0u16,
+                    ),
+                    false => (
+                        (&raw const (*old_list).id).read(),
+                        (&raw const (*old_list).classes).read(),
+                        (*old_list).inline_declarations.get(),
+                        (*old_list).inline_declarations_are_shareable.get(),
+                        (*old_list).inline_declarations_were_adopted.get(),
+                        (*old_list).attr_values_external_bytes.get(),
+                    ),
+                };
             new_list.write(ElementDataHeader {
                 size: UnsafeCell::new(size as u32),
                 capacity: UnsafeCell::new(match has_prefix {
@@ -810,7 +895,7 @@ impl ElementDataField {
                 reference_count: Cell::new(1),
                 inline_declarations_are_shareable: Cell::new(are_shareable),
                 inline_declarations_were_adopted: Cell::new(were_adopted),
-                _padding: [0; 2],
+                attr_values_external_bytes: Cell::new(attr_values_external_bytes),
                 id,
                 classes,
                 inline_declarations: Cell::new(inline_declarations),
@@ -848,8 +933,15 @@ impl ElementDataField {
     #[inline(always)]
     pub(super) unsafe fn replace_value(&self, index: usize, value: ak::Utf16String) -> ak::Utf16String {
         self.make_unique();
+        let list = self.header();
+        let attribute = &self.as_slice()[index];
+        let old_bytes = attribute.value.external_memory_size();
         // SAFETY: Guaranteed by the caller, and the attribute at `index` is in the list, which as_slice() checks.
-        unsafe { self.as_slice()[index].value.replace(value) }
+        let old = unsafe { attribute.value.replace(value) };
+        let new_bytes = attribute.value.external_memory_size();
+        // SAFETY: The list is live and uniquely owned by this element on the main thread.
+        unsafe { (*list).replace_attr_value_bytes(old_bytes, new_bytes) };
+        old
     }
 
     /// Makes room in the list for `count` more attributes than it holds.
@@ -884,10 +976,13 @@ impl ElementDataField {
         // SAFETY: Guaranteed by the caller. The list has room for one more attribute, a qualified name and a string,
         //         each a word that holds a reference, which moves into the slot after the last attribute.
         unsafe {
+            let raw_value = value.into_raw();
+            let value_bytes = super::strings::raw_external_memory_size(raw_value);
             let attribute = list.add(1).cast::<Attribute>().add(size);
             attribute.cast::<NonNull<QualifiedNameImpl>>().write(name);
-            attribute.cast::<usize>().add(1).write(value.into_raw());
+            attribute.cast::<usize>().add(1).write(raw_value);
             *(*list).size.get() += 1;
+            (*list).add_attr_value_bytes(value_bytes);
         }
     }
 
@@ -928,8 +1023,14 @@ impl ElementDataField {
             let attribute = list.add(1).cast::<Attribute>().add(index);
             let name = attribute.cast::<NonNull<QualifiedNameImpl>>().read();
             let value = attribute.cast::<usize>().add(1).read();
+            let old_bytes = super::strings::raw_external_memory_size(value);
             core::ptr::copy(attribute.add(1), attribute, count - index - 1);
             *size -= 1;
+            if *size == 0 {
+                (*list).attr_values_external_bytes.set(0);
+            } else {
+                (*list).remove_attr_value_bytes(old_bytes);
+            }
             (name, ak::Utf16String::from_raw_owned(value))
         }
     }
@@ -952,8 +1053,12 @@ impl ElementDataField {
         // SAFETY: As for take(), and the attribute at `index` takes over the references of `name` and `value`.
         unsafe {
             let attribute = list.add(1).cast::<Attribute>().add(index);
+            let new_raw = value.into_raw();
+            let new_bytes = super::strings::raw_external_memory_size(new_raw);
             let old_name = attribute.cast::<NonNull<QualifiedNameImpl>>().replace(name);
-            let old_value = attribute.cast::<usize>().add(1).replace(value.into_raw());
+            let old_value = attribute.cast::<usize>().add(1).replace(new_raw);
+            let old_bytes = super::strings::raw_external_memory_size(old_value);
+            (*list).replace_attr_value_bytes(old_bytes, new_bytes);
             (old_name, ak::Utf16String::from_raw_owned(old_value))
         }
     }
@@ -1508,11 +1613,14 @@ impl ElementCore {
             // SAFETY: The list has room for the attributes, which follow its header, and the test holds the only
             //         reference to the core.
             unsafe {
+                let value_field = StringField::for_test(value);
+                let value_bytes = value_field.external_memory_size();
                 list.add(1).cast::<Attribute>().add(index).write(Attribute {
                     name,
-                    value: StringField::for_test(value),
+                    value: value_field,
                 });
                 *(*list).size.get() += 1;
+                (*list).add_attr_value_bytes(value_bytes);
             }
         }
         self

@@ -1241,6 +1241,22 @@ impl DeclarationBlock {
         self.mutate_indexed(|data| data.remove_property(property_id))
     }
 
+    /// External memory size of this block, read without touching `RefCell` borrow flags so parallel STW GC marker
+    /// threads can measure shared inline declarations without serialising onto the main thread.
+    ///
+    /// # Safety
+    /// No thread may concurrently mutate `self` or its shared owner (guaranteed during stop-the-world GC marking).
+    #[inline]
+    pub(crate) unsafe fn external_memory_size_during_gc(&self) -> usize {
+        // SAFETY: Caller guarantees no concurrent mutation; `as_ptr()` performs no writes to RefCell borrow flags.
+        match unsafe { &*self.state.as_ptr() } {
+            DeclarationBlockState::Immutable(data) => size_of::<DeclarationBlock>().saturating_add(data.heap_bytes()),
+            DeclarationBlockState::Mutable(owner) => size_of::<DeclarationBlock>()
+                .saturating_add(size_of::<DeclarationBlockOwner>())
+                .saturating_add(unsafe { &*owner.as_ptr() }.data.heap_bytes()),
+        }
+    }
+
     fn mutate_indexed(&mut self, mutation: impl FnOnce(&mut MutableDeclarationBlock) -> bool) -> bool {
         let owner = self.owner();
         let mut owner = owner.borrow_mut();

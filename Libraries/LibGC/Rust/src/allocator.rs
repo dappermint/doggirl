@@ -528,25 +528,78 @@ impl Allocator {
         unused_bytes
     }
 
-    /// Makes every block pending sweep, after a collection marked them.
-    fn start_sweep(&self) -> usize {
+    /// Makes blocks pending sweep after a collection marked them. When `skip_fully_live` is set, non-empty blocks
+    /// with zero dead cells have their mark bits cleared immediately and skip the pending-sweep list (returning
+    /// partially full ones directly to `usable`).
+    fn start_sweep_inner(&self, skip_fully_live: bool) -> usize {
         // NB: The local free cells not handed out yet are no cells the sweep may free. The collection gave them back
         //     already, and nothing allocates during one, so this only makes sure.
         self.give_back_local_free_cells();
         let mut lists = self.lists.borrow_mut();
-        for &block in &lists.usable {
+        let Lists {
+            blocks,
+            usable,
+            pending_sweep,
+            ..
+        } = &mut *lists;
+        for &block in usable.iter() {
             // SAFETY: As in make_usable().
             unsafe { (*self.descriptor(block)).usable = false };
         }
-        lists.usable.clear();
-        let blocks = lists.blocks.clone();
-        for &block in &blocks {
+        usable.clear();
+        let word_count = self.bitmap_word_count;
+        pending_sweep.clear();
+        pending_sweep.reserve(blocks.len());
+        // NB: Blocks are swept from the end of the list, so iterating in reverse sweeps them in the order of `blocks`.
+        for &block in blocks.iter().rev() {
+            let descriptor = self.descriptor(block);
+            if skip_fully_live {
+                let allocated = self.allocated(block);
+                let mut has_dead = false;
+                let mut live = 0usize;
+                for word in 0..word_count {
+                    let alloc = allocated[word];
+                    let mark = self.mark_word(block, word).load(Ordering::Relaxed);
+                    if alloc & !mark != 0 {
+                        has_dead = true;
+                        break;
+                    }
+                    live += (alloc & mark).count_ones() as usize;
+                }
+                if !has_dead && live > 0 {
+                    for word in 0..word_count {
+                        let mark_word = self.mark_word(block, word);
+                        if mark_word.load(Ordering::Relaxed) != 0 {
+                            mark_word.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    // SAFETY: Only the owner thread accesses descriptor flags during sweep setup.
+                    unsafe {
+                        (*descriptor).pending_sweep = false;
+                        if live < self.cell_count {
+                            (*descriptor).next_free_word = (self.first_cell_index / 64) as u8;
+                            (*descriptor).usable = true;
+                            usable.push(block);
+                        }
+                    }
+                    continue;
+                }
+            }
             // SAFETY: As above.
-            unsafe { (*self.descriptor(block)).pending_sweep = true };
+            unsafe { (*descriptor).pending_sweep = true };
+            pending_sweep.push(block);
         }
-        // NB: Blocks are swept from the end of the list, so this sweeps them in the order of the list.
-        lists.pending_sweep = blocks.into_iter().rev().collect();
-        lists.pending_sweep.len()
+        pending_sweep.len()
+    }
+
+    /// Makes every block pending sweep, after a collection marked them.
+    fn start_sweep(&self) -> usize {
+        self.start_sweep_inner(false)
+    }
+
+    /// Starts an incremental sweep, skipping non-empty blocks that have no dead cells to free.
+    fn start_incremental_sweep(&self) -> usize {
+        self.start_sweep_inner(true)
     }
 
     fn sweep_next_block(&self, defer_decommit: bool, stats: &mut SweepStats) -> bool {
@@ -1107,6 +1160,18 @@ pub unsafe extern "C" fn rust_gc_allocator_give_back_local_free_cells(allocator:
 pub unsafe extern "C" fn rust_gc_allocator_start_sweep(allocator: *const Allocator) -> usize {
     // SAFETY: Forwarded from the caller.
     abort_on_panic(|| unsafe { allocator_from(allocator) }.start_sweep())
+}
+
+/// Starts an incremental sweep for the allocator, skipping non-empty blocks with no dead cells, and returns how many
+/// blocks remain pending sweep.
+///
+/// # Safety
+///
+/// As for allocator_from().
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_gc_allocator_start_incremental_sweep(allocator: *const Allocator) -> usize {
+    // SAFETY: Forwarded from the caller.
+    abort_on_panic(|| unsafe { allocator_from(allocator) }.start_incremental_sweep())
 }
 
 /// Sweeps the next block that is pending sweep, if there is one, and returns whether there was.
@@ -1802,5 +1867,64 @@ mod tests {
         assert_eq!(stats.collected_cells, 2);
         assert_eq!(stats.freed_blocks, 1);
         assert_eq!(DROPPED_CELLS.load(AtomicOrdering::Relaxed), 20);
+    }
+
+    #[test]
+    fn incremental_sweep_skips_fully_live_blocks_and_clears_marks() {
+        let heap = TestHeap::new(64);
+        let cell_count = heap.allocator().cell_count;
+        // Fill one full block and allocate a few cells in a second partially-full block.
+        let full_block_cells: Vec<usize> = (0..cell_count).map(|_| heap.allocate()).collect();
+        let partial_block_cells: Vec<usize> = (0..5).map(|_| heap.allocate()).collect();
+        // Force a third block with a dead cell.
+        let rest_of_second: Vec<usize> = (5..cell_count).map(|_| heap.allocate()).collect();
+        let dead_block_cells: Vec<usize> = (0..4).map(|_| heap.allocate()).collect();
+
+        heap.allocator().give_back_local_free_cells();
+        // Mark all cells in blocks 1 and 2, and only 2 of 4 in block 3.
+        for &cell in full_block_cells
+            .iter()
+            .chain(partial_block_cells.iter())
+            .chain(rest_of_second.iter())
+        {
+            heap.mark(cell);
+        }
+        heap.mark(dead_block_cells[0]);
+        heap.mark(dead_block_cells[2]);
+
+        // Only block 3 has dead cells, so blocks 1 and 2 are skipped immediately.
+        let pending = heap.allocator().start_incremental_sweep();
+        assert_eq!(pending, 1);
+        // Mark bits on skipped blocks must already be cleared.
+        let block1 = full_block_cells[0] & !(BLOCK_SIZE - 1);
+        let block2 = partial_block_cells[0] & !(BLOCK_SIZE - 1);
+        for word in 0..heap.allocator().bitmap_word_count {
+            assert_eq!(heap.allocator().mark_word(block1, word).load(Ordering::Relaxed), 0);
+            assert_eq!(heap.allocator().mark_word(block2, word).load(Ordering::Relaxed), 0);
+        }
+
+        let mut stats = SweepStats::default();
+        while heap.allocator().sweep_next_block(true, &mut stats) {}
+        assert_eq!(stats.swept_blocks, 1);
+        assert_eq!(stats.collected_cells, 2);
+
+        // Now mark only the 2 surviving cells in block 3 (which is partially full with 0 dead cells) and all in 1 & 2.
+        heap.allocator().give_back_local_free_cells();
+        for &cell in full_block_cells
+            .iter()
+            .chain(partial_block_cells.iter())
+            .chain(rest_of_second.iter())
+        {
+            heap.mark(cell);
+        }
+        heap.mark(dead_block_cells[0]);
+        heap.mark(dead_block_cells[2]);
+        let pending = heap.allocator().start_incremental_sweep();
+        assert_eq!(pending, 0);
+        // Partially full block 3 must have been returned to `usable` so the next allocation reuses it without creating a new block.
+        assert_eq!(heap.allocator().lists.borrow().blocks.len(), 3);
+        let reused = heap.allocate();
+        assert_eq!(reused & !(BLOCK_SIZE - 1), dead_block_cells[0] & !(BLOCK_SIZE - 1));
+        assert_eq!(heap.allocator().lists.borrow().blocks.len(), 3);
     }
 }

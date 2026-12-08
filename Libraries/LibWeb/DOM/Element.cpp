@@ -462,10 +462,15 @@ size_t Element::external_memory_size() const
     size_t list_size = m_element_core.data.allocation_size();
     if (auto const* declarations = m_element_core.data.inline_declarations())
         list_size = JS::saturating_add_external_memory_size(list_size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(declarations));
-    for (auto const& attribute : m_element_core.data.span())
-        list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
+    if (auto cached_attr_bytes = m_element_core.data.cached_attribute_values_external_memory_size(); cached_attr_bytes.has_value()) {
+        list_size = JS::saturating_add_external_memory_size(list_size, *cached_attr_bytes);
+    } else {
+        for (auto const& attribute : m_element_core.data.span())
+            list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
+    }
     // NB: Elements that share a list each answer for their share of it.
-    return JS::saturating_add_external_memory_size(size, list_size / m_element_core.data.holder_count());
+    auto holders = m_element_core.data.holder_count();
+    return JS::saturating_add_external_memory_size(size, holders > 1 ? list_size / holders : list_size);
 }
 
 // https://dom.spec.whatwg.org/#dom-element-getattribute

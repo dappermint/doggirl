@@ -2412,7 +2412,7 @@ void Heap::start_incremental_sweep()
     // and don't need sweeping.
     size_t total_blocks = 0;
     for (auto& allocator : m_all_cell_allocators) {
-        auto blocks = FFI::rust_gc_allocator_start_sweep(allocator.rust_allocator({}));
+        auto blocks = FFI::rust_gc_allocator_start_incremental_sweep(allocator.rust_allocator({}));
         total_blocks += blocks;
         if (blocks)
             m_allocators_to_sweep.append(allocator);
@@ -2489,13 +2489,15 @@ void Heap::sweep_in_step_with_allocation()
     if (!m_incremental_sweep_active || is_gc_deferred())
         return;
 
-    // Keep the share of blocks swept ahead of the share of the allocation allowance used since the collection. The
-    // allowance comes from the smallest threshold that the cells this collection found alive can give, since the
-    // threshold itself is only updated once the sweep is done. A collection that something asked for does not reset
-    // the bytes allocated towards the threshold, so this counts from the end of the collection instead.
+    // Keep the share of blocks swept ahead of the share of the current allocation threshold used since the collection.
+    // Pacing against `m_gc_bytes_threshold` avoids synchronous mid-suite finish-all bursts on fast-allocating pages
+    // where the real budget is far above `max(m_marked_cell_bytes * 2, GC_MIN_BYTES_THRESHOLD)`, while still finishing
+    // before the threshold can trigger the next collection and update the budget.
     static_assert(GC_MIN_GROWTH_FACTOR == 2.0);
-    auto smallest_threshold = max(m_marked_cell_bytes * 2, GC_MIN_BYTES_THRESHOLD);
-    auto allowance = max(smallest_threshold / GC_SWEEP_ALLOCATION_SHARE_DENOMINATOR, static_cast<size_t>(1));
+    auto pacing_threshold = m_gc_bytes_threshold < NumericLimits<size_t>::max()
+        ? m_gc_bytes_threshold
+        : max(m_marked_cell_bytes * 2, GC_MIN_BYTES_THRESHOLD);
+    auto allowance = max(pacing_threshold / GC_SWEEP_ALLOCATION_SHARE_DENOMINATOR, static_cast<size_t>(1));
     auto allocated_since_last = m_total_allocated_bytes > m_total_allocated_bytes_at_last_collection
         ? m_total_allocated_bytes - m_total_allocated_bytes_at_last_collection
         : 0;

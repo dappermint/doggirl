@@ -118,20 +118,31 @@ impl OptionalFlyStringField {
 #[repr(transparent)]
 pub struct StringField(UnsafeCell<usize>);
 
+/// The size of the memory outside the heap that the string whose raw word is `raw` holds, as
+/// JS::utf16_string_external_memory_size() measures it.
+///
+/// # Safety
+///
+/// `raw` must be zero or the raw word of a live AK::Utf16String.
+#[inline(always)]
+pub(super) unsafe fn raw_external_memory_size(raw: usize) -> usize {
+    if raw == 0 || raw & ak::SHORT_STRING_FLAG != 0 {
+        return 0;
+    }
+    // SAFETY: Guaranteed by the caller.
+    match unsafe { ak::utf16_string_units(&raw) } {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
+        Utf16StringUnits::Utf16(units) => units.len().saturating_mul(size_of::<u16>()),
+    }
+}
+
 impl StringField {
     /// The size of the memory outside the heap that the string holds, as JS::utf16_string_external_memory_size()
     /// measures it: that of its code units, where it keeps them in an allocation of its own.
     #[inline(always)]
     pub(super) fn external_memory_size(&self) -> usize {
         // SAFETY: C++ does not write the field while Rust borrows it.
-        let raw = unsafe { *self.0.get() };
-        if raw == 0 || raw & ak::SHORT_STRING_FLAG != 0 {
-            return 0;
-        }
-        match self.units() {
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-            Utf16StringUnits::Utf16(units) => units.len().saturating_mul(size_of::<u16>()),
-        }
+        unsafe { raw_external_memory_size(*self.0.get()) }
     }
 
     /// The string's code units, where the string keeps them.
