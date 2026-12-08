@@ -1621,40 +1621,38 @@ namespace {
 //               another.
 class RecentLongStrings {
 public:
-    template<typename CodeUnit, typename MakeString>
-    Utf16String find_or_make(ReadonlySpan<CodeUnit> code_units, MakeString&& make_string)
+    static RecentLongStrings& the()
     {
-        if constexpr (sizeof(CodeUnit) == 1) {
-            if (code_units.size() > AK::Detail::MAX_SHORT_STRING_BYTE_COUNT) {
-                // OPTIMIZATION: The code units of each string are kept beside it, so that a string of another length
-                //               is passed over with one compare, and one of the same length is compared without
-                //               looking at how the string is stored.
-                // OPTIMIZATION: Strings that differ often have the same length and the same start, as the titles and
-                //               the identifiers of the items of a list do, so the last code units of each string are
-                //               kept beside it as one word, and a string that differs there is passed over without a
-                //               look at the rest.
-                // OPTIMIZATION: Each string has one slot, picked by a hash of its length and its last code units. So a
-                //               string that markup gives once, such as an identifier, takes the place of the string in
-                //               its own slot alone, and the strings that markup repeats mostly stay in theirs.
-                auto last_code_units = last_code_units_of(code_units);
-                auto index = slot_index(last_code_units, code_units.size());
-                if (m_last_code_units[index] == last_code_units && m_code_units[index] == code_units)
-                    return m_strings[index];
-                auto string = make_string();
-                m_strings[index] = string;
-                auto view = m_strings[index].utf16_view();
-                m_code_units[index] = view.has_latin1_storage() ? view.latin1_span() : ReadonlyBytes {};
-                // NB: A string that is not stored at one byte per code unit has no code units here, and is never found.
-                m_last_code_units[index] = last_code_units;
-                return string;
-            }
+        static thread_local NeverDestroyed<RecentLongStrings> strings;
+        return *strings;
+    }
+
+    template<typename CodeUnit, typename MakeString>
+    Utf16String find_or_make(ReadonlySpan<CodeUnit> code_units, IsKnownToBeASCII is_ascii, MakeString&& make_string)
+    {
+        bool const can_cache = (sizeof(CodeUnit) == 1 || is_ascii == IsKnownToBeASCII::Yes)
+            && code_units.size() > AK::Detail::MAX_SHORT_STRING_BYTE_COUNT
+            && code_units.size() <= max_cached_length;
+        if (can_cache) {
+            auto last_code_units = last_code_units_of(code_units);
+            auto index = slot_index(last_code_units, code_units.size());
+            if (m_last_code_units[index] == last_code_units && code_units_equal(m_code_units[index], code_units))
+                return m_strings[index];
+            auto string = make_string();
+            m_strings[index] = string;
+            auto view = m_strings[index].utf16_view();
+            m_code_units[index] = view.has_latin1_storage() ? view.latin1_span() : ReadonlyBytes {};
+            // NB: A string that is not stored at one byte per code unit has no code units here, and is never found.
+            m_last_code_units[index] = last_code_units;
+            return string;
         }
         return make_string();
     }
 
 private:
-    static constexpr size_t slot_count_bits = 4;
+    static constexpr size_t slot_count_bits = 7;
     static constexpr size_t slot_count = 1 << slot_count_bits;
+    static constexpr size_t max_cached_length = 128;
 
     // NB: The strings looked up here are longer than a short string, which is at least a word.
     static u64 last_code_units_of(ReadonlyBytes code_units)
@@ -1663,6 +1661,48 @@ private:
         u64 last_code_units;
         __builtin_memcpy(&last_code_units, code_units.data() + code_units.size() - sizeof(u64), sizeof(u64));
         return last_code_units;
+    }
+
+    static u64 last_code_units_of(ReadonlySpan<char16_t> code_units)
+    {
+        static_assert(AK::Detail::MAX_SHORT_STRING_BYTE_COUNT + 1 >= sizeof(u64));
+        u8 bytes[sizeof(u64)];
+        auto tail = code_units.slice(code_units.size() - sizeof(u64), sizeof(u64));
+        for (size_t i = 0; i < sizeof(u64); ++i)
+            bytes[i] = static_cast<u8>(tail[i]);
+        u64 last_code_units;
+        __builtin_memcpy(&last_code_units, bytes, sizeof(u64));
+        return last_code_units;
+    }
+
+    static bool code_units_equal(ReadonlyBytes cached, ReadonlyBytes input)
+    {
+        return cached == input;
+    }
+
+    static bool code_units_equal(ReadonlyBytes cached, ReadonlySpan<char16_t> input)
+    {
+        if (cached.size() != input.size())
+            return false;
+        size_t i = 0;
+#if ARCH(AARCH64)
+        while (i + 16 <= input.size()) {
+            uint8x16_t c = vld1q_u8(cached.data() + i);
+            uint16x8_t lo = vmovl_u8(vget_low_u8(c));
+            uint16x8_t hi = vmovl_u8(vget_high_u8(c));
+            uint16x8_t in_lo = vld1q_u16(reinterpret_cast<u16 const*>(input.data() + i));
+            uint16x8_t in_hi = vld1q_u16(reinterpret_cast<u16 const*>(input.data() + i + 8));
+            uint16x8_t diff = vorrq_u16(veorq_u16(lo, in_lo), veorq_u16(hi, in_hi));
+            if (vmaxvq_u16(diff) != 0)
+                return false;
+            i += 16;
+        }
+#endif
+        for (; i < input.size(); ++i) {
+            if (static_cast<u16>(cached[i]) != static_cast<u16>(input[i]))
+                return false;
+        }
+        return true;
     }
 
     static size_t slot_index(u64 last_code_units, size_t length)
@@ -1706,14 +1746,15 @@ public:
     }
 
     // Builds the nodes for parsing in context, and appends the ones without a parent to top_level_nodes.
-    void build_into_detached_nodes(DOM::Element& context, GC::RootVector<GC::Ref<DOM::Node>>& top_level_nodes) const
+    void build_into_detached_nodes(DOM::Element& context, GC::RootVector<GC::Ref<DOM::Node>>& top_level_nodes, void* shared_element_data_cache = nullptr) const
     {
         auto& document = context.document();
         auto registry = look_up_a_custom_element_registry(context);
         // OPTIMIZATION: What the registry gives each element is found once.
         auto new_element_registry = DOM::new_element_registry(document, registry);
         // OPTIMIZATION: Elements with the same attributes share one attribute list, which the document keeps for them.
-        auto* shared_element_data_cache = document.shared_element_data_cache_for_parser();
+        if (!shared_element_data_cache)
+            shared_element_data_cache = document.shared_element_data_cache_for_parser();
         GC::RootVector<GC::Ref<DOM::Node>, 32> parents;
         // OPTIMIZATION: Each parent is an element made here, which takes any child and is not connected, and each node is
         //               new and has no parent or children yet, so the node is linked without checking those, and
@@ -1727,7 +1768,7 @@ public:
         };
 
         auto& whitespace_strings = newline_then_spaces_strings();
-        RecentLongStrings recent_long_strings;
+        auto& recent_long_strings = RecentLongStrings::the();
 
         // OPTIMIZATION: Markup repeats a few tag names, so the element interface for each one is found once. The scanner
         //               numbers the tag names of the fragment, and an element is made from the interface with the
@@ -1795,7 +1836,7 @@ public:
                     for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
                         auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
                         auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
-                            return recent_long_strings.find_or_make(code_units, [&] { return utf16_string_from_span(code_units, is_ascii); });
+                            return recent_long_strings.find_or_make(code_units, is_ascii, [&] { return utf16_string_from_span(code_units, is_ascii); });
                         });
                         attribute_names.append(qualified_attribute_name(attribute));
                         attribute_values.append(move(value).into_raw());
@@ -1830,7 +1871,7 @@ public:
                         return newline_then_spaces_string(whitespace_strings, operation.length);
                     auto is_ascii = operation.is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
                     return with_code_units(operation.start, operation.length, [&](auto code_units) {
-                        return recent_long_strings.find_or_make(code_units, [&] { return utf16_string_from_span(code_units, is_ascii); });
+                        return recent_long_strings.find_or_make(code_units, is_ascii, [&] { return utf16_string_from_span(code_units, is_ascii); });
                     });
                 }();
                 // OPTIMIZATION: Text in an element is made and appended to it in one call.
@@ -1917,7 +1958,7 @@ bool HTMLParser::try_parse_html_fragment_fast_into_detached_nodes(DOM::Element& 
     return true;
 }
 
-bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View input)
+bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View input, Optional<Utf16String> owned_source, void* shared_element_data_cache)
 {
     // OPTIMIZATION: Markup without a doctype whose content is in the fragment fast path's subset of in-body markup,
     //               such as a template given to DOMParser, gets the same document as from the tree builder: the
@@ -1943,7 +1984,7 @@ bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View inpu
 
     // NB: These are what creating the parser for a decoded string and running it would have set.
     document.set_encoding("UTF-8"_utf16);
-    document.set_source(Utf16String::from_utf16(input));
+    document.set_source(owned_source.has_value() ? owned_source.release_value() : Utf16String::from_utf16(input));
     document.set_quirks_mode(DOM::QuirksMode::Yes);
 
     auto registry = look_up_a_custom_element_registry(document);
@@ -1958,7 +1999,7 @@ bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View inpu
     VERIFY(can_parse_fragment_fast_in_context(body));
 
     GC::RootVector<GC::Ref<DOM::Node>> body_children;
-    scanned_content->build_into_detached_nodes(*body, body_children);
+    scanned_content->build_into_detached_nodes(*body, body_children, shared_element_data_cache);
     for (auto child : body_children)
         insert_node_for_parser(body, child, nullptr);
 

@@ -10095,14 +10095,14 @@ void Document::set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclara
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parse-html-from-a-string
-void Document::parse_html_from_a_string(Utf16View html, HTML::SanitizerConfiguration const* configuration)
+void Document::parse_html_from_a_string(Utf16View html, HTML::SanitizerConfiguration const* configuration, Optional<Utf16String> owned_source, void* shared_element_data_cache)
 {
     // 1. Set document's type to "html".
     set_document_type(DOM::Document::Type::HTML);
 
     // OPTIMIZATION: Simple markup builds the document directly, without a parser.
     // NB: This does not sanitize, so it is never used with a sanitizer configuration.
-    if (!configuration && HTML::HTMLParser::try_parse_document_fast(*this, html))
+    if (!configuration && HTML::HTMLParser::try_parse_document_fast(*this, html, move(owned_source), shared_element_data_cache))
         return;
 
     // 2. Let parser be a new HTML parser whose allow declarative shadow roots is document's allow declarative shadow
@@ -11702,10 +11702,11 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(HTML::Environment
     //    false.
     auto sanitizer_config = TRY(HTML::get_a_sanitizer_config_from_options(HTML::to_sanitizer_options(compliant_options), HTML::SanitizerSafety::Unsafe));
 
-    // 5. Parse HTML from a string given document, compliantHTML, and sanitizerConfig.
-    document->parse_html_from_a_string(compliant_html.utf16_view(), sanitizer_config.has_value() ? &*sanitizer_config : nullptr);
-
     auto& associated_document = window->associated_document();
+
+    // 5. Parse HTML from a string given document, compliantHTML, and sanitizerConfig.
+    document->parse_html_from_a_string(compliant_html.utf16_view(), sanitizer_config.has_value() ? &*sanitizer_config : nullptr, compliant_html, associated_document.shared_element_data_cache_for_parser());
+
     document->set_origin(associated_document.origin());
 
     // 6. Return document.

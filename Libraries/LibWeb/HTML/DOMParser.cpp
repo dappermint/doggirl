@@ -56,7 +56,7 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(Enviro
         document->set_document_type(DOM::Document::Type::HTML);
 
         // 1. Parse HTML from a string given document and compliantString.
-        document->parse_html_from_a_string(compliant_string.utf16_view());
+        document->parse_html_from_a_string(compliant_string.utf16_view(), nullptr, compliant_string, associated_document.shared_element_data_cache_for_parser());
     } else {
         // -> Otherwise
         document = DOM::Document::create(associated_document.page(), associated_document.relevant_global_event_target(), associated_document.url());

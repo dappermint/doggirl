@@ -1669,7 +1669,7 @@ public:
     Vector<GC::Root<Range>> find_matching_text(Utf16View, CaseSensitivity);
     GC::Ptr<Range> find_first_matching_text(Utf16View, CaseSensitivity, Optional<BoundaryPoint> const& search_start);
 
-    void parse_html_from_a_string(Utf16View, HTML::SanitizerConfiguration const* = nullptr);
+    void parse_html_from_a_string(Utf16View, HTML::SanitizerConfiguration const* = nullptr, Optional<Utf16String> owned_source = {}, void* shared_element_data_cache = nullptr);
 
     // The DevTools console of the document, a cell of the Rust bindings (see HTML/Scripting/DevToolsConsole.h), or
     // null until the document is first active.
