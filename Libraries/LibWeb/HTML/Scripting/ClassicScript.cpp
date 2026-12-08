@@ -18,7 +18,7 @@ bool web_html_run_a_classic_script_for_string_result(ClassicScript&, FlatPtr* re
 
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs.
 void web_html_create_classic_script_record(ClassicScript&, EnvironmentSettingsObject&, FlatPtr display_filename, FlatPtr source, size_t source_line_number, bool is_inline_source);
-void web_html_create_classic_script_record_from_compilation(ClassicScript&, EnvironmentSettingsObject&, FlatPtr display_filename, ScriptCompilationState*);
+void web_html_create_classic_script_record_from_compilation(ClassicScript&, EnvironmentSettingsObject&, FlatPtr display_filename, ScriptCompilationState*, bool is_inline_source);
 }
 
 GC_DEFINE_ALLOCATOR(ClassicScript);
@@ -58,14 +58,14 @@ GC::Ref<ClassicScript> ClassicScript::create(ByteString filename, Utf16String so
 
 // NB: This creates a classic script from a finished compilation of its source, which the Rust bindings turn into the
 //     script's record.
-GC::Ref<ClassicScript> ClassicScript::create_from_compilation(ByteString filename, ScriptCompilation compilation, EnvironmentSettingsObject& settings, URL::URL base_url, MutedErrors muted_errors)
+GC::Ref<ClassicScript> ClassicScript::create_from_compilation(ByteString filename, ScriptCompilation compilation, EnvironmentSettingsObject& settings, URL::URL base_url, MutedErrors muted_errors, ScriptRegistry::IsInlineSource is_inline_source)
 {
     if (muted_errors == MutedErrors::Yes)
         base_url = URL::about_blank();
 
     auto script = GC::Heap::the().allocate<ClassicScript>(move(base_url), move(filename), settings);
     script->m_muted_errors = muted_errors;
-    web_html_create_classic_script_record_from_compilation(*script, settings, script->display_filename().raw_identity(), move(compilation).release_to_rust());
+    web_html_create_classic_script_record_from_compilation(*script, settings, script->display_filename().raw_identity(), move(compilation).release_to_rust(), is_inline_source == ScriptRegistry::IsInlineSource::Yes);
     return script;
 }
 

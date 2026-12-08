@@ -16,18 +16,46 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 
 use ak::{Utf16String, Utf16StringUnits};
 use libjs_rust::api::{EmbedderCompiledProgram, EmbedderProgram, ProgramType, SourceCode};
 
 use crate::bindings::lent_string::LentUtf16String;
 
-const COMPILED_SCRIPT_CACHE_SIZE_LIMIT: usize = 8 * 1024 * 1024;
+const COMPILED_SCRIPT_CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024;
+
+#[inline(always)]
+fn wymix(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    let mut array = [0u8; 8];
+    array.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(array)
+}
+
+fn fingerprint_secret() -> &'static [u64; 4] {
+    static SECRET: OnceLock<[u64; 4]> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        let mut raw = [0u8; 32];
+        libcrypto_rust::fill_with_random(&mut raw).expect("the system provides random bytes");
+        [
+            read_u64_le(&raw[0..8]) | 1,
+            read_u64_le(&raw[8..16]) | 1,
+            read_u64_le(&raw[16..24]) | 1,
+            read_u64_le(&raw[24..32]) | 1,
+        ]
+    })
+}
 
 /// What tells the source text of an entry apart from other text, without keeping the text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
-    sha256_digest: [u8; 32],
+    digest: [u8; 32],
     length_in_code_units: usize,
     // NB: The same text in another storage width only misses the cache.
     is_wide: bool,
@@ -43,10 +71,54 @@ impl Fingerprint {
                 true,
             ),
         };
-        let digest =
-            libcrypto_rust::sha_digest(libcrypto_rust::ShaHashKind::Sha256, bytes).expect("SHA-256 digests any input");
+        let secret = fingerprint_secret();
+        let byte_len = bytes.len() as u64;
+        let mut lane0 = secret[0] ^ if is_wide { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+        let mut lane1 = secret[1] ^ byte_len;
+        let mut lane2 = secret[2];
+        let mut lane3 = secret[3];
+
+        let mut chunks64 = bytes.chunks_exact(64);
+        for chunk in &mut chunks64 {
+            lane0 = wymix(read_u64_le(&chunk[0..8]) ^ secret[0], read_u64_le(&chunk[8..16]) ^ lane0);
+            lane1 = wymix(read_u64_le(&chunk[16..24]) ^ secret[1], read_u64_le(&chunk[24..32]) ^ lane1);
+            lane2 = wymix(read_u64_le(&chunk[32..40]) ^ secret[2], read_u64_le(&chunk[40..48]) ^ lane2);
+            lane3 = wymix(read_u64_le(&chunk[48..56]) ^ secret[3], read_u64_le(&chunk[56..64]) ^ lane3);
+        }
+        let mut rem = chunks64.remainder();
+        while rem.len() >= 16 {
+            lane0 = wymix(read_u64_le(&rem[0..8]) ^ secret[0], read_u64_le(&rem[8..16]) ^ lane0);
+            lane1 = wymix(read_u64_le(&rem[8..16]) ^ secret[1], lane1);
+            rem = &rem[16..];
+        }
+        if rem.len() >= 8 {
+            lane2 = wymix(read_u64_le(&rem[0..8]) ^ secret[2], lane2);
+            rem = &rem[8..];
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            lane3 = wymix(u64::from_le_bytes(tail) ^ secret[3], lane3);
+        }
+
+        let mixed_even = lane0 ^ lane2;
+        let mixed_odd = lane1 ^ lane3;
+        let d0 = wymix(mixed_even ^ byte_len, mixed_odd ^ secret[0]);
+        let d1 = wymix(
+            mixed_odd ^ if is_wide { 0xbf58_476d_1ce4_e5b9 } else { 0x94d0_49bb_1331_11eb },
+            d0 ^ secret[3],
+        );
+        let d2 = wymix(lane0 ^ d1, lane1 ^ secret[1]);
+        let d3 = wymix(lane2 ^ d2, lane3 ^ secret[2]);
+
+        let mut digest = [0u8; 32];
+        digest[0..8].copy_from_slice(&d0.to_le_bytes());
+        digest[8..16].copy_from_slice(&d1.to_le_bytes());
+        digest[16..24].copy_from_slice(&d2.to_le_bytes());
+        digest[24..32].copy_from_slice(&d3.to_le_bytes());
+
         Self {
-            sha256_digest: digest.try_into().expect("a SHA-256 digest has 32 bytes"),
+            digest,
             length_in_code_units: source_text.length_in_code_units(),
             is_wide,
         }
@@ -61,6 +133,7 @@ struct CacheKey {
     url_without_fragment: Vec<u16>,
     is_module: bool,
     line_number_offset: usize,
+    inline_source_hash: u64,
 }
 
 impl CacheKey {
@@ -69,12 +142,14 @@ impl CacheKey {
         url_without_fragment: &Utf16String,
         is_module: bool,
         line_number_offset: usize,
+        inline_source_hash: u64,
     ) -> Self {
         Self {
             partition: partition.to_utf16().into_owned(),
             url_without_fragment: url_without_fragment.to_utf16().into_owned(),
             is_module,
             line_number_offset,
+            inline_source_hash,
         }
     }
 }
@@ -160,7 +235,7 @@ impl CompiledScriptCache {
         // NB: The JIT hints of the program outlive its entry, and a program compiled from the same text in the same
         //     partition finds them again, however large it is.
         let partition: Vec<u8> = key.partition.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-        program.set_jit_hint_source(&partition, &fingerprint.sha256_digest);
+        program.set_jit_hint_source(&partition, &fingerprint.digest);
 
         // NB: Do not pin multi-megabyte bundles in the cache; their top-level code and precompiled IIFE bytecode would
         //     otherwise stay alive even after the page finishes executing them and code flushing runs.
@@ -189,8 +264,6 @@ impl CompiledScriptCache {
         };
         entry.linked_source_codes.retain(|linked| linked.strong_count() > 0);
         entry.linked_source_codes.push(Rc::downgrade(source_code));
-        // NB: The entry was just linked, so it is never the one to go here, however much it has grown.
-        self.evict_until_within_limit(Some(key));
     }
 
     fn clear(&mut self) {
@@ -278,11 +351,12 @@ impl ScriptCompilation {
         self.source_code = Some(source_code);
     }
 
-    /// The program and the source code it came from, once the compilation finished.
-    pub(crate) fn into_program(self) -> (EmbedderProgram, Rc<SourceCode>) {
+    /// The program, source code, and starting line number offset, once the compilation finished.
+    pub(crate) fn into_program(self) -> (EmbedderProgram, Rc<SourceCode>, usize) {
         (
             self.program.expect("a finished compilation has a program"),
             self.source_code.expect("a finished compilation has source code"),
+            self.line_number_offset,
         )
     }
 }
@@ -321,6 +395,7 @@ pub extern "C" fn web_html_script_compilation_start(
     has_cache_key: bool,
     cache_partition: Utf16String,
     cache_url_without_fragment: Utf16String,
+    cache_inline_source_hash: u64,
 ) -> *mut ScriptCompilation {
     let cache_key = has_cache_key.then(|| {
         CacheKey::new(
@@ -328,6 +403,7 @@ pub extern "C" fn web_html_script_compilation_start(
             &cache_url_without_fragment,
             is_module,
             line_number_offset,
+            cache_inline_source_hash,
         )
     });
     let mut compilation = ScriptCompilation {
@@ -452,12 +528,14 @@ pub extern "C" fn web_html_compiled_script_cache_contains(
     url_without_fragment: LentUtf16String,
     is_module: bool,
     line_number_offset: usize,
+    inline_source_hash: u64,
 ) -> bool {
     let key = CacheKey::new(
         &partition.to_utf16_string(),
         &url_without_fragment.to_utf16_string(),
         is_module,
         line_number_offset,
+        inline_source_hash,
     );
     CompiledScriptCache::with(|cache| cache.entries.contains_key(&key))
 }

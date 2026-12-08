@@ -320,10 +320,11 @@ pub unsafe extern "C" fn web_html_create_classic_script_record_from_compilation(
     settings_object: NonNull<c_void>,
     display_filename: LentUtf16String,
     compilation: *mut ScriptCompilation,
+    is_inline_source: bool,
 ) {
     let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live script and its live settings object, and gives up the compilation.
-    let (new_script, (program, source_code)) = unsafe {
+    let (new_script, (program, source_code, source_line_number)) = unsafe {
         (
             NewScript::new(script, settings_object, display_filename),
             take_compilation_from_abi(compilation).into_program(),
@@ -337,7 +338,7 @@ pub unsafe extern "C" fn web_html_create_classic_script_record_from_compilation(
         &new_script.filename(),
         host_defined_slot(script),
     );
-    set_classic_script_record(vm, &new_script, result, false, 1);
+    set_classic_script_record(vm, &new_script, result, is_inline_source, source_line_number);
 }
 
 /// Steps 7 to 10 of creating a JavaScript module script, given the result of ParseModule or of turning a program into
@@ -430,7 +431,7 @@ pub unsafe extern "C" fn web_html_create_javascript_module_script_record_from_co
 ) {
     let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live script and its live settings object, and gives up the compilation.
-    let (new_script, (program, source_code)) = unsafe {
+    let (new_script, (program, source_code, _)) = unsafe {
         (
             NewScript::new(script, settings_object, display_filename),
             take_compilation_from_abi(compilation).into_program(),

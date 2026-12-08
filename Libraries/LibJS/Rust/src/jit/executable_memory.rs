@@ -133,6 +133,9 @@ struct Chunk {
     size: usize,
     /// Whether the protection key guards writes to the chunk.
     has_protection_key: bool,
+    /// Bitset of pages in this chunk that were released back to the OS via `release_pages()`.
+    #[cfg(target_os = "macos")]
+    released_pages: Vec<u64>,
 }
 
 impl Chunk {
@@ -151,10 +154,12 @@ impl Chunk {
                 )
             };
             assert!(chunk != libc::MAP_FAILED, "mapping JIT code memory failed");
+            let page_count = size.div_ceil(page_size());
             Self {
                 start: chunk.cast(),
                 size,
                 has_protection_key: false,
+                released_pages: vec![0; page_count.div_ceil(64)],
             }
         }
         #[cfg(windows)]
@@ -221,13 +226,28 @@ impl Chunk {
     }
 
     /// Gives the memory of the pages from `start` to `end` back to the system. They hold no code.
-    fn release_pages(&self, start: usize, end: usize) {
+    fn release_pages(&mut self, start: usize, end: usize) {
         #[cfg(target_os = "macos")]
         {
-            // NB: Unlike MADV_DONTNEED, this takes the pages out of the process's footprint right away.
-            // SAFETY: The pages lie in the chunk, and no code runs in them.
-            let result = unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_FREE_REUSABLE) };
-            assert_eq!(result, 0, "releasing JIT code memory failed");
+            let ps = page_size();
+            let chunk_start = self.start as usize;
+            let first_page = (start - chunk_start) / ps;
+            let last_page_excl = (end - chunk_start) / ps;
+            let mut any_newly_released = false;
+            for page in first_page..last_page_excl {
+                let word = &mut self.released_pages[page / 64];
+                let bit = 1u64 << (page % 64);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    any_newly_released = true;
+                }
+            }
+            if any_newly_released {
+                // NB: Unlike MADV_DONTNEED, this takes the pages out of the process's footprint right away.
+                // SAFETY: The pages lie in the chunk, and no code runs in them.
+                let result = unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_FREE_REUSABLE) };
+                assert_eq!(result, 0, "releasing JIT code memory failed");
+            }
         }
         #[cfg(windows)]
         // SAFETY: The pages lie in the chunk, and no code runs in them.
@@ -243,21 +263,42 @@ impl Chunk {
     }
 
     /// Takes back the released pages among those that code from `start` for `size` bytes is about to be written to.
-    fn reuse_pages(&self, start: *mut u8, size: usize) {
+    fn reuse_pages(&mut self, start: *mut u8, size: usize) {
         // NB: Elsewhere, writing a released page gets it back.
         #[cfg(target_os = "macos")]
         {
-            let page_start = start as usize & !(page_size() - 1);
-            let page_end = align_up(start as usize + size, page_size());
-            // SAFETY: The pages lie in the chunk.
-            let result = unsafe {
-                libc::madvise(
-                    page_start as *mut libc::c_void,
-                    page_end - page_start,
-                    libc::MADV_FREE_REUSE,
-                )
-            };
-            assert_eq!(result, 0, "reusing JIT code memory failed");
+            let ps = page_size();
+            let chunk_start = self.start as usize;
+            let page_start = start as usize & !(ps - 1);
+            let page_end = align_up(start as usize + size, ps);
+            let first_page = (page_start - chunk_start) / ps;
+            let last_page_excl = (page_end - chunk_start) / ps;
+            let mut reuse_first: Option<usize> = None;
+            let mut reuse_last_excl = 0usize;
+            for page in first_page..last_page_excl {
+                let word = &mut self.released_pages[page / 64];
+                let bit = 1u64 << (page % 64);
+                if (*word & bit) != 0 {
+                    *word &= !bit;
+                    if reuse_first.is_none() {
+                        reuse_first = Some(page);
+                    }
+                    reuse_last_excl = page + 1;
+                }
+            }
+            if let Some(first) = reuse_first {
+                let advise_start = chunk_start + first * ps;
+                let advise_len = (reuse_last_excl - first) * ps;
+                // SAFETY: The pages lie in the chunk.
+                let result = unsafe {
+                    libc::madvise(
+                        advise_start as *mut libc::c_void,
+                        advise_len,
+                        libc::MADV_FREE_REUSE,
+                    )
+                };
+                assert_eq!(result, 0, "reusing JIT code memory failed");
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (start, size);
@@ -485,9 +526,22 @@ impl CodeAllocator {
         let chunk = Chunk::map(CHUNK_SIZE.max(align_up(CHUNK_HEADER_SIZE + size, page_size())));
         let start = chunk.start.wrapping_add(CHUNK_HEADER_SIZE);
         let code_size = chunk.size - CHUNK_HEADER_SIZE;
+        let chunk_index = self.chunks.len();
         self.chunks.push(chunk);
         if code_size > size {
-            self.free(start.wrapping_add(size), code_size - size);
+            // NB: A freshly mapped chunk has untouched pages; insert its remainder directly instead of calling
+            //     `free()`, which would issue `madvise(MADV_FREE_REUSABLE)` on pages that were never resident.
+            let tail_start = start.wrapping_add(size);
+            let tail_size = code_size - size;
+            let index = self.free_blocks.partition_point(|block| block.start < tail_start);
+            self.free_blocks.insert(
+                index,
+                FreeBlock {
+                    start: tail_start,
+                    size: tail_size,
+                    chunk: chunk_index,
+                },
+            );
         }
         start
     }

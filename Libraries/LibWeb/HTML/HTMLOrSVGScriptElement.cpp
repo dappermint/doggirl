@@ -6,12 +6,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibHTTP/Cache/Utilities.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLOrSVGScriptElement.h>
@@ -20,6 +23,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/ImportMapParseResult.h>
+#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -205,11 +209,36 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
     case Step::CreateInlineClassicScript: {
         // 1. Let script be the result of creating a classic script using source text, settings object, base URL, and options.
         auto& document = element.document();
-        auto script = ClassicScript::create(document.url().to_byte_string(), self.m_script_text, document.relevant_settings_object(), document.base_url(), self.m_source_line_number, ClassicScript::MutedErrors::No, ScriptRegistry::IsInlineSource::Yes);
+        auto& settings_object = document.relevant_settings_object();
+        auto filename = document.url().to_byte_string();
+        GC::Ptr<ClassicScript> script;
+        if (!is_scripting_disabled(settings_object) && Fetch::Fetching::http_memory_cache_enabled()) {
+            if (auto partition_key = Fetch::Fetching::determine_the_network_partition_key(settings_object); partition_key.has_value()) {
+                if (auto partition = partition_key->disk_cache_partition(); partition.has_value()) {
+                    ScriptCompilation::CacheKey cache_key {
+                        .partition = partition.release_value(),
+                        .url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(document.url())),
+                        .inline_source_hash = static_cast<u64>(self.m_script_text.hash()) | 1ULL,
+                    };
+                    auto compilation = ScriptCompilation::start(
+                        Utf16String::from_utf8(filename),
+                        self.m_script_text,
+                        ScriptCompilation::Type::ClassicScript,
+                        self.m_source_line_number,
+                        move(cache_key));
+                    if (compilation.needs_compiling())
+                        compilation.compile();
+                    compilation.finish();
+                    script = ClassicScript::create_from_compilation(move(filename), move(compilation), settings_object, document.base_url(), ClassicScript::MutedErrors::No, ScriptRegistry::IsInlineSource::Yes);
+                }
+            }
+        }
+        if (!script)
+            script = ClassicScript::create(move(filename), self.m_script_text, settings_object, document.base_url(), self.m_source_line_number, ClassicScript::MutedErrors::No, ScriptRegistry::IsInlineSource::Yes);
         script->set_fetch_options(self.prepare_script_fetch_options());
 
         // 2. Mark as ready el given script.
-        self.mark_as_ready(Result(move(script)));
+        self.mark_as_ready(Result(GC::Ref { *script }));
         return false;
     }
     case Step::FetchInlineModuleScriptGraph:

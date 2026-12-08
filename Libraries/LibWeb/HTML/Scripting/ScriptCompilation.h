@@ -32,6 +32,7 @@ public:
     struct CacheKey {
         Utf16String partition;
         Utf16String url_without_fragment;
+        u64 inline_source_hash { 0 };
     };
 
     // With a cache key, a program that the cache has for the source text finishes the compilation right away, and

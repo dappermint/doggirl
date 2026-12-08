@@ -26,7 +26,7 @@ public:
         Yes,
     };
     static GC::Ref<ClassicScript> create(ByteString filename, Utf16String source, EnvironmentSettingsObject&, URL::URL base_url, size_t source_line_number = 1, MutedErrors = MutedErrors::No, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No);
-    static GC::Ref<ClassicScript> create_from_compilation(ByteString filename, ScriptCompilation, EnvironmentSettingsObject&, URL::URL base_url, MutedErrors);
+    static GC::Ref<ClassicScript> create_from_compilation(ByteString filename, ScriptCompilation, EnvironmentSettingsObject&, URL::URL base_url, MutedErrors, ScriptRegistry::IsInlineSource = ScriptRegistry::IsInlineSource::No);
 
     // Runs the script with rethrow errors set to false, and returns whether its evaluation status is a normal
     // completion.

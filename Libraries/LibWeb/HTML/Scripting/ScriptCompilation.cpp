@@ -10,12 +10,12 @@ namespace Web::HTML {
 
 extern "C" {
 // Defined in Libraries/LibWeb/Bindings/Rust/src/html/script_compilation.rs.
-ScriptCompilationState* web_html_script_compilation_start(FlatPtr source_filename, FlatPtr source_text, bool is_module, size_t line_number_offset, bool has_cache_key, FlatPtr cache_partition, FlatPtr cache_url_without_fragment);
+ScriptCompilationState* web_html_script_compilation_start(FlatPtr source_filename, FlatPtr source_text, bool is_module, size_t line_number_offset, bool has_cache_key, FlatPtr cache_partition, FlatPtr cache_url_without_fragment, u64 cache_inline_source_hash);
 bool web_html_script_compilation_needs_compiling(ScriptCompilationState*);
 void web_html_script_compilation_compile(ScriptCompilationState*);
 void web_html_script_compilation_finish(ScriptCompilationState*);
 void web_html_script_compilation_destroy(ScriptCompilationState*);
-bool web_html_compiled_script_cache_contains(FlatPtr partition, FlatPtr url_without_fragment, bool is_module, size_t line_number_offset);
+bool web_html_compiled_script_cache_contains(FlatPtr partition, FlatPtr url_without_fragment, bool is_module, size_t line_number_offset, u64 inline_source_hash);
 void web_html_compiled_script_cache_clear();
 }
 
@@ -24,6 +24,7 @@ ScriptCompilation ScriptCompilation::start(Utf16String source_filename, Utf16Str
     auto has_cache_key = cache_key.has_value();
     auto partition = has_cache_key ? move(cache_key->partition) : Utf16String {};
     auto url_without_fragment = has_cache_key ? move(cache_key->url_without_fragment) : Utf16String {};
+    auto inline_source_hash = has_cache_key ? cache_key->inline_source_hash : 0;
     return ScriptCompilation { web_html_script_compilation_start(
         move(source_filename).into_raw(),
         move(source_text).into_raw(),
@@ -31,7 +32,8 @@ ScriptCompilation ScriptCompilation::start(Utf16String source_filename, Utf16Str
         line_number_offset,
         has_cache_key,
         move(partition).into_raw(),
-        move(url_without_fragment).into_raw()) };
+        move(url_without_fragment).into_raw(),
+        inline_source_hash) };
 }
 
 ScriptCompilation::ScriptCompilation(ScriptCompilationState* state)
@@ -75,7 +77,7 @@ void ScriptCompilation::finish()
 
 bool ScriptCompilation::cache_contains(CacheKey const& key, Type type, size_t line_number_offset)
 {
-    return web_html_compiled_script_cache_contains(key.partition.raw_identity(), key.url_without_fragment.raw_identity(), type == Type::Module, line_number_offset);
+    return web_html_compiled_script_cache_contains(key.partition.raw_identity(), key.url_without_fragment.raw_identity(), type == Type::Module, line_number_offset, key.inline_source_hash);
 }
 
 void ScriptCompilation::clear_cache()
