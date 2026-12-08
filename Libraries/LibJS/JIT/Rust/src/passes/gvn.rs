@@ -195,7 +195,6 @@ fn run_with_hash(
     let dominators = dominators.get_or_compute(graph);
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
-
     // Pre-sized non-growing open-addressed table keyed on the node hash.
     // Leaving a dominator subtree unwinds insertions in strict LIFO order, so
     // restoring each bucket's previous head preserves linear-probing invariants

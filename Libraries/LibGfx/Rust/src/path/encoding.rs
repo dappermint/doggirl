@@ -28,12 +28,8 @@ pub fn encode(geometry: &PathGeometry) -> Vec<u8> {
     bytes
 }
 
+/// Appends the bytes of the path to `bytes`, as `encode()` gives them.
 pub fn encode_into(geometry: &PathGeometry, bytes: &mut Vec<u8>) {
-    bytes.clear();
-    encode_append_to(geometry, bytes);
-}
-
-pub fn encode_append_to(geometry: &PathGeometry, bytes: &mut Vec<u8>) {
     let start = bytes.len();
     let empty = PathGeometry::new();
     let geometry = if geometry.has_geometry() { geometry } else { &empty };
@@ -238,7 +234,7 @@ mod tests {
             }
 
             let mut expected = vec![0xAA, 0xBB, 0xCC, 0xDD];
-            encode_append_to(&geom, &mut expected);
+            encode_into(&geom, &mut expected);
 
             let mut actual = vec![0xAA, 0xBB, 0xCC, 0xDD];
             encode_rect_append_to(1.5, 2.5, 10.0, 20.0, closed, &mut actual);
@@ -249,7 +245,7 @@ mod tests {
         let mut empty_expected = Vec::new();
         let mut bad_geom = PathGeometry::new();
         bad_geom.move_to(FloatPoint { x: f32::NAN, y: 0.0 });
-        encode_append_to(&bad_geom, &mut empty_expected);
+        encode_into(&bad_geom, &mut empty_expected);
 
         let mut bad_actual = Vec::new();
         encode_rect_append_to(f32::NAN, 0.0, 10.0, 20.0, false, &mut bad_actual);

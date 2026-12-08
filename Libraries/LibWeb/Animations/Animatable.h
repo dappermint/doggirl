@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
 #include <AK/Utf16FlyString.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/Animations/AnimationEffect.h>
@@ -64,10 +63,10 @@ private:
 };
 
 // https://drafts.csswg.org/web-animations-1/#animatable
+// OPTIMIZATION: DOM::Element is the only subclass, which this reaches with a static cast, so that this has no virtual
+//               functions, and adds no vtable pointer to every element.
 class WEB_API Animatable {
 public:
-    virtual ~Animatable();
-
     ElementAnimationList associated_animations_in_composite_order();
     ElementAnimationList associated_animations_unordered() const;
     void invalidate_associated_animation_composite_order();
@@ -106,7 +105,9 @@ public:
     bool has_existing_transitions(Optional<CSS::PseudoElement>) const;
 
 protected:
-    void visit_edges(JS::Cell::Visitor&);
+    ~Animatable();
+
+    void visit_edges(GC::Cell::Visitor&);
     // Lets go of the animations as the GC finalizes the element, so that an animation that only the lists held is no
     // longer alive to the host before anything else runs.
     ALWAYS_INLINE void finalize_animations()

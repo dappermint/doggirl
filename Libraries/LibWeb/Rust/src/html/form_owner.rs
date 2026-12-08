@@ -38,10 +38,12 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
+use crate::dom::node_ref::RawNullableNodeRef;
 use crate::dom::queries::is_before;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
+use crate::dom::strings::units_hash;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_controls::update_face_disabled_state;
 use crate::html::presentational_hints::attribute;
@@ -425,10 +427,25 @@ fn has_form_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
         .is_some_and(|element| has_attribute(element, "form"))
 }
 
+/// The parent of a subtree whose insertion steps are running, and the nearest inclusive ancestor of it that is a form
+/// element, if it has one.
+#[derive(Clone, Copy)]
+struct SubtreeInsertion {
+    parent: NodeRef,
+    nearest_inclusive_form_ancestor_of_parent: Option<NodeRef>,
+}
+
 /// The nearest ancestor form element of `element`, if it has one.
-fn nearest_form_ancestor(element: NodeRef) -> Option<NodeRef> {
+fn nearest_form_ancestor(element: NodeRef, subtree_insertion: Option<SubtreeInsertion>) -> Option<NodeRef> {
     let mut ancestor = element.parent();
     while let Some(node) = ancestor {
+        // OPTIMIZATION: The ancestors of an element in an inserted subtree end with the inclusive ancestors of the
+        //               subtree's parent, whose nearest form element is worked out once for the whole subtree.
+        if let Some(subtree_insertion) = subtree_insertion
+            && node == subtree_insertion.parent
+        {
+            return subtree_insertion.nearest_inclusive_form_ancestor_of_parent;
+        }
         if node.class_id().is_a(NodeClassId::HTMLFormElement) {
             return Some(node);
         }
@@ -440,6 +457,13 @@ fn nearest_form_ancestor(element: NodeRef) -> Option<NodeRef> {
 /// The value of the form content attribute of `element`, if it has one.
 fn form_attribute_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<Utf16StringUnits<'a>> {
     let element = element.read(main_thread).as_element()?;
+    // OPTIMIZATION: The subtree name filter of the element holds the bit of the local name of each of its attributes,
+    //               as DOM::Element's name_filter_bit() works it out, which rules out a form attribute on most elements
+    //               without a walk of the attribute list.
+    let form_name_filter_bit = 1u64 << (units_hash(&Utf16StringUnits::Ascii(b"form")) % 64);
+    if element.subtree_name_filter() & form_name_filter_bit == 0 {
+        return None;
+    }
     Some(attribute(element, "form")?.units())
 }
 
@@ -470,6 +494,15 @@ fn set_parser_inserted_flag(main_thread: &mut MainThread<'_>, element: NodeRef, 
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner
 pub(crate) fn reset_form_owner(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    reset_form_owner_during(main_thread, element, None);
+}
+
+/// Resets the form owner of `element`, while the insertion steps of `subtree_insertion` run if it is given.
+fn reset_form_owner_during(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    subtree_insertion: Option<SubtreeInsertion>,
+) {
     // To reset the form owner of a form-associated element element:
 
     // 1. Unset element's parser inserted flag.
@@ -492,7 +525,7 @@ pub(crate) fn reset_form_owner(main_thread: &mut MainThread<'_>, element: NodeRe
     }
     // 4. Otherwise, if element has an ancestor form element, then set newForm to the nearest such ancestor form element.
     else {
-        new_form = nearest_form_ancestor(element);
+        new_form = nearest_form_ancestor(element, subtree_insertion);
     }
 
     // 5. If element's form owner is newForm, then return.
@@ -534,9 +567,8 @@ fn form_owner_is_in_another_tree(element: NodeRef) -> bool {
 }
 
 /// The insertion steps for form-associated elements.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:nodes-are-inserted
-fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
-    // 1. If the form-associated element's parser inserted flag is set, then return.
+/// https://html.spec.whatwg.org/multipage/infrastructure.html#html-insertion-steps
+fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef, subtree_insertion: Option<SubtreeInsertion>) {
     if let Some(association) = association(element)
         && association.has_flag(FORM_ASSOCIATION_PARSER_INSERTED)
     {
@@ -554,8 +586,9 @@ fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
         return;
     }
 
-    // 2. Reset the form owner of the form-associated element.
-    reset_form_owner(main_thread, element);
+    // If the form-associated element's parser inserted flag is not set, then reset the form owner of the
+    // form-associated element.
+    reset_form_owner_during(main_thread, element, subtree_insertion);
 }
 
 /// The removing steps for form-associated elements.
@@ -687,17 +720,27 @@ pub unsafe extern "C" fn rust_html_submit_button_state_changed(element: &NodeCel
 }
 
 /// Runs the insertion steps of `element`, a form-associated element, for C++, then has it follow its disabled state.
+/// `subtree_insertion_parent` is the parent of the subtree whose insertion steps are running, if C++ knows of one, and
+/// `nearest_inclusive_form_ancestor_of_parent` the nearest inclusive ancestor of that parent that is a form element.
 ///
 /// # Safety
 ///
-/// The element must be live, and the call must be made on the main thread.
+/// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_associated_element_was_inserted(element: &NodeCell) {
+pub unsafe extern "C" fn rust_html_form_associated_element_was_inserted(
+    element: &NodeCell,
+    subtree_insertion_parent: RawNullableNodeRef,
+    nearest_inclusive_form_ancestor_of_parent: RawNullableNodeRef,
+) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    insertion_steps(&mut main_thread, element);
+    let subtree_insertion = Option::<NodeRef>::from(subtree_insertion_parent).map(|parent| SubtreeInsertion {
+        parent,
+        nearest_inclusive_form_ancestor_of_parent: nearest_inclusive_form_ancestor_of_parent.into(),
+    });
+    insertion_steps(&mut main_thread, element, subtree_insertion);
     update_face_disabled_state(&mut main_thread, element);
 }
 
@@ -758,18 +801,21 @@ pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: 
     reset_form_owner(main_thread, element);
 }
 
-/// Resets the form owner of `element`, a form-associated element, for C++.
+/// Resets the form owner of `element`, a form-associated custom element that was just upgraded, for C++.
 ///
 /// # Safety
 ///
 /// The element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_reset_form_owner(element: &NodeCell) {
+pub unsafe extern "C" fn rust_html_reset_form_owner_after_upgrade(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    reset_form_owner(&mut main_thread, element);
+    // NB: The element was not form-associated yet when its form attribute was set, so it is not among the elements
+    //     with a form attribute, whose form owners change with the IDs of the document's elements. This keeps it there
+    //     as it resets its form owner.
+    form_attribute_changed(&mut main_thread, element, true);
 }
 
 /// Resets the form owners of the elements with a form attribute of `document`, whose elements' IDs changed, for C++.

@@ -20,6 +20,7 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/XHR/FormDataEntry.h>
+#include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -34,6 +35,9 @@ enum class SelectionDirection : u8 {
 
 using SelectionMode = Bindings::SelectionMode;
 
+// OPTIMIZATION: HTMLElement is the only subclass, which declares the virtual functions of form-associated elements that
+//               its subclasses override, and which this reaches with a static cast. So this has no virtual functions,
+//               and adds no vtable pointer to every HTML element.
 class WEB_API FormAssociatedElement {
 public:
     // NB: FACE stands for form-associated custom element.
@@ -61,29 +65,18 @@ public:
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fv-valid
     bool satisfies_its_constraints() const;
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
-    // NB: libweb_rust works out the value of the elements of a class whose C++ class does not override these, see
-    //     form_value in Rust/src/dom/element_steps.rs.
-    virtual Utf16String form_value() const { return optional_value_from_rust().value_or({}); }
-    virtual Optional<Utf16String> optional_value() const { return optional_value_from_rust(); }
+    // NB: These call the virtual functions of the same names that HTMLElement declares.
+    Utf16String form_value() const;
+    Optional<Utf16String> optional_value() const;
+    void clear_algorithm();
+    bool is_mutable() const;
 
     Optional<Utf16String> optional_value_from_rust() const;
 
-    virtual HTMLElement& form_associated_element_to_html_element() = 0;
+    HTMLElement& form_associated_element_to_html_element();
     HTMLElement const& form_associated_element_to_html_element() const { return const_cast<FormAssociatedElement&>(*this).form_associated_element_to_html_element(); }
 
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
-    // NB: libweb_rust invokes the reset algorithm of an element, and calls this only for an element whose class
-    //     overrides it, see Rust/src/html/form_controls.rs.
-    virtual void reset_algorithm() { VERIFY_NOT_REACHED(); }
-
-    virtual void clear_algorithm();
-
     bool show_validation_message();
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
-    virtual bool is_mutable() const { return true; }
 
     void set_face_validation_anchor(Badge<ElementInternals>, GC::Ptr<HTMLElement> value);
 
@@ -94,7 +87,7 @@ public:
 
 protected:
     FormAssociatedElement() = default;
-    virtual ~FormAssociatedElement() = default;
+    ~FormAssociatedElement() = default;
 
     void submit_button_state_changed();
 
@@ -122,15 +115,11 @@ protected:
     // NB: libweb_rust keeps the form owner, the parser inserted flag and the custom validity error message, see
     //     Rust/src/html/form_owner.rs and Rust/src/html/constraint_validation.rs.
     struct RareData {
-        void visit_edges(JS::Cell::Visitor&);
+        void visit_edges(GC::Cell::Visitor&);
 
         // State used only by form-associated custom elements.
         OwnPtr<FACERareData> face_rare_data;
     };
-
-    virtual RareData* form_associated_rare_data() = 0;
-    virtual RareData const* form_associated_rare_data() const = 0;
-    virtual RareData& ensure_form_associated_rare_data() = 0;
 
 private:
     FACERareData const& face_rare_data() const;
@@ -160,6 +149,7 @@ public:
 
     WebIDL::UnsignedLong selection_start() const { return min(m_text_control_core.selection_start, m_text_control_core.selection_end); }
     WebIDL::UnsignedLong selection_end() const { return max(m_text_control_core.selection_start, m_text_control_core.selection_end); }
+    WebIDL::UnsignedLong selection_focus_offset() const { return m_text_control_core.selection_end; }
     SelectionDirection selection_direction_state() const { return static_cast<SelectionDirection>(m_text_control_core.selection_direction); }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
@@ -182,6 +172,8 @@ public:
     virtual void did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data, Utf16View previous_value) = 0;
 
     GC::Ptr<DOM::Text> form_associated_element_to_text_node() { return m_text_node; }
+    // The text node that shows the value, which a control that makes it only when it is needed makes here.
+    virtual GC::Ptr<DOM::Text> ensure_text_node() { return m_text_node; }
     GC::Ptr<DOM::Text const> form_associated_element_to_text_node() const { return m_text_node; }
 
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() = 0;
@@ -224,6 +216,16 @@ public:
     // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
     void run_text_control_step(DOM::RustFFI::TextControlStep, bool flag, SelectionSource);
 
+    // https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
+    // NB: The browser process holds the request with conditional mediation, if the document has one, and offers the
+    //     credentials for it when the user interacts with a form control that has the "webauthn" token.
+    void user_interacted_with_web_authentication_field();
+    void web_authentication_field_received_focus(FocusTrigger);
+    // NB: Input also says so, once, for a control that has the focus without the user giving it, such as with
+    //     autofocus.
+    void user_typed_in_web_authentication_field();
+    void conditional_web_authentication_request_started();
+
 protected:
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
     void relevant_value_was_changed();
@@ -256,13 +258,13 @@ protected:
         .line_move_inline_coordinate = 0,
     };
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
     // NB: libweb_rust finds this right after the core, see Rust/src/html/text_control.rs.
     GC::Ptr<DOM::Text> m_text_node;
 
 private:
-    virtual GC::Ref<JS::Cell> as_cell() override;
+    virtual GC::Ref<GC::Cell> as_cell() override;
 
     TextAffinity selection_end_affinity() const { return static_cast<TextAffinity>(m_text_control_core.selection_end_affinity); }
     Optional<CSSPixels> line_move_inline_coordinate() const;

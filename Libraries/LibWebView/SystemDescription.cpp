@@ -69,12 +69,10 @@ OSRelease parse_os_release(StringView contents)
 Optional<InstallMethod> parse_package_format(StringView contents)
 {
     auto format = contents.trim_whitespace();
-    if (format == "DEB"sv)
-        return InstallMethod::DEB;
-    if (format == "RPM"sv)
-        return InstallMethod::RPM;
-    if (format == "AppImage"sv)
-        return InstallMethod::AppImage;
+    for (auto const& traits : install_methods) {
+        if (traits.package_format == format)
+            return traits.install_method;
+    }
     return {};
 }
 
@@ -140,21 +138,11 @@ String describe_memory_size(u64 bytes)
     return MUST(String::formatted("{} GiB", gibibytes));
 }
 
-StringView install_method_name(InstallMethod install_method)
+InstallMethodTraits const& install_method_traits(InstallMethod install_method)
 {
-    switch (install_method) {
-    case InstallMethod::MacOSApp:
-        return "app"sv;
-    case InstallMethod::DEB:
-        return "deb"sv;
-    case InstallMethod::RPM:
-        return "rpm"sv;
-    case InstallMethod::Flatpak:
-        return "flatpak"sv;
-    case InstallMethod::AppImage:
-        return "appimage"sv;
-    case InstallMethod::Source:
-        return "source"sv;
+    for (auto const& traits : install_methods) {
+        if (traits.install_method == install_method)
+            return traits;
     }
     VERIFY_NOT_REACHED();
 }
@@ -231,21 +219,26 @@ SystemDescription describe_current_system()
     return system;
 }
 
-static ByteString kernel_release()
+static ByteString full_kernel_release()
 {
 #if !defined(AK_OS_WINDOWS)
     utsname system {};
     if (uname(&system) != 0)
         return {};
-    // Only the numeric release, never nodename or custom kernel build text.
-    auto release = StringView { system.release, strnlen(system.release, sizeof(system.release)) };
-    size_t length = 0;
-    while (length < release.length() && (is_ascii_digit(release[length]) || release[length] == '.'))
-        ++length;
-    return release.substring_view(0, length);
+    return StringView { system.release, strnlen(system.release, sizeof(system.release)) };
 #else
     return {};
 #endif
+}
+
+static ByteString kernel_release()
+{
+    // Only the numeric release, never nodename or custom kernel build text.
+    auto release = full_kernel_release();
+    size_t length = 0;
+    while (length < release.length() && (is_ascii_digit(release[length]) || release[length] == '.'))
+        ++length;
+    return release.substring(0, length);
 }
 
 static Optional<String> current_flatpak_runtime()
@@ -311,6 +304,13 @@ Optional<String> hypervisor_from_dmi(StringView sys_vendor, StringView product_n
     if (sys_vendor.starts_with("Microsoft"sv, CaseSensitivity::CaseInsensitive))
         return "Hyper-V"_string;
     return "yes"_string;
+}
+
+// WSL 1's kernel release ends in "Microsoft". WSL 2's has "-microsoft-standard", and newer ones add "-WSL2".
+bool is_wsl_kernel_release(StringView release)
+{
+    return release.contains("microsoft"sv, CaseSensitivity::CaseInsensitive)
+        || release.contains("wsl"sv, CaseSensitivity::CaseInsensitive);
 }
 
 // A display manager names the session, but one started another way, such as over a remote desktop, may say nothing, or
@@ -390,6 +390,15 @@ static ByteString read_first_line(StringView path)
         return {};
     return StringView { contents.value() }.find_first_split_view('\n').trim_whitespace();
 }
+
+// WSL's Hyper-V machine has no firmware tables to name it. Under a kernel built without WSL's release name, its init
+// still marks the programs it starts, and registers WSLInterop unless interop is turned off.
+static bool is_running_under_wsl()
+{
+    return is_wsl_kernel_release(full_kernel_release())
+        || Core::Environment::has("WSL_DISTRO_NAME"sv)
+        || FileSystem::exists("/proc/sys/fs/binfmt_misc/WSLInterop"sv);
+}
 #endif
 
 // The hypervisor by name where it says which it is, or whether there is one at all.
@@ -408,6 +417,8 @@ static Optional<String> current_virtual_machine()
         return "Apple Virtualization"_string;
     return "yes"_string;
 #elif defined(AK_OS_LINUX)
+    if (is_running_under_wsl())
+        return "WSL"_string;
     // Firmware on any architecture can name the machine, and does under the common hypervisors.
     if (auto hypervisor = hypervisor_from_dmi(read_first_line("/sys/class/dmi/id/sys_vendor"sv), read_first_line("/sys/class/dmi/id/product_name"sv)); hypervisor.has_value())
         return hypervisor;
@@ -505,8 +516,9 @@ Vector<ReportedSystemDetail> describe_system_for_report()
     add("OS version"sv, version_number_from(view(system.macos_version.has_value() ? system.macos_version : system.os_release.version_id)));
     add("Distribution"sv, view(system.os_release.id));
     add("C library"sv, view(current_c_library()));
-    add("Install method"sv, install_method_name(system.install_method));
-    if (first_is_one_of(system.install_method, InstallMethod::DEB, InstallMethod::RPM))
+    auto const& install_method = install_method_traits(system.install_method);
+    add("Install method"sv, install_method.name);
+    if (install_method.is_native_package)
         add("Package target"sv, view(current_package_target()));
     // A Flatpak is a container of its own, which its runtime describes.
     if (system.install_method == InstallMethod::Flatpak)

@@ -7,7 +7,7 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Cell.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Export.h>
@@ -21,8 +21,8 @@
 
 namespace Web::HTML {
 
-class WEB_API BrowsingContext final : public JS::Cell {
-    GC_CELL(BrowsingContext, JS::Cell);
+class WEB_API BrowsingContext final : public GC::Cell {
+    GC_CELL(BrowsingContext, GC::Cell);
     GC_DECLARE_ALLOCATOR(BrowsingContext);
 
 public:
@@ -47,7 +47,9 @@ public:
 
     HTML::WindowProxy* window_proxy();
     HTML::WindowProxy const* window_proxy() const;
-    HTML::WindowProxy* window_proxy_for(Bindings::WrapperWorld&, JS::Realm&);
+    // NB: The Rust bindings create the exotic object of a new WindowProxy of a wrapper world in the realm of the world
+    //     that asked for it.
+    HTML::WindowProxy* window_proxy_for(Bindings::WrapperWorld&);
     void set_active_window(GC::Ref<HTML::Window>);
 
     void set_window_proxy(GC::Ptr<WindowProxy>);

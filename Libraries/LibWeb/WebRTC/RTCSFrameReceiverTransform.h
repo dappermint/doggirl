@@ -6,23 +6,13 @@
 
 #pragma once
 
-#include <LibWeb/Bindings/Forward.h>
-#include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWeb/Bindings/RTCSFrameReceiverTransform.h>
+#include <LibWeb/Bindings/RustInterface.h>
 
 namespace Web::WebRTC {
 
-class RTCSFrameReceiverTransform final : public DOM::EventTarget {
-    WEB_WRAPPABLE(RTCSFrameReceiverTransform, DOM::EventTarget);
-    GC_DECLARE_ALLOCATOR(RTCSFrameReceiverTransform);
-
-public:
-    static GC::Ref<RTCSFrameReceiverTransform> create();
-    static WebIDL::ExceptionOr<GC::Ref<RTCSFrameReceiverTransform>> construct_impl(Bindings::SFrameTransformOptions const&);
-    virtual ~RTCSFrameReceiverTransform() override;
-
-private:
-    explicit RTCSFrameReceiverTransform();
+class RTCSFrameReceiverTransform final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(RTCSFrameReceiverTransform, rtcs_frame_receiver_transform)
 };
 
 }

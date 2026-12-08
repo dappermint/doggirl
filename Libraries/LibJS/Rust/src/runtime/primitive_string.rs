@@ -1217,21 +1217,22 @@ impl RopeString {
 
         // NOTE: We traverse the rope tree without using recursion, since we'd run out of
         //       stack space quickly when handling a long sequence of unresolved concatenations.
+        // NB: The pieces are gathered from the last one to the first so left-heavy ropes (`a + b + c`) pop one at a time.
         let mut stack: Vec<Gc<PrimitiveString>> = Vec::with_capacity(32);
-        stack.push(self.rhs());
         stack.push(self.lhs());
+        stack.push(self.rhs());
         while let Some(current) = stack.pop() {
             if current.deferred_kind() == DeferredKind::Rope {
                 let current_rope_string = current.as_rope_string();
-                stack.push(current_rope_string.rhs());
                 stack.push(current_rope_string.lhs());
+                stack.push(current_rope_string.rhs());
                 continue;
             }
 
             pieces.push(current);
         }
 
-        let views: Vec<Utf16View<'_>> = pieces.iter().map(|piece| piece.utf16_string_view()).collect();
+        let views: Vec<Utf16View<'_>> = pieces.iter().rev().map(|piece| piece.utf16_string_view()).collect();
         concatenate(&views)
     }
 }

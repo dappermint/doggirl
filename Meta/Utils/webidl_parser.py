@@ -21,10 +21,14 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "AllowShared",
         "AttributeCallbackName",
         "CEReactions",
+        # The Rust bindings convert JS values to the dictionary, which keeps its C++ struct for the C++ steps that take it.
+        "ConvertedInRust",
         # Cache the immutable getter result in an engine-private receiver slot.
         "CachedAccessor",
         "CachedAttribute",
         "Clamp",
+        # The Rust getter of an attribute returns the object that its C++ getter returns.
+        "CppGetter",
         "CreatesPromise",
         "Default",
         "DefinesAsyncIteratorReturn",
@@ -71,6 +75,8 @@ ALLOWED_EXTENDED_ATTRIBUTES = frozenset(
         "ReflectSetter",
         "Replaceable",
         "ReturnsJSValue",
+        # The Rust bindings check the this value and convert the arguments, and the C++ method runs the steps.
+        "RustBindings",
         "SameObject",
         "SecureContext",
         "Serializable",

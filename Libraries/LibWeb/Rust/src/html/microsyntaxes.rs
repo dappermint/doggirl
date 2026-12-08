@@ -16,6 +16,8 @@ use smallvec::SmallVec;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::named_colors::named_color_from_name;
 use crate::dom::character_data::units_of_view;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 /// The code units of an attribute value, which the parsers here read one at a time.
 pub(crate) type CodeUnits = SmallVec<[u16; 32]>;
@@ -28,11 +30,6 @@ pub(crate) fn code_units(string: Utf16StringUnits<'_>) -> CodeUnits {
         }
         Utf16StringUnits::Utf16(units) => units.into(),
     }
-}
-
-/// https://infra.spec.whatwg.org/#ascii-whitespace
-pub(crate) fn is_ascii_whitespace(unit: u16) -> bool {
-    matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
 /// https://infra.spec.whatwg.org/#ascii-digit
@@ -48,7 +45,7 @@ fn is_ascii_hex_digit(unit: u16) -> bool {
 }
 
 /// Steps 1 to 8 of the rules for parsing integers: the ASCII digits, with the sign before them if there is one.
-fn parse_integer_digits<T: Copy + Into<u16>>(input: &[T]) -> Option<&[T]> {
+pub(crate) fn parse_integer_digits<T: Copy + Into<u16>>(input: &[T]) -> Option<&[T]> {
     // 1. Let input be the string being parsed.
     // 2. Let position be a pointer into input, initially pointing at the start of the string.
     // 3. Let sign have the value "positive".
@@ -192,34 +189,42 @@ const MAX_DIMENSION_VALUE: f64 = 17895700.0;
 
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
 pub(crate) fn parse_dimension_value(input: &[u16]) -> Option<Dimension> {
+    parse_dimension_value_and_unclamped_value(input).map(|(dimension, _)| dimension)
+}
+
+/// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
+/// NB: As parse_dimension_value(), also returning the value before a length is clamped.
+pub(crate) fn parse_dimension_value_and_unclamped_value<T: Copy + Into<u16>>(input: &[T]) -> Option<(Dimension, f64)> {
+    let unit_at = |position: usize| input.get(position).map(|&unit| Into::<u16>::into(unit));
     // 1. Let input be the string being parsed.
     // 2. Let position be a position variable for input, initially pointing at the start of input.
     let mut position = 0;
 
     // 3. Skip ASCII whitespace within input given position.
-    while input.get(position).is_some_and(|&unit| is_ascii_whitespace(unit)) {
+    while unit_at(position).is_some_and(is_ascii_whitespace) {
         position += 1;
     }
 
     // 4. If position is past the end of input or the code point at position within input is not an ASCII digit,
     //    then return failure.
-    if !input.get(position).is_some_and(|&unit| is_ascii_digit(unit)) {
+    if !unit_at(position).is_some_and(is_ascii_digit) {
         return None;
     }
 
     // 5. Collect a sequence of code points that are ASCII digits from input given position,
     //    and interpret the resulting sequence as a base-ten integer. Let value be that number.
     let mut integer_value = 0.0;
-    while let Some(&unit) = input.get(position).filter(|&&unit| is_ascii_digit(unit)) {
+    while let Some(unit) = unit_at(position).filter(|&unit| is_ascii_digit(unit)) {
         integer_value = integer_value * 10.0 + f64::from(unit - u16::from(b'0'));
         position += 1;
     }
-    // NB: A length is clamped to the largest one layout can hold, as in HTML/Parser/HTMLParser.cpp.
+    // NB: A length is clamped to the largest one layout can hold.
+    let mut unclamped_value = integer_value;
     let mut value = integer_value.min(MAX_DIMENSION_VALUE);
 
     // 6. If position is past the end of input, then return value as a length.
-    let Some(&unit) = input.get(position) else {
-        return Some(Dimension::Length(value));
+    let Some(unit) = unit_at(position) else {
+        return Some((Dimension::Length(value), unclamped_value));
     };
 
     // 7. If the code point at position within input is U+002E (.), then:
@@ -229,8 +234,8 @@ pub(crate) fn parse_dimension_value(input: &[u16]) -> Option<Dimension> {
 
         // 2. If position is past the end of input or the code point at position within input is not an ASCII digit,
         //    then return the current dimension value with value, input, and position.
-        if !input.get(position).is_some_and(|&unit| is_ascii_digit(unit)) {
-            return Some(current_dimension_value(value, input, position));
+        if !unit_at(position).is_some_and(is_ascii_digit) {
+            return Some((current_dimension_value(value, unit_at(position)), unclamped_value));
         }
 
         // 3. Let divisor have the value 1.
@@ -243,14 +248,17 @@ pub(crate) fn parse_dimension_value(input: &[u16]) -> Option<Dimension> {
 
             // 2. Add the value of the code point at position within input,
             //    interpreted as a base-ten digit (0..9) and divided by divisor, to value.
-            value += f64::from(input[position] - u16::from(b'0')) / divisor;
+            let fraction =
+                f64::from(unit_at(position).expect("the position holds a digit") - u16::from(b'0')) / divisor;
+            value += fraction;
+            unclamped_value += fraction;
 
             // 3. Advance position by 1.
             position += 1;
 
             // 4. If position is past the end of input, then return value as a length.
-            let Some(&unit) = input.get(position) else {
-                return Some(Dimension::Length(value));
+            let Some(unit) = unit_at(position) else {
+                return Some((Dimension::Length(value), unclamped_value));
             };
 
             // 5. If the code point at position within input is not an ASCII digit, then break.
@@ -261,15 +269,16 @@ pub(crate) fn parse_dimension_value(input: &[u16]) -> Option<Dimension> {
     }
 
     // 8. Return the current dimension value with value, input, and position.
-    Some(current_dimension_value(value, input, position))
+    Some((current_dimension_value(value, unit_at(position)), unclamped_value))
 }
 
 /// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#current-dimension-value
-fn current_dimension_value(value: f64, input: &[u16], position: usize) -> Dimension {
+/// NB: This takes the code unit at position, if position is not past the end of input.
+fn current_dimension_value(value: f64, unit_at_position: Option<u16>) -> Dimension {
     // 1. If position is past the end of input, then return value as a length.
     // 2. If the code point at position within input is U+0025 (%), then return value as a percentage.
     // 3. Return value as a length.
-    if input.get(position) == Some(&u16::from(b'%')) {
+    if unit_at_position == Some(u16::from(b'%')) {
         Dimension::Percentage(value)
     } else {
         Dimension::Length(value)
@@ -285,15 +294,7 @@ pub(crate) fn parse_legacy_color_value(input: &[u16]) -> Option<[u8; 4]> {
     }
 
     // 2. Strip leading and trailing ASCII whitespace from input.
-    let start = input
-        .iter()
-        .position(|&unit| !is_ascii_whitespace(unit))
-        .unwrap_or(input.len());
-    let end = input
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace(unit))
-        .map_or(start, |end| end + 1);
-    let input = &input[start..end];
+    let input = strip_leading_and_trailing_ascii_whitespace(input);
 
     // 3. If input is an ASCII case-insensitive match for "transparent", then return failure.
     let is_ascii_case_insensitive_match = |string: &str| {
@@ -1155,4 +1156,238 @@ mod tests {
         assert_eq!(parse_legacy_color_value(&units("  ")), Some([0, 0, 0, 0xff]));
         assert_eq!(parse_legacy_color_value(&units("\u{1D11E}1")), Some([0, 0, 1, 0xff]));
     }
+}
+
+/// The parts of the input of the shared declarative refresh steps that its steps read before they act on them.
+pub(crate) struct DeclarativeRefresh {
+    pub(crate) time: u32,
+    /// The start and length of urlString within the input, if the input names a URL.
+    pub(crate) url: Option<(usize, usize)>,
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
+/// NB: Steps 2 to 11.1, up to the parsing of urlString. None means that the steps return.
+pub(crate) fn parse_declarative_refresh<T: Copy + Into<u16>>(input: &[T]) -> Option<DeclarativeRefresh> {
+    let unit_at = |position: usize| input.get(position).map(|&unit| Into::<u16>::into(unit));
+    let is = |position: usize, ascii: u8| unit_at(position) == Some(u16::from(ascii));
+    let skip_while = |position: &mut usize, predicate: &dyn Fn(u16) -> bool| {
+        while unit_at(*position).is_some_and(predicate) {
+            *position += 1;
+        }
+    };
+
+    // 2. Let position point at the first code point of input.
+    let mut position = 0;
+
+    // 3. Skip ASCII whitespace within input given position.
+    skip_while(&mut position, &is_ascii_whitespace);
+
+    // 4. Let time be 0.
+    let mut time = 0;
+
+    // 5. Collect a sequence of code points that are ASCII digits from input given position, and let timeString be the result.
+    let time_string_start = position;
+    skip_while(&mut position, &is_ascii_digit);
+    let time_string = &input[time_string_start..position];
+
+    // 6. If timeString is the empty string, then:
+    if time_string.is_empty() {
+        // 1. If the code point in input pointed to by position is not U+002E (.), then return.
+        if !is(position, b'.') {
+            return None;
+        }
+    }
+
+    // 7. Otherwise, set time to the result of parsing timeString using the rules for parsing non-negative integers.
+    // FIXME: Since we only collected ASCII digits, this can only fail because of overflow. What do we do when that happens? For now, default to 0.
+    if let Some(parsed_time) = parse_non_negative_integer(time_string)
+        && parsed_time < i32::MAX as u32
+        && (parsed_time as i32).checked_mul(1000).is_some()
+    {
+        time = parsed_time;
+    }
+
+    // 8. Collect a sequence of code points that are ASCII digits and U+002E FULL STOP characters (.) from input given
+    //    position. Ignore any collected characters.
+    skip_while(&mut position, &|unit| is_ascii_digit(unit) || unit == u16::from(b'.'));
+
+    // 9. Let urlRecord be document's URL.
+    // NB: The caller does this.
+
+    // 10. If position is not past the end of input, then:
+    if position < input.len() {
+        // 1. If the code point in input pointed to by position is not U+003B (;), U+002C (,), or ASCII whitespace, then return.
+        if !is(position, b';') && !is(position, b',') && !unit_at(position).is_some_and(is_ascii_whitespace) {
+            return None;
+        }
+
+        // 2. Skip ASCII whitespace within input given position.
+        skip_while(&mut position, &is_ascii_whitespace);
+
+        // 3. If the code point in input pointed to by position is U+003B (;) or U+002C (,), then advance position to the next code point.
+        if is(position, b';') || is(position, b',') {
+            position += 1;
+        }
+
+        // 4. Skip ASCII whitespace within input given position.
+        skip_while(&mut position, &is_ascii_whitespace);
+    }
+
+    // 11. If position is not past the end of input, then:
+    if position >= input.len() {
+        return Some(DeclarativeRefresh { time, url: None });
+    }
+
+    // 1. Let urlString be the substring of input from the code point at position to the end of the string.
+    let mut url_string = (position, input.len() - position);
+
+    // NB: Steps 2 to 7 either jump to the step labeled skip quotes, or to the step labeled parse.
+    let mut skip_quotes = true;
+
+    // 2. If the code point in input pointed to by position is U+0055 (U) or U+0075 (u), then advance position to the next code point. Otherwise, jump to the step labeled skip quotes.
+    if is(position, b'U') || is(position, b'u') {
+        position += 1;
+
+        // 3. If the code point in input pointed to by position is U+0052 (R) or U+0072 (r), then advance position to the next code point. Otherwise, jump to the step labeled parse.
+        // 4. If the code point in input pointed to by position is U+004C (L) or U+006C (l), then advance position to the next code point. Otherwise, jump to the step labeled parse.
+        // 5. Skip ASCII whitespace within input given position.
+        // 6. If the code point in input pointed to by position is U+003D (=), then advance position to the next code point. Otherwise, jump to the step labeled parse.
+        // 7. Skip ASCII whitespace within input given position.
+        if is(position, b'R') || is(position, b'r') {
+            position += 1;
+            if is(position, b'L') || is(position, b'l') {
+                position += 1;
+                skip_while(&mut position, &is_ascii_whitespace);
+                if is(position, b'=') {
+                    position += 1;
+                    skip_while(&mut position, &is_ascii_whitespace);
+                } else {
+                    skip_quotes = false;
+                }
+            } else {
+                skip_quotes = false;
+            }
+        } else {
+            skip_quotes = false;
+        }
+    }
+
+    if skip_quotes {
+        // 8. Skip quotes: If the code point in input pointed to by position is U+0027 (') or U+0022 ("), then let
+        //    quote be that code point, and advance position to the next code point. Otherwise, let quote be the empty
+        //    string.
+        let mut quote = None;
+        if is(position, b'\'') || is(position, b'"') {
+            quote = unit_at(position);
+            position += 1;
+        }
+
+        // 9. Set urlString to the substring of input from the code point at position to the end of the string.
+        // 10. If quote is not the empty string, and there is a code point in urlString equal to quote, then truncate
+        //     urlString at that code point, so that it and all subsequent code points are removed.
+        let start = position;
+        skip_while(&mut position, &|unit| quote != Some(unit));
+        url_string = (start, position - start);
+    }
+
+    // 11. Parse: Set urlRecord to the result of encoding-parsing a URL given urlString, relative to document.
+    // NB: The caller does this and the remaining steps.
+    Some(DeclarativeRefresh {
+        time,
+        url: Some(url_string),
+    })
+}
+
+/// # Safety
+/// `latin1` or `utf16` must point at `length` code units of a string that stays alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_parse_declarative_refresh(
+    latin1: *const u8,
+    utf16: *const u16,
+    length: usize,
+    time: &mut u32,
+    has_url: &mut bool,
+    url_start: &mut usize,
+    url_length: &mut usize,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let result = unsafe {
+        with_view(
+            latin1,
+            utf16,
+            length,
+            parse_declarative_refresh,
+            parse_declarative_refresh,
+        )
+    };
+    let Some(result) = result else {
+        return false;
+    };
+    *time = result.time;
+    *has_url = result.url.is_some();
+    if let Some((start, length)) = result.url {
+        *url_start = start;
+        *url_length = length;
+    }
+    true
+}
+
+/// # Safety
+/// `latin1` or `utf16` must point at `length` code units of a string that stays alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_parse_dimension_value(
+    latin1: *const u8,
+    utf16: *const u16,
+    length: usize,
+    is_percentage: &mut bool,
+    value: &mut f64,
+    unclamped_value: &mut f64,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let result = unsafe {
+        with_view(
+            latin1,
+            utf16,
+            length,
+            parse_dimension_value_and_unclamped_value,
+            parse_dimension_value_and_unclamped_value,
+        )
+    };
+    let Some((dimension, unclamped)) = result else {
+        return false;
+    };
+    (*is_percentage, *value) = match dimension {
+        Dimension::Length(length) => (false, length),
+        Dimension::Percentage(percentage) => (true, percentage),
+    };
+    *unclamped_value = unclamped;
+    true
+}
+
+/// Writes the color as 0xAARRGGBB.
+///
+/// # Safety
+/// `latin1` or `utf16` must point at `length` code units of a string that stays alive for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_parse_legacy_color_value(
+    latin1: *const u8,
+    utf16: *const u16,
+    length: usize,
+    argb: &mut u32,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let result = unsafe {
+        with_view(
+            latin1,
+            utf16,
+            length,
+            |units| parse_legacy_color_value(&units.iter().map(|&unit| u16::from(unit)).collect::<CodeUnits>()),
+            parse_legacy_color_value,
+        )
+    };
+    let Some([red, green, blue, alpha]) = result else {
+        return false;
+    };
+    *argb = u32::from_be_bytes([alpha, red, green, blue]);
+    true
 }

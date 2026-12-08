@@ -231,14 +231,14 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | SliceArguments | `Array.prototype.slice.call(arguments, start)` of an arguments object never created. | E | Frame | | call, allocates |
 | **Calls** | | | | | |
 | CallDirect | A `Call` to its feedback's ECMAScript target, entering its code directly. | L, throws | Any | Any | call, allocates |
-| CallNative | A `Call` to its feedback's raw or capturing native target, in the interpreter's lightweight frame. Capturing functions enter through a thunk that reads the function from that frame. | L, throws | Any | Any | call, allocates |
+| CallNative | A `Call` to its feedback's raw or capturing native target, in the interpreter's lightweight frame, or of `Function.prototype.call` to the native target it forwarded to, with the arguments shifted. Capturing functions enter through a thunk that reads the function from that frame. | L, throws | Any | Any | call, allocates |
 | CallNativeAccessor | The raw native getter (of a `GetById` or `GetLength`) or setter (of a `PutById`) that the checks before it established the property has, called like `CallNative` calls its target. A getter of a platform object attribute backed by a field reads the main world wrapper it would return inline where there is one, if the interpreter validated the cache entries for that. The getter's result (for the setter, its result too). | L, throws | Any | Any | call, allocates |
 | CallForwardingArguments | `f.apply(this, arguments)` with an arguments object never created. | L, throws | Any | Any | call, allocates |
 | CallSlowPath | One bytecode instruction through the interpreter's slow path, on SSA operands, with SSA outputs, with a frame state after the instruction. `saves_registers`: in a cold block, preserving every register. | L unless it saves registers; throws per opcode | Any | Any | call unless it saves registers; allocates |
 | SlowPathOutput | A further output of the `CallSlowPath` right before it, which is its input (the verifier checks that it follows it). | | | | |
 | Generic | One instruction through its slow path, on frame memory only. Left for instructions that read the whole frame (`eval`, `CreateArguments`, ...) and reads of an arguments object never created. | L, throws per opcode | Any | Any | call, allocates |
 | **Control** | | | | | |
-| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `BindingMutable` (whether a binding of a declarative environment is mutable, which never changes) and `NextBindingOfShape` (whether an environment can append the binding its shape has next). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
+| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `ProxyObject`, `BindingMutable` (whether a binding of a declarative environment is mutable, which never changes) and `NextBindingOfShape` (whether an environment can append the binding its shape has next). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
 | ShapeSwitch | Continues at the case of the object's shape; exits for other shapes. Each case starts with a `Refine` on `Shape` of the object. | E | Named | | |
 | Return | Returns input 0. | | | | |
 | Exit | Exits to the interpreter unconditionally. | E | | | |
@@ -631,9 +631,56 @@ LIBJS_JIT=threshold=100,help ./Build/release/bin/js script.js
 | `inline-budget=N`       | 250     | How many bytecode instructions the inlined callees of one compile may have together.                               |
 | `inline-max-size=N`     | 30      | How many bytecode instructions one inlined callee may have.                                                        |
 | `inline-depth=N`        | 5       | How deeply inlined calls may nest; 0 turns inlining off.                                                           |
+| `no-hints`              | off     | Do not keep what the JIT learned about the functions of cached scripts, nor use it when they run again. |
 
 The thresholds are the knobs for tuning: `threshold=0,warmup=0` compiles every function at its first
 call (without feedback), and larger values compile less and later.
+
+Unless `no-hints` is given, the JIT keeps what it learned about the functions of scripts that the
+embedder gives a hint key, as the browser does for scripts in its cache of compiled scripts, in one
+table per process (`Libraries/LibJS/Rust/src/jit_hints.rs` and `jit/hints.rs`). A hint is found by
+the partition of the HTTP cache, a fingerprint of the script's content, the function's row in the
+script and its bytecode length, so the same content compiled again in the same partition finds it.
+It says whether the function got code, after how many invocations its feedback last changed before
+that, whether it was refused, a compile floor, and up to two exit sites. A function with a hint
+compiles a few invocations after its feedback settled in the last run, but not before the floor, and
+never later than it would without the hint; its first code leaves out the speculations that exited
+before, and a refused function stays refused. Only a refusal for what the code is, like bytecode the
+JIT does not handle, goes into the hint, never one for what happened in a run, like too many
+discards. The first code of a function leaves out a bad shape speculation at an exit site from a
+hint, whatever the property lookup cache there learned before, and later code speculates there again
+once the cache learned more shapes than it had for that first code. With `dump-feedback`, a hint
+leaves alone when a function is compiled and whether it is refused. When code compiled early from a
+hint is discarded because a speculation failed, the floor rises to 100 invocations after the point
+where that code was compiled, but not past the tier-up threshold. A floor past 1016 invocations does
+not fit, and then the function is never compiled earlier than without the hint. The floor is kept
+apart from the count, which the first code of every executable of the function replaces, and a hint
+with a floor is kept.
+
+Where an exit met a type, element kind or callee that the feedback keeps, the hint also keeps 8
+bits of that feedback, which the next run ORs into its own before the first compile, so that its
+first code makes the speculation that a recompile made in the last run. The exit is noted before
+the interpreter records what it met, so that observation reaches the hint with the next install,
+discard or refusal. A run that ends before one of those leaves the site with the feedback from
+before the exit, which keeps the failed speculation out all the same.
+
+Property lookup caches that went megamorphic, of the first 16 of a function, start megamorphic in
+the next run when the function got code in the last one. A megamorphic cache makes compiled code
+look its entries up instead of speculating on a shape, so it causes no exits, and the hint keeps
+these bits through discards.
+
+The table has 8192 entries of 16 bytes, 128 KiB that it allocates when the first hint is written.
+It keeps only hints that change something, and a full set of 8 entries forgets a hint of a function
+without code first, then the hint used the longest time ago. Functions look for their hint once
+they are done warming up, so cold functions spend nothing on hints. A key can find the hint of
+another function, so a function checks a found hint against its bytecode before it uses it, and
+forgets one that does not fit before it writes its own. WebContent clears the hints when it clears
+the HTTP memory caches of all its threads. Hints are never written to disk, hold no pointers, and
+only change when functions are compiled and what their code speculates on, never what a program
+computes. `hint-stats` prints what they did at powers of two of the evictions, when a VM goes away,
+and after `js` ran a script. WebContent destroys the VM of a dedicated worker when the worker
+closes, which prints a report, but keeps its window VM until the process exits, like the `js` REPL
+keeps its VM, so those print only at evictions.
 
 Options for debugging the JIT:
 
@@ -642,9 +689,10 @@ Options for debugging the JIT:
 | `dump-ir`            | Print the IR of every compile.                                                                  |
 | `dump-passes`        | Print the IR after building it and after every pass.                                            |
 | `dump-asm`           | Print the machine code of every compile.                                                        |
-| `dump-feedback`      | Print the interpreter feedback of each function the first time it gets hot.                     |
+| `dump-feedback`      | Print the interpreter feedback of each function the first time it gets hot, which JIT hints then neither move nor prevent. |
 | `verify-ir`          | Check the IR, the register allocation and the lowerings (sections 6 and 7), also in release builds.|
 | `log-exits`          | Print every exit from compiled code to the interpreter, and every discard of compiled code.     |
+| `hint-stats`         | Print what the JIT hints did in one line, at evictions, when a VM goes away and after `js` ran a script (see above). |
 | `perf-map`           | Describe compiled code in `/tmp/perf-<pid>.map` for `perf`.                                     |
 | `coverage=DIRECTORY` | Write what compiled code contained and did into `DIRECTORY`, one JSON file per VM.              |
 

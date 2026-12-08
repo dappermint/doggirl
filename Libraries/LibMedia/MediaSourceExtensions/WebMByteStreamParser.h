@@ -30,6 +30,7 @@ public:
     virtual Media::DecoderErrorOr<void> parse_initialization_segment(Media::MediaStreamCursor&) override;
     virtual Media::DecoderErrorOr<ParseMediaSegmentResult> parse_media_segment(Media::MediaStreamCursor&) override;
     virtual void reset_parser_state() override;
+    virtual Media::ContainerID container_id() const override { return Media::ContainerID::WebM; }
 
     virtual Optional<AK::Duration> duration() const override
     {
@@ -47,6 +48,12 @@ public:
         if (!entry.has_value())
             return Media::CodecID::Unknown;
         return Media::Matroska::codec_id_from_matroska_track_entry(*entry.value());
+    }
+
+    bool track_has_alpha_in_block_additions(u64 track_number) const
+    {
+        auto entry = m_track_entries.get(track_number);
+        return entry.has_value() && Media::Matroska::track_has_alpha_in_block_additions(*entry.value());
     }
 
     ReadonlyBytes codec_initialization_data_for_track(u64 track_number) const

@@ -344,14 +344,13 @@ public:
         // - el's paintable bounding rect intersects with the scrolling area of the document.
         // https://w3c.github.io/paint-timing/#paintable-bounding-rect
         // 1. Let boundingRect be the result of running the getBoundingClientRect() on target.
-        Layout::RustFFI::FfiViewportMapping viewport_mapping {};
+        Layout::RustFFI::FfiViewportMapping viewport_mapping_value {};
         if (m_initialized_viewport_mapping) {
-            viewport_mapping = m_viewport_mapping;
-        } else if (!m_document.can_compute_client_rects_without_accumulated_visual_contexts_update(node)) {
-            ensure_viewport_mapping();
-            viewport_mapping = m_viewport_mapping;
+            viewport_mapping_value = m_viewport_mapping;
+        } else if (!m_document->can_compute_client_rects_without_accumulated_visual_contexts_update(node)) {
+            viewport_mapping_value = viewport_mapping();
         }
-        auto client_rect = client_rect_of_box(node, viewport_mapping);
+        auto client_rect = client_rect_of_box(node, viewport_mapping_value);
         auto bounding_rect = client_rect.translated(m_scroll_offset);
 
         // 2. Clip boundingRect with the document's scrolling area.
@@ -391,7 +390,7 @@ public:
         }
 
         // - el's paintable bounding rect intersects with the scrolling area of the document.
-        auto bounding_rect = client_rect_of_text_row(host, text_row, m_viewport_mapping).translated(m_scroll_offset);
+        auto bounding_rect = client_rect_of_text_row(host, text_row, viewport_mapping()).translated(m_scroll_offset);
         return bounding_rect.intersects(*m_scrolling_area);
     }
 
@@ -402,10 +401,10 @@ private:
             return;
         m_initialized_viewport = true;
 
-        auto navigable = m_document.navigable();
+        auto navigable = m_document->navigable();
         if (!navigable)
             return;
-        m_viewport = m_document.layout_node(m_read);
+        m_viewport = m_document->layout_node(m_read);
         if (!m_viewport || !Painting::has_committed_box(*m_viewport)) {
             m_viewport = nullptr;
             return;
@@ -417,12 +416,16 @@ private:
         m_scroll_offset = navigable->viewport_scroll_offset();
     }
 
-    void ensure_viewport_mapping() const
+    // OPTIMIZATION: Preparing the mapping brings the paint properties up to date, which a frame whose pending images
+    //               and text boxes all drop out before their rects are read does not need, so it is prepared at first
+    //               use. A frame that paints prepares them anyway, and the preparation done here stays current for it.
+    Layout::RustFFI::FfiViewportMapping const& viewport_mapping() const
     {
-        if (m_initialized_viewport_mapping)
-            return;
-        m_initialized_viewport_mapping = true;
-        m_viewport_mapping = Painting::viewport_mapping(m_document);
+        if (!m_initialized_viewport_mapping) {
+            m_initialized_viewport_mapping = true;
+            m_viewport_mapping = Painting::viewport_mapping(*m_document);
+        }
+        return m_viewport_mapping;
     }
 
     bool ancestors_have_positive_opacity(Layout::Node const& node) const
@@ -449,7 +452,7 @@ private:
         return positive;
     }
 
-    DOM::Document& m_document;
+    GC::Ref<DOM::Document> m_document;
     Layout::ForcedReadScope m_read;
     mutable bool m_initialized_viewport { false };
     mutable bool m_initialized_viewport_mapping { false };
@@ -532,7 +535,7 @@ void process_an_image_that_finished_loading(DOM::Element& element, ImageRequestI
         return;
 
     // 3. Let now be the current high resolution time given element's relevant global object.
-    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element));
+    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element));
 
     // 4. Let record be a pending image record with element element, request imageRequest and loadTime now.
     // 5. Add record to root's images pending rendering.
@@ -587,7 +590,7 @@ void mark_paint_timing(DOM::Document& document)
     // 2. Let paintTimingInfo be a new paint timing info, whose rendering update end time is the current high
     //    resolution time given document's relevant global object.
     PaintTimingInfo paint_timing_info {
-        .rendering_update_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(document)),
+        .rendering_update_end_time = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)),
         .implementation_defined_presentation_time = {},
     };
 

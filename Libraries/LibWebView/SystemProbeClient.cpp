@@ -16,7 +16,7 @@
 
 namespace WebView {
 
-static ErrorOr<Core::Process> spawn_probe(Optional<Gfx::GpuDeviceIdentity> const& presentation_device, int output_fd)
+static ErrorOr<Core::Process> spawn_probe(Optional<Gfx::GpuDeviceIdentity> const& presentation_device, Core::Handle const& output)
 {
     Vector<ByteString> arguments;
     if (presentation_device.has_value()) {
@@ -26,7 +26,7 @@ static ErrorOr<Core::Process> spawn_probe(Optional<Gfx::GpuDeviceIdentity> const
 
     Core::ProcessSpawnOptions options { .name = "ladybird-probe"sv };
     options.arguments = arguments;
-    options.file_actions.append(Core::FileAction::DupFd { .write_fd = output_fd, .fd = STDOUT_FILENO });
+    options.standard_output = Core::StandardStream::handle(output);
 
     for (auto const& path : TRY(get_paths_for_helper_process("ladybird-probe"sv))) {
         if (!FileSystem::exists(path))
@@ -49,24 +49,22 @@ NonnullOwnPtr<SystemProbeClient> SystemProbeClient::launch(Optional<Gfx::GpuDevi
         client.fail("Could not create a pipe for its report"sv);
         return client_owner;
     }
-    auto output = Core::File::adopt_fd(pipe.value()[0], Core::File::OpenMode::Read);
+    auto output = Core::File::adopt_handle(move(pipe.value()[0]), Core::File::OpenMode::Read);
     if (output.is_error()) {
-        (void)Core::System::close(pipe.value()[0]);
-        (void)Core::System::close(pipe.value()[1]);
         client.fail("Could not create a pipe for its report"sv);
         return client_owner;
     }
     client.m_output = output.release_value();
 
     auto process = spawn_probe(presentation_device, pipe.value()[1]);
-    (void)Core::System::close(pipe.value()[1]);
+    pipe.value()[1].close();
     if (process.is_error()) {
         client.fail("It could not be launched"sv);
         return client_owner;
     }
 
-    client.m_pid = process.value().pid();
-    client.m_notifier = Core::Notifier::construct(client.m_output->fd(), Core::Notifier::Type::Read);
+    client.m_process = process.release_value();
+    client.m_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, client.m_output->handle(), Core::Notifier::Type::Read);
     client.m_notifier->on_activation = [&client] {
         client.read_available_output();
     };
@@ -137,8 +135,8 @@ void SystemProbeClient::finish(PlatformFeatures::SystemFacts facts)
 
 void SystemProbeClient::terminate_probe()
 {
-    if (m_pid > 0)
-        (void)Core::Process::terminate_process(m_pid, Core::Process::TerminationMode::Forceful);
+    if (m_process.has_value())
+        (void)m_process->terminate(Core::Process::TerminationMode::Forceful);
     stop_reading();
 }
 
@@ -154,7 +152,7 @@ void SystemProbeClient::stop_reading()
     }
     m_output = nullptr;
     // The ProcessMonitor reaps the probe along with every other child.
-    m_pid = -1;
+    m_process.clear();
 }
 
 }

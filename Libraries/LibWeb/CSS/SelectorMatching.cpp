@@ -9,6 +9,7 @@
 #include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
@@ -25,6 +26,7 @@
 #include <LibWeb/HTML/HTMLProgressElement.h>
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
+#include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/MathML/MathMLAnchorElement.h>
 #include <LibWeb/SVG/SVGAElement.h>
 
@@ -137,8 +139,11 @@ static bool element_is_default(DOM::Element const& element)
 
 static bool element_is_modal(DOM::Element const& element)
 {
+    // https://drafts.csswg.org/selectors/#modal-state
+    // NB: A dialog shown as modal is modal, and so is a fullscreen element.
+    if (element.is_fullscreen_element())
+        return true;
     auto const* dialog_element = as_if<HTML::HTMLDialogElement>(element);
-    // FIXME: Fullscreen elements are also modal.
     return dialog_element && HTML::dialog_is_modal(*dialog_element);
 }
 
@@ -149,15 +154,58 @@ static bool element_popover_is_open(DOM::Element const& element)
         && html_element->has_attribute(HTML::AttributeNames::popover);
 }
 
+// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-focus
+static bool element_has_the_focus(DOM::Element const& element)
+{
+    // For the purposes of the CSS :focus pseudo-class, an element has the focus when:
+    // - it is not itself a navigable container; and
+    // - any of the following are true:
+    //   - it is one of the elements listed in the current focus chain of the top-level traversable; or
+    //   - its shadow root shadowRoot is not null and shadowRoot is the root of at least one element that has the focus.
+    // NB: The focused area is the one element of the focus chain that matches :focus, as an element further up the
+    //     chain is a navigable container. A focused area that is a navigable container itself gives its shadow hosts
+    //     no focus.
+    auto const* focused_area = element.document().focused_area().ptr();
+    if (is<HTML::NavigableContainer>(focused_area))
+        return focused_area == &element;
+    for (auto const* node = focused_area; node;) {
+        if (node == &element)
+            return true;
+        auto const* shadow_root = as_if<DOM::ShadowRoot>(node->root());
+        if (!shadow_root)
+            return false;
+        node = shadow_root->host();
+    }
+    return false;
+}
+
+GC::RootVector<GC::Ref<DOM::Element>> elements_that_have_the_focus(GC::Ptr<DOM::Node> focused_area)
+{
+    GC::RootVector<GC::Ref<DOM::Element>> elements;
+    if (auto* element = as_if<DOM::Element>(focused_area.ptr()))
+        elements.append(*element);
+    if (is<HTML::NavigableContainer>(focused_area.ptr()))
+        return elements;
+    for (auto* node = focused_area.ptr(); node;) {
+        auto* shadow_root = as_if<DOM::ShadowRoot>(node->root());
+        if (!shadow_root || !shadow_root->host())
+            break;
+        elements.append(*shadow_root->host());
+        node = shadow_root->host();
+    }
+    return elements;
+}
+
 // The states that are one question each, asked of the element itself, a media element, or a meter.
 // Both element_states() and element_matches_state() are generated from these lists, so the two
 // cannot disagree; the states that share a question are written out once in each.
 #define ENUMERATE_ELEMENT_STATES(X)                                          \
     X(Active, element.is_being_activated())                                  \
     X(Defined, element.is_defined())                                         \
-    X(Focus, element.is_focused())                                           \
+    X(Focus, element_has_the_focus(element))                                 \
     X(FocusVisible, element.is_focused() && element.should_indicate_focus()) \
     X(Fullscreen, element.is_fullscreen_element())                           \
+    X(Modal, element_is_modal(element))                                      \
     X(PictureInPicture, element.is_picture_in_picture_element())             \
     X(PopoverOpen, element_popover_is_open(element))                         \
     X(Target, element.is_target())
@@ -168,7 +216,6 @@ static bool element_popover_is_open(DOM::Element const& element)
     X(Disabled, element.matches_disabled_pseudo_class())                  \
     X(Enabled, element.matches_enabled_pseudo_class())                    \
     X(Indeterminate, matches_indeterminate_pseudo_class(element))         \
-    X(Modal, element_is_modal(element))                                   \
     X(Open, matches_open_state_pseudo_class(element))                     \
     X(PlaceholderShown, element.matches_placeholder_shown_pseudo_class()) \
     X(Unchecked, element.matches_unchecked_pseudo_class())
@@ -280,6 +327,12 @@ CSS::PseudoClassBitmap element_states(DOM::Element const& element, ElementStateQ
             set(CSS::PseudoClass::Valid, validity == ValidityState::Valid);
             set(CSS::PseudoClass::Invalid, validity == ValidityState::Invalid);
         }
+
+        if (ask_validity == AskValidity::Yes && is<HTML::HTMLInputElement>(element)) {
+            auto range = element_range_state(element);
+            set(CSS::PseudoClass::InRange, range == RangeState::InRange);
+            set(CSS::PseudoClass::OutOfRange, range == RangeState::OutOfRange);
+        }
     }
 
     if (has_flag(questions, ElementStateQuestions::Media)) {
@@ -332,6 +385,8 @@ bool element_matches_state(DOM::Element const& element, CSS::PseudoClass pseudo_
         return element.matches_focus_within_pseudo_class();
     case CSS::PseudoClass::Hover:
         return matches_hover_pseudo_class(element);
+    case CSS::PseudoClass::InRange:
+        return element_range_state(element) == RangeState::InRange;
     case CSS::PseudoClass::Invalid:
         return element_validity_state(element) == ValidityState::Invalid;
     case CSS::PseudoClass::Link:
@@ -340,6 +395,8 @@ bool element_matches_state(DOM::Element const& element, CSS::PseudoClass pseudo_
         return element.matches_local_link_pseudo_class();
     case CSS::PseudoClass::Optional:
         return element_required_state(element) == RequiredState::Optional;
+    case CSS::PseudoClass::OutOfRange:
+        return element_range_state(element) == RangeState::OutOfRange;
     case CSS::PseudoClass::ReadOnly:
         return !matches_read_write_pseudo_class(element);
     case CSS::PseudoClass::ReadWrite:
@@ -387,6 +444,28 @@ bool element_matches_state(DOM::Element const& element, CSS::PseudoClass pseudo_
     case CSS::PseudoClass::Where:
     case CSS::PseudoClass::__Count:
         return false;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-in-range
+// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-out-of-range
+RangeState element_range_state(DOM::Element const& target)
+{
+    // The :in-range pseudo-class must match all elements that are candidates for constraint validation, have range
+    // limitations, and that are neither suffering from an underflow nor suffering from an overflow.
+    // The :out-of-range pseudo-class must match all elements that are candidates for constraint validation, have range
+    // limitations, and that are either suffering from an underflow or suffering from an overflow.
+    auto const* input = as_if<HTML::HTMLInputElement>(target);
+    if (!input || !input->is_candidate_for_constraint_validation())
+        return RangeState::NotApplicable;
+    switch (DOM::RustFFI::rust_html_input_range_state(input)) {
+    case DOM::RustFFI::InputRangeState::NoRangeLimitations:
+        return RangeState::NotApplicable;
+    case DOM::RustFFI::InputRangeState::InRange:
+        return RangeState::InRange;
+    case DOM::RustFFI::InputRangeState::OutOfRange:
+        return RangeState::OutOfRange;
     }
     VERIFY_NOT_REACHED();
 }

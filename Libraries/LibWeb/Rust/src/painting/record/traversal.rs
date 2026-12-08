@@ -16,7 +16,7 @@ use crate::painting::node_painting;
 use crate::painting::paint_order_plan::PaintScope;
 use crate::painting::paint_read::{GeometryRead, PaintSource};
 use crate::painting::record::RecordingInputs;
-use crate::painting::record::assemble::{Assembler, AssemblyHost, Coverage, frame_is_unchanged};
+use crate::painting::record::assemble::{Assembler, AssemblyHost, Coverage, frame_is_unchanged, record_whole_scope};
 use crate::painting::record::frame_inputs::FrameInputs;
 use crate::painting::record::order_tree::{ProducerKind, RecordedChunk};
 use crate::painting::record::paint::background_resolution::root_background_canvas_rect;
@@ -128,6 +128,7 @@ fn record_display_list_impl<O: Observer>(
         ink_bounds_audit: super::ink_bounds::InkBoundsAudit::new(),
         source_recording,
         run_draws_vector_image_placeholders: false,
+        run_image_draws: Vec::new(),
         live_producer: false,
         producer_reads_window_focus: std::cell::Cell::new(false),
         producer_reads_accumulated_scale: std::cell::Cell::new(false),
@@ -263,6 +264,8 @@ fn record_display_list_impl<O: Observer>(
         accumulated_scales,
         capture_log: recorder.observer.finish(),
         vector_image_ids_by_request: Vec::new(),
+        // The publication gathers these from the chunks, which include those reused from the recording before.
+        image_draw_scales: Arc::default(),
         resources: Default::default(),
         display_list_id: 0,
         surface_clear_color: None,
@@ -540,9 +543,12 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let mut next_child = crate::painting::paint_order::first_paint_child(self.source, paintable);
         while let Some(child) = next_child {
             next_child = crate::painting::paint_order::next_paint_sibling(self.source, child);
-            // A child that establishes a stacking context is painted by that context.
-            if !self.has_stacking_context(child) && self.paints_any_of(child) {
-                self.paint_svg_box(child);
+            if self.paints_any_of(child) {
+                if self.has_stacking_context(child) {
+                    self.record_stacking_context_at_its_place_in_svg_content(child);
+                } else {
+                    self.paint_svg_box(child);
+                }
             }
             if let Some(next_text_part) = &mut next_text_part {
                 let context = self.own_context(paintable);
@@ -555,6 +561,22 @@ impl<O: Observer> PaintRecorder<'_, O> {
             self.recorder.set_accumulated_visual_context(context);
             crate::painting::record::paint::svg::paint_text_after_children(self, paintable, next_text_part);
         }
+    }
+
+    // https://svgwg.org/svg2-draft/render.html#RenderingOrder
+    // "Elements in a stacking context must be stacked according to document order."
+    // A stacking context in SVG content paints between its siblings, so what an effect of an SVG box around it applies
+    // to stays one stretch of the display list.
+    fn record_stacking_context_at_its_place_in_svg_content(&mut self, stacking_context: NodeSlotId) {
+        let enclosing_producer_is_live = self.live_producer;
+        let enclosing_producer_reads_window_focus = self.producer_reads_window_focus.get();
+        let enclosing_producer_reads_accumulated_scale = self.producer_reads_accumulated_scale.get();
+        let facts = record_whole_scope(self, PaintScope::stacking_context(stacking_context));
+        self.live_producer = enclosing_producer_is_live || facts.live;
+        self.producer_reads_window_focus
+            .set(enclosing_producer_reads_window_focus || facts.reads_window_focus);
+        self.producer_reads_accumulated_scale
+            .set(enclosing_producer_reads_accumulated_scale || facts.reads_accumulated_scale);
     }
 
     pub(crate) fn for_descendants_context(&self, paintable: NodeSlotId) -> ContextRef {

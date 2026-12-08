@@ -8,6 +8,12 @@ use super::*;
 
 use std::borrow::Cow;
 
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{
+    code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
+    previous_code_point_at,
+};
+
 use libgfx_rust::font::{EmojiPresentation, FontHandle, FrozenFontList, emoji_presentation_for_code_point};
 
 #[derive(Clone, Copy)]
@@ -280,7 +286,7 @@ pub(crate) fn breaks_at_soft_hyphen(text: &[u16], end: usize) -> bool {
         && text[end - 1] == SOFT_HYPHEN
         && text
             .get(end)
-            .is_none_or(|&code_unit| !(code_unit < 0x80 && code_point_is_ascii_space(u32::from(code_unit))))
+            .is_none_or(|&code_unit| !(code_unit < 0x80 && is_ascii_space(code_unit)))
 }
 
 // LibUnicode's JoiningType, in declaration order.
@@ -881,14 +887,6 @@ impl<'text> LineSegmenter<'text> {
     }
 }
 
-fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (0xd800..=0xdbff).contains(&code_unit)
-}
-
-fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (0xdc00..=0xdfff).contains(&code_unit)
-}
-
 /// Whether a code point is typeset upright in vertical text whose text orientation is 'mixed'.
 // https://drafts.csswg.org/css-writing-modes-4/#vertical-orientations
 // "When text-orientation is mixed, the UA must determine the orientation of each typographic character unit by its
@@ -898,43 +896,6 @@ pub(crate) fn code_point_is_upright_in_mixed_orientation(code_point: u32) -> boo
     // LibUnicode's VerticalOrientation, in declaration order: Rotated comes first.
     const ROTATED: u8 = 0;
     unicode_layout_vertical_orientation(code_point) != ROTATED
-}
-
-/// Mirrors AK::Utf16View::code_point_at, including its lone-surrogate
-/// pass-through behavior.
-pub(crate) fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let code_unit = text[index];
-    let code_point = u32::from(code_unit);
-    if !is_utf16_high_surrogate(code_unit) && !is_utf16_low_surrogate(code_unit) {
-        return code_point;
-    }
-    if is_utf16_low_surrogate(code_unit) || index + 1 == text.len() {
-        return code_point;
-    }
-    let second = text[index + 1];
-    if !is_utf16_low_surrogate(second) {
-        return code_point;
-    }
-    0x10000 + ((code_point - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-}
-
-/// Mirrors AK::Utf16View::previous_code_point_at: steps `index` back over one
-/// code point (surrogate-pair aware) and decodes it.
-fn previous_code_point_at(text: &[u16], index: &mut usize) -> u32 {
-    assert!(*index > 0 && *index <= text.len());
-    *index -= 1;
-    if *index > 0 && is_utf16_low_surrogate(text[*index]) && is_utf16_high_surrogate(text[*index - 1]) {
-        *index -= 1;
-    }
-    code_point_at(text, *index)
-}
-
-pub(super) fn code_unit_length_for_code_point(code_point: u32) -> usize {
-    if code_point >= 0x10000 { 2 } else { 1 }
-}
-
-fn code_point_is_ascii_space(code_point: u32) -> bool {
-    matches!(code_point, 0x09..=0x0d | 0x20)
 }
 
 fn is_interword_space(code_point: u32) -> bool {
@@ -1089,7 +1050,6 @@ fn ascii_line_break_at_whitespace_or_text_edge(text: &[u16], index: usize) -> Op
     let (Ok(before), Ok(after)) = (u8::try_from(before), u8::try_from(after)) else {
         return None;
     };
-    let is_ascii_space = |code_unit: u8| matches!(code_unit, b'\t'..=b'\r' | b' ');
     if !is_ascii_space(before) && !is_ascii_space(after) {
         return None;
     }
@@ -1181,9 +1141,7 @@ pub(crate) fn soft_wrap_opportunity_between(
         return false;
     }
     // NB: Whitespace gives its own soft wrap opportunities.
-    if (last <= 0x7f && code_point_is_ascii_space(u32::from(last)))
-        || (first <= 0x7f && code_point_is_ascii_space(u32::from(first)))
-    {
+    if (last <= 0x7f && is_ascii_space(last)) || (first <= 0x7f && is_ascii_space(first)) {
         return false;
     }
     // NB: Only the number of regional indicators before the boundary tells whether it splits a flag, and they can
@@ -1242,7 +1200,7 @@ pub(crate) fn soft_wrap_opportunity_after_atomic_inline(after: &[u16]) -> bool {
         return false;
     };
     // NB: Whitespace gives its own soft wrap opportunities.
-    if first <= 0x7f && code_point_is_ascii_space(u32::from(first)) {
+    if first <= 0x7f && is_ascii_space(first) {
         return false;
     }
     // https://drafts.csswg.org/css-text-3/#line-break-details
@@ -1542,7 +1500,7 @@ impl<'text> TextChunker<'text> {
         // NB: A line feed that white-space-collapse: preserve-breaks keeps is a forced line break, not white space that
         //     collapses with the white space around it.
         self.should_collapse_whitespace
-            && code_point_is_ascii_space(code_point)
+            && is_ascii_space(code_point)
             && !(self.should_respect_linebreaks && code_point == '\n' as u32)
     }
 
@@ -1695,7 +1653,7 @@ impl<'text> TextChunker<'text> {
         }
         let is_all_whitespace = self.text[start..end]
             .iter()
-            .all(|unit| *unit <= 0x7f && code_point_is_ascii_space(u32::from(*unit)));
+            .all(|unit| *unit <= 0x7f && is_ascii_space(*unit));
         let grapheme_continuation = if start >= pending.grapheme_end_at_start {
             GraphemeContinuation::None
         } else if end <= pending.grapheme_end_at_start {
@@ -1819,7 +1777,7 @@ impl<'text> TextChunker<'text> {
 
                 // NB: Leading collapsible whitespace must be a separate chunk even when wrapping is disabled.
                 if self.should_wrap_lines || (self.should_collapse_whitespace && self.current_index == pending.start) {
-                    if code_point_is_ascii_space(code_point) {
+                    if is_ascii_space(code_point) {
                         // Whitespace encountered, and we're allowed to break on whitespace.
                         // If we have accumulated some code points in the current chunk, commit them now and continue
                         // with the whitespace next time.

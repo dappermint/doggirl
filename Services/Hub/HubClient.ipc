@@ -25,11 +25,11 @@
 #include <LibWebCommon/HTML/FileFilter.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebView/AccessibilityTreeManager.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <LibWebView/UpdateCheck.h>
@@ -133,7 +133,8 @@ struct Hub::UIInfo {
     bool has_spell_checker;
     bool spell_checker_learns_for_every_tag;
     bool spell_checker_can_suggest;
-    Optional<WebView::MicrophoneAuthorization> microphone_authorization;
+    Optional<WebView::CaptureAuthorization> microphone_authorization;
+    Optional<WebView::CaptureAuthorization> camera_authorization;
     Optional<Core::GeolocationAuthorization> location_authorization;
     bool supports_selection_clipboard;
     bool supports_system_menu_bar;
@@ -190,7 +191,7 @@ struct WebView::ContextMenuRequest {
     bool can_inspect_element;
     Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation;
     Optional<Web::HTML::PreparedNavigationDescriptor> navigation;
-    Optional<Gfx::ShareableBitmap> image_bitmap;
+    bool image_can_be_copied;
     Optional<String> image_mime_type;
     Optional<Web::MediaContextMenu> media;
 }
@@ -282,7 +283,7 @@ endpoint HubClient
     translator_close_session(u64 session_id) =|
     translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) =|
     translator_open_language_download_settings() =|
-    microphone_request_authorization() =|
+    capture_request_authorization(WebView::CaptureDevice device) =|
     default_browser_make_default() =|
     gamepad_start(bool ignore_system_gamepads) =|
     gamepad_set_polling(bool polling) =|
@@ -405,8 +406,11 @@ endpoint HubClient
     view_minimize_window(u64 view_id) =|
     view_fullscreen_window(u64 view_id) =|
     view_exit_fullscreen_window(u64 view_id) =|
+    view_pointer_lock_change(u64 view_id, bool locked, String host) =|
     view_request_color_picker(u64 view_id, Color current_color) =|
     view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) =|
+    view_request_paste_confirmation(u64 view_id, u64 answer_id) =|
+    view_cancel_paste_confirmation(u64 view_id) =|
     view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) =|
     view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) =|
     view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) =|

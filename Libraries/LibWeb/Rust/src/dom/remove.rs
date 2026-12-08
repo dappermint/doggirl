@@ -12,20 +12,25 @@ use super::hooks::IsSubtreeRoot;
 use super::hooks::RemovalFacts;
 use super::id_map;
 use super::links;
+use super::links::SubtreeRoots;
 use super::mutation_observers::add_transient_registered_observers;
+use super::mutation_observers::may_add_transient_registered_observers;
 use super::mutation_observers::queue_a_tree_mutation_record;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::range::live_range_pre_remove_steps;
 use super::range::live_range_pre_remove_steps_for_all_children;
 use super::slots::assign_slots_after_unlinking;
+use super::steps::RemovalSubtreeFacts;
 use super::steps::after_removal_unlink_does_nothing;
+use super::steps::character_data_removing_steps_do_nothing;
 use super::steps::connected_removing_steps_do_nothing;
 use super::steps::removing_steps_do_nothing;
 use super::traversal::run_node_iterator_pre_remove_steps;
 use super::tree::for_each_shadow_including_descendant;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::bump_dom_tree_version;
+use super::tree_version::dom_tree_version;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -60,7 +65,8 @@ pub(crate) fn remove(main_thread: &mut MainThread<'_>, node: NodeRef, suppress_o
     let parent_root = parent.root();
 
     // 7. Remove node from its parent’s children.
-    links::remove_child(main_thread, parent, node);
+    let roots = subtree_roots_for_removal(node, parent_root, facts);
+    links::remove_child_with_subtree_roots(main_thread, parent, node, roots);
 
     // 8. If node is assigned, then run assign slottables for node’s assigned slot.
     // 9. If parent’s root is a shadow root, and parent is a slot whose assigned nodes is the empty list, then run signal
@@ -121,6 +127,16 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
     //     (parent, 0).
     live_range_pre_remove_steps_for_all_children(main_thread, parent);
 
+    // OPTIMIZATION: Whether step 15 may add a transient registered observer depends on the registered observers of
+    //               parent's inclusive ancestors alone, the same for every child, and step 15 adds observers only to
+    //               the removed child, which is no inclusive ancestor of parent. So it is worked out once for all of
+    //               them. Script can run as a child leaves, as that of an iframe's document can, and register an
+    //               observer or move parent, so a no is worked out again where an observer was appended or parent's
+    //               tree changed since the last child left.
+    let mut step_15_may_add_observers = may_add_transient_registered_observers(parent);
+    let mut observer_appends = parent.document_core().registered_observer_appends();
+    let mut parent_tree_version = dom_tree_version(parent);
+
     while let Some(node) = parent.first_child() {
         // 1. Let parent be node’s parent.
         // 2. Assert: parent is non-null.
@@ -128,14 +144,15 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
 
         // NB: The callback does what the removal does for the page, list numbering, slots, layout and the style engine
         //     while the subtree still stands where it did, and keeps what every child shares in children_removal.
-        let facts = if children_removal.children_style_and_layout_detached
+        let facts = if children_removal.children_already_reported > 0
             && !children_removal.keyboard_scroll_tracks_document
             && !children_removal.a_child_holds_a_propagating_state_source
             && (children_removal.list_owner_renumber_scheduled || !node.is_element())
         {
+            children_removal.children_already_reported -= 1;
             RemovalFacts {
                 was_connected: node.is_connected(),
-                was_tracked_by_style_engine: children_removal.was_tracked_by_style_engine,
+                was_tracked_by_style_engine: true,
                 holds_a_propagating_state_source: false,
                 document_has_auto_directionality: children_removal.document_has_auto_directionality,
                 document_has_render_blocking_elements: children_removal.document_has_render_blocking_elements,
@@ -160,7 +177,8 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
         let old_next_sibling = node.next_sibling();
 
         // 7. Remove node from its parent’s children.
-        links::remove_child(main_thread, parent, node);
+        let roots = subtree_roots_for_removal(node, parent_root, facts);
+        links::remove_child_with_subtree_roots(main_thread, parent, node, roots);
 
         // 8. If node is assigned, then run assign slottables for node’s assigned slot.
         // 9. If parent’s root is a shadow root, and parent is a slot whose assigned nodes is the empty list, then run
@@ -178,7 +196,15 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
         run_removing_steps_for_subtree(main_thread, node, parent, parent_root, facts);
 
         // 15. Add transient registered observers given node and parent.
-        add_transient_registered_observers(main_thread, node, parent);
+        if !step_15_may_add_observers
+            && (parent.document_core().registered_observer_appends() != observer_appends
+                || dom_tree_version(parent) != parent_tree_version)
+        {
+            step_15_may_add_observers = may_add_transient_registered_observers(parent);
+        }
+        if step_15_may_add_observers {
+            add_transient_registered_observers(main_thread, node, parent);
+        }
 
         // 16. If suppressObservers is false, then queue a tree mutation record for parent with « », « node »,
         //     oldPreviousSibling, and oldNextSibling.
@@ -192,12 +218,36 @@ pub(crate) fn remove_all_children(main_thread: &mut MainThread<'_>, parent: Node
 
         // NB: The removed node heads a tree of its own again, see remove().
         bump_dom_tree_version(main_thread, node);
+
+        // NB: Where parent's tree is one whose root is an element, it shares its versions with that of node.
+        observer_appends = parent.document_core().registered_observer_appends();
+        parent_tree_version = dom_tree_version(parent);
     }
 
     // 17. Run the children changed steps for parent.
     hooks::end_removing_all_children(main_thread, parent);
 
     bump_dom_tree_version(main_thread, parent);
+}
+
+/// Which nodes of the subtree of `node`, which is about to leave the children of a parent whose root is `parent_root`,
+/// with `facts`, take `node` as their root as it is unlinked.
+///
+/// OPTIMIZATION: The walk that disconnects a subtree that leaves a connected tree visits every node of it, and gives
+///               each its new root on the way, see run_removing_steps_for_subtree(), where nothing reads the root of a
+///               node below `node` before the walk. Nothing runs between the two where the steps between them do
+///               nothing: where parent's root is no shadow root, `node` is assigned to no slot, and the callback after
+///               unlinking has nothing to do, see assign_slots_and_finish_unlinking().
+#[inline(always)]
+fn subtree_roots_for_removal(node: NodeRef, parent_root: NodeRef, facts: RemovalFacts) -> SubtreeRoots {
+    if parent_root.is_connected()
+        && !parent_root.is_shadow_root()
+        && node.assigned_slot().is_none()
+        && after_removal_unlink_does_nothing(node, facts)
+    {
+        return SubtreeRoots::RootOnly;
+    }
+    SubtreeRoots::All
 }
 
 /// Steps 8 to 10 of removing `node`, which has just left the children of `parent`, whose root is `parent_root`. Then
@@ -257,25 +307,32 @@ fn run_removing_steps_for_subtree(
     // AD-HOC: The removing steps run first, and isParentConnected is read after them, by the callback for node. The
     //         same goes for each descendant below, whose removing steps run before its reaction is enqueued.
     // OPTIMIZATION: The cores tell which nodes of a subtree the style engine did not track the removing steps have
-    //               nothing to do for, see steps.rs. Neither is such a node custom with a connected parent.
-    let steps_may_do_something = |n| {
+    //               nothing to do for, and which character data and doctypes they have nothing to do for in any
+    //               subtree, see steps.rs. Neither is such a node custom with a connected parent.
+    let steps_may_do_something = |n, subtree_facts: &RemovalSubtreeFacts| {
         if connected_removing_steps_do_nothing(n, &facts) {
             return false;
         }
-        facts.was_tracked_by_style_engine || !removing_steps_do_nothing(n, parent, parent_root)
+        (facts.was_tracked_by_style_engine || !removing_steps_do_nothing(n, subtree_facts))
+            && !character_data_removing_steps_do_nothing(n, subtree_facts)
     };
     // NB: A subtree that leaves a connected tree becomes disconnected as a whole, and the elements with IDs in it
     //     leave the tree's map of elements by ID, see id_map.rs. Both happen for all of its nodes before any removing
     //     steps run, since those can ask about nodes that come later in the subtree.
     if parent_root.is_connected() {
+        let (old_root, root) = (parent_root.pointer(), node.pointer());
         let mut any_needs_cxx = false;
         let mut current = Some(node);
         while let Some(descendant) = current {
+            // NB: The nodes below node take node as their root here where unlinking left them their old one, see
+            //     subtree_roots_for_removal().
+            links::settle_root(descendant, old_root, root);
             descendant.core().set_is_connected(false);
             id_map::element_disconnected(main_thread, descendant, parent_root);
             if let Some(shadow_root) = descendant.shadow_root() {
                 any_needs_cxx = true;
                 for_each_shadow_including_inclusive_descendant(shadow_root, &mut |sr_descendant| {
+                    links::settle_root(sr_descendant, old_root, root);
                     sr_descendant.core().set_is_connected(false);
                     id_map::element_disconnected(main_thread, sr_descendant, parent_root);
                 });
@@ -288,7 +345,10 @@ fn run_removing_steps_for_subtree(
             return;
         }
     }
-    if steps_may_do_something(node) {
+    // OPTIMIZATION: What the tests read that is the same for every node of the subtree is read once, and again after
+    //               each call into C++, which can change it.
+    let mut subtree_facts = RemovalSubtreeFacts::of(parent, parent_root);
+    if steps_may_do_something(node, &subtree_facts) {
         hooks::run_removing_steps(
             main_thread,
             node,
@@ -298,6 +358,7 @@ fn run_removing_steps_for_subtree(
             facts.was_tracked_by_style_engine,
             false,
         );
+        subtree_facts = RemovalSubtreeFacts::of(parent, parent_root);
     }
     let is_parent_connected = parent.is_connected();
 
@@ -306,7 +367,7 @@ fn run_removing_steps_for_subtree(
     //        with descendant, callback name "disconnectedCallback", and « ».
     //     2. Run the removing steps with descendant, false, and parent.
     for_each_shadow_including_descendant(node, &mut |descendant| {
-        if !steps_may_do_something(descendant) {
+        if !steps_may_do_something(descendant, &subtree_facts) {
             return;
         }
         hooks::run_removing_steps(
@@ -318,6 +379,7 @@ fn run_removing_steps_for_subtree(
             facts.was_tracked_by_style_engine,
             is_parent_connected,
         );
+        subtree_facts = RemovalSubtreeFacts::of(parent, parent_root);
     });
 }
 

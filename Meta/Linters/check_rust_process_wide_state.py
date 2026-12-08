@@ -57,7 +57,10 @@ ALLOWED = {
     "Libraries/LibRegex/Rust/src/work_zone.rs:SPARE_ZONE": "per-thread allocation pool; a second copy costs memory, never an answer",
     "Libraries/LibURL/Rust/src/origin.rs:OPAQUE_NONCE_PREFIX": "each copy initializes its own 64-bit CSPRNG prefix once, so opaque origin nonces stay unique across copies",
     "Libraries/LibURL/Rust/src/origin.rs:OPAQUE_NONCE_COUNTER": "monotonic counter paired with this copy's random 64-bit OPAQUE_NONCE_PREFIX, so opaque origin nonces stay unique across copies",
+    "Libraries/LibXML/Rust/src/names.rs:SEED": "seed of the name hash of a parse, which only that parse's tables read; each copy parses its own documents, so a second copy only picks another seed",
     "Libraries/LibWeb/HTML/Parser/Rust/src/fragment.rs:SPARE_TAPE": "per-thread allocation pool; a second copy costs memory, never an answer",
+    "Libraries/LibWeb/HTML/Parser/Rust/src/fragment.rs:TAG_NAMES": "immutable OnceLock cache of process-wide known HTML tag FlyString identities; each copy caches the same identities",
+    "Libraries/LibWeb/HTML/Parser/Rust/src/fragment.rs:IDENTITIES": "immutable OnceLock cache of process-wide known HTML attribute FlyString identities; each copy caches the same identities",
     "Libraries/LibWeb/HTML/Parser/Rust/src/parser/test_host.rs:FAKE_DOM": "the fake DOM of tree builder unit tests, in the cargo test binary that has no C++ side",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_LISTS": "per-thread allocation pool; a second copy costs memory, never an answer",
     "Libraries/LibWeb/HTML/Parser/Rust/src/token.rs:SPARE_ATTRIBUTE_VALUES": "per-thread allocation pool; a second copy costs memory, never an answer",
@@ -68,19 +71,23 @@ ALLOWED = {
 # is still checked below, for the threads that share it.
 IN_ONE_LIBRARY = {
     "libjs_rust": (
-        {"libweb_bindings_rust"},
-        "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links; standalone JavaScript "
-        "tools link the crate independently, and no process uses both (Libraries/LibJS/CMakeLists.txt)",
+        {"libtest_rust", "libweb_bindings_rust", "test_js_runtime", "test_wasm", "wasm_utility"},
+        "a dependency of libweb_bindings_rust, whose archive LibWeb's library links, and of the crates of standalone "
+        "programs, each of which links one of its own; no process uses two (Libraries/LibJS/CMakeLists.txt)",
+    ),
+    "libtest_rust": (
+        {"test_js_runtime", "test_wasm"},
+        "a dependency of the crates of the JavaScript test programs, each of which links one of its own",
     ),
     "libweb_rust": (
         {"libweb_bindings_rust"},
         "a dependency of libweb_bindings_rust alone, whose archive LibWeb's library links",
     ),
     "libwasm_engine": (
-        {"libwasm_jit", "libweb_bindings_rust"},
-        "a dev-dependency of libwasm_jit, whose tests run compiled code against it, and a dependency of "
-        "libweb_bindings_rust, whose archive LibWeb's library links; LibWasm's library builds the other copy, with the "
-        "C ABI, for the tools, and no process uses both (Libraries/LibWasm/CMakeLists.txt)",
+        {"libwasm_jit", "libweb_bindings_rust", "test_wasm", "wasm_utility"},
+        "a dev-dependency of libwasm_jit, whose tests run compiled code against it, a dependency of "
+        "libweb_bindings_rust, whose archive LibWeb's library links, and of the crates of standalone programs, each of "
+        "which links one of its own; no process uses two",
     ),
 }
 
@@ -174,8 +181,12 @@ RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:DOCUMENT_FRAGMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches every DocumentFragment that is no shadow root with",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:PAYLOAD_TYPE_INFOS": "the type infos LibGC allocates and dispatches the nodes of the classes whose objects Rust lays out as a prefix and a C++ payload with, one for each class, which C++ registers before any node exists and which never change after",
     f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_TYPE_INFOS": "the type infos LibGC allocates and dispatches the elements whose objects Rust defines with, one for each class, which C++ registers before any node exists and which never change after",
+    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:SHELL_HTML_ELEMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches shell HTMLElement subclasses with",
+    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:SHELL_MATHML_ELEMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches shell MathMLElement subclasses with",
+    f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:SHELL_ELEMENT_TYPE_INFO": "the immutable type info LibGC allocates and dispatches shell generic Element subclasses with",
     f"{RENDER_STATE_CRATE}/src/dom/element_objects.rs:ELEMENT_OBJECTS": "the C++ callbacks and vtable pointers of the elements whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, finalizes and destroys every element, and traces those whose C++ members hold cells, reads them",
     f"{RENDER_STATE_CRATE}/src/dom/node_objects.rs:NODE_OBJECTS": "the C++ callbacks and vtable pointers of the nodes whose objects Rust defines, and their allocators, which C++ registers before any node exists and never changes after; only the main thread, which makes, traces and destroys every node, reads them",
+    f"{RENDER_STATE_CRATE}/src/dom/attributes.rs:PARSED_CLASS_VALUES": "the classes of the class attribute values that elements were given last, which only the main thread, which owns the DOM, reads and writes, as its token proves; the unit tests keep them per thread",
     f"{RENDER_STATE_CRATE}/src/dom/qualified_name.rs:NAMES": "the interned qualified names, which only the main thread, which owns the DOM, makes, reads and frees, as its token proves; the unit tests keep a table per thread",
     f"{RENDER_STATE_CRATE}/src/dom/node_class.rs:CLASS_STEPS": "the steps of each class of nodes, to which C++ adds those of its classes as it registers the DOM hooks, before any node exists, and which never change after; only the main thread, which owns the DOM, reads it",
     f"{RENDER_STATE_CRATE}/src/html/title.rs:TITLE_TEXT_REPLACEMENT": "the title element whose text the text attribute's setter is replacing, which only the main thread, which owns the DOM, reads and writes, as its token proves",

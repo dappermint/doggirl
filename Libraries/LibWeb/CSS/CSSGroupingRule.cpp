@@ -5,8 +5,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/CSS/CSSGroupingRule.h>
 #include <LibWeb/CSS/CSSRuleList.h>
 #include <LibWeb/CSS/Parser/Parser.h>
@@ -18,7 +16,7 @@ namespace Web::CSS {
 using Parser::ValueParserFFI::NativeRule;
 
 // NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
-extern "C" void* web_css_rule_child_rules(void* vm, void* rule);
+extern "C" void* web_css_rule_child_rules(void* rule);
 
 // NB: What the implementation of CSSGroupingRule in Rust asks of the C++ code of LibWeb.
 extern "C" {
@@ -29,7 +27,7 @@ void web_css_grouping_rule_removed(void* rule, NativeRule const* removed);
 
 CSSRuleList& CSSGroupingRule::css_rules() const
 {
-    return *static_cast<CSSRuleList*>(web_css_rule_child_rules(JS::HostABI::vm_to_abi(JS::VM::the()), const_cast<CSSGroupingRule*>(this)));
+    return *static_cast<CSSRuleList*>(web_css_rule_child_rules(const_cast<CSSGroupingRule*>(this)));
 }
 
 static CSSRule& rule_from_cell(void* cell)
@@ -44,6 +42,25 @@ static Vector<Parser::RuleContext> rule_context(CSSRule& owner_rule)
         context.append(Parser::rule_context_type_for_rule(rule->type()));
     context.reverse();
     return context;
+}
+
+// https://drafts.csswg.org/css-nesting-1/#nested-group-rules
+static bool rule_type_is_allowed_in_style_rules(RustRule::Type type)
+{
+    switch (type) {
+    case RustRule::Type::Style:
+    case RustRule::Type::NestedDeclarations:
+    case RustRule::Type::Container:
+    case RustRule::Type::LayerBlock:
+    case RustRule::Type::LayerStatement:
+    case RustRule::Type::Media:
+    case RustRule::Type::Scope:
+    case RustRule::Type::StartingStyle:
+    case RustRule::Type::Supports:
+        return true;
+    default:
+        return false;
+    }
 }
 
 // https://drafts.csswg.org/cssom/#insert-a-css-rule
@@ -70,6 +87,13 @@ NativeRule const* web_css_grouping_rule_parse_rule(void* cell, FlatPtr raw_text,
             auto top_level_params = parsing_params;
             top_level_params.rule_context.clear();
             new_rule = parse_css_rule(top_level_params, rule);
+        } else if (trimmed_rule.starts_with("@"sv) && parsing_params.rule_context.contains_slow(Parser::RuleContext::Style)) {
+            // NB: An at-rule that can't be nested in a style rule is no syntax error, but a rule that the next step fails
+            //     to insert, with a HierarchyRequestError. One that can be nested failed for another reason.
+            auto top_level_params = parsing_params;
+            top_level_params.rule_context.clear();
+            if (auto top_level_rule = parse_css_rule(top_level_params, rule); top_level_rule.has_value() && !rule_type_is_allowed_in_style_rules(top_level_rule->type()))
+                new_rule = move(top_level_rule);
         }
     }
 

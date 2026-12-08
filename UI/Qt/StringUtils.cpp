@@ -47,6 +47,16 @@ QString qstring_from_utf16_string(Utf16View const& string)
     return QString::fromUtf16(string.utf16_span().data(), static_cast<qsizetype>(string.length_in_code_units()));
 }
 
+QString escape_ampersands(QString text)
+{
+    return text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+}
+
+QString unescape_ampersands(QString text)
+{
+    return text.replace(QStringLiteral("&&"), QStringLiteral("&"));
+}
+
 QString vqformatted(StringView format, AK::TypeErasedFormatParams& parameters)
 {
     Utf16StringBuilder builder;
@@ -59,8 +69,8 @@ QByteArray qbytearray_from_ak_string(StringView ak_string)
     return { ak_string.characters_without_null_termination(), static_cast<qsizetype>(ak_string.length()) };
 }
 
-URL::URL ak_url_from_qurl(QUrl const& qurl)
+Optional<URL::URL> ak_url_from_qurl(QUrl const& qurl)
 {
     auto encoded_url = qurl.toEncoded();
-    return URL::Parser::basic_parse(StringView(encoded_url.constData(), encoded_url.size())).value();
+    return URL::Parser::basic_parse(StringView(encoded_url.constData(), encoded_url.size()));
 }

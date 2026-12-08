@@ -101,7 +101,9 @@ pub fn remove_refinements(graph: &mut Graph, work: &Zone) -> bool {
                 replacements.replace(*node, data.inputs[0]);
             }
             match data.op {
-                Op::Refine { .. } => removed.insert(node.index()),
+                Op::Refine { .. } => {
+                    removed.insert(node.index());
+                }
                 _ => checks.push(*node),
             }
         }

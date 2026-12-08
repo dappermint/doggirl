@@ -292,7 +292,8 @@ fn with_states<R>(job: impl FnOnce(&mut HashMap<DocumentId, Box<DocumentEntry>>)
 struct DocumentEntry {
     state: UnsafeCell<RenderState>,
     /// The lanes of the document's presented frames (see [`super::clock`]), which a job on them takes out meanwhile.
-    lanes: Cell<Option<super::clock::LaneSlot>>,
+    /// Boxed, so that taking them out and putting them back moves a pointer rather than the slot.
+    lanes: Cell<Option<Box<super::clock::LaneSlot>>>,
     /// Whether a job runs on the state, which hands the job the only reference to it.
     job_runs_on_state: Cell<bool>,
 }
@@ -344,7 +345,7 @@ pub(super) fn with_state<R>(
 /// them again finds none.
 pub(super) fn with_lanes<R>(
     document: DocumentId,
-    job: impl FnOnce(&mut Option<super::clock::LaneSlot>) -> R,
+    job: impl FnOnce(&mut Option<Box<super::clock::LaneSlot>>) -> R,
 ) -> Option<R> {
     hold(|| {
         let lanes = with_states(|states| states.get(&document).map(|entry| std::ptr::from_ref(&entry.lanes)))?;
@@ -360,7 +361,7 @@ pub(super) fn with_lanes<R>(
 /// On the owner: runs `job` on the render state and lanes of `document`, where a job made its render state.
 pub(super) fn with_state_and_lanes<R>(
     document: DocumentId,
-    job: impl FnOnce(&mut RenderState, &mut Option<super::clock::LaneSlot>) -> R,
+    job: impl FnOnce(&mut RenderState, &mut Option<Box<super::clock::LaneSlot>>) -> R,
 ) -> Option<R> {
     hold(|| {
         let (state_ptr, job_runs_on_state_ptr, lanes_ptr) = with_states(|states| {

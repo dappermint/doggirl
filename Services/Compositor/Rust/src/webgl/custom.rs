@@ -108,14 +108,72 @@ fn extension_is_enabled(gl: &GlFunctions, extension: &[u8]) -> bool {
             .any(|name| name == extension)
 }
 
-/// Clears the drawing buffer to the values that WebGL clears it to between frames, and restores the clear values and the
-/// bindings of the page.
-pub fn clear_buffer_to_default_values(gl: &GlFunctions, webgl2: bool, defaults: DefaultBuffers) {
-    let (framebuffer_target, framebuffer_binding) = if webgl2 {
+fn framebuffer_target_and_binding(webgl2: bool) -> (u32, u32) {
+    if webgl2 {
         (GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING)
     } else {
         (GL_FRAMEBUFFER, GL_FRAMEBUFFER_BINDING)
-    };
+    }
+}
+
+pub fn default_framebuffer_is_bound_for_drawing(gl: &GlFunctions, webgl2: bool, defaults: DefaultBuffers) -> bool {
+    let (_, framebuffer_binding) = framebuffer_target_and_binding(webgl2);
+    let mut framebuffer = 0;
+    // SAFETY: A context is current, and the pointer is room for what GL writes.
+    unsafe { (gl.get_integerv)(framebuffer_binding, &raw mut framebuffer) };
+    framebuffer as u32 == defaults.framebuffer
+}
+
+/// Clears the bound draw framebuffer with the given color mask, whatever the scissor test and rasterizer discard of the
+/// page, and restores the state of the page that it changed.
+fn clear_whole_framebuffer(gl: &GlFunctions, webgl2: bool, color_mask: [u8; 4], clear_bits: u32) {
+    let mut original_color_mask = [0_u8; 4];
+    // SAFETY: A context is current, and every pointer is room for what GL writes.
+    unsafe {
+        (gl.get_booleanv_robust_angle)(
+            GL_COLOR_WRITEMASK,
+            4,
+            core::ptr::null_mut(),
+            original_color_mask.as_mut_ptr(),
+        );
+        let scissor_test_was_enabled = (gl.is_enabled)(GL_SCISSOR_TEST) != 0;
+        let rasterizer_discard_was_enabled = webgl2 && (gl.is_enabled)(GL_RASTERIZER_DISCARD) != 0;
+        (gl.color_mask)(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+        if scissor_test_was_enabled {
+            (gl.disable)(GL_SCISSOR_TEST);
+        }
+        if rasterizer_discard_was_enabled {
+            (gl.disable)(GL_RASTERIZER_DISCARD);
+        }
+        (gl.clear)(clear_bits);
+        if scissor_test_was_enabled {
+            (gl.enable)(GL_SCISSOR_TEST);
+        }
+        if rasterizer_discard_was_enabled {
+            (gl.enable)(GL_RASTERIZER_DISCARD);
+        }
+        let [red, green, blue, alpha] = original_color_mask;
+        (gl.color_mask)(red, green, blue, alpha);
+    }
+}
+
+/// Sets the alpha of the drawing buffer, which is bound for drawing, back to one.
+pub fn clear_alpha_of_drawing_buffer_to_one(gl: &GlFunctions, webgl2: bool) {
+    let mut clear_color = [0.0_f32; 4];
+    // SAFETY: A context is current, and the pointer is room for what GL writes.
+    unsafe {
+        (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear_color.as_mut_ptr());
+        (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+    }
+    clear_whole_framebuffer(gl, webgl2, [0, 0, 0, 1], GL_COLOR_BUFFER_BIT);
+    // SAFETY: As above.
+    unsafe { (gl.clear_color)(clear_color[0], clear_color[1], clear_color[2], clear_color[3]) };
+}
+
+/// Clears the drawing buffer to the values that WebGL clears it to between frames, and restores the clear values and the
+/// bindings of the page. A drawing buffer without an alpha channel keeps its alpha at one.
+pub fn clear_buffer_to_default_values(gl: &GlFunctions, webgl2: bool, alpha: bool, defaults: DefaultBuffers) {
+    let (framebuffer_target, framebuffer_binding) = framebuffer_target_and_binding(webgl2);
     let mut original_framebuffer = 0;
     let mut original_renderbuffer = 0;
     let mut clear_color = [0.0_f32; 4];
@@ -130,10 +188,18 @@ pub fn clear_buffer_to_default_values(gl: &GlFunctions, webgl2: bool, defaults: 
         (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear_color.as_mut_ptr());
         (gl.get_floatv)(GL_DEPTH_CLEAR_VALUE, &raw mut clear_depth);
         (gl.get_integerv)(GL_STENCIL_CLEAR_VALUE, &raw mut clear_stencil);
-        (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+        (gl.clear_color)(0.0, 0.0, 0.0, if alpha { 0.0 } else { 1.0 });
         (gl.clear_depthf)(1.0);
         (gl.clear_stencil)(0);
-        (gl.clear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    }
+    clear_whole_framebuffer(
+        gl,
+        webgl2,
+        [1, 1, 1, 1],
+        GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT,
+    );
+    // SAFETY: As above.
+    unsafe {
         (gl.clear_color)(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
         (gl.clear_depthf)(clear_depth);
         (gl.clear_stencil)(clear_stencil);
@@ -218,6 +284,12 @@ impl<H: WebGLHost> Replayer<'_, H> {
         self.host
             .set_webgl_drawing_buffer_size(self.client, self.canvas_id, size);
         self.defaults = self.host.make_webgl_context_current(self.client, self.canvas_id);
+        // NB: A drawing buffer of another size is a new one, which starts out cleared. That matters to one without an
+        //     alpha channel, which a buffer that GL zeroed would show as transparent.
+        if !self.alpha {
+            clear_buffer_to_default_values(self.gl, self.webgl2, self.alpha, self.defaults);
+            self.keep_drawing_buffer_opaque();
+        }
         Ok(())
     }
 
@@ -237,6 +309,185 @@ impl<H: WebGLHost> Replayer<'_, H> {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 command.offset as isize as *mut c_void,
+            );
+        }
+        Ok(())
+    }
+
+    // The uploads from the pixel unpack buffer give GL a buffer size of 0, so that GL rejects one made while no pixel
+    // unpack buffer is bound, rather than reading client memory at the offset.
+
+    pub(super) fn tex_image2d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.border,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_sub_image2d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexSubImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_sub_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.width,
+                command.height,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_image3d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.depth,
+                command.border,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn tex_sub_image3d_from_pixel_unpack_buffer(&mut self, payload: &[u8]) -> Result<(), ReplayError> {
+        let command: commands::TexSubImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.tex_sub_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.zoffset,
+                command.width,
+                command.height,
+                command.depth,
+                command.format,
+                command.r#type,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_image2d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.border,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_sub_image2d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexSubImage2DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_sub_image2d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.width,
+                command.height,
+                command.format,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_image3d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.internalformat,
+                command.width,
+                command.height,
+                command.depth,
+                command.border,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_tex_sub_image3d_from_pixel_unpack_buffer(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        let command: commands::CompressedTexSubImage3DFromPixelUnpackBuffer = decode(payload)?;
+        // SAFETY: The context of the replayer is current.
+        unsafe {
+            (self.gl.compressed_tex_sub_image3d_robust_angle)(
+                command.target,
+                command.level,
+                command.xoffset,
+                command.yoffset,
+                command.zoffset,
+                command.width,
+                command.height,
+                command.depth,
+                command.format,
+                command.image_size,
+                0,
+                command.offset as isize as *const c_void,
             );
         }
         Ok(())

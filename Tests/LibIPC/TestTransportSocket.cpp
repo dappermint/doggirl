@@ -55,10 +55,9 @@ struct TransportPair {
 
     TransportPair()
     {
-        int fds[2] = {};
-        MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
-        auto sender_socket = MUST(Core::LocalSocket::adopt_fd(fds[0]));
-        auto receiver_socket = MUST(Core::LocalSocket::adopt_fd(fds[1]));
+        auto sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
+        auto sender_socket = MUST(Core::LocalSocket::adopt(move(sockets[0])));
+        auto receiver_socket = MUST(Core::LocalSocket::adopt(move(sockets[1])));
         MUST(sender_socket->set_blocking(false));
         MUST(receiver_socket->set_blocking(false));
         sender = MUST(IPC::Transport::from_socket(move(sender_socket)));
@@ -71,7 +70,8 @@ struct TransportPair {
     {
         IPC::MessageDataType payload;
         payload.append(tag);
-        auto pipe_fds = MUST(Core::System::pipe2(0));
+        auto pipe_fds_ends = MUST(Core::System::pipe2(0));
+        Array<int, 2> pipe_fds { pipe_fds_ends[0].release(), pipe_fds_ends[1].release() };
         MUST(Core::System::write(pipe_fds[1], { &tag, 1 }));
         MUST(Core::System::close(pipe_fds[1]));
         Vector<IPC::Attachment> attachments;
@@ -109,9 +109,8 @@ TEST_CASE(a_sent_descriptor_is_closed_once_written)
 
 TEST_CASE(a_socket_adopted_with_an_invalid_attachment_is_closed)
 {
-    int fds[2] {};
-    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK, 0, fds));
-    ScopeGuard close_peer = [&] { MUST(Core::System::close(fds[1])); };
+    auto sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_NONBLOCK, 0));
+    int fds[2] { sockets[0].release(), sockets[1].fd() };
     Vector<IPC::Attachment> unprocessed_attachments;
     unprocessed_attachments.append(IPC::Attachment::from_fd(-1));
     EXPECT(IPC::Transport::adopt_fd(fds[0], {}, move(unprocessed_attachments)).is_error());
@@ -255,11 +254,10 @@ TEST_CASE(descriptors_received_past_the_limit_are_closed)
     auto descriptor_count_before = open_descriptor_count();
 
     {
-        int fds[2] {};
-        TRY_OR_FAIL(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
-        auto peer = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[1]));
+        auto sockets = TRY_OR_FAIL(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
+        auto peer = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[1])));
 
-        auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[0]));
+        auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[0])));
         MUST(reader_socket->set_blocking(false));
         auto transport_owner = TRY_OR_FAIL(IPC::Transport::from_socket(move(reader_socket)));
         IGNORE_USE_IN_ESCAPING_LAMBDA auto& transport = *transport_owner;
@@ -295,7 +293,8 @@ TEST_CASE(descriptors_received_past_the_limit_are_closed)
 
 static int pipe_holding(u8 tag)
 {
-    auto pipe_fds = MUST(Core::System::pipe2(0));
+    auto pipe_fds_ends = MUST(Core::System::pipe2(0));
+    Array<int, 2> pipe_fds { pipe_fds_ends[0].release(), pipe_fds_ends[1].release() };
     MUST(Core::System::write(pipe_fds[1], { &tag, 1 }));
     MUST(Core::System::close(pipe_fds[1]));
     return pipe_fds[0];
@@ -526,11 +525,10 @@ TEST_CASE(read_hook_is_notified_on_peer_hangup)
 {
     Core::EventLoop loop;
 
-    int fds[2] = {};
-    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
+    auto sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
 
-    auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[0]));
-    auto peer_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[1]));
+    auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[0])));
+    auto peer_socket = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[1])));
 
     MUST(reader_socket->set_blocking(false));
     MUST(peer_socket->set_blocking(false));
@@ -560,11 +558,10 @@ TEST_CASE(read_hook_is_notified_when_io_thread_exits_on_close)
 {
     Core::EventLoop loop;
 
-    int fds[2] = {};
-    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
+    auto sockets = MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
 
-    auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[0]));
-    auto peer_socket = TRY_OR_FAIL(Core::LocalSocket::adopt_fd(fds[1]));
+    auto reader_socket = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[0])));
+    auto peer_socket = TRY_OR_FAIL(Core::LocalSocket::adopt(move(sockets[1])));
 
     MUST(reader_socket->set_blocking(false));
     MUST(peer_socket->set_blocking(false));

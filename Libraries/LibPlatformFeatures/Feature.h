@@ -17,6 +17,7 @@ namespace PlatformFeatures {
 enum class FeatureProcess : u8 {
     Compositor,
     VideoDecoderServer,
+    MediaServer,
 };
 
 // A feature is only enabled while the feature it depends on is, so each one is declared after its dependency.
@@ -40,6 +41,15 @@ enum class Feature : u8 {
     VAAPIVideoSystemFFmpeg,
     VAAPIVideoSystemFFmpegH264,
     VAAPIVideoSystemFFmpegH265,
+    Direct3DVideoImport,
+    D3D12Video,
+    D3D12VideoMediaFoundation,
+    D3D12VideoMediaFoundationH264,
+    D3D12VideoMediaFoundationH265,
+    D3D12VideoBundledFFmpeg,
+    D3D12VideoBundledFFmpegVP9,
+    D3D12VideoBundledFFmpegAV1,
+    SystemFFmpegH265AlphaLayers,
 };
 
 constexpr Array all_features {
@@ -62,6 +72,15 @@ constexpr Array all_features {
     Feature::VAAPIVideoSystemFFmpeg,
     Feature::VAAPIVideoSystemFFmpegH264,
     Feature::VAAPIVideoSystemFFmpegH265,
+    Feature::Direct3DVideoImport,
+    Feature::D3D12Video,
+    Feature::D3D12VideoMediaFoundation,
+    Feature::D3D12VideoMediaFoundationH264,
+    Feature::D3D12VideoMediaFoundationH265,
+    Feature::D3D12VideoBundledFFmpeg,
+    Feature::D3D12VideoBundledFFmpegVP9,
+    Feature::D3D12VideoBundledFFmpegAV1,
+    Feature::SystemFFmpegH265AlphaLayers,
 };
 
 StringView feature_id(Feature);

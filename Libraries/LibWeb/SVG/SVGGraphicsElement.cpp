@@ -70,7 +70,7 @@ void SVGGraphicsElement::attribute_changed(Utf16FlyString const& name, Optional<
 }
 
 // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessingRequiredExtensionsAttribute
-static bool required_extensions_evaluate_to_true(Utf16View value)
+static bool required_extensions_evaluate_to_true(Utf16String const& value)
 {
     // The value is a list of URL references which identify the required extensions, with the individual values
     // separated by white space. Determines whether all of the named extensions are supported by the user agent. If all
@@ -90,7 +90,7 @@ static bool required_extensions_evaluate_to_true(Utf16View value)
 }
 
 // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessingSystemLanguageAttribute
-static bool system_language_evaluates_to_true(Utf16View value)
+static bool system_language_evaluates_to_true(Utf16String const& value)
 {
     // If a null string or empty string value is given to attribute ‘systemLanguage’, the attribute evaluates to
     // "false".
@@ -135,24 +135,23 @@ bool SVGGraphicsElement::conditional_processing_attributes_evaluate_to_true() co
     return true;
 }
 
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGTests__requiredExtensions
-GC::Ref<SVGStringList> SVGGraphicsElement::required_extensions_for_bindings()
-{
-    // The requiredExtensions IDL attribute reflects the ‘requiredExtensions’ content attribute.
-    // NB: The attribute's value is a set of space-separated tokens.
-    if (!m_required_extensions)
-        m_required_extensions = SVGStringList::create(*this, AttributeNames::requiredExtensions, SVGStringList::Separator::Whitespace);
-    return *m_required_extensions;
+extern "C" {
+// Called by Bindings/Rust/src/svg/svg_graphics_element.rs.
+WEB_API SVGStringList* web_svg_graphics_element_tests_list(SVGGraphicsElement*, SVGGraphicsElement::TestsList, SVGStringList* list_to_keep);
 }
 
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGTests__systemLanguage
-GC::Ref<SVGStringList> SVGGraphicsElement::system_language_for_bindings()
+// Returns the list of SVGTests that the element keeps, after it keeps the given list if it has none.
+SVGStringList* web_svg_graphics_element_tests_list(SVGGraphicsElement* element, SVGGraphicsElement::TestsList which, SVGStringList* list_to_keep)
 {
-    // The systemLanguage IDL attribute reflects the ‘systemLanguage’ content attribute.
-    // NB: The attribute's value is a set of comma-separated tokens.
-    if (!m_system_language)
-        m_system_language = SVGStringList::create(*this, AttributeNames::systemLanguage, SVGStringList::Separator::Comma);
-    return *m_system_language;
+    return element->tests_list(which, list_to_keep).ptr();
+}
+
+GC::Ptr<SVGStringList> SVGGraphicsElement::tests_list(TestsList which, GC::Ptr<SVGStringList> list_to_keep)
+{
+    auto& list = which == TestsList::RequiredExtensions ? m_required_extensions : m_system_language;
+    if (!list)
+        list = list_to_keep;
+    return list;
 }
 
 GC::Ptr<DOM::Element> SVGGraphicsElement::resolve_url_to_element(CSS::URL const& url) const
@@ -242,9 +241,7 @@ WebIDL::ExceptionOr<GC::Ref<Geometry::DOMRect>> SVGGraphicsElement::get_b_box(Bi
             // (e.g. elements inside <marker>, <pattern>, etc.).
             if (is<SVGSVGElement>(*this))
                 return Geometry::DOMRect::create();
-            return WebIDL::InvalidStateError::create(
-                HTML::relevant_realm(*this),
-                "Element is not rendered and geometry is not computable"_utf16);
+            return WebIDL::InvalidStateError::create("Element is not rendered and geometry is not computable"_utf16);
         }
     } else if (!is<SVGSVGElement>(*this)) {
         return Geometry::DOMRect::create();

@@ -9,6 +9,7 @@ set(TEST_SOURCES
     TestAudioBlockTimingRing.cpp
     TestAudioDiscardIntervals.cpp
     TestAudioMixer.cpp
+    TestAudioSinks.cpp
     TestBitReader.cpp
     TestBufferedRanges.cpp
     TestCICP.cpp
@@ -37,9 +38,11 @@ set(TEST_SOURCES
     TestMP3StreamInfo.cpp
     TestNonReferenceFrameDetector.cpp
     TestOggDemuxer.cpp
+    TestPairedVideoDecoders.cpp
     TestParseMatroska.cpp
     TestPipelineNodes.cpp
     TestPlaybackManager.cpp
+    TestRawYUV.cpp
     TestRemoteVideoDecoder.cpp
     TestRemoteVideoNode.cpp
     TestSourceBufferDemuxer.cpp
@@ -61,6 +64,7 @@ if (APPLE)
 endif()
 if (WIN32)
     list(APPEND TEST_SOURCES
+        TestD3D12Decode.cpp
         TestWindowsMediaFoundationAudioDecode.cpp
         TestWindowsMediaFoundationDecode.cpp
     )
@@ -95,6 +99,14 @@ endif()
 
 if ("TestFFmpegVulkanDecode.cpp" IN_LIST TEST_SOURCES)
     target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures Vulkan::Vulkan)
+endif()
+
+if (WIN32)
+    target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures dxguid)
+endif()
+
+if ("TestH265Decode.cpp" IN_LIST TEST_SOURCES)
+    target_link_libraries(TestLibMedia PRIVATE LibPlatformFeatures)
 endif()
 
 if ("TestSystemFFmpeg.cpp" IN_LIST TEST_SOURCES)

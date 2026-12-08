@@ -21,7 +21,7 @@ public:
         double device_pixel_ratio { 1.0 };
         double maximum_frames_per_second { 60.0 };
         Optional<u64> display_id;
-        bool screen_shows_high_dynamic_range { false };
+        Optional<float> high_dynamic_range_headroom;
         Core::AnonymousBuffer system_theme;
         Optional<ScreenRects> screen_rects;
         Optional<u64> owner_view_id;
@@ -33,7 +33,7 @@ public:
 
     explicit View(InitialState);
 
-    void initialize(Optional<WebView::CanonicalTraversable&>);
+    ErrorOr<void> initialize(Optional<WebView::CanonicalTraversable&>);
     InitialState initial_state_for_related_view() const;
 
     ViewState current_state() const;
@@ -54,7 +54,6 @@ public:
     void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
-    using ViewImplementation::microphone_authorizer;
     using ViewImplementation::rect_fitting_frame;
     using ViewImplementation::set_page_background_color_to_system_canvas;
 

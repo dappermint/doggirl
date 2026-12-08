@@ -229,7 +229,15 @@ impl NodeFlag {
         | Self::UsesButtonLayout as u32
         | Self::IsEditingHost as u32
         | Self::IsBody as u32
-        | Self::ReplacedBoxCanHaveChildren as u32;
+        | Self::ReplacedBoxCanHaveChildren as u32
+        | Self::ProducesLineBoxFragmentWhenEmpty as u32;
+}
+
+/// Facts about what element a row is the principal box of, which the [`NodeFlag`] word has no bits left for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum ElementFact {
+    IsHtmlSelectElement = 1 << 0,
 }
 
 /// Facts a node takes from its ancestors. They are derived when the node is attached or its
@@ -309,6 +317,9 @@ pub(crate) struct NodeData {
     pub next_sibling: ShapeCell<NodeSlotId>,
     pub kind: ShapeCell<NodeKind>,
     pub generated_for: ShapeCell<u8>,
+    /// The [`ElementFact`]s of the element the row is the principal box of, which no style change changes. It sits in
+    /// what would otherwise be padding before `flags`.
+    pub element_facts: ShapeCell<u8>,
     pub flags: ShapeCell<u32>,
     /// Advanced on every layout invalidation that reaches this node or its
     /// subtree, with no propagation boundary: unlike intrinsic size resets,
@@ -336,6 +347,7 @@ impl Default for NodeData {
             next_sibling: ShapeCell::new(NodeSlotId::INVALID),
             kind: ShapeCell::new(NodeKind::Unset),
             generated_for: ShapeCell::new(0),
+            element_facts: ShapeCell::new(0),
             flags: ShapeCell::new(0),
             slot_generation: ShapeCell::new(0),
             compositor_animation_frame_kinds: ShapeCell::new(0),
@@ -462,6 +474,7 @@ mod tests {
     #[test]
     fn node_data_keeps_its_size_and_field_offsets() {
         assert_eq!(std::mem::size_of::<NodeData>(), 48);
+        assert_eq!(std::mem::offset_of!(NodeData, element_facts), 22);
         assert_eq!(std::mem::offset_of!(NodeData, flags), 24);
         assert_eq!(std::mem::offset_of!(NodeData, fragment_cache_epoch), 28);
         assert_eq!(std::mem::offset_of!(NodeData, slot_generation), 32);

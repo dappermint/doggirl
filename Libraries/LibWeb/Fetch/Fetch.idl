@@ -1,4 +1,4 @@
 // https://fetch.spec.whatwg.org/#fetch-method
 partial interface mixin WindowOrWorkerGlobalScope {
-    [NewObject, ImplementedInBindings] Promise<Response> fetch(RequestInfo input, optional RequestInit init = {});
+    [NewObject, ImplementedIn=Rust] Promise<Response> fetch(RequestInfo input, optional RequestInit init = {});
 };

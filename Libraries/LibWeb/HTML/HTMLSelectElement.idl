@@ -1,9 +1,9 @@
 // https://html.spec.whatwg.org/multipage/form-elements.html#htmlselectelement
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface HTMLSelectElement : HTMLElement {
     [HTMLConstructor] constructor();
 
-    [CEReactions] attribute DOMString autocomplete;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString autocomplete;
     [CEReactions, Reflect] attribute boolean disabled;
     [ImplementedIn=Rust] readonly attribute HTMLFormElement? form;
     [CEReactions, Reflect] attribute boolean multiple;
@@ -15,7 +15,7 @@ interface HTMLSelectElement : HTMLElement {
 
     [SameObject, ImplementedIn=Rust] readonly attribute HTMLOptionsCollection options;
     [CEReactions, ImplementedIn=Rust] attribute unsigned long length;
-    getter HTMLOptionElement? item(unsigned long index);
+    [ImplementedIn=Rust] getter HTMLOptionElement? item(unsigned long index);
     [ImplementedIn=Rust] HTMLOptionElement? namedItem(DOMString name);
     [CEReactions, ImplementedIn=Rust] undefined add((HTMLOptionElement or HTMLOptGroupElement) element, optional (HTMLElement or long)? before = null);
     [CEReactions, ImplementedIn=Rust, ImplementedAs=remove] undefined remove(); // ChildNode overload
@@ -23,8 +23,8 @@ interface HTMLSelectElement : HTMLElement {
     [FIXME, CEReactions] setter undefined (unsigned long index, HTMLOptionElement? option);
 
     [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection selectedOptions;
-    [ImplementedIn=Rust] attribute long selectedIndex;
-    [ImplementedIn=Rust] attribute DOMString value;
+    [CEReactions, ImplementedIn=Rust] attribute long selectedIndex;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString value;
 
     [ImplementedIn=Rust] readonly attribute boolean willValidate;
     [ImplementedIn=Rust] readonly attribute ValidityState validity;
@@ -35,5 +35,5 @@ interface HTMLSelectElement : HTMLElement {
 
     undefined showPicker();
 
-    readonly attribute NodeList labels;
+    [ImplementedIn=Rust, CppGetter] readonly attribute NodeList labels;
 };

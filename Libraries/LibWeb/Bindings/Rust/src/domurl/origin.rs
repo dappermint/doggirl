@@ -7,17 +7,21 @@
 //! Origin, https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Value, is_host_instance_of};
+use core::ptr::NonNull;
+
+use libjs_rust::api::{Trace, Value, is_host_instance_of, wrappable_of};
 use liburl_rust::origin::{OpaqueOriginKind, Origin as OriginValue};
 use liburl_rust::{BasicParseOptions, FfiOrigin, basic_parse};
 
 use super::url::URL;
 use super::url_input;
-use crate::bindings::conversions::to_dom_string;
+use crate::bindings::conversions::{to_dom_string, window_proxy_cell, window_proxy_from_object};
+use crate::bindings::dom_event_target::web_bindings_window_of_window_proxy;
 use crate::bindings::interface::{Interface, Ref, Wrappable, allocate, implementation_of};
 use crate::bindings::services::web_bindings_extract_an_origin;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::message_event::MessageEvent;
+use crate::service_worker::extendable_message_event::ExtendableMessageEvent;
 
 #[derive(Trace)]
 pub(crate) struct Origin {
@@ -105,14 +109,27 @@ fn extract_an_origin(value: Value) -> Option<OriginValue> {
     if is_host_instance_of(&object, MessageEvent::wrapper_class()) {
         return implementation_of::<MessageEvent>(object).extract_an_origin();
     }
+    if is_host_instance_of(&object, ExtendableMessageEvent::wrapper_class()) {
+        return implementation_of::<ExtendableMessageEvent>(object).extract_an_origin();
+    }
 
     unsafe extern "C" fn on_origin(ctx: *mut core::ffi::c_void, ffi_origin: *const FfiOrigin) {
         // SAFETY: ctx is the result below, and LibWeb lends the origin for the call.
         unsafe { *ctx.cast::<Option<OriginValue>>() = Some((*ffi_origin).to_origin()) };
     }
 
+    // NB: IDL only ever sees a WindowProxy, but its Window extracts the origin.
+    let wrappable = match window_proxy_from_object(object) {
+        Some(window_proxy) => {
+            // SAFETY: The WindowProxy is live.
+            NonNull::new(unsafe { web_bindings_window_of_window_proxy(window_proxy_cell(window_proxy)) })
+                .map(NonNull::cast)
+        }
+        None => wrappable_of(&object),
+    }?;
+
     let mut origin = None;
-    // SAFETY: The object is live, and the result outlives the call.
-    unsafe { web_bindings_extract_an_origin(object.as_ptr().cast(), (&raw mut origin).cast(), on_origin) };
+    // SAFETY: The object that the wrappable is the implementation of keeps it alive, and the result outlives the call.
+    unsafe { web_bindings_extract_an_origin(wrappable.as_ptr(), (&raw mut origin).cast(), on_origin) };
     origin
 }

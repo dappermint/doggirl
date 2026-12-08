@@ -741,7 +741,7 @@ impl ContextState {
             // If the target object's direction attribute has the value "rtl": Let direction be 'rtl'.
             CanvasDirection::Rtl => true,
             // If the target object's direction attribute has the value "inherit":
-            // 1. Let sourceObject be object's font style source object.
+            // 1. Let sourceObject be target's font style source object.
             // 2. If sourceObject is a canvas element, then let direction be sourceObject's directionality.
             // 3. Otherwise:
             //    1. Assert: sourceObject is an OffscreenCanvas object.
@@ -894,7 +894,7 @@ impl ContextState {
             }
             self.record_draw(&state, |recorder, compositing| {
                 let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
-                recorder.fill_path_geometry(path, &paint, winding_rule, compositing);
+                recorder.fill_path(path, &paint, winding_rule, compositing);
             });
         }
         self.did_draw();
@@ -963,7 +963,7 @@ impl ContextState {
                 return;
             }
             self.record_stroke_with_state(&state, |recorder, paint, stroke, compositing| {
-                recorder.stroke_path_geometry(path, paint, stroke, compositing);
+                recorder.stroke_path(path, paint, stroke, compositing);
             });
         }
         self.did_draw();
@@ -1013,7 +1013,7 @@ impl ContextState {
                 }
             }
             self.flush_pending_transform(recorder, transform);
-            recorder.clip_path_geometry(path, winding_rule);
+            recorder.clip_path(path, winding_rule);
         });
     }
 

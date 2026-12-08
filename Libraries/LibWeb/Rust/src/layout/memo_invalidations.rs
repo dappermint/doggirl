@@ -151,6 +151,7 @@ impl MemoInvalidations {
             let flags = notes.flags;
             if flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED != 0 {
                 run_cache.remove_entry(slot);
+                in_flow_block_cache.remove_slot(slot);
             } else if notes.structural_inline_changes > 0 || flags & slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED != 0 {
                 let node = NodeSlotId::new(slot, notes.generation);
                 if notes.structural_inline_changes > 0 {

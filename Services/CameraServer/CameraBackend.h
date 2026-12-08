@@ -16,13 +16,13 @@
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
+#include <LibCamera/CaptureFailure.h>
 #include <LibCamera/DeviceInfo.h>
 #include <LibCamera/StreamRequest.h>
 
 namespace CameraServer {
 
-// How the cameras lay out the pictures they give. All are 8 bits a sample with chroma at half the resolution across;
-// I420 and NV12 halve it down as well.
+// How the cameras lay out the pictures they give.
 enum class PixelFormat : u8 {
     // A plane of luma, a plane of blue chroma, a plane of red chroma.
     I420,
@@ -30,6 +30,7 @@ enum class PixelFormat : u8 {
     NV12,
     // Luma, blue chroma, luma, red chroma, for every two pixels.
     YUY2,
+    BGRA,
 };
 
 // A picture as a camera gave it, in one run of memory that is the camera's again once the callback returns.
@@ -40,7 +41,7 @@ struct RawFrame {
     ReadonlyBytes data;
     // From the start of one row of the first plane to the start of the next. The chroma planes of I420 have half of it.
     size_t bytes_per_row { 0 };
-    AK::Duration timestamp;
+    MonotonicTime captured_at;
 };
 
 // What a stream's camera has to say, on a thread of the backend's.
@@ -52,7 +53,7 @@ public:
     virtual void format_decided(u32 width, u32 height, u32 frame_rate) = 0;
     virtual void frame_arrived(RawFrame const&) = 0;
     // The camera would not open, or is gone: nothing more arrives.
-    virtual void ended() = 0;
+    virtual void ended(Camera::CaptureFailure = Camera::CaptureFailure::DeviceUnavailable) = 0;
 };
 
 // An open camera. Destroying it closes the camera, after which the listener hears nothing.

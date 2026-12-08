@@ -19,19 +19,7 @@ super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, Stri
 #[repr(transparent)]
 pub struct FlyStringField(UnsafeCell<usize>);
 
-/// The raw word of the empty AK::Utf16FlyString, which is a short string and so holds no reference to anything.
-pub(super) const EMPTY_FLY_STRING_RAW: usize = match ak::utf16_short_string_raw("") {
-    Some(raw) => raw,
-    None => panic!("the empty string is a short string"),
-};
-
 impl FlyStringField {
-    /// A field that holds the empty string, as AK::Utf16FlyString's default constructor makes it.
-    #[inline(always)]
-    pub(super) const fn empty() -> Self {
-        Self(UnsafeCell::new(EMPTY_FLY_STRING_RAW))
-    }
-
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
     pub(super) fn from_owned(value: ak::Utf16FlyString) -> Self {
@@ -62,7 +50,7 @@ impl FlyStringField {
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        units_are_empty(self.units())
+        self.units().is_empty()
     }
 
     /// The string the field holds, whose reference passes to the caller, as the object that holds the field is
@@ -155,7 +143,7 @@ impl StringField {
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        units_are_empty(self.units())
+        self.units().is_empty()
     }
 
     /// The interned string with the same code units, as AK::Utf16FlyString's constructor from the string makes it.
@@ -391,20 +379,25 @@ pub unsafe fn string_hash(raw: usize) -> u32 {
 
 /// The hash AK gives a string with the code units `units`, as AK::Utf16View::hash() works it out.
 pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
-    let units = match units {
-        Utf16StringUnits::Ascii(units) => Utf16StringUnits::Ascii(units),
-        Utf16StringUnits::Latin1(units) => Utf16StringUnits::Latin1(units),
-        Utf16StringUnits::Utf16(units) => Utf16StringUnits::Utf16(units),
+    #[inline(always)]
+    fn step(hash: u32, unit: u32) -> u32 {
+        let hash = hash.wrapping_add(unit);
+        let hash = hash.wrapping_add(hash << 10);
+        hash ^ (hash >> 6)
+    }
+    // OPTIMIZATION: Each storage is hashed in a loop of its own, rather than through an iterator chained over both.
+    let (length, mut hash) = match *units {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (
+            units.len(),
+            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
+        ),
+        Utf16StringUnits::Utf16(units) => (
+            units.len(),
+            units.iter().fold(0, |hash, &unit| step(hash, u32::from(unit))),
+        ),
     };
-    let (length, units) = code_units(units);
     if length == 0 {
         return 0;
-    }
-    let mut hash: u32 = 0;
-    for unit in units {
-        hash = hash.wrapping_add(u32::from(unit));
-        hash = hash.wrapping_add(hash << 10);
-        hash ^= hash >> 6;
     }
     hash = hash.wrapping_add(hash << 3);
     hash ^= hash >> 11;
@@ -445,14 +438,6 @@ pub(crate) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize)
             let (start, end) = clamp(units.len());
             Utf16StringUnits::Utf16(&units[start..end])
         }
-    }
-}
-
-#[inline(always)]
-pub(super) fn units_are_empty(units: Utf16StringUnits<'_>) -> bool {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.is_empty(),
-        Utf16StringUnits::Utf16(units) => units.is_empty(),
     }
 }
 

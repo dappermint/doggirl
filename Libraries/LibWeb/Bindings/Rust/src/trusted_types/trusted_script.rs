@@ -14,6 +14,22 @@ use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::trusted_types::trusted_type_policy::{TrustedType, TrustedTypeOrString};
+
+/// (TrustedScript or DOMString), the script text that the members of HTMLScriptElement take and return.
+pub(crate) enum TrustedScriptOrDOMString {
+    TrustedScript(Ref<TrustedScript>),
+    DOMString(Utf16String),
+}
+
+impl From<TrustedScriptOrDOMString> for TrustedTypeOrString {
+    fn from(value: TrustedScriptOrDOMString) -> Self {
+        match value {
+            TrustedScriptOrDOMString::TrustedScript(value) => Self::TrustedType(TrustedType::TrustedScript(value)),
+            TrustedScriptOrDOMString::DOMString(value) => Self::String(value),
+        }
+    }
+}
 
 /// https://w3c.github.io/trusted-types/dist/spec/#trusted-script
 #[derive(Trace)]
@@ -47,7 +63,8 @@ impl TrustedScript {
 
 /// A new TrustedScript with the data, a raw AK::Utf16String that C++ hands over.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_trusted_types_create_trusted_script(vm: &Vm, data: Utf16String) -> *mut c_void {
+pub extern "C" fn web_rust_trusted_types_create_trusted_script(data: Utf16String) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(TrustedScript::create(vm, data))
 }
 

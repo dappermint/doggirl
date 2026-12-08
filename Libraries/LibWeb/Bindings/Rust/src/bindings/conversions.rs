@@ -7,6 +7,7 @@
 //! Conversions between JS values and the Rust types of IDL values,
 //! https://webidl.spec.whatwg.org/#es-type-mapping
 
+use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ops::Range;
 use core::ptr::NonNull;
@@ -15,30 +16,37 @@ use std::borrow::Cow;
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
-    IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, ThrowCompletionOr, Trace, TypedArrayBase,
-    TypedArrayKind, Value, Vm, create_typed_array_on_buffer, get_iterator_from_method_impl, get_view_byte_length,
-    is_typed_array_out_of_bounds, is_view_out_of_bounds, iterator_step_value,
-    make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record, to_well_formed,
-    typed_array_byte_length,
+    IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, Realm, ThrowCompletionOr, Trace,
+    TypedArrayBase, TypedArrayKind, Value, Vm, create_typed_array_on_buffer, get_iterator_from_method_impl,
+    get_view_byte_length, host_class_of, host_data_of, is_typed_array_out_of_bounds, is_view_out_of_bounds,
+    iterator_step_value, make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record,
+    to_well_formed, typed_array_byte_length, wrappable_of,
 };
 
 use crate::ak_format::ak_formatted;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
 use crate::bindings::promise::WebIdlPromise;
-use crate::bindings::services::{
-    web_bindings_cell_of_wrapper, web_bindings_object_implements_interface, web_bindings_object_is_window_proxy,
-    web_bindings_window_proxy_object_in_realm,
-};
+use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::services::{web_bindings_window_proxy_in_world, web_bindings_wrappable_implements_interface};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::html::window_proxy::{WINDOW_PROXY_CLASS, ensure_window_proxy_object, window_proxy_object_if_created};
 
-/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
+/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
+/// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
+#[repr(transparent)]
 #[derive(Clone, Eq, PartialEq, Trace)]
 pub(crate) struct UsvString(Utf16String);
 
 impl UsvString {
     pub(crate) fn from_ascii(string: &[u8]) -> Self {
         Self(Utf16String::from_ascii(string))
+    }
+
+    /// The string, which is ASCII, such as the serialization of a URL.
+    pub(crate) fn from_ascii_string(string: Utf16String) -> Self {
+        debug_assert!(matches!(string.as_units(), Utf16StringUnits::Ascii(_)));
+        Self(string)
     }
 
     pub(crate) fn units(&self) -> Utf16StringUnits<'_> {
@@ -306,6 +314,13 @@ pub(crate) fn to_long(vm: &Vm, value: Value) -> ThrowCompletionOr<i32> {
     value.to_i32(vm)
 }
 
+/// A JS value converted to an octet, https://webidl.spec.whatwg.org/#js-octet
+pub(crate) fn to_octet(vm: &Vm, value: Value) -> ThrowCompletionOr<u8> {
+    // 1. Let x be ? ConvertToInt(V, 8, "unsigned").
+    // 2. Return the IDL octet value that represents the same numeric value as x.
+    value.to_u8(vm)
+}
+
 /// https://webidl.spec.whatwg.org/#js-short
 pub(crate) fn to_short(vm: &Vm, value: Value) -> ThrowCompletionOr<i16> {
     // 1. Let x be ? ConvertToInt(V, 16, "signed").
@@ -328,8 +343,7 @@ pub(crate) fn to_unsigned_long(vm: &Vm, value: Value) -> ThrowCompletionOr<u32> 
 }
 
 /// A JS value converted to an integer of the IDL type with [EnforceRange], whose bounds those are: steps 4 to 6 of
-/// https://webidl.spec.whatwg.org/#abstract-opdef-converttoint, which throw the errors that WebIDL::convert_to_int()
-/// of the C++ bindings throws.
+/// https://webidl.spec.whatwg.org/#abstract-opdef-converttoint.
 fn to_integer_enforcing_range(vm: &Vm, value: Value, lower_bound: f64, upper_bound: f64) -> ThrowCompletionOr<f64> {
     // 4. Let x be ? ToNumber(V).
     // 5. If x is −0, then set x to +0.
@@ -449,6 +463,16 @@ fn to_integer_clamping(vm: &Vm, value: Value, lower_bound: f64, upper_bound: f64
 )]
 pub(crate) fn to_long_long_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<i64> {
     Ok(to_integer_clamping(vm, value, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)? as i64)
+}
+
+/// A JS value converted to an unsigned short with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-short
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is an integer within the bounds of the type"
+)]
+pub(crate) fn to_unsigned_short_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<u16> {
+    Ok(to_integer_clamping(vm, value, 0.0, f64::from(u16::MAX))? as u16)
 }
 
 /// A JS value converted to an unsigned long with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-long
@@ -1249,6 +1273,13 @@ impl ToJs for WebIdlPromise {
     }
 }
 
+/// https://webidl.spec.whatwg.org/#js-octet
+impl ToJs for u8 {
+    fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
+        Ok(Value::from_i32(i32::from(self)))
+    }
+}
+
 /// https://webidl.spec.whatwg.org/#js-short
 impl ToJs for i16 {
     fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
@@ -1405,17 +1436,23 @@ impl CppInterface {
     }
 
     pub(crate) fn cell(self) -> CppCell {
-        // SAFETY: The wrapper is live, and LibWeb returns the live cell of the object that it wraps.
-        unsafe { CppCell::from_raw(web_bindings_cell_of_wrapper(self.0.as_ptr().cast())) }
+        // SAFETY: The wrapper is live, and keeps the cell of the object that it wraps alive.
+        unsafe { CppCell::from_raw(self.cell_ptr().as_ptr()) }
+    }
+
+    /// The cell of the object, which the wrapper keeps alive while it is live.
+    pub(crate) fn cell_ptr(self) -> NonNull<c_void> {
+        wrappable_of(&self.0).expect("a wrapper of an object of a C++ interface wraps one")
     }
 }
 
 /// Whether the object is a wrapper of an object that implements the interface, which LibWeb implements in C++ and
 /// knows by the value of its Web::Bindings::InterfaceName.
 pub(crate) fn implements_cpp_interface(object: Gc<Object>, interface_name: u16) -> bool {
-    // SAFETY: The object is live.
-    object.is_platform_object()
-        && unsafe { web_bindings_object_implements_interface(object.as_ptr().cast(), interface_name) }
+    wrappable_of(&object).is_some_and(|wrappable| {
+        // SAFETY: The wrappable of a live wrapper is live.
+        unsafe { web_bindings_wrappable_implements_interface(wrappable.as_ptr(), interface_name) }
+    })
 }
 
 /// An object of an interface that LibWeb implements in C++ converted from a JS value,
@@ -1457,8 +1494,9 @@ pub(crate) fn to_cpp_interface_in_union(
 
 /// The WindowProxy whose exotic object this is, if any.
 pub(crate) fn window_proxy_from_object(object: Gc<Object>) -> Option<CppInterface> {
-    // SAFETY: The object is live.
-    unsafe { web_bindings_object_is_window_proxy(object.as_ptr().cast()) }.then_some(CppInterface(object))
+    host_class_of(&object)
+        .is_some_and(|host_class| core::ptr::eq(host_class, &raw const WINDOW_PROXY_CLASS))
+        .then_some(CppInterface(object))
 }
 
 /// A WindowProxy converted from a JS value, https://webidl.spec.whatwg.org/#js-interface
@@ -1474,15 +1512,66 @@ pub(crate) fn to_window_proxy(vm: &Vm, value: Value) -> ThrowCompletionOr<CppInt
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&"WindowProxy"])
 }
 
+/// The WindowProxy that LibWeb returned, a pointer to a HTML::WindowProxy, as the object that scripts of the realm of
+/// the call context see for it, if it is not null.
+///
+/// # Safety
+///
+/// `window_proxy` must be null or a live HTML::WindowProxy.
+pub(crate) unsafe fn window_proxy_in_realm(
+    cx: &CallContext,
+    window_proxy: *mut core::ffi::c_void,
+) -> Option<CppInterface> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { window_proxy_of_realm(window_proxy, cx.realm()) }
+}
+
+/// The WindowProxy that LibWeb returned, a pointer to a HTML::WindowProxy, as the object that scripts of the realm see
+/// for it, if it is not null: that of the WindowProxy of its browsing context for the wrapper world of the realm, or
+/// its own object if it has none, which this creates in the realm if no realm handed it to script before.
+///
+/// # Safety
+///
+/// `window_proxy` must be null or a live HTML::WindowProxy.
+pub(crate) unsafe fn window_proxy_of_realm(
+    window_proxy: *mut core::ffi::c_void,
+    realm: Gc<Realm>,
+) -> Option<CppInterface> {
+    let vm = Vm::of_this_thread();
+    let wrapper_world = wrapper_world_of(vm, realm);
+    // SAFETY: Guaranteed by the caller, the world is live, and LibWeb returns null or a live WindowProxy.
+    let window_proxy =
+        NonNull::new(unsafe { web_bindings_window_proxy_in_world(window_proxy, wrapper_world.as_ptr()) })?;
+    // SAFETY: As above.
+    Some(CppInterface(unsafe {
+        ensure_window_proxy_object(vm, window_proxy, realm)
+    }))
+}
+
+/// The exotic object of the WindowProxy that LibWeb returned, a pointer to a HTML::WindowProxy, if it is not null.
+///
+/// # Safety
+///
+/// `window_proxy` must be null or a live HTML::WindowProxy that a realm handed to script.
+pub(crate) unsafe fn window_proxy_object(window_proxy: *mut core::ffi::c_void) -> Option<CppInterface> {
+    let window_proxy = NonNull::new(window_proxy)?;
+    // SAFETY: Guaranteed by the caller.
+    let object = unsafe { window_proxy_object_if_created(window_proxy) }.expect("a WindowProxy has an object");
+    Some(CppInterface(object))
+}
+
+/// The HTML::WindowProxy whose exotic object the WindowProxy is.
+pub(crate) fn window_proxy_cell(window_proxy: CppInterface) -> *mut core::ffi::c_void {
+    host_data_of(&window_proxy.0)
+        .expect("the object of a WindowProxy holds the WindowProxy")
+        .as_ptr()
+}
+
 /// A WindowProxy converted to a JS value, as the object that scripts of the realm see for it.
 pub(crate) fn window_proxy_to_js(cx: &CallContext, window_proxy: CppInterface) -> Value {
-    // SAFETY: The object and the realm are live.
-    let object = unsafe {
-        web_bindings_window_proxy_object_in_realm(window_proxy.0.as_ptr().cast(), cx.realm().as_ptr().cast())
-    };
-    let object = NonNull::new(object.cast::<Object>()).expect("a WindowProxy has an object");
-    // SAFETY: LibWeb returns a live object.
-    Value::from_object(unsafe { Gc::from_non_null(object) })
+    // SAFETY: The WindowProxy is live.
+    let window_proxy = unsafe { window_proxy_in_realm(cx, window_proxy_cell(window_proxy)) };
+    Value::from_object(window_proxy.expect("a WindowProxy is not null").wrapper())
 }
 
 /// https://webidl.spec.whatwg.org/#js-interface
@@ -1586,4 +1675,95 @@ pub(crate) fn record_to_js<K: Into<Utf16String>, V>(
 
     // 3. Return result.
     Ok(Value::from_object(result))
+}
+
+/// https://webidl.spec.whatwg.org/#abstract-opdef-converttoint
+/// The integer is the result in the bits of a u64, sign-extended for a signed type, which a caller narrows to the type.
+fn convert_to_int(
+    vm: &Vm,
+    value: Value,
+    bit_length: u32,
+    signed: bool,
+    enforce_range: bool,
+    clamp: bool,
+) -> ThrowCompletionOr<u64> {
+    // 1. If bitLength is 64, then:
+    //     1. Let upperBound be 2^53 − 1.
+    //     2. If signedness is "unsigned", then let lowerBound be 0.
+    //     3. Otherwise let lowerBound be −2^53 + 1.
+    // 2. Otherwise, if signedness is "unsigned", then:
+    //     1. Let lowerBound be 0.
+    //     2. Let upperBound be 2^bitLength − 1.
+    // 3. Otherwise:
+    //     1. Let lowerBound be -2^(bitLength − 1).
+    //     2. Let upperBound be 2^(bitLength − 1) − 1.
+    let (lower_bound, upper_bound) = if bit_length == 64 {
+        (if signed { -MAX_SAFE_INTEGER } else { 0.0 }, MAX_SAFE_INTEGER)
+    } else if signed {
+        let half = 2f64.powi(i32::try_from(bit_length - 1).expect("an IDL integer type has at most 64 bits"));
+        (-half, half - 1.0)
+    } else {
+        (
+            0.0,
+            2f64.powi(i32::try_from(bit_length).expect("an IDL integer type has at most 64 bits")) - 1.0,
+        )
+    };
+
+    // NB: The integer that the steps return, in the bits of a u64.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the integer is within the bounds of the type"
+    )]
+    let integer_bits = |x: f64| if x < 0.0 { (x as i64) as u64 } else { x as u64 };
+
+    // 4. Let x be ? ToNumber(V).
+    // 5. If x is −0, then set x to +0.
+    // 6. If the conversion is to an IDL type associated with the [EnforceRange] extended attribute, then:
+    if enforce_range {
+        return Ok(integer_bits(to_integer_enforcing_range(
+            vm,
+            value,
+            lower_bound,
+            upper_bound,
+        )?));
+    }
+
+    // 7. If x is not NaN and the conversion is to an IDL type associated with the [Clamp] extended attribute, then:
+    if clamp {
+        return Ok(integer_bits(to_integer_clamping(vm, value, lower_bound, upper_bound)?));
+    }
+
+    if bit_length == 64 {
+        // 8. to 12. for a bit length of 64.
+        let x = to_integer_modulo_two_to_the_64(vm, value)?;
+        return Ok(x);
+    }
+
+    let x = value.to_double(vm)?;
+
+    // 8. If x is NaN, +0, +∞, or −∞, then return +0.
+    if x.is_nan() || x == 0.0 || x.is_infinite() {
+        return Ok(0);
+    }
+
+    // 9. Set x to IntegerPart(x).
+    let x = x.trunc();
+
+    // 10. Set x to x modulo 2^bitLength.
+    let two_to_the_bit_length = upper_bound - lower_bound + 1.0;
+    let remainder = x % two_to_the_bit_length;
+    let x = if remainder < 0.0 {
+        remainder + two_to_the_bit_length
+    } else {
+        remainder
+    };
+
+    // 11. If signedness is "signed" and x ≥ 2^(bitLength − 1), then return x − 2^(bitLength).
+    if signed && x > upper_bound {
+        return Ok(integer_bits(x - two_to_the_bit_length));
+    }
+
+    // 12. Otherwise, return x.
+    Ok(integer_bits(x))
 }

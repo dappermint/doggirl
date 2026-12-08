@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 # The Rust expressions that convert JS values to IDL values, https://webidl.spec.whatwg.org/#js-type-mapping, for the
-# Rust bindings of the interfaces implemented in Rust, as to_idl_value.py writes the C++ ones. The conversions run in
-# the order of the C++ bindings and throw their errors, so that an interface behaves the same in either language.
+# Rust bindings, which convert the JS values of every interface, whether it is implemented in Rust or in C++.
 
 from dataclasses import dataclass
 from dataclasses import field
@@ -102,6 +101,43 @@ def rust_to_idl_value(
                 f"{what} has the type {idl_type} with [{integer_attribute}], which the Rust bindings only handle on "
                 "integer types"
             )
+    if "LegacyNullToEmptyString" in attributes and isinstance(idl_type, IDLUnionType) and not idl_type.nullable:
+        # NB: The IDL puts [LegacyNullToEmptyString] on a union for its DOMString member, as in
+        #     (TrustedHTML or [LegacyNullToEmptyString] DOMString). A union that includes no nullable type or
+        #     dictionary converts null to that member, https://webidl.spec.whatwg.org/#js-union
+        string_members = [
+            member_type
+            for member_type in union_member_types(idl_type, context)
+            if member_type.name in DOM_STRING_TYPES and not member_type.nullable
+        ]
+        if len(string_members) == 1 and not any(
+            member_type.nullable or context.dictionary(member_type) is not None
+            for member_type in union_member_types(idl_type, context)
+        ):
+
+            def without_legacy_null_to_empty_string(extended_attributes: dict[str, str]) -> dict[str, str]:
+                return {
+                    attribute: argument
+                    for attribute, argument in extended_attributes.items()
+                    if attribute != "LegacyNullToEmptyString"
+                }
+
+            union_type = IDLUnionType(
+                idl_type.member_types,
+                extended_attributes=without_legacy_null_to_empty_string(idl_type.extended_attributes),
+            )
+            conversion = rust_to_idl_value(
+                union_type,
+                without_legacy_null_to_empty_string(parameter_attributes),
+                value,
+                identifier,
+                context,
+                what,
+            )
+            variant = f"{rust_union_path(idl_type, context, what)}::{rust_union_variant(string_members[0])}"
+            # 1. If V is null and the conversion is to an IDL type associated with the [LegacyNullToEmptyString]
+            #    extended attribute, then return the DOMString value that represents the empty string.
+            return f"if {value}.is_null() {{ Ok({variant}(Utf16String::default())) }} else {{ {conversion} }}"
     if "LegacyNullToEmptyString" in attributes and (idl_type.nullable or name not in DOM_STRING_TYPES):
         raise UnsupportedByRustBindings(
             f"{what} has the type {idl_type} with [LegacyNullToEmptyString], which applies to DOMString only"
@@ -116,7 +152,9 @@ def rust_to_idl_value(
             )
         inner = rust_to_idl_value(inner_type, parameter_attributes, value, identifier, context, what)
         return f"if {value}.is_nullish() {{ Ok(None) }} else {{ {inner}.map(Some) }}"
-    if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "sequence":
+    # NB: A frozen array converts as a sequence does, https://webidl.spec.whatwg.org/#js-frozen-array, and the
+    #     implementation gets the values instead of the array.
+    if isinstance(idl_type, IDLParameterizedType) and idl_type.name in ("sequence", "FrozenArray"):
         if keeps_cells_alive and is_sequence_of_cells(idl_type, context):
             element = rust_to_idl_value(idl_type.parameters[0], {}, "value", identifier, context, what)
             return f"sequence_from_js(vm, {value}, MarkedVec::new(vm), |value| {element})"
@@ -283,6 +321,7 @@ class UnionMembers:
     enumeration_types: List[IDLType] = field(default_factory=list)
     # The interfaces, implemented in either language, in the order of the union.
     interface_types: List[IDLType] = field(default_factory=list)
+    callback_function_type: Optional[IDLType] = None
 
     @property
     def names_numeric_argument(self) -> bool:
@@ -330,6 +369,8 @@ def union_members_by_kind(union_type: IDLUnionType, context: GenerationContext, 
             or rust_interface(member_type, context) is not None
         ):
             members.interface_types.append(member_type)
+        elif context.callback_function(member_type) is not None and members.callback_function_type is None:
+            members.callback_function_type = member_type
         elif (
             isinstance(member_type, IDLParameterizedType)
             and member_type.name == "sequence"
@@ -361,7 +402,7 @@ def rust_numeric_literal(literal: Optional[str], idl_type_name: str) -> Optional
 
 def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: str) -> Optional[str]:
     """The Rust expression of a string of the IDL, if the default value is one, as a value of the string type."""
-    if idl_type_name not in STRING_TYPES or idl_type_name == "ByteString":
+    if idl_type_name not in STRING_TYPES:
         return None
     if default_value is None or not default_value.startswith('"'):
         return None
@@ -370,6 +411,8 @@ def rust_string_literal(default_value: Optional[str], idl_type_name: str, what: 
         raise UnsupportedByRustBindings(f"{what} has the default value {default_value}")
     if idl_type_name == "USVString":
         return f'UsvString::from_ascii(b"{string}")'
+    if idl_type_name == "ByteString":
+        return f'ByteString::from_bytes(b"{string}".to_vec())'
     return f'Utf16String::from_ascii(b"{string}")'
 
 
@@ -436,6 +479,9 @@ def rust_default_value(
                     f"{union_path}::{rust_union_variant(enumeration_type)}"
                     f"({rust_enumeration_path(enumeration, context)}::{variant})"
                 )
+        boolean_type = union_members.boolean_type
+        if boolean_type is not None and default_value in ("true", "false"):
+            return f"{union_path}::{rust_union_variant(boolean_type)}({default_value})"
         # NB: A number is a value of the numeric member that the conversion to the union takes, as the C++ bindings
         #     take the default value of such a union to be.
         numeric_type = union_members.numeric_type
@@ -463,14 +509,6 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     one that does not match the members of the dictionary does not compile."""
     path = rust_dictionary_path(dictionary, context)
     holds_sequence_of_cells = dictionary_holds_sequence_of_cells(dictionary, context)
-    ancestors = context.dictionary_inheritance_stack(dictionary)[1:]
-    if any(dictionary_holds_sequence_of_cells(ancestor, context) for ancestor in ancestors):
-        # NB: The struct of such a dictionary has the lifetime of the reference to the VM, which the struct of a
-        #     dictionary that inherits from it would have to pass on.
-        raise UnsupportedByRustBindings(
-            f"the dictionary {dictionary.name} inherits from a dictionary that holds a sequence of values that are or "
-            "can hold cells, which the Rust bindings do not convert to yet"
-        )
     keys = []
     conversions = []
     empty_fields = []
@@ -479,10 +517,16 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     if dictionary.parent_name:
         # NB: The struct of a dictionary that inherits from another holds that dictionary's struct in the field
         #     `parent`, whose members are converted first, step 4 of https://webidl.spec.whatwg.org/#js-dictionary
-        parent_path = rust_dictionary_path(context.dictionaries[dictionary.parent_name], context)
+        parent = context.dictionaries[dictionary.parent_name]
+        parent_path = rust_dictionary_path(parent, context)
         parent_field = ["parent"]
         parent_conversion = f"            let parent = <{parent_path}>::from_js(vm, value)?;\n"
-        empty_fields.append(f"parent: <{parent_path} as EmptyDictionary>::empty()")
+        if dictionary_holds_sequence_of_cells(parent, context):
+            # NB: The struct of the parent keeps its sequences alive for as long as the reference to the VM lives, as
+            #     this one does.
+            empty_fields.append(f"parent: <{parent_path}>::empty(vm)")
+        else:
+            empty_fields.append(f"parent: <{parent_path} as EmptyDictionary>::empty()")
     for member in dictionary.members:
         what = f"{dictionary.name}.{member.name}"
         local = rust_local_name(member.name)
@@ -525,6 +569,8 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
         parent_field
         + [f"{rust_identifier(member.name)}: {rust_local_name(member.name)}" for member in dictionary.members]
     )
+    # NB: A dictionary without members of its own only checks that the value can be one.
+    object = "object" if dictionary.members else "_object"
     if holds_sequence_of_cells:
         # NB: The struct keeps the sequences of its members alive in MarkedVecs for as long as the reference to the VM
         #     lives, a lifetime that the result of FromJs::from_js() cannot have, so the conversions are its methods.
@@ -542,7 +588,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// whose struct keeps the sequences of its members alive for as long as the reference to the VM lives.
     impl<'vm> {path}<'vm> {{
         pub(crate) fn from_js(vm: &'vm Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let object = dictionary_object(vm, value, "{dictionary.name}")?;
+{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
 {empty}    }}
@@ -554,7 +600,7 @@ def write_dictionary_from_js(out: TextIO, context: GenerationContext, dictionary
     /// The conversion of a JS value to the dictionary {dictionary.name}, https://webidl.spec.whatwg.org/#js-dictionary
     impl FromJs for {path} {{
         fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {{
-{"".join(keys)}            let object = dictionary_object(vm, value, "{dictionary.name}")?;
+{"".join(keys)}            let {object} = dictionary_object(vm, value, "{dictionary.name}")?;
 {parent_conversion}{"".join(conversions)}            Ok(Self {{ {fields} }})
         }}
     }}
@@ -646,6 +692,7 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
         )
     if (
         members.typed_array_types
+        or members.callback_function_type is not None
         or members.sequence_type is not None
         or members.record_type is not None
         or members.interface_types
@@ -816,6 +863,17 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
                 let typed_array = value.as_object().downcast::<TypedArrayBase>();
                 if typed_array.is_some_and(|typed_array| typed_array.kind() == TypedArrayKind::{name}) {{
                     return Ok(Self::{rust_union_variant(typed_array_type)}({conversion}?));
+                }}
+"""
+            )
+        if members.callback_function_type is not None:
+            conversion = rust_to_idl_value(members.callback_function_type, {}, "value", "value", context, what)
+            steps.append(
+                f"""                // 10. If IsCallable(V) is true, then:
+                //     1. If types includes a callback function type, then return the result of converting V to
+                //        that callback function type.
+                if value.as_object().is_function() {{
+                    return Ok(Self::{rust_union_variant(members.callback_function_type)}({conversion}?));
                 }}
 """
             )

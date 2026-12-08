@@ -1,14 +1,14 @@
 
 // https://w3c.github.io/webrtc-pc/#rtcrtpreceiver-interface
 
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface RTCRtpReceiver {
-    readonly attribute MediaStreamTrack track;
+    [ImplementedIn=Rust] readonly attribute MediaStreamTrack track;
     [FIXME] readonly attribute RTCDtlsTransport? transport;
     static RTCRtpCapabilities? getCapabilities(DOMString kind);
     [FIXME] RTCRtpReceiveParameters getParameters();
-    [FIXME] sequence<RTCRtpContributingSource> getContributingSources();
-    [FIXME] sequence<RTCRtpSynchronizationSource> getSynchronizationSources();
+    sequence<RTCRtpContributingSource> getContributingSources();
+    sequence<RTCRtpSynchronizationSource> getSynchronizationSources();
     [FIXME] Promise<RTCStatsReport> getStats();
     [FIXME] attribute DOMHighResTimeStamp? jitterBufferTarget;
 };

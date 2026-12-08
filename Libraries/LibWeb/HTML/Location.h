@@ -9,11 +9,16 @@
 
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
-#include <LibJS/Forward.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Forward.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
+
+namespace Web::DOM::RustFFI {
+
+enum class LocationMember : u8;
+
+}
 
 namespace Web::HTML {
 
@@ -57,6 +62,8 @@ public:
     WebIDL::ExceptionOr<void> reload() const;
     WebIDL::ExceptionOr<void> assign(Utf16String const& url);
 
+    WebIDL::ExceptionOr<GC::Ref<DOMStringList>> ancestor_origins() const;
+
 private:
     explicit Location(Window&);
     explicit Location(RemoteWindow&);
@@ -67,9 +74,14 @@ private:
     GC::Ptr<DOM::Document> relevant_document() const;
     bool has_relevant_document() const;
     URL::URL url() const;
+    WebIDL::ExceptionOr<Utf16String> member(DOM::RustFFI::LocationMember) const;
+    WebIDL::ExceptionOr<void> set_member(DOM::RustFFI::LocationMember, Utf16String const&);
     WebIDL::ExceptionOr<void> navigate(URL::URL, NavigationHistoryBehavior = NavigationHistoryBehavior::Auto);
 
     Variant<GC::Ref<Window>, GC::Ref<RemoteWindow>> m_window;
+
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-location-empty-domstringlist
+    mutable GC::Ptr<DOMStringList> m_empty_dom_string_list;
 };
 
 }

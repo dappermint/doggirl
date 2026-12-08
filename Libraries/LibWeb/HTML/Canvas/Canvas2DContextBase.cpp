@@ -19,8 +19,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/FontCascadeList.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/FontComputer.h>
@@ -148,7 +146,7 @@ static_assert(sizeof(Gfx::IntRect) == 4 * sizeof(int));
 extern "C" {
 
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs. A context is the cell of a context of either kind.
-void* web_canvas_2d_context_create(JSVM*, ContextCreationArguments const*);
+void* web_canvas_2d_context_create(ContextCreationArguments const*);
 void* web_canvas_2d_context_canvas_host(void const* context);
 bool web_canvas_2d_context_origin_clean(void const* context);
 void web_canvas_2d_context_set_size(void* context, i32 width, i32 height);
@@ -169,8 +167,7 @@ bool web_canvas_2d_context_draw_image_bitmap(void* context, void* image_bitmap, 
 void web_canvas_2d_canvas_did_change_content(void* canvas_host);
 void web_canvas_2d_canvas_did_create_backing_storage(void* canvas_host);
 bool web_canvas_2d_canvas_create_transport(void* canvas_host, Compositor::CompositorHost::Canvas2DTransport* out_transport);
-void* web_canvas_2d_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm);
-void* web_canvas_2d_canvas_relevant_realm(void* canvas_host);
+EnvironmentSettingsObject* web_canvas_2d_canvas_relevant_settings_object(void* canvas_host);
 u64 web_canvas_2d_canvas_font_environment_generation(void* canvas_host);
 bool web_canvas_2d_canvas_directionality_is_rtl(void* canvas, bool canvas_is_offscreen);
 bool web_canvas_2d_canvas_resolve_font(void* canvas, bool canvas_is_offscreen, FlatPtr font, CanvasFontSelection, ResolvedFont* out_font);
@@ -183,13 +180,13 @@ CSS::StyleValue const* web_canvas_2d_parse_length(FlatPtr length, FlatPtr* out_s
 void web_canvas_2d_style_value_ref(CSS::StyleValue const*);
 void web_canvas_2d_style_value_unref(CSS::StyleValue const*);
 Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_row, size_t pitch, i32 width, i32 height, u8 color_space);
-u8 web_canvas_2d_check_usability_of_image(void* source_wrapper, CanvasImageSourceKind, FlatPtr* out_message);
-void web_canvas_2d_image_source_size(void* source_wrapper, CanvasImageSourceKind, i32 default_width, i32 default_height, i32* out_width, i32* out_height);
-bool web_canvas_2d_image_is_not_origin_clean(void* source_wrapper, CanvasImageSourceKind);
-bool web_canvas_2d_image_source_canvas_id(void* source_wrapper, CanvasImageSourceKind, u64* out_canvas_id, bool* out_source_is_2d);
-Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source_wrapper, CanvasImageSourceKind, i32 raster_width, i32 raster_height, bool* out_rasterized);
-bool web_canvas_2d_capture_video_frame(void* source_wrapper, CapturedVideoFrame* out_frame);
-bool web_canvas_2d_video_transport(void* source_wrapper, Compositor::CompositorHost::Canvas2DTransport* out_transport);
+u8 web_canvas_2d_check_usability_of_image(void* source, CanvasImageSourceKind, FlatPtr* out_message);
+void web_canvas_2d_image_source_size(void* source, CanvasImageSourceKind, i32 default_width, i32 default_height, i32* out_width, i32* out_height);
+bool web_canvas_2d_image_is_not_origin_clean(void* source, CanvasImageSourceKind);
+bool web_canvas_2d_image_source_canvas_id(void* source, CanvasImageSourceKind, u64* out_canvas_id, bool* out_source_is_2d);
+Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind, i32 raster_width, i32 raster_height, bool* out_rasterized);
+bool web_canvas_2d_capture_video_frame(void* source, CapturedVideoFrame* out_frame);
+bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport);
 void web_canvas_2d_set_video_frame_copy(Optional<Gfx::DecodedImageFrame>* out_frame, Gfx::DecodedImageFrame const* frame);
 
 // What Bindings/Rust/src/html/canvas_gradient.rs asks of LibWeb.
@@ -216,7 +213,7 @@ Canvas2DContextBase& Canvas2DContextBase::create(CanvasHost& canvas_host, GC::Ce
         .color_type = context_attributes.color_type,
         .will_read_frequently = context_attributes.will_read_frequently,
     };
-    return *static_cast<Canvas2DContextBase*>(web_canvas_2d_context_create(JS::HostABI::vm_to_abi(JS::VM::the()), &arguments));
+    return *static_cast<Canvas2DContextBase*>(web_canvas_2d_context_create(&arguments));
 }
 
 CanvasHost& Canvas2DContextBase::canvas_host() const
@@ -290,7 +287,7 @@ void Canvas2DContextBase::notify_backing_storage_lost()
     // When the user agent detects that the backing storage associated with a canvas context has been lost, then it
     // must queue a global task on the DOM manipulation task source given canvas's relevant global object to run
     // these steps:
-    queue_global_task(HTML::Task::Source::DOMManipulation, canvas_host().canvas_relevant_global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& context) {
+    queue_global_task(HTML::Task::Source::DOMManipulation, canvas_host().canvas_relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& context) {
         // 1. Let canvas be context's canvas element.
         auto& canvas = context->canvas_host();
 
@@ -311,7 +308,7 @@ void Canvas2DContextBase::notify_backing_storage_lost()
         //    attribute initialized to true.
         DOM::EventInit context_lost_event_init;
         context_lost_event_init.cancelable = true;
-        bool should_restore = canvas.canvas_event_target().dispatch_event(DOM::Event::create(canvas.canvas_relevant_global_object(), HTML::EventNames::contextlost, context_lost_event_init));
+        bool should_restore = canvas.canvas_event_target().dispatch_event(DOM::Event::create(canvas.canvas_relevant_settings_object(), HTML::EventNames::contextlost, context_lost_event_init));
 
         // 6. If shouldRestore is false, then abort these steps.
         if (!should_restore)
@@ -327,7 +324,7 @@ void Canvas2DContextBase::notify_backing_storage_lost()
         web_canvas_2d_context_set_lost(context.ptr(), false);
 
         // 9. Fire an event named contextrestored at canvas.
-        canvas.canvas_event_target().dispatch_event(DOM::Event::create(canvas.canvas_relevant_global_object(), HTML::EventNames::contextrestored));
+        canvas.canvas_event_target().dispatch_event(DOM::Event::create(canvas.canvas_relevant_settings_object(), HTML::EventNames::contextrestored));
     }));
 }
 
@@ -362,19 +359,9 @@ bool web_canvas_2d_canvas_create_transport(void* canvas_host, Compositor::Compos
     return transport_for(host_from(canvas_host).canvas_page(), out_transport);
 }
 
-void* web_canvas_2d_canvas_wrapper(void* canvas, bool canvas_is_offscreen, void* realm_pointer)
+EnvironmentSettingsObject* web_canvas_2d_canvas_relevant_settings_object(void* canvas_host)
 {
-    auto& realm = *static_cast<JS::Realm*>(realm_pointer);
-    auto& wrapper_world = Bindings::host_defined_wrapper_world(realm);
-    auto* cell = static_cast<GC::Cell*>(canvas);
-    if (canvas_is_offscreen)
-        return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<OffscreenCanvas*>(cell) }).ptr();
-    return Bindings::wrap(wrapper_world, realm, GC::Ref { *static_cast<HTMLCanvasElement*>(cell) }).ptr();
-}
-
-void* web_canvas_2d_canvas_relevant_realm(void* canvas_host)
-{
-    return &host_from(canvas_host).canvas_relevant_global_object().shape().realm();
+    return &host_from(canvas_host).canvas_relevant_settings_object();
 }
 
 u64 web_canvas_2d_canvas_font_environment_generation(void* canvas_host)
@@ -789,20 +776,20 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_ro
     return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
-static CanvasImageSource image_source_from(void* source_wrapper, CanvasImageSourceKind kind)
+static CanvasImageSource image_source_from(void* source, CanvasImageSourceKind kind)
 {
-    auto& wrapper = *static_cast<JS::Object*>(source_wrapper);
+    auto& cell = *static_cast<GC::Cell*>(source);
     switch (kind) {
     case CanvasImageSourceKind::HTMLImageElement:
-        return GC::Ref { Bindings::impl_from<HTMLImageElement>(wrapper) };
+        return GC::Ref { as<HTMLImageElement>(cell) };
     case CanvasImageSourceKind::SVGImageElement:
-        return GC::Ref { Bindings::impl_from<SVG::SVGImageElement>(wrapper) };
+        return GC::Ref { as<SVG::SVGImageElement>(cell) };
     case CanvasImageSourceKind::HTMLVideoElement:
-        return GC::Ref { Bindings::impl_from<HTMLVideoElement>(wrapper) };
+        return GC::Ref { as<HTMLVideoElement>(cell) };
     case CanvasImageSourceKind::HTMLCanvasElement:
-        return GC::Ref { Bindings::impl_from<HTMLCanvasElement>(wrapper) };
+        return GC::Ref { as<HTMLCanvasElement>(cell) };
     case CanvasImageSourceKind::OffscreenCanvas:
-        return GC::Ref { Bindings::impl_from<OffscreenCanvas>(wrapper) };
+        return GC::Ref { as<OffscreenCanvas>(cell) };
     }
     VERIFY_NOT_REACHED();
 }
@@ -812,9 +799,9 @@ static constexpr u8 usability_good = 0;
 static constexpr u8 usability_bad = 1;
 static constexpr u8 usability_invalid_state = 2;
 
-u8 web_canvas_2d_check_usability_of_image(void* source_wrapper, CanvasImageSourceKind kind, FlatPtr* out_message)
+u8 web_canvas_2d_check_usability_of_image(void* source, CanvasImageSourceKind kind, FlatPtr* out_message)
 {
-    auto usability = check_usability_of_image(image_source_from(source_wrapper, kind));
+    auto usability = check_usability_of_image(image_source_from(source, kind));
     if (usability.is_exception()) {
         auto exception = usability.release_error();
         auto& dom_exception = exception.get<GC::Ref<WebIDL::DOMException>>();
@@ -827,9 +814,9 @@ u8 web_canvas_2d_check_usability_of_image(void* source_wrapper, CanvasImageSourc
 
 // The size of an image element's image, as drawing it uses it. The default object size is the size of the output bitmap
 // of the canvas it's drawn into.
-void web_canvas_2d_image_source_size(void* source_wrapper, CanvasImageSourceKind kind, i32 default_width, i32 default_height, i32* out_width, i32* out_height)
+void web_canvas_2d_image_source_size(void* source, CanvasImageSourceKind kind, i32 default_width, i32 default_height, i32* out_width, i32* out_height)
 {
-    auto size = image_source_from(source_wrapper, kind).visit([&](OneOf<GC::Ref<HTMLImageElement>, GC::Ref<SVG::SVGImageElement>> auto const& source) -> Gfx::IntSize {
+    auto size = image_source_from(source, kind).visit([&](OneOf<GC::Ref<HTMLImageElement>, GC::Ref<SVG::SVGImageElement>> auto const& source) -> Gfx::IntSize {
             // https://html.spec.whatwg.org/multipage/canvas.html#drawing-images
             // If the image has no natural dimensions, then the concrete object size must be used instead, as determined
             // using the CSS "Concrete Object Size Resolution" algorithm, with the specified size having neither a definite
@@ -846,18 +833,18 @@ void web_canvas_2d_image_source_size(void* source_wrapper, CanvasImageSourceKind
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#the-image-argument-is-not-origin-clean
-bool web_canvas_2d_image_is_not_origin_clean(void* source_wrapper, CanvasImageSourceKind kind)
+bool web_canvas_2d_image_is_not_origin_clean(void* source, CanvasImageSourceKind kind)
 {
-    return image_is_not_origin_clean(image_source_from(source_wrapper, kind));
+    return image_is_not_origin_clean(image_source_from(source, kind));
 }
 
 // The id of the canvas that a canvas or an OffscreenCanvas draws into, readied to be drawn, if it is drawn by its id.
-bool web_canvas_2d_image_source_canvas_id(void* source_wrapper, CanvasImageSourceKind kind, u64* out_canvas_id, bool* out_source_is_2d)
+bool web_canvas_2d_image_source_canvas_id(void* source, CanvasImageSourceKind kind, u64* out_canvas_id, bool* out_source_is_2d)
 {
-    auto& wrapper = *static_cast<JS::Object*>(source_wrapper);
+    auto& cell = *static_cast<GC::Cell*>(source);
     Optional<Compositing::CanvasId> source_canvas_id;
     if (kind == CanvasImageSourceKind::HTMLCanvasElement) {
-        auto& source_canvas = Bindings::impl_from<HTMLCanvasElement>(wrapper);
+        auto& source_canvas = as<HTMLCanvasElement>(cell);
         if (source_canvas.is_placeholder())
             return false;
         bool const source_is_2d = source_canvas.canvas_rendering_context_2d() != nullptr;
@@ -867,7 +854,7 @@ bool web_canvas_2d_image_source_canvas_id(void* source_wrapper, CanvasImageSourc
         source_canvas_id = source_canvas.canvas_id();
         *out_source_is_2d = source_is_2d;
     } else if (kind == CanvasImageSourceKind::OffscreenCanvas) {
-        auto& source_canvas = Bindings::impl_from<OffscreenCanvas>(wrapper);
+        auto& source_canvas = as<OffscreenCanvas>(cell);
         auto const* source_context = source_canvas.context().get_pointer<GC::Ref<OffscreenCanvasRenderingContext2D>>();
         if (!source_context)
             return false;
@@ -883,10 +870,10 @@ bool web_canvas_2d_image_source_canvas_id(void* source_wrapper, CanvasImageSourc
 
 // The frame of an image or a canvas. A vector image is rasterized at the raster size instead of its natural size, if
 // that size is not empty and the raster can be made, and out_rasterized says whether it was.
-Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source_wrapper, CanvasImageSourceKind kind, i32 raster_width, i32 raster_height, bool* out_rasterized)
+Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind kind, i32 raster_width, i32 raster_height, bool* out_rasterized)
 {
     *out_rasterized = false;
-    auto frame = image_source_from(source_wrapper, kind).visit([&](OneOf<GC::Ref<HTMLImageElement>, GC::Ref<SVG::SVGImageElement>> auto const& element) -> Optional<Gfx::DecodedImageFrame> {
+    auto frame = image_source_from(source, kind).visit([&](OneOf<GC::Ref<HTMLImageElement>, GC::Ref<SVG::SVGImageElement>> auto const& element) -> Optional<Gfx::DecodedImageFrame> {
             auto image_data = element->decoded_image_data();
             if (!image_data)
                 return {};
@@ -913,9 +900,9 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source_wrapper, C
     return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
-bool web_canvas_2d_capture_video_frame(void* source_wrapper, CapturedVideoFrame* out_frame)
+bool web_canvas_2d_capture_video_frame(void* source, CapturedVideoFrame* out_frame)
 {
-    auto& video = Bindings::impl_from<HTMLVideoElement>(*static_cast<JS::Object*>(source_wrapper));
+    auto& video = as<HTMLVideoElement>(*static_cast<GC::Cell*>(source));
     auto captured_frame = video.capture_current_video_frame();
     if (!captured_frame.has_value())
         return false;
@@ -928,9 +915,9 @@ bool web_canvas_2d_capture_video_frame(void* source_wrapper, CapturedVideoFrame*
     return true;
 }
 
-bool web_canvas_2d_video_transport(void* source_wrapper, Compositor::CompositorHost::Canvas2DTransport* out_transport)
+bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport)
 {
-    auto& video = Bindings::impl_from<HTMLVideoElement>(*static_cast<JS::Object*>(source_wrapper));
+    auto& video = as<HTMLVideoElement>(*static_cast<GC::Cell*>(source));
     return transport_for(video.document().page(), out_transport);
 }
 

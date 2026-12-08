@@ -15,10 +15,10 @@
 #include <LibRequests/RequestClient.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/GamepadManager.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
@@ -26,6 +26,7 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/WebCompatReport.h>
+#include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
 
 namespace Hub {
@@ -297,10 +298,12 @@ void ConnectionFromUI::geolocation_authorization_changed(Core::GeolocationAuthor
         provider->did_change_authorization(authorization);
 }
 
-void ConnectionFromUI::microphone_authorization_changed(WebView::MicrophoneAuthorization authorization)
+void ConnectionFromUI::capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization)
 {
-    if (auto* authorizer = MicrophoneAuthorizerInUI::the())
-        authorizer->did_change_authorization(authorization);
+    // The authorizer starts from what the UI reported when it connected, so it has to exist to take a change.
+    Application::the().capture_authorizer();
+    if (auto* authorizer = CaptureAuthorizerInUI::the())
+        authorizer->did_change_authorization(device, authorization);
 }
 
 void ConnectionFromUI::default_browser_status_changed(WebView::DefaultBrowserStatus status)
@@ -451,6 +454,8 @@ void ConnectionFromUI::view_load_navigation(u64 view_id, Web::HTML::PreparedNavi
 {
     if (auto* view = find_view(view_id))
         view->load(move(navigation));
+    else
+        WebView::WebContentPage::release_held_source_of_navigation(navigation.navigation_id);
 }
 
 void ConnectionFromUI::view_open_navigation_in_new_tab(u64 view_id, Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -651,19 +656,28 @@ Messages::HubServer::InitializeResponse ConnectionFromUI::initialize()
 
 Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewViewRequest request)
 {
-    auto& view = Application::the().create_view({
+    auto* view = Application::the().create_view_for_new_tab({
         .is_private = request.is_private,
         .device_pixel_ratio = request.device_pixel_ratio,
         .maximum_frames_per_second = request.maximum_frames_per_second,
         .display_id = request.display_id,
-        .screen_shows_high_dynamic_range = request.screen_shows_high_dynamic_range,
+        .high_dynamic_range_headroom = request.high_dynamic_range_headroom,
         .system_theme = move(request.system_theme),
         .screen_rects = move(request.screen_rects),
         .owner_view_id = request.owner_view_id,
         .websites_prefer_dark = request.websites_prefer_dark,
         .is_tab = request.is_tab,
     });
-    return { view.view_id(), view.current_state() };
+    if (!view) {
+        Hub::ViewState state {};
+        // IPC can't carry an empty URL.
+        state.url = URL::about_blank();
+        state.displayed_url = URL::about_blank();
+        state.permission_origin = URL::Origin::create_opaque();
+        state.crash_overlay_active = true;
+        return { 0, move(state) };
+    }
+    return { view->view_id(), view->current_state() };
 }
 
 Messages::HubServer::ViewDescriptionResponse ConnectionFromUI::view_description(u64 view_id)
@@ -938,6 +952,11 @@ void ConnectionFromUI::view_unload_by_user(u64 view_id)
 void ConnectionFromUI::forget_state_of_discarded_tab(u64 discarded_tab_state_id)
 {
     WebView::ViewImplementation::forget_state_of_discarded_tab(discarded_tab_state_id);
+}
+
+void ConnectionFromUI::release_held_source_of_navigation(Utf16String navigation_id)
+{
+    WebView::WebContentPage::release_held_source_of_navigation(navigation_id);
 }
 
 Messages::HubServer::ViewHistoryStepAtDeltaResponse ConnectionFromUI::view_history_step_at_delta(u64 view_id, i32 delta)
@@ -1282,6 +1301,18 @@ void ConnectionFromUI::view_do_context_menu_media_action(u64 view_id, WebView::C
         view->do_context_menu_media_action(action);
 }
 
+void ConnectionFromUI::view_copy_context_menu_image(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->copy_context_menu_image();
+}
+
+void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)
+{
+    if (auto* view = find_view(view_id))
+        view->set_context_menu_media_playback_rate(playback_rate);
+}
+
 void ConnectionFromUI::view_debug_request(u64 view_id, ByteString request, ByteString argument)
 {
     if (auto* view = find_view(view_id))
@@ -1336,10 +1367,10 @@ void ConnectionFromUI::view_reset_zoom(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
+void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     if (auto* view = find_view(view_id)) {
-        view->set_display_metadata(display_id, maximum_frames_per_second, screen_shows_high_dynamic_range);
+        view->set_display_metadata(display_id, maximum_frames_per_second, high_dynamic_range_headroom);
         view->push_state_to_ui();
     }
 }
@@ -1408,10 +1439,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
 {
     if (auto* view = find_view(view_id)) {
-        view->perform_accessibility_action(node_id, action);
+        view->perform_accessibility_action(node_id, action, value);
         view->push_state_to_ui();
     }
 }
@@ -1548,6 +1579,18 @@ void ConnectionFromUI::view_deny_fullscreen_window(u64 view_id)
 {
     if (auto* view = find_view(view_id))
         view->deny_fullscreen_window();
+}
+
+void ConnectionFromUI::view_exit_pointer_lock(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->exit_pointer_lock();
+}
+
+void ConnectionFromUI::view_did_capture_pointer(u64 view_id)
+{
+    if (auto* view = find_view(view_id))
+        view->did_capture_pointer();
 }
 
 void ConnectionFromUI::view_exit_fullscreen(u64 view_id)

@@ -40,8 +40,14 @@ pub mod heap;
 pub mod helpers;
 pub mod interpreter;
 pub mod jit;
+pub mod marked_values;
 pub mod memory;
 pub mod ranges;
+#[cfg(wasm_suspendable_calls)]
+pub mod suspension;
+#[cfg(not(wasm_suspendable_calls))]
+#[path = "no_suspension.rs"]
+pub mod suspension;
 
 use crate::abi::{
     EntryRecord, ExecutionContext, FRAME_HEADER_SIZE, FUNCTION_KIND_HOST, FUNCTION_KIND_WASM,
@@ -51,6 +57,7 @@ use crate::abi::{
 use crate::module::{DataMode, ElementItems, ElementMode, ExternalKind, ImportDescription, Module};
 use crate::types::{FuncType, GlobalType, HeapType, RefType, TableType, TypeCanonicalizer, ValType};
 use ak::waiter_list::AgentWaiter;
+pub use marked_values::MarkedValues;
 use memory::MemoryInstance;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -125,6 +132,15 @@ impl Value {
             ValType::Ref(_) => Self::Ref(slots[0]),
             ValType::V128 => Self::V128(u128::from(slots[0]) | (u128::from(slots[1]) << 64)),
         }
+    }
+
+    /// The slots of `values` as the operand stack holds them, which grows down: the last value in the lowest slots.
+    pub fn operand_slots_of(values: &[Value]) -> Vec<u64> {
+        let mut slots = Vec::new();
+        for value in values.iter().rev() {
+            value.push_slots(&mut slots);
+        }
+        slots
     }
 }
 
@@ -214,12 +230,22 @@ pub struct TagInstance {
     pub type_identity: u32,
 }
 
+/// What a call of a host function comes to.
+pub enum HostOutcome {
+    /// The function's results, in the function type's order.
+    Return(MarkedValues),
+    /// The call into WebAssembly that called the function is to be suspended. The function's results are what the call
+    /// is resumed with (see `Store::resume()`). Only a function that `Store::can_suspend()` is true for may ask.
+    Suspend,
+}
+
 /// A function the embedder implements.
 pub trait HostFunction {
-    /// Get the arguments and return the results, in the function type's order.
-    fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<Vec<Value>, Trap>;
+    /// Get the arguments, in the function type's order, and say what the call comes to.
+    fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<HostOutcome, Trap>;
 
     /// Visit the cells the function refers to, which its function keeps alive.
+    #[cfg(feature = "libgc")]
     fn visit_edges(&self, _visitor: &heap::Visitor) {}
 
     /// The embedder's data of a function made through the C interface.
@@ -228,9 +254,9 @@ pub trait HostFunction {
     }
 }
 
-impl<F: Fn(&mut Store, &[Value]) -> Result<Vec<Value>, Trap>> HostFunction for F {
-    fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<Vec<Value>, Trap> {
-        self(store, arguments)
+impl<F: Fn(&mut Store, &[Value]) -> Result<MarkedValues, Trap>> HostFunction for F {
+    fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<HostOutcome, Trap> {
+        self(store, arguments).map(HostOutcome::Return)
     }
 }
 
@@ -359,6 +385,8 @@ impl Instance {
 
 const MEMORY_ALLOCATION_FAILED: &str = "cannot allocate memory";
 
+const CANNOT_SUSPEND: &str = "a host function suspended a call that cannot be suspended";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstantiationError {
     Link(String),
@@ -374,18 +402,11 @@ pub struct Store {
     context: Box<ExecutionContext>,
     /// Where entities, GC objects, exceptions, runtime types, and memories live.
     pub heap: heap::Heap,
-    /// The cell through which the heap traces the runtime types, which the store keeps for as long as it lives.
-    pub(crate) root_cell: *mut u8,
-    /// The root that keeps `root_cell` alive.
-    root: Option<*mut core::ffi::c_void>,
-    /// The runtime type of each type identity, in the cells the heap keeps them in.
-    rtt_pointers: Vec<*const crate::abi::Rtt>,
+    roots: gc::StoreRoot,
     canonicalizer: TypeCanonicalizer,
     /// The type of each store-wide type identity, with its type indices replaced by identities, so that types of
     /// different modules can be compared.
     types: Vec<crate::types::SubType>,
-    /// A trap a runtime function reported, which the interpreter only knows as TRAP_RUNTIME.
-    pending_trap: Option<Trap>,
     /// The module `module_type_identities_of()` was last asked about, and its identities. An embedder asks about
     /// one module many times in a row while it links its imports.
     last_module_identities: Option<(std::sync::Weak<Module>, Rc<[u32]>)>,
@@ -399,6 +420,9 @@ pub struct Store {
     pub agent_waiter: Option<Arc<AgentWaiter>>,
     /// The store's compiled code, once it has some.
     jit: Option<jit::StoreJit>,
+    /// Which of the store's calls host functions can suspend, and the stacks those run on.
+    #[cfg(wasm_suspendable_calls)]
+    suspension: suspension::State,
 }
 
 impl Default for Store {
@@ -409,12 +433,6 @@ impl Default for Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if !self.root_cell.is_null() {
-            gc::detach_store_root(self.root_cell);
-        }
-        if let (Some(root), Some(heap)) = (self.root.take(), self.heap.gc()) {
-            heap.unroot(root);
-        }
         self.heap.drop_standalone_entities();
     }
 }
@@ -422,12 +440,21 @@ impl Drop for Store {
 impl Store {
     /// A store whose GC objects and memories are plain allocations that are never freed.
     pub fn new() -> Self {
-        Self::with_heap(None)
+        Self::create(heap::Heap::Standalone(Default::default()))
     }
 
-    /// A store whose entities and GC objects live in the heap of `interface`, and whose memories live in its
-    /// primitive storage. The store must stay where it is once `attach_to_heap()` gives it a root cell.
-    pub fn with_heap(interface: Option<heap::GcInterface>) -> Self {
+    /// Creates a store in the embedder's LibGC heap and roots the state it traces.
+    ///
+    /// # Safety
+    ///
+    /// `heap` must be a live heap of the current thread and outlive the store.
+    #[cfg(feature = "libgc")]
+    pub unsafe fn with_heap(heap: *mut libgc_api::capi::GCHeap) -> Self {
+        let heap = core::ptr::NonNull::new(heap).expect("a store requires a live heap");
+        Self::create(heap::Heap::Gc(heap::GcHeap::new(heap)))
+    }
+
+    fn create(heap: heap::Heap) -> Self {
         interpreter::check_cpu_features();
         interpreter::install_fault_handler();
         Self {
@@ -443,16 +470,15 @@ impl Store {
             }),
             canonicalizer: TypeCanonicalizer::new(),
             types: Vec::new(),
-            pending_trap: None,
             last_module_identities: None,
-            heap: heap::Heap::new(interface),
-            root_cell: std::ptr::null_mut(),
-            root: None,
-            rtt_pointers: Vec::new(),
+            roots: gc::StoreRoot::new(&heap),
+            heap,
             memory_grow_callback: None,
             can_block: true,
             agent_waiter: None,
             jit: None,
+            #[cfg(wasm_suspendable_calls)]
+            suspension: suspension::State::default(),
         }
     }
 
@@ -460,15 +486,6 @@ impl Store {
     /// it is for as long as the store lives.
     pub fn stack_limit_word(&self) -> *const AtomicU64 {
         &raw const self.context.stack_limit
-    }
-
-    /// Have the heap keep the runtime types for as long as the store lives. The store must not move after this.
-    pub fn attach_to_heap(&mut self) {
-        let Some(heap) = self.heap.gc() else {
-            return;
-        };
-        self.root_cell = gc::allocate_store_root(&self.heap, self);
-        self.root = Some(heap.root(self.root_cell));
     }
 
     // NB: The accessors below trust that the entity lives, which its embedder, or the instance it belongs to,
@@ -537,9 +554,9 @@ impl Store {
         // Types of a group refer to each other, so they all have to be there before their runtime types are made.
         for identity in first..self.types.len() as u32 {
             let rtt = gc::allocate_rtt(self, identity);
-            self.rtt_pointers.push(rtt);
+            self.roots.rtt_pointers.push(rtt);
         }
-        self.context.rtts = self.rtt_pointers.as_ptr();
+        self.context.rtts = self.roots.rtt_pointers.as_ptr();
     }
 
     /// Give the types of `module` store-wide identities, and return the identity of each.
@@ -672,19 +689,22 @@ impl Store {
     /// nothing counts the reservations towards a collection. So a page that makes memories in a loop runs out of address
     /// space with most of them dead. Returns whether it collected.
     fn release_reservations_of_dead_memories(&self) -> bool {
-        let Some(gc) = self.heap.gc() else {
-            return false;
-        };
-        if self.heap.is_gc_deferred() {
-            return false;
+        #[cfg(feature = "libgc")]
+        if let Some(gc) = self.heap.gc()
+            && !gc.is_gc_deferred()
+        {
+            // NB: A collection leaves the sweep of what it found dead to later. The next one finishes that sweep first,
+            //     which releases the reservations.
+            for _ in 0..2 {
+                libgc_api::capi::gc_heap_collect_garbage(
+                    gc.heap(),
+                    libgc_api::capi::GC_COLLECTION_TYPE_COLLECT_GARBAGE,
+                    false,
+                );
+            }
+            return true;
         }
-        // NB: A collection leaves the sweep of what it found dead to later. The next one finishes that sweep first,
-        //     which releases the reservations.
-        for _ in 0..2 {
-            // SAFETY: The heap is live, and allocating memory is a point where garbage may be collected.
-            unsafe { (gc.interface.gc_heap_collect_garbage)(gc.interface.heap, 0, false) };
-        }
-        true
+        false
     }
 
     /// Add a table of `ty.limits.min` elements set to `initial`. Returns None if it would be too large.
@@ -1168,24 +1188,15 @@ impl Store {
             "an exception carries values of its tag's parameter types"
         );
         // An exception's slots are in operand stack order, the last value first.
-        let mut payload = Vec::new();
-        for value in values.iter().rev() {
-            value.push_slots(&mut payload);
-        }
+        let payload = Value::operand_slots_of(values);
         self.allocate_exception(tag, &payload)
     }
 
     /// The values an exception carries, one for each parameter of its tag's type.
-    pub fn exception_values(&self, reference: u64) -> Vec<Value> {
+    pub fn exception_values(&self, reference: u64) -> MarkedValues {
         let exception = self.exception(reference);
-        let params = &self.tag(exception.tag).ty.params;
-        let mut values = Vec::with_capacity(params.len());
-        let mut slot = exception.payload.len();
-        for &param in params {
-            slot -= param.slot_count() as usize;
-            values.push(Value::from_slots(param, &exception.payload[slot..]));
-        }
-        values
+        let types = &self.tag(exception.tag).ty.params;
+        MarkedValues::from_operand_slots(self, types, exception.payload)
     }
 
     /// The tag of a tag identity, which is the tag's handle.
@@ -1221,31 +1232,37 @@ impl Store {
         Some(unsafe { FunctionAddress::from_ptr(reference as *const FunctionInstance) })
     }
 
-    pub fn invoke(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<Vec<Value>, Trap> {
+    pub fn invoke(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<MarkedValues, Trap> {
+        self.check_arguments(address, arguments)?;
         let function = self.function(address);
-        // NB: Code reads the arguments as the function's type says they are, and host functions index them by it.
-        if !values_match(arguments, &function.ty.params) {
-            return Err(Trap::Host("the arguments do not match the function's type".to_string()));
-        }
         if let FunctionKind::Host(_) = function.kind {
             return self.call_host(address, arguments);
         }
-        // The arguments are laid out as they will be on the operand stack, which grows down: the last one first.
-        let mut argument_slots = Vec::new();
-        for argument in arguments.iter().rev() {
-            argument.push_slots(&mut argument_slots);
-        }
+        let argument_slots = Value::operand_slots_of(arguments);
         let mut result_slots = vec![0u64; function.header.result_slots as usize];
         self.invoke_slots(address, &argument_slots, &mut result_slots)?;
-        // The results are laid out as the operand stack holds them, the first one in the highest slots.
-        let function = self.function(address);
-        let mut results = Vec::with_capacity(function.ty.results.len());
-        let mut slot = result_slots.len();
-        for &result in &function.ty.results {
-            slot -= result.slot_count() as usize;
-            results.push(Value::from_slots(result, &result_slots[slot..]));
+        let types = &self.function(address).ty.results;
+        Ok(MarkedValues::from_operand_slots(self, types, &result_slots))
+    }
+
+    fn check_arguments(&self, address: FunctionAddress, arguments: &[Value]) -> Result<(), Trap> {
+        // NB: Code reads the arguments as the function's type says they are, and host functions index them by it.
+        if !values_match(arguments, &self.function(address).ty.params) {
+            return Err(Trap::Host("the arguments do not match the function's type".to_string()));
         }
-        Ok(results)
+        Ok(())
+    }
+
+    /// Makes `limit` the lowest address a frame may reach, unless another thread has stopped the store's code.
+    fn set_stack_limit(&self, limit: u64) {
+        // NB: The limit is the one thing another thread writes, and an interrupt must stick.
+        let current = self.context.stack_limit.load(Ordering::Relaxed);
+        if current != STACK_LIMIT_INTERRUPTED {
+            let _ = self
+                .context
+                .stack_limit
+                .compare_exchange(current, limit, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 
     /// Calls the WebAssembly function `address` with the slots of its arguments as the operand stack holds them (the
@@ -1263,16 +1280,7 @@ impl Store {
         let header: *const FunctionHeader = &raw const function.header;
         let is_outermost = self.context.entry_record.is_null();
         if is_outermost {
-            // NB: The limit is the one thing another thread writes, and an interrupt must stick.
-            let limit = self.context.stack_limit.load(Ordering::Relaxed);
-            if limit != STACK_LIMIT_INTERRUPTED {
-                let _ = self.context.stack_limit.compare_exchange(
-                    limit,
-                    interpreter::stack_limit(STACK_RESERVE),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            self.set_stack_limit(self.stack_limit_of_this_stack());
         }
         let large_images = jit::large_images_in_use();
         self.context.store = (self as *mut Store).cast();
@@ -1290,17 +1298,64 @@ impl Store {
         // NB: A trap may have skipped calls into compiled code that held large images.
         jit::release_large_images(large_images);
         if record.trap != crate::abi::TRAP_NONE {
-            return Err(Trap::from_code(record.trap, self.pending_trap.take()));
+            return Err(Trap::from_code(record.trap, self.roots.pending_trap.take()));
         }
         Ok(())
     }
 
-    fn call_host(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<Vec<Value>, Trap> {
+    fn call_host(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<MarkedValues, Trap> {
+        let outcome = self.call_host_function(address, arguments);
+        self.finish_host_call(address, outcome)
+    }
+
+    /// Calls the host function at `address` on the thread's own stack.
+    fn call_host_function(&mut self, address: FunctionAddress, arguments: &[Value]) -> Result<HostOutcome, Trap> {
         let FunctionKind::Host(callback) = &self.function(address).kind else {
-            unreachable!("only host functions are called through call_host")
+            unreachable!("only host functions are called as host functions")
         };
         let callback = callback.clone();
-        let values = callback.call(self, arguments)?;
+        // The closure owns this reference, so that dropping it happens on the thread's stack too: that runs the
+        // embedder's code if it is the last one.
+        self.host_function_on_thread_stack(move |store| callback.call(store, arguments))
+    }
+
+    /// Calls the host function at `address` with the arguments that `slots` hold as the operand stack does.
+    ///
+    /// The values are gone once this returns, which is before the call can be suspended (see `finish_host_call()`).
+    fn call_host_function_with_slots(&mut self, address: FunctionAddress, slots: &[u64]) -> Result<HostOutcome, Trap> {
+        let function = self.function(address);
+        // Host calls are frequent in code that uses JavaScript wrappers for exception handling. Most have only a
+        // few arguments, so keep those on the stack instead of allocating a vector for each call.
+        let mut small_values = [Value::I32(0); 8];
+        let mut large_values = Vec::new();
+        let values = if function.ty.params.len() <= small_values.len() {
+            &mut small_values[..function.ty.params.len()]
+        } else {
+            large_values.resize(function.ty.params.len(), Value::I32(0));
+            &mut large_values
+        };
+        let mut slot = slots.len();
+        for (value, &ty) in values.iter_mut().zip(&function.ty.params) {
+            slot -= ty.slot_count() as usize;
+            *value = Value::from_slots(ty, &slots[slot..]);
+        }
+        self.call_host_function(address, values)
+    }
+
+    /// What the call of the host function at `address` returns, given what the function came to: its results, or
+    /// what the call it suspended is resumed with.
+    ///
+    /// A call that is suspended here may never be resumed, and then nothing returns to this frame or to those of
+    /// its callers. So none of them owns anything across this that needs dropping.
+    fn finish_host_call(
+        &mut self,
+        address: FunctionAddress,
+        outcome: Result<HostOutcome, Trap>,
+    ) -> Result<MarkedValues, Trap> {
+        let values = match outcome? {
+            HostOutcome::Return(values) => values,
+            HostOutcome::Suspend => self.suspend()?,
+        };
         // NB: Code reads the results as the function's type says they are, and they must fit where they go.
         if !values_match(&values, &self.function(address).ty.results) {
             return Err(Trap::Host(
@@ -1323,26 +1378,10 @@ impl Store {
         arguments: *const u64,
         results: *mut u64,
     ) -> Result<(), Trap> {
-        // NB: The function lives in a cell of the heap, not in the store, which the call may change.
-        let function = unsafe { address.get() };
-        let parameter_slots = function.header.param_slots as usize;
+        let parameter_slots = self.function(address).header.param_slots as usize;
         let slots = unsafe { ak::slice_from_raw_parts(arguments, parameter_slots) };
-        // Host calls are frequent in code that uses JavaScript wrappers for exception handling. Most have only a
-        // few arguments, so keep those on the stack instead of allocating a vector for each call.
-        let mut small_values = [Value::I32(0); 8];
-        let mut large_values = Vec::new();
-        let values = if function.ty.params.len() <= small_values.len() {
-            &mut small_values[..function.ty.params.len()]
-        } else {
-            large_values.resize(function.ty.params.len(), Value::I32(0));
-            &mut large_values
-        };
-        let mut slot = parameter_slots;
-        for (value, &ty) in values.iter_mut().zip(&function.ty.params) {
-            slot -= ty.slot_count() as usize;
-            *value = Value::from_slots(ty, &slots[slot..]);
-        }
-        let values = self.call_host(address, values)?;
+        let outcome = self.call_host_function_with_slots(address, slots);
+        let values = self.finish_host_call(address, outcome)?;
         let mut next = results;
         for value in values.iter().rev() {
             let (value, count) = value.to_slots();

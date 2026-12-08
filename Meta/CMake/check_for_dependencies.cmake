@@ -137,11 +137,6 @@ else()
     set(ANGLE_TARGETS PkgConfig::angle)
 endif()
 
-if (WIN32)
-    find_package(pthread REQUIRED)
-    find_package(mman REQUIRED)
-endif()
-
 find_package(Git REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
@@ -189,8 +184,7 @@ if (WIN32)
         set(HAS_DIRECTX ON CACHE BOOL "" FORCE)
         add_cxx_compile_definitions(USE_DIRECTX=1)
     else()
-        set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
-        message(WARNING "Skia was not built with Direct3D support; Windows GPU painting will be disabled")
+        message(FATAL_ERROR "Skia must be built with Direct3D support, which GPU painting and hardware video decoding on Windows need")
     endif()
 else()
     set(HAS_DIRECTX OFF CACHE BOOL "" FORCE)
@@ -202,8 +196,8 @@ if (ENABLE_GUI_TARGETS AND NOT ANDROID)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()
 
-    if (APPLE OR HAS_DIRECTX)
-        # The native presentation paths use platform GPU buffer handles directly instead of copying frames through CPU
+    if (APPLE)
+        # The native presentation path uses platform GPU buffer handles directly instead of copying frames through CPU
         # memory.
         list(APPEND LADYBIRD_QT_COMPONENTS GuiPrivate)
         set(QT_NO_PRIVATE_MODULE_WARNING ON)

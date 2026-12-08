@@ -100,6 +100,7 @@ pub(crate) enum RuleContext {
     AtPage,
     Margin,
     AtPositionTry,
+    AtStartingStyle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +134,7 @@ enum ParsedRuleKind {
     PositionTry,
     Property,
     Scope,
+    StartingStyle,
     Supports,
 }
 
@@ -1148,7 +1150,7 @@ where
         (Rule::At(rule), ParsedRuleKind::PositionTry) => parse_single_name(&rule.prelude, |name| {
             name.starts_with(&[u16::from(b'-'), u16::from(b'-')]) && name.len() > 2
         }),
-        (Rule::At(rule), ParsedRuleKind::FontFace | ParsedRuleKind::Margin) => {
+        (Rule::At(rule), ParsedRuleKind::FontFace | ParsedRuleKind::Margin | ParsedRuleKind::StartingStyle) => {
             if non_whitespace(&rule.prelude).is_empty() {
                 ParsedRulePrelude::Empty
             } else {
@@ -1205,6 +1207,7 @@ fn context_rule_name(context: RuleContext) -> Option<ParserString> {
         RuleContext::AtPage => b"@page",
         RuleContext::Margin => b"@margin",
         RuleContext::AtPositionTry => b"@position-try",
+        RuleContext::AtStartingStyle => b"@starting-style",
     };
     Some(utf16_from_ascii(name))
 }
@@ -1358,6 +1361,8 @@ fn at_rule_kind(name: &[u16]) -> ParsedRuleKind {
         ParsedRuleKind::Property
     } else if equals_ascii_case_insensitive(name, b"scope") {
         ParsedRuleKind::Scope
+    } else if equals_ascii_case_insensitive(name, b"starting-style") {
+        ParsedRuleKind::StartingStyle
     } else if equals_ascii_case_insensitive(name, b"supports") {
         ParsedRuleKind::Supports
     } else {
@@ -1425,6 +1430,8 @@ fn context_for_at_rule(name: &[u16]) -> RuleContext {
         RuleContext::AtProperty
     } else if equals_ascii_case_insensitive(name, b"scope") {
         RuleContext::AtScope
+    } else if equals_ascii_case_insensitive(name, b"starting-style") {
+        RuleContext::AtStartingStyle
     } else if equals_ascii_case_insensitive(name, b"supports") {
         RuleContext::AtSupports
     } else if is_margin_rule_name(name) {
@@ -1447,6 +1454,7 @@ pub(crate) fn supports_declaration_matches(context: &ParseContext, source: &[u16
     impl structure::Sink for Declarations {
         fn begin_rule(&mut self, _: Rule, _: Option<&Rows>) {
             self.rule_count += 1;
+            self.is_in_list = false;
         }
         fn end_rule(&mut self) {}
         fn declaration(&mut self, declaration: Declaration) {
@@ -1592,6 +1600,8 @@ pub enum FfiSyntaxDiagnosticCode {
     MarginMustBeBlock,
     MarginPreludeNotAllowed,
     PositionTryMustBeBlock,
+    StartingStyleMustBeBlock,
+    StartingStylePreludeNotAllowed,
     PositionTryInvalidName,
     InvalidRuleLocation,
     ImportInvalid,
@@ -1896,6 +1906,11 @@ struct OpenRule {
     /// The declarations in the lists of declarations that are children of an `@property` rule, which its prelude is
     /// made from.
     kept_declarations: Vec<Declaration>,
+    /// Whether the rule is a nested style rule with an invalid selector list, which is dropped without a trace in the
+    /// rule it is in.
+    is_invalid_nested_style_rule: bool,
+    /// The open list of declarations of the rule an invalid nested style rule is in, which continues after it.
+    outer_declarations: Vec<Declaration>,
 }
 
 // Parser state is discarded before publishing the owned result.
@@ -2191,6 +2206,7 @@ impl ParsedStyleSheet {
             NativeRuleType::Supports => RulePayload::Supports(rule.supports_condition().unwrap().clone()),
             NativeRuleType::Container => RulePayload::Container(rule.container_conditions().unwrap().clone()),
             NativeRuleType::Scope => RulePayload::Scope(RefCell::new(rule.scope_selectors().unwrap().clone())),
+            NativeRuleType::StartingStyle => RulePayload::StartingStyle,
             NativeRuleType::LayerBlock | NativeRuleType::LayerStatement => {
                 RulePayload::LayerNames(rule.layer_names().unwrap().clone())
             }
@@ -2571,6 +2587,15 @@ fn structural_validation_code(
         (Rule::At(rule), ParsedRuleKind::Scope) => (!rule.has_block
             || !matches!(parsed_prelude, ParsedRulePrelude::Scope { .. }))
         .then_some(FfiSyntaxDiagnosticCode::ScopeInvalid),
+        (Rule::At(rule), ParsedRuleKind::StartingStyle) => {
+            if !rule.has_block {
+                Some(FfiSyntaxDiagnosticCode::StartingStyleMustBeBlock)
+            } else if !matches!(parsed_prelude, ParsedRulePrelude::Empty) {
+                Some(FfiSyntaxDiagnosticCode::StartingStylePreludeNotAllowed)
+            } else {
+                None
+            }
+        }
         (Rule::At(_), ParsedRuleKind::FontFeatureValuesRule) => None,
         // NB: `at_rule_kind` never classifies a rule as Qualified or Invalid, and qualified rules
         //     are handled above, so every remaining pair is a classifier bug rather than input.
@@ -2654,6 +2679,7 @@ impl<'a> SyntaxParseBuilder<'a> {
                 | ParsedRuleKind::Media
                 | ParsedRuleKind::Supports
                 | ParsedRuleKind::Scope
+                | ParsedRuleKind::StartingStyle
                 | ParsedRuleKind::Layer
                 | ParsedRuleKind::Function
                 | ParsedRuleKind::Page => {}
@@ -3324,6 +3350,20 @@ impl<'a> SyntaxParseBuilder<'a> {
                 }),
             _ => (None, None),
         };
+        // INTEROP: A nested style rule whose selector list is invalid does not split the declarations around it into two
+        //          lists, as other engines do and as the tests expect, though the syntax spec appends the list before it.
+        let is_invalid_nested_style_rule = matches!(&rule, Rule::Qualified(qualified) if qualified.prelude_is_selector
+            && qualified.nesting_parent != StyleNestingParent::None
+            && (selectors.is_none() || !qualified.valid_in_context));
+        let outer_declarations = if is_invalid_nested_style_rule {
+            // NB: The list stays open past the rule, so it is set aside while the rule's block is consumed.
+            std::mem::take(&mut self.open_declarations)
+        } else {
+            if matches!(rule, Rule::Qualified(_)) {
+                self.end_declarations();
+            }
+            Vec::new()
+        };
         // NB: A `&` in a `<scope-start>` names the rule the `@scope` is directly in.
         let outer_parent = self.parent.get().unwrap_or(outer_nesting);
         let (inner_nesting, inner_parent) = match &rule {
@@ -3348,6 +3388,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             outer_parent,
             first_child: self.open_children.len(),
             kept_declarations: Vec::new(),
+            is_invalid_nested_style_rule,
+            outer_declarations,
         });
     }
 
@@ -3385,7 +3427,10 @@ impl<'a> SyntaxParseBuilder<'a> {
 
     /// Ends the rule that is open, and makes it a child of the rule it is in, or a rule of the sheet.
     fn end_rule(&mut self) {
-        let open = self.open_rules.pop().expect("a rule is open");
+        let mut open = self.open_rules.pop().expect("a rule is open");
+        if open.is_invalid_nested_style_rule {
+            self.open_declarations = std::mem::take(&mut open.outer_declarations);
+        }
         // NB: The children of the rule move to the end of the children of the sheet, where they stay together.
         let first_child = self.children.len();
         self.children.extend(self.open_children.drain(open.first_child..));
@@ -3396,7 +3441,7 @@ impl<'a> SyntaxParseBuilder<'a> {
         self.rules.push(parsed);
         if self.open_rules.is_empty() && !self.roots_are_items {
             self.append_root(&open.rule, index);
-        } else {
+        } else if !open.is_invalid_nested_style_rule {
             self.open_children.push(ParsedRuleChild::Rule(index));
         }
     }
@@ -3880,7 +3925,7 @@ pub(crate) fn parse_stylesheet_uncached(
 }
 
 /// Every rule context, at the index of its discriminant.
-const RULE_CONTEXTS: [RuleContext; RuleContext::AtPositionTry as usize + 1] = {
+const RULE_CONTEXTS: [RuleContext; RuleContext::AtStartingStyle as usize + 1] = {
     use RuleContext::*;
     let contexts = [
         Unknown,
@@ -3902,6 +3947,7 @@ const RULE_CONTEXTS: [RuleContext; RuleContext::AtPositionTry as usize + 1] = {
         AtPage,
         Margin,
         AtPositionTry,
+        AtStartingStyle,
     ];
     let mut index = 0;
     while index < contexts.len() {

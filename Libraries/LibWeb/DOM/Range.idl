@@ -1,7 +1,7 @@
 // https://dom.spec.whatwg.org/#interface-range
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface Range : AbstractRange {
-    constructor();
+    [ImplementedIn=Rust] constructor();
 
     [ImplementedIn=Rust] readonly attribute Node commonAncestorContainer;
 
@@ -27,7 +27,7 @@ interface Range : AbstractRange {
     [CEReactions, ImplementedIn=Rust] undefined insertNode(Node node);
     [CEReactions, ImplementedIn=Rust] undefined surroundContents(Node newParent);
 
-    [NewObject] Range cloneRange();
+    [NewObject, ImplementedIn=Rust] Range cloneRange();
     [ImplementedIn=Rust] undefined detach();
 
     [ImplementedIn=Rust] boolean isPointInRange(Node node, unsigned long offset);

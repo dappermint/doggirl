@@ -11,11 +11,11 @@
 
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
-#include <AK/FlyString.h>
 #include <AK/Once.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibGfx/Font/Typeface.h>
 #include <LibGfx/RasterizerData.h>
@@ -32,6 +32,9 @@ struct FontPixelMetrics {
     float x_height { 0 };
     float cap_height { 0 };
     float advance_of_ascii_zero { 0 };
+
+    // Number of pixels the font's alphabetic baseline sits above the baseline its glyphs are drawn on.
+    float alphabetic_baseline { 0 };
 
     // Number of pixels the font extends above the baseline.
     float ascent { 0 };
@@ -72,7 +75,7 @@ enum class SmallCapsSynthesis : u8 {
 
 class Font : public AtomicRefCounted<Font> {
 public:
-    Font(NonnullRefPtr<Typeface const>, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis = {});
+    Font(NonnullRefPtr<Typeface const>, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis = {}, FontMetricsOverrides metrics_overrides = {});
     ~Font();
 
     u64 id() const { return m_id; }
@@ -86,7 +89,7 @@ public:
     u16 width() const { return m_style.width; }
     int x_height() const { return m_point_height; } // FIXME: Read from font
     float width(Utf16View const&) const;
-    FlyString const& family() const { return m_typeface->family(); }
+    Utf16FlyString const& family() const { return m_typeface->family(); }
 
     NonnullRefPtr<Font> invisible_variant() const;
 
@@ -108,6 +111,7 @@ public:
     ShapeFeatures const& features() const { return m_shape_features; }
     // How this font is drawn bolder or slanted than its face; weight() and slope() describe the face itself.
     FontSynthesis synthesis() const { return m_synthesis; }
+    FontMetricsOverrides const& metrics_overrides() const { return m_metrics_overrides; }
 
     bool is_emoji_font() const;
 
@@ -148,6 +152,7 @@ private:
     FontVariationSettings const m_font_variation_settings;
     ShapeFeatures m_shape_features;
     FontSynthesis m_synthesis;
+    FontMetricsOverrides m_metrics_overrides;
     FontPixelMetrics m_pixel_metrics;
     FaceStyle m_style;
 

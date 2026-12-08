@@ -10,25 +10,26 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, Gc, Object, Realm, Trace, Vm};
+use libjs_rust::api::{EmbedderCell, Gc, Realm, Trace, Vm, wrappable_of};
 
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::wrap_wrappable;
+use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::{CallContext, Exception};
-use crate::indexed_db::internal::database::Database;
 use crate::indexed_db::internal::function::{Function, FunctionCell, call_function};
 use crate::indexed_db::internal::key::{Key, KeyValue};
 use crate::indexed_db::internal::mutation_log::{TransactionChange, TransactionChanges};
 
 unsafe extern "C" {
     fn web_indexed_db_create_dom_exception(name: ak::Span<'_, u8>, message: usize) -> *mut c_void;
-    fn web_indexed_db_dom_exception_from_value(value: u64) -> *mut c_void;
-    fn web_indexed_db_wrap_dom_exception(realm: *mut c_void, exception: *mut c_void) -> *mut c_void;
-    fn web_indexed_db_queue_a_database_task(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
-    fn web_indexed_db_run_in_parallel(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
+    /// The wrappable as a DOMException, or null if it is no DOMException.
+    fn web_indexed_db_dom_exception_of_wrappable(wrappable: NonNull<c_void>) -> *mut c_void;
+    fn web_indexed_db_queue_a_database_task(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
     fn web_indexed_db_current_event_loop() -> *mut c_void;
-    fn web_indexed_db_enqueue_check_pending_connection_wait(database: *mut c_void);
-    fn web_indexed_db_devtools_client_is_active(realm: *mut c_void) -> bool;
+    fn web_indexed_db_devtools_client_is_active(settings_object: *mut c_void) -> bool;
+    fn web_indexed_db_responsible_document_is_fully_active(settings_object: *mut c_void) -> bool;
+    fn web_indexed_db_enqueue_close_collected_connections();
     fn web_indexed_db_create_transaction_changes() -> *mut c_void;
     fn web_indexed_db_append_transaction_change(
         changes: *mut c_void,
@@ -37,7 +38,7 @@ unsafe extern "C" {
         object_store_name: usize,
         key: *mut c_void,
     );
-    fn web_indexed_db_notify_devtools(realm: *mut c_void, changes: *mut c_void);
+    fn web_indexed_db_notify_devtools(settings_object: *mut c_void, changes: *mut c_void);
     fn web_indexed_db_json_number(value: f64) -> *mut c_void;
     fn web_indexed_db_json_string(value: usize) -> *mut c_void;
     fn web_indexed_db_json_binary(bytes: ak::Span<'_, u8>) -> *mut c_void;
@@ -70,8 +71,16 @@ impl DomException {
         match exception {
             Exception::Dom(name, message) => Self::create_with_utf16_message(name, &message),
             Exception::Thrown(throw) => {
-                // SAFETY: The value is live while the call reads it.
-                let exception = unsafe { web_indexed_db_dom_exception_from_value(throw.value().to_raw()) };
+                let value = throw.value();
+                let wrappable = if value.is_object() {
+                    wrappable_of(&value.as_object())
+                } else {
+                    None
+                };
+                // SAFETY: The thrown object keeps its wrappable alive.
+                let exception = wrappable.map_or(core::ptr::null_mut(), |wrappable| unsafe {
+                    web_indexed_db_dom_exception_of_wrappable(wrappable)
+                });
                 assert!(!exception.is_null(), "the operation of a request threw a DOMException");
                 // SAFETY: LibWeb returns a live DOMException.
                 Self(unsafe { CppCell::from_raw(exception) })
@@ -83,19 +92,18 @@ impl DomException {
     }
 
     pub(crate) fn wrapper(&self, cx: &CallContext) -> CppInterface {
-        // SAFETY: The realm and the DOMException are live, and LibWeb returns a live wrapper.
-        let wrapper = unsafe { web_indexed_db_wrap_dom_exception(cx.realm().as_ptr().cast(), self.0.as_ptr()) };
-        let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns a wrapper");
+        // SAFETY: The DOMException is live.
+        let wrapper = unsafe { wrap_wrappable(cx, NonNull::new(self.0.as_ptr()).expect("the DOMException is a cell")) };
         // SAFETY: The wrapper is a live wrapper of a DOMException.
-        unsafe { CppInterface::from_wrapper(Gc::from_non_null(wrapper)) }
+        unsafe { CppInterface::from_wrapper(wrapper) }
     }
 }
 
-unsafe extern "C" fn run_function(vm: *mut c_void, cell: *mut c_void) {
-    // SAFETY: LibWeb passes the VM and the cell of the function, which it kept alive.
+unsafe extern "C" fn run_function(cell: *mut c_void) {
+    // SAFETY: LibWeb passes the cell of the function, which it kept alive.
     let (vm, function) = unsafe {
         (
-            &*vm.cast::<Vm>(),
+            crate::bindings::cpp_cell::vm_of_cell(cell),
             Function::from_cell(Gc::from_non_null(NonNull::new_unchecked(
                 cell.cast::<EmbedderCell<FunctionCell>>(),
             ))),
@@ -110,34 +118,34 @@ pub(crate) fn queue_a_task_on_the_database_access_task_source(_: &Vm, steps: Fun
     unsafe { web_indexed_db_queue_a_database_task(steps.cell_as_ptr(), run_function) };
 }
 
-/// Runs the function from a deferred invocation, as the C++ ran steps "in parallel".
-pub(crate) fn run_in_parallel(_: &Vm, steps: Function) {
-    // SAFETY: The function is live, and the deferred invocation keeps it alive until it runs.
-    unsafe { web_indexed_db_run_in_parallel(steps.cell_as_ptr(), run_function) };
-}
-
 /// https://html.spec.whatwg.org/multipage/webappapis.html#main-thread-event-loop
 pub(crate) fn current_event_loop() -> CppCell {
     // SAFETY: LibWeb returns the live event loop.
     unsafe { CppCell::from_raw(web_indexed_db_current_event_loop()) }
 }
 
-/// Checks the database's pending connection wait after the collection that runs a finalizer, if the database is still
-/// alive then. Must not allocate a cell.
-pub(crate) fn enqueue_post_gc_task(database: crate::indexed_db::internal::database::DatabaseRef) {
-    // SAFETY: The database is live while LibGC finalizes the connection.
-    unsafe { web_indexed_db_enqueue_check_pending_connection_wait(database.as_ptr().cast()) };
+/// Closes the connections that the garbage collector finalized once the collection is over. Must not allocate a cell.
+pub(crate) fn enqueue_close_collected_connections() {
+    // SAFETY: LibWeb only enqueues a task.
+    unsafe { web_indexed_db_enqueue_close_collected_connections() };
 }
 
-/// Runs the check that enqueue_post_gc_task() enqueued.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_indexed_db_check_pending_connection_wait(vm: &Vm, database: Gc<EmbedderCell<Database>>) {
-    database.check_pending_connection_wait(vm);
+pub extern "C" fn web_rust_indexed_db_close_collected_connections() {
+    crate::indexed_db::remote::close_collected_connections();
+}
+
+/// A worker has no responsible document, and counts as fully active.
+pub(crate) fn responsible_document_is_fully_active(realm: Gc<Realm>) -> bool {
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live.
+    unsafe { web_indexed_db_responsible_document_is_fully_active(settings_object.as_ptr()) }
 }
 
 pub(crate) fn devtools_client_is_active(realm: Gc<Realm>) -> bool {
-    // SAFETY: The realm is live.
-    unsafe { web_indexed_db_devtools_client_is_active(realm.as_ptr().cast()) }
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live.
+    unsafe { web_indexed_db_devtools_client_is_active(settings_object.as_ptr()) }
 }
 
 /// A JsonValue of the key, which the caller takes over.
@@ -188,6 +196,7 @@ pub(crate) fn notify_devtools_of_committed_changes(realm: Gc<Realm>, changes: &T
     for change in &changes.deleted {
         append(2, change);
     }
-    // SAFETY: The realm is live, and the call takes over the changes.
-    unsafe { web_indexed_db_notify_devtools(realm.as_ptr().cast(), cpp_changes) };
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+    // SAFETY: The settings object is live, and the call takes over the changes.
+    unsafe { web_indexed_db_notify_devtools(settings_object.as_ptr(), cpp_changes) };
 }

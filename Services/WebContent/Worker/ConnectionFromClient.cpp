@@ -10,13 +10,12 @@
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Function.h>
 #include <LibImageDecoderClient/Client.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
 #include <LibMediaClient/Client.h>
 #include <LibRequests/RequestClient.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
@@ -25,23 +24,25 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/ScriptAbortHandle.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerAgentParent.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
-#include <LibWeb/WebRTC/RTCEncodedAudioFrame.h>
-#include <LibWeb/WebRTC/RTCEncodedVideoFrame.h>
+#include <LibWeb/ServiceWorker/CacheStorage.h>
+#include <LibWeb/ServiceWorker/HandleFetch.h>
+#include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
 #include <WebContent/Worker/DedicatedWorkerThreadLink.h>
 #include <WebContent/Worker/PageHost.h>
+#include <WebContent/Worker/ServiceWorkerHost.h>
 #include <WebContent/Worker/WorkerHost.h>
 #include <WebContent/Worker/WorkerThread.h>
 
@@ -51,7 +52,7 @@ void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle
 {
     // NB: Without a client a fetch fails as a network error, and without a loader it would take the whole process down.
     if (!Web::ResourceLoader::is_initialized())
-        Web::ResourceLoader::initialize(JS::VM::the().heap());
+        Web::ResourceLoader::initialize(GC::Heap::the());
 
     auto connect = [&] -> ErrorOr<void> {
         auto transport = TRY(handle.create_transport());
@@ -79,10 +80,16 @@ void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_media_server_transport()
 {
-    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::RequestMediaServerConnection>();
-    if (!response || !response->handle().has_value())
+    async_request_media_server_connection();
+    auto answer = wait_for_specific_endpoint_message<Messages::WebWorkerServer::MediaServerConnectionReady>(MayCancel::Yes);
+    if (!answer || !answer->handle().has_value())
         return Error::from_string_literal("The Browser did not connect a media server");
-    return response->take_handle()->create_transport();
+    return answer->take_handle()->create_transport();
+}
+
+void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
+{
+    dbgln("The Browser connected a media server that nothing is waiting for");
 }
 
 ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_image_decoder_transport()
@@ -178,7 +185,11 @@ void ConnectionFromClient::begin_closing()
         m_worker_host->terminate();
         return;
     }
-    JS::VM::the().request_interrupt();
+    if (m_service_worker_host) {
+        m_service_worker_host->terminate();
+        return;
+    }
+    Web::HTML::request_script_interrupt();
     Web::HTML::current_event_loop().destroy_once_script_has_finished();
 }
 
@@ -206,6 +217,7 @@ void ConnectionFromClient::did_lose_peer_during_sync_request()
 void ConnectionFromClient::set_up_agent_services()
 {
     m_page_host->ensure_compositor_host();
+    Web::IndexedDB::set_indexed_db_client(this);
 
     MediaClient::Client::set_transport_factory([this] {
         return request_media_server_transport();
@@ -242,6 +254,9 @@ void ConnectionFromClient::release_agent_state()
     if (m_worker_host)
         m_worker_host->run_closing_steps();
     m_worker_host = nullptr;
+    if (m_service_worker_host)
+        m_service_worker_host->run_closing_steps();
+    m_service_worker_host = nullptr;
 
     m_transformers.clear();
     m_pending_transform_inits.clear();
@@ -309,7 +324,33 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     });
 }
 
-ConnectionFromClient::~ConnectionFromClient() = default;
+ConnectionFromClient::~ConnectionFromClient()
+{
+    Web::IndexedDB::set_indexed_db_client(nullptr);
+}
+
+void ConnectionFromClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    Web::IndexedDB::indexed_db_did_receive_events(client_id, events);
+}
+
+Optional<u64> ConnectionFromClient::connect_to_indexed_db(Web::PageId, Web::HTML::EnvironmentId const& environment_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::ConnectToIndexedDb>(environment_id);
+    if (!response)
+        return {};
+    return response->client_id();
+}
+
+void ConnectionFromClient::indexed_db_request(u64 client_id, ReadonlyBytes request)
+{
+    async_indexed_db_request(client_id, request);
+}
+
+void ConnectionFromClient::disconnect_from_indexed_db(u64 client_id)
+{
+    async_disconnect_from_indexed_db(client_id);
+}
 
 Web::Page& ConnectionFromClient::page()
 {
@@ -321,7 +362,7 @@ Web::Page const& ConnectionFromClient::page() const
     return m_page_host->page();
 }
 
-void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder implicit_port, Web::HTML::SerializedEnvironmentSettingsObject outside_settings, Web::HTML::AgentType agent_type, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself)
+void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type, Web::HTML::RequestCredentials credentials, String name, Web::HTML::TransferDataEncoder implicit_port, Web::HTML::SerializedEnvironmentSettingsObject outside_settings, Web::HTML::AgentType agent_type, URL::Origin origin, Web::HTML::EnvironmentId environment_id, bool has_process_to_itself, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> active_service_worker)
 {
     // Shutting down the agent drains the event queue after the agent state is released, and that can deliver a start
     // the client sent before the worker was closed. Then there's no page to run the worker in, and nobody waits for it.
@@ -343,7 +384,16 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
             connection->run_transform_init(entry.key, move(entry.value));
     }));
 
-    m_worker_host->run(page(), move(implicit_port), outside_settings, credentials, is_shared, move(origin), move(environment_id), has_process_to_itself);
+    m_worker_host->run(page(), move(implicit_port), outside_settings, credentials, is_shared, move(origin), move(environment_id), has_process_to_itself, move(active_service_worker));
+}
+
+void ConnectionFromClient::start_service_worker(Web::ServiceWorker::ServiceWorkerStartRequest request)
+{
+    if (!m_page_host)
+        return;
+
+    m_service_worker_host = make_ref_counted<ServiceWorkerHost>(move(request));
+    m_service_worker_host->start(page());
 }
 
 void ConnectionFromClient::connect_shared_worker(Web::HTML::TransferDataEncoder message_port, Web::HTML::SerializedEnvironmentSettingsObject outside_settings)
@@ -360,12 +410,140 @@ void ConnectionFromClient::handle_file_return(i32 error, Optional<IPC::File> fil
     VERIFY(file_request.has_value());
     VERIFY(file_request.value().on_file_request_finish);
 
-    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<i32> { file->take_fd() });
+    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
 {
     Web::HTML::deliver_broadcast_channel_message_locally(move(message));
+}
+
+void ConnectionFromClient::report_violation_of_environment(Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource)
+{
+    auto settings = Web::HTML::environment_settings_object_with_id(environment_id);
+    if (!settings)
+        return;
+    Web::ContentSecurityPolicy::report_a_violation_found_in_another_process(*settings, policy_index, directive, move(resource));
+}
+
+void ConnectionFromClient::service_worker_job_settled(u64 request_id, Web::ServiceWorker::ServiceWorkerJobResult result)
+{
+    Web::ServiceWorker::service_worker_job_settled(request_id, move(result));
+}
+
+void ConnectionFromClient::service_worker_registration_lookup_finished(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)
+{
+    Web::ServiceWorker::service_worker_registration_lookup_finished(request_id, move(registrations));
+}
+
+void ConnectionFromClient::service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->registration_state_changed(registration_id, target, source);
+    Web::ServiceWorker::service_worker_registration_state_changed(registration_id, target, move(source));
+}
+
+void ConnectionFromClient::service_worker_update_found(u64 registration_id)
+{
+    Web::ServiceWorker::service_worker_update_found(registration_id);
+}
+
+void ConnectionFromClient::service_worker_registration_update_via_cache_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerUpdateViaCache update_via_cache)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->registration_update_via_cache_changed(registration_id, update_via_cache);
+    Web::ServiceWorker::service_worker_registration_update_via_cache_changed(registration_id, update_via_cache);
+}
+
+void ConnectionFromClient::service_worker_ready(u64 request_id, Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration)
+{
+    Web::ServiceWorker::service_worker_ready(request_id, move(registration));
+}
+
+void ConnectionFromClient::service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->service_worker_state_changed(worker);
+    Web::ServiceWorker::service_worker_state_changed(move(worker));
+}
+
+void ConnectionFromClient::dispatch_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, u64 timeout_ms)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->dispatch_lifecycle_event(event, AK::Duration::from_milliseconds(timeout_ms));
+}
+
+void ConnectionFromClient::service_worker_skip_waiting_finished(u64 request_id)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->skip_waiting_finished(request_id);
+}
+
+void ConnectionFromClient::navigation_preload_settled(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
+{
+    Web::ServiceWorker::navigation_preload_settled(request_id, state);
+}
+
+void ConnectionFromClient::cache_storage_operation_finished(u64 request_id, Web::ServiceWorker::CacheStorageResult result)
+{
+    Web::ServiceWorker::cache_storage_operation_finished(request_id, move(result));
+}
+
+void ConnectionFromClient::request_service_worker_client_snapshots(u64 gather_id, Vector<Web::HTML::EnvironmentId> client_ids)
+{
+    async_did_provide_service_worker_client_snapshots(gather_id, Web::ServiceWorker::service_worker_client_snapshots(client_ids));
+}
+
+void ConnectionFromClient::service_worker_clients_matched(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> clients)
+{
+    Web::ServiceWorker::service_worker_clients_matched(request_id, clients);
+}
+
+void ConnectionFromClient::service_worker_heartbeat(u64 heartbeat_id)
+{
+    async_did_respond_to_service_worker_heartbeat(heartbeat_id);
+}
+
+void ConnectionFromClient::dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->dispatch_message_event(move(source), origin, move(message), AK::Duration::from_milliseconds(timeout_ms));
+}
+
+void ConnectionFromClient::service_worker_message_to_client(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor source, URL::Origin origin, Web::HTML::SerializedTransferRecord message)
+{
+    Web::ServiceWorker::service_worker_message_to_client(client_id, move(source), origin, move(message));
+}
+
+void ConnectionFromClient::service_worker_match_finished(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match)
+{
+    Web::ServiceWorker::service_worker_match_finished(request_id, move(match));
+}
+
+void ConnectionFromClient::service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller)
+{
+    Web::ServiceWorker::service_worker_controller_changed(client_id, move(controller));
+}
+
+void ConnectionFromClient::service_worker_claim_finished(u64 request_id, bool succeeded)
+{
+    Web::ServiceWorker::service_worker_claim_finished(request_id, succeeded);
+}
+
+void ConnectionFromClient::service_worker_client_navigated(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> client)
+{
+    Web::ServiceWorker::service_worker_client_navigated(request_id, error, client);
+}
+
+void ConnectionFromClient::service_worker_fetch_channel_ready(u64 request_id, bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle)
+{
+    Web::ServiceWorker::service_worker_fetch_channel_ready(request_id, should_skip_fetch_events, move(handle));
+}
+
+void ConnectionFromClient::connect_service_worker_fetch_channel(IPC::TransportHandle handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id)
+{
+    if (m_service_worker_host)
+        m_service_worker_host->connect_fetch_channel(move(handle), move(client_id), move(script_request_client_id));
 }
 
 void ConnectionFromClient::rtc_transform_init(u64 transform_id, Web::HTML::SerializedTransferRecord options_record)
@@ -396,52 +574,21 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
         dbgln("ConnectionFromClient::rtc_transform_init: no worker global scope yet (transform_id={})", transform_id);
         return;
     }
-    auto& realm = Web::HTML::relevant_realm(*global_scope);
-    Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    auto& settings_object = Web::HTML::relevant_settings_object(*global_scope);
+    Web::HTML::TemporaryExecutionContext context(settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
     // Spec step 8.1: deserialize serializedOptions in the worker realm.
-    auto deserialized_or_err = Web::HTML::structured_deserialize_with_transfer(options_record, realm);
-    if (deserialized_or_err.is_exception()) {
+    // Spec step 8.2: create an RTCRtpScriptTransformer with the deserialized options.
+    auto transformer = Web::WebRTC::RTCRtpScriptTransformer::create(settings_object, options_record);
+    if (!transformer) {
         dbgln("ConnectionFromClient::rtc_transform_init: failed to deserialize options for id={}", transform_id);
         return;
     }
-    auto options = deserialized_or_err.release_value().deserialized;
+    m_transformers.set(transform_id, GC::make_root(*transformer));
 
-    // Spec step 8.2: create an RTCRtpScriptTransformer with the deserialized options.
-    auto transformer_or_err = Web::WebRTC::RTCRtpScriptTransformer::create(realm, options);
-    if (transformer_or_err.is_exception()) {
-        dbgln("ConnectionFromClient::rtc_transform_init: failed to construct transformer for id={}", transform_id);
-        return;
-    }
-    auto transformer = transformer_or_err.release_value();
-    m_transformers.set(transform_id, GC::make_root(transformer));
-
-    auto write_encoded_data = GC::create_function(realm.heap(), GC::captures(NonnullRefPtr { *m_dedicated_worker_thread_link }, transform_id), [](auto& link, auto& transform_id, JS::Value chunk) {
-        Optional<Web::WebRTC::EncodedFrame> written;
-        if (auto* frame = chunk.is_object() ? Web::Bindings::impl_from<Web::WebRTC::RTCEncodedAudioFrame>(&chunk.as_object()) : nullptr) {
-            auto data = frame->data();
-            auto metadata = frame->get_metadata();
-            written = Web::WebRTC::EncodedFrame {
-                .payload = data->copy_to_byte_buffer(0, data->byte_length()).release_value_but_fixme_should_propagate_errors(),
-                .ssrc = metadata.synchronization_source.value_or(0),
-                .payload_type = metadata.payload_type.value_or(0),
-                .rtp_timestamp = metadata.rtp_timestamp.value_or(0),
-                .sequence_number = static_cast<u16>(metadata.sequence_number.value_or(0)),
-                .video = {},
-            };
-        } else if (auto* frame = chunk.is_object() ? Web::Bindings::impl_from<Web::WebRTC::RTCEncodedVideoFrame>(&chunk.as_object()) : nullptr) {
-            auto encoded_frame = frame->to_encoded_frame();
-            if (encoded_frame.is_error()) {
-                dbgln("worker: Unable to copy the data of a written video frame for id={}: {}", transform_id, encoded_frame.error());
-                return;
-            }
-            written = encoded_frame.release_value();
-        }
-        if (!written.has_value()) {
-            dbgln_if(WEBRTC_DEBUG, "worker: write algorithm got non-frame value (chunk_is_object={}, class={}) for id={}",
-                chunk.is_object(),
-                chunk.is_object() ? chunk.as_object().class_name() : "n/a"sv,
-                transform_id);
+    auto write_encoded_data = GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *m_dedicated_worker_thread_link }, transform_id), [](auto& link, auto& transform_id, ErrorOr<Web::WebRTC::EncodedFrame> written) {
+        if (written.is_error()) {
+            dbgln_if(WEBRTC_DEBUG, "worker: write algorithm got no frame for id={}: {}", transform_id, written.error());
             return;
         }
         dbgln_if(WEBRTC_DEBUG, "worker: write algorithm received frame id={}", transform_id);
@@ -454,12 +601,11 @@ void ConnectionFromClient::run_transform_init(u64 transform_id, Web::HTML::Seria
     // Spec step 8: queue a global task on the DOM manipulation task source so the
     // event fires on the worker's own event loop, after any pending script setup
     // (e.g. `self.onrtctransform = ...`) has had a chance to run.
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_global_object(*global_scope),
-        GC::create_function(realm.heap(), GC::captures(global_scope, transformer, realm), [](auto& global_scope, auto& transformer, auto& realm) {
-            Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-            auto event = Web::WebRTC::RTCTransformEvent::create(Web::HTML::EventNames::rtctransform, transformer,
-                Web::HighResolutionTime::current_high_resolution_time(Web::HTML::relevant_global_object(*global_scope)));
-            global_scope->dispatch_event(event);
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, settings_object,
+        GC::create_function(GC::Heap::the(), GC::captures(global_scope, GC::Ref { *transformer }), [](auto& global_scope, auto& transformer) {
+            auto& settings_object = Web::HTML::relevant_settings_object(*global_scope);
+            Web::HTML::TemporaryExecutionContext context(settings_object, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+            global_scope->dispatch_event(Web::WebRTC::create_rtc_transform_event(settings_object, transformer));
         }));
 }
 
@@ -475,17 +621,9 @@ void ConnectionFromClient::rtc_transform_encoded_frame(u64 transform_id, Web::We
 
     if (!m_worker_host || !m_worker_host->global_scope())
         return;
-    auto& realm = Web::HTML::relevant_realm(*m_worker_host->global_scope());
-    Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    Web::HTML::TemporaryExecutionContext context(Web::HTML::relevant_settings_object(*m_worker_host->global_scope()), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
 
-    auto& world = Web::Bindings::host_defined_wrapper_world(realm);
-    JS::Value wrapped_frame;
-    if (encoded_frame.video.has_value()) {
-        wrapped_frame = Web::Bindings::wrap(world, realm, Web::WebRTC::RTCEncodedVideoFrame::create_from_encoded_frame(realm, move(encoded_frame)));
-    } else {
-        wrapped_frame = Web::Bindings::wrap(world, realm, Web::WebRTC::RTCEncodedAudioFrame::create_from_packet(realm, move(encoded_frame.payload), encoded_frame.ssrc, encoded_frame.payload_type, encoded_frame.rtp_timestamp, encoded_frame.sequence_number));
-    }
-    if (auto result = transformer->enqueue_encoded_frame(wrapped_frame); result.is_exception())
+    if (!transformer->enqueue_encoded_frame(encoded_frame))
         dbgln_if(WEBRTC_DEBUG, "rtc_transform_encoded_frame: enqueue failed for transform_id={}", transform_id);
 }
 

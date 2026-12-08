@@ -6,7 +6,7 @@
 
 //! https://html.spec.whatwg.org/multipage/canvas.html#textmetrics
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use libgfx_rust::text_layout::glyph_run_ink_bounding_box;
 use libjs_rust::api::{Trace, Vm};
@@ -34,6 +34,15 @@ pub(crate) struct PendingActualBoundingBox {
 }
 
 impl PendingActualBoundingBox {
+    fn external_memory_bytes(&self) -> usize {
+        self.runs.capacity() * size_of::<ShapedRun>()
+            + self
+                .runs
+                .iter()
+                .map(|run| run.glyphs.heap_bytes(|_| true))
+                .sum::<usize>()
+    }
+
     fn resolve(self) -> ActualBoundingBox {
         let ink_bounds = self
             .runs
@@ -101,14 +110,25 @@ pub(crate) struct TextMetrics {
     alphabetic_baseline: f64,
     #[gc(untraced)]
     ideographic_baseline: f64,
-    #[gc(untraced)]
+    #[gc(untraced = "the ink and what measures it hold no cells")]
     actual_bounding_box: RefCell<ActualBoundingBoxState>,
+    /// The bytes outside the heap that what measures the ink holds, until it measured the ink.
+    #[gc(untraced)]
+    unmeasured_ink_bytes: Cell<usize>,
 }
 
-impl Wrappable for TextMetrics {}
+impl Wrappable for TextMetrics {
+    const OWNS_EXTERNAL_MEMORY: bool = true;
+    const COUNTS_EXTERNAL_MEMORY_WHEN_ALLOCATED: bool = true;
+
+    fn external_memory_size(&self) -> usize {
+        self.unmeasured_ink_bytes.get()
+    }
+}
 
 impl TextMetrics {
     pub(crate) fn create(vm: &Vm, measurements: TextMeasurements) -> Ref<Self> {
+        let unmeasured_ink_bytes = measurements.pending_actual_bounding_box.external_memory_bytes();
         allocate(vm, |_| Self {
             width: measurements.width,
             font_bounding_box_ascent: measurements.font_bounding_box_ascent,
@@ -121,6 +141,7 @@ impl TextMetrics {
             actual_bounding_box: RefCell::new(ActualBoundingBoxState::Pending(
                 measurements.pending_actual_bounding_box,
             )),
+            unmeasured_ink_bytes: Cell::new(unmeasured_ink_bytes),
         })
     }
 
@@ -135,6 +156,7 @@ impl TextMetrics {
             ActualBoundingBoxState::Resolved(bounds) => bounds,
         };
         *state = ActualBoundingBoxState::Resolved(resolved);
+        self.unmeasured_ink_bytes.set(0);
         resolved
     }
 

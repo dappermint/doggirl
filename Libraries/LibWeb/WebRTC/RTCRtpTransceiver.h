@@ -7,6 +7,7 @@
 #pragma once
 
 #include <LibWeb/Bindings/MediaStreamTrack.h>
+#include <LibWeb/Bindings/RTCRtpSender.h>
 #include <LibWeb/Bindings/RTCRtpTransceiver.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -43,17 +44,17 @@ public:
     Optional<Bindings::RTCRtpTransceiverDirection> fired_direction() const { return m_fired_direction; }
     void set_fired_direction(Optional<Bindings::RTCRtpTransceiverDirection> d) { m_fired_direction = d; }
 
-    bool is_receptive() const { return m_receptive; }
     void set_receptive(bool v) { m_receptive = v; }
 
     WebIDL::ExceptionOr<void> stop_method();
+    WebIDL::ExceptionOr<void> set_codec_preferences(Vector<Bindings::RTCRtpCodec>);
 
     void stop_sending_and_receiving(bool disappear = false);
     void stop(bool disappear = false);
 
 private:
     explicit RTCRtpTransceiver(RTCPeerConnection&, GC::Ref<RTCRtpSender>, GC::Ref<RTCRtpReceiver>, Bindings::RTCRtpTransceiverDirection, Bindings::MediaStreamTrackKind);
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     // [[Connection]]
     GC::Ref<RTCPeerConnection> m_connection;
@@ -73,6 +74,8 @@ private:
     bool m_stopped { false };
     // [[Receptive]]
     bool m_receptive { false };
+    // [[PreferredCodecs]]
+    Vector<Bindings::RTCRtpCodec> m_preferred_codecs;
 
     Bindings::MediaStreamTrackKind m_kind;
     u64 m_transceiver_id { 0 };

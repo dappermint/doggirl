@@ -7,7 +7,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -23,7 +22,7 @@ namespace Web::DOMURL {
 // Called by Bindings/Rust/src/domurl/url.rs.
 extern "C" {
 FlatPtr web_url_create_object_url_for_blob(FileAPI::Blob* blob);
-FlatPtr web_url_create_object_url_for_media_source(JSObject* object);
+FlatPtr web_url_create_object_url_for_media_source(MediaSourceExtensions::MediaSource*);
 void web_url_revoke_object_url(FlatPtr raw_url);
 }
 
@@ -39,10 +38,9 @@ extern "C" FlatPtr web_url_create_object_url_for_blob(FileAPI::Blob* blob)
     return create_object_url(GC::Ref { *blob });
 }
 
-extern "C" FlatPtr web_url_create_object_url_for_media_source(JSObject* object)
+extern "C" FlatPtr web_url_create_object_url_for_media_source(MediaSourceExtensions::MediaSource* media_source)
 {
-    auto* wrappable = Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(object));
-    return create_object_url(GC::Ref { as<MediaSourceExtensions::MediaSource>(*wrappable) });
+    return create_object_url(GC::Ref { *media_source });
 }
 
 // https://w3c.github.io/FileAPI/#dfn-revokeObjectURL
@@ -64,7 +62,7 @@ extern "C" void web_url_revoke_object_url(FlatPtr raw_url)
     // NB: The browser process runs steps 3 to 7 over every process's entries. The steps below run them again here,
     //     for the entry this process created.
     auto& settings = HTML::current_settings_object();
-    Bindings::principal_host_defined_page(settings.realm()).client().page_did_remove_blob_url_entries(settings, { utf16_string_from_url_ascii(url_record->serialize()) });
+    settings.page().client().page_did_remove_blob_url_entries(settings, { utf16_string_from_url_ascii(url_record->serialize()) });
 
     // 3. Let entry be urlRecord’s blob URL entry.
     auto const& entry = url_record->blob_url_entry();

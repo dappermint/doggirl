@@ -5,8 +5,10 @@
  */
 
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/ServiceWorker/ResponseBodyReader.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Fetch/Fetching/BodyStreamPullSource.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
@@ -38,37 +40,17 @@ static NonnullRefPtr<Fetch::Infrastructure::FetchTimingInfo> create_navigation_f
     return timing_info;
 }
 
-static RefPtr<Fetch::Infrastructure::Request> create_navigation_request_from_descriptor(LocalNavigable& navigable, Optional<NavigationRequestDescriptor> const& descriptor)
-{
-    if (!descriptor.has_value())
-        return nullptr;
-
-    auto request = Fetch::Infrastructure::Request::create();
-    request->set_url_list(descriptor->url_list);
-    request->set_method(descriptor->method);
-    if (!descriptor->client_is_null)
-        request->set_client(navigable.active_document()->relevant_settings_object().address());
-    request->set_referrer(descriptor->referrer);
-    request->set_referrer_policy(descriptor->referrer_policy);
-    request->set_policy_container(create_a_policy_container_from_serialized_policy_container(descriptor->policy_container));
-    request->set_redirect_count(descriptor->redirect_count);
-    request->set_text_directive_user_activation(descriptor->text_directive_user_activation);
-    request->set_browsing_context_group_has_multiple_contexts(descriptor->browsing_context_group_has_multiple_contexts);
-    request->set_cache_mode(descriptor->cache_mode);
-    return request;
-}
-
-// Reports the WebDriver BiDi event that ends an adopted navigation response, unless a download has taken it over.
-static GC::Ref<GC::Function<void(Optional<StringView>)>> network_navigation_response_observer(LocalNavigable& navigable, Fetch::Infrastructure::Response& response, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, Optional<JsonObject> network_response, RefPtr<NavigationResponseNetworkEventState> network_response_state)
+// Reports the WebDriver BiDi event that ends an adopted navigation response, once.
+static GC::Ref<GC::Function<void(Optional<StringView>)>> network_navigation_response_observer(LocalNavigable& navigable, Fetch::Infrastructure::Response& response, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, Optional<JsonObject> network_response)
 {
     auto observed_navigable = network_response.has_value() ? GC::Weak<LocalNavigable> { navigable } : GC::Weak<LocalNavigable> {};
 
     // NB: Observing its navigable must not keep the navigable alive.
-    return GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { response }, move(observed_navigable), move(timing_info), move(network_response), move(network_response_state)), [](auto& response, auto& observed_navigable, auto& timing_info, auto& network_response, auto& network_response_state, Optional<StringView> error) {
-        if (!network_response.has_value() || !observed_navigable || network_response_state->owner != NavigationResponseNetworkEventState::Owner::Renderer)
+    return GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { response }, move(observed_navigable), move(timing_info), move(network_response)), [](auto& response, auto& observed_navigable, auto& timing_info, auto& network_response, Optional<StringView> error) {
+        if (!network_response.has_value() || !observed_navigable)
             return;
-        network_response_state->owner = NavigationResponseNetworkEventState::Owner::Completed;
-        WebDriver::BiDi::network_navigation_response_finished(*observed_navigable, *network_response, *response, timing_info, error);
+        auto finished_network_response = network_response.release_value();
+        WebDriver::BiDi::network_navigation_response_finished(*observed_navigable, finished_network_response, *response, timing_info, error);
     });
 }
 
@@ -85,7 +67,7 @@ static GC::Ptr<GC::Function<void(Fetch::Engine::Event::TransportActivity::Activi
     });
 }
 
-static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_response_from_descriptor(JS::Realm& realm, LocalNavigable& navigable, NavigationResponseDescriptor descriptor, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info, RefPtr<NavigationResponseNetworkEventState> network_response_state)
+static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_response_from_descriptor(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, NavigationResponseDescriptor descriptor, RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info)
 {
     auto response = Fetch::Infrastructure::Response::create();
     response->set_url_list(move(descriptor.url_list));
@@ -94,16 +76,15 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
     response->set_header_list(HTTP::HeaderList::create(move(descriptor.headers)));
     response->set_timing_allow_passed(descriptor.timing_allow_passed);
     response->set_cache_state(descriptor.cache_state);
-    response->set_navigation_timing_allow_values_list(move(descriptor.navigation_timing_allow_values_list));
     response->set_redirect_taint(descriptor.redirect_taint);
 
     if (descriptor.body.has<NavigationResponseBodyHandle>()) {
         auto const& handle = descriptor.body.get<NavigationResponseBodyHandle>();
         Requests::RequestTransferLeaseKey transfer_lease { handle.request_server_client_id, handle.request_server_request_id };
         auto network_response = descriptor.webdriver_bidi_network_response.is_object() ? Optional<JsonObject>(descriptor.webdriver_bidi_network_response.as_object()) : Optional<JsonObject> {};
-        auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response), move(network_response_state));
+        auto on_network_settled = network_navigation_response_observer(navigable, response, timing_info, move(network_response));
         auto report_network_activity = devtools_navigation_response_reporter(navigable, handle.devtools_request_id);
-        auto body_view = Fetch::Fetching::adopt_navigation_response_body(realm, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, report_network_activity);
+        auto body_view = Fetch::Fetching::adopt_navigation_response_body(settings_object, response, handle.request_server_top_level_site, transfer_lease, timing_info, on_network_settled, report_network_activity);
         if (!body_view) {
             on_network_settled->function()("Unable to adopt transferred navigation response body"sv);
             if (report_network_activity)
@@ -113,79 +94,54 @@ static ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_navigation_r
         return Fetch::Infrastructure::ResponseView::create(response, body_view);
     }
 
+    if (auto* stream = descriptor.body.get_pointer<NavigationResponseBodyStream>()) {
+        auto reader = TRY(ServiceWorker::ResponseBodyReader::create(stream->channel, nullptr, move(stream->bytes_read)));
+        reader->set_response(response);
+        auto channel = reader->channel();
+        response->set_body(Fetch::Infrastructure::ResponseBody { Fetch::Infrastructure::ResponseBody::ReadThroughStream {}, {} });
+        return Fetch::Infrastructure::ResponseView::create(response, Fetch::Fetching::create_body_from_channel(Streams::ReadableStream::create(settings_object), nullptr, move(channel)));
+    }
+
     if (descriptor.body.has<ByteBuffer>()) {
         auto bytes = Core::ImmutableBytes::adopt(move(descriptor.body.get<ByteBuffer>()));
         response->set_body(Fetch::Infrastructure::ResponseBody::from_bytes(move(bytes)));
         response->set_body_sizes(descriptor.encoded_body_size, descriptor.decoded_body_size);
     }
-    return Fetch::Infrastructure::ResponseView::create(realm, response);
+    return Fetch::Infrastructure::ResponseView::create(settings_object, response);
 }
 
-ErrorOr<NavigationParamsVariant> create_navigation_params_from_descriptor(JS::Realm& realm, LocalNavigable& navigable, NavigationParamsVariantDescriptor descriptor)
+ErrorOr<GC::Ref<Fetch::Infrastructure::ResponseView>> create_pdf_navigation_response_from_descriptor(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, NavigationResponseDescriptor response, Optional<NavigationFetchTimingInfoDescriptor> fetch_timing)
 {
-    if (descriptor.has<NavigationParamsNullOrError>())
-        return descriptor.get<NavigationParamsNullOrError>();
+    RefPtr<Fetch::Infrastructure::FetchTimingInfo> timing_info;
+    if (fetch_timing.has_value())
+        timing_info = create_navigation_fetch_timing_info_from_descriptor(*fetch_timing);
+    return create_navigation_response_from_descriptor(settings_object, navigable, move(response), move(timing_info));
+}
 
-    if (descriptor.has<NonFetchSchemeNavigationParamsDescriptor>()) {
-        auto params = descriptor.get<NonFetchSchemeNavigationParamsDescriptor>();
-        VERIFY(params.navigable_id == navigable.id());
-        return realm.heap().allocate<NonFetchSchemeNavigationParams>(
-            move(params.id),
-            &navigable,
-            move(params.url),
-            params.target_snapshot_sandboxing_flags,
-            params.source_snapshot_has_transient_activation,
-            move(params.initiator_origin),
-            params.navigation_timing_type,
-            params.user_involvement);
-    }
+ErrorOr<GC::Ref<NavigationParams>> create_navigation_params_from_document(EnvironmentSettingsObject& settings_object, LocalNavigable& navigable, Bindings::NavigationTimingType navigation_timing_type, NavigationDocument& document)
+{
+    // NB: The caller checked that the document whose window the navigation reuses is still active.
+    GC::Ptr<Window> window_to_reuse;
+    if (document.initialization.window.has<ReusedWindow>())
+        window_to_reuse = navigable.active_window();
 
-    auto params = descriptor.get<NavigationParamsDescriptor>();
-    VERIFY(params.navigable_id == navigable.id());
-    auto request = create_navigation_request_from_descriptor(navigable, params.request);
     RefPtr<Fetch::Infrastructure::FetchTimingInfo> fetch_timing_info;
-    if (params.fetch_timing_info.has_value())
-        fetch_timing_info = create_navigation_fetch_timing_info_from_descriptor(*params.fetch_timing_info);
-    auto network_response = params.response.webdriver_bidi_network_response;
-    RefPtr<NavigationResponseNetworkEventState> network_response_state;
-    if (network_response.is_object())
-        network_response_state = adopt_ref(*new NavigationResponseNetworkEventState);
-    auto response = TRY(create_navigation_response_from_descriptor(realm, navigable, move(params.response), fetch_timing_info, network_response_state));
-    GC::Ptr<Environment> reserved_environment;
-    if (params.reserved_environment.has_value()) {
-        reserved_environment = Environment::create(
-            move(params.reserved_environment->id),
-            move(params.reserved_environment->creation_url),
-            move(params.reserved_environment->top_level_creation_url),
-            move(params.reserved_environment->top_level_origin),
-            navigable.active_browsing_context());
-    }
-
-    auto navigation_params = realm.heap().allocate<NavigationParams>(
-        move(params.id),
+    if (document.fetch_timing_info.has_value())
+        fetch_timing_info = create_navigation_fetch_timing_info_from_descriptor(*document.fetch_timing_info);
+    auto response = TRY(create_navigation_response_from_descriptor(settings_object, navigable, move(document.response), fetch_timing_info));
+    auto navigation_params = GC::Heap::the().allocate<NavigationParams>(
+        move(document.navigation_id),
         &navigable,
-        request,
+        move(document.initialization),
         response,
-        nullptr,
-        move(params.coop_enforcement_result),
-        reserved_environment,
-        move(params.origin),
-        create_a_policy_container_from_serialized_policy_container(params.policy_container),
-        params.final_sandboxing_flag_set,
-        params.iframe_element_referrer_policy,
-        move(params.opener_policy),
-        params.navigation_timing_type,
-        move(params.about_base_url),
-        params.user_involvement);
-    navigation_params->fetch_timing_info = fetch_timing_info;
-    navigation_params->environment_id = move(params.environment_id);
-    navigation_params->webdriver_bidi_network_response = move(network_response);
-    navigation_params->webdriver_bidi_network_response_state = move(network_response_state);
-    navigation_params->agent_cluster_id = params.agent_cluster_id;
-    navigation_params->agent_cluster_is_origin_keyed = params.agent_cluster_is_origin_keyed;
-    navigation_params->agent_cluster_cross_origin_isolation_mode = params.agent_cluster_cross_origin_isolation_mode;
-    navigation_params->new_browsing_context_group_id = params.new_browsing_context_group_id;
-    navigation_params->permissions_policy = move(params.permissions_policy);
+        create_a_policy_container_from_serialized_policy_container(document.policy_container),
+        document.iframe_element_referrer_policy,
+        navigation_timing_type,
+        move(document.about_base_url));
+    navigation_params->window_to_reuse = window_to_reuse;
+    if (auto const* new_window = navigation_params->initialization.window.get_pointer<NewWindow>(); new_window && new_window->has_reserved_environment)
+        navigation_params->reserved_environment_target_browsing_context = navigable.active_browsing_context();
+    navigation_params->fetch_timing_info = move(fetch_timing_info);
     return navigation_params;
 }
 

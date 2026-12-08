@@ -1,0 +1,54 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The members of ServiceWorkerGlobalScope that are implemented in Rust,
+//! https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope
+
+use core::ffi::c_void;
+
+use libjs_rust::api::Value;
+
+use crate::bindings::dom_event_target::DomEventTarget;
+use crate::bindings::promise::promise_from_abi;
+use crate::bindings::{CallContext, WebIdlResult};
+use crate::html::window_or_worker_global_scope::{GlobalScopeObject, global_scope_cell, global_scope_object};
+
+unsafe extern "C" {
+    /// Runs the skipWaiting() method steps of the ServiceWorkerGlobalScope, and returns their promise, a
+    /// WebIDL::Promise.
+    fn web_html_service_worker_global_scope_skip_waiting(global_scope: *mut c_void) -> *mut c_void;
+}
+
+/// https://cookiestore.spec.whatwg.org/#dom-serviceworkerglobalscope-cookiestore
+pub(crate) fn cookie_store(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+    global_scope_object(this, cx, GlobalScopeObject::ServiceWorkerCookieStore)
+}
+
+/// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients
+pub(crate) fn clients(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+    global_scope_object(this, cx, GlobalScopeObject::ServiceWorkerClients)
+}
+
+/// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-registration
+pub(crate) fn registration(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+    global_scope_object(this, cx, GlobalScopeObject::ServiceWorkerRegistration)
+}
+
+/// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-serviceworker
+pub(crate) fn service_worker(this: &DomEventTarget, cx: &mut CallContext) -> WebIdlResult<Value> {
+    global_scope_object(this, cx, GlobalScopeObject::ServiceWorker)
+}
+
+/// https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting
+pub(crate) fn skip_waiting(this: &DomEventTarget, _: &mut CallContext) -> WebIdlResult<Value> {
+    // SAFETY: The global scope is live, and LibWeb returns a live promise.
+    let promise = unsafe {
+        promise_from_abi(web_html_service_worker_global_scope_skip_waiting(global_scope_cell(
+            this,
+        )))
+    };
+    Ok(Value::from_object(promise.promise()))
+}

@@ -28,8 +28,6 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::prefix::POPOVER_VISIBILITY_STATE_HIDDEN;
-use crate::dom::prefix::POPOVER_VISIBILITY_STATE_SHOWING;
 use crate::dom::queries::flat_tree_ancestor_html_element;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -275,21 +273,26 @@ fn popover_list_contains(document: NodeRef, list: PopoverList, element: NodeRef)
 pub(crate) fn is_showing(element: NodeRef) -> bool {
     element
         .html_element_prefix()
-        .is_some_and(|prefix| prefix.popover_visibility_state.get() == POPOVER_VISIBILITY_STATE_SHOWING)
+        .is_some_and(|prefix| prefix.popover_is_showing())
+}
+
+/// The popover trigger of `element` while it is in the popover showing state, or none.
+/// https://html.spec.whatwg.org/multipage/popover.html#popover-trigger
+pub(crate) fn trigger_of_showing_popover(element: NodeRef) -> Option<NodeRef> {
+    if !is_showing(element) {
+        return None;
+    }
+    // SAFETY: The element keeps its popover trigger alive.
+    unsafe { NodeRef::from_member(&popover_extras(element)?.trigger) }
 }
 
 /// Sets the popover visibility state of `element` to showing, where `showing` says so, and to hidden otherwise.
 fn set_popover_visibility_state(main_thread: &mut MainThread<'_>, element: NodeRef, showing: bool) {
-    let state = if showing {
-        POPOVER_VISIBILITY_STATE_SHOWING
-    } else {
-        POPOVER_VISIBILITY_STATE_HIDDEN
-    };
     let prefix = element.html_element_prefix().expect("a popover is an HTML element");
-    if prefix.popover_visibility_state.get() == state {
+    if prefix.popover_is_showing() == showing {
         return;
     }
-    prefix.popover_visibility_state.set(state);
+    prefix.set_popover_is_showing(showing);
     // NB: :popover-open is a fact about the element, which the style engine is told.
     let step = if showing {
         PopoverStep::VisibilityStateChangedToShowing
@@ -301,10 +304,18 @@ fn set_popover_visibility_state(main_thread: &mut MainThread<'_>, element: NodeR
 
 /// The popover showing or hiding flag of `element`.
 /// https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
-fn popover_showing_or_hiding(element: NodeRef) -> &'static Cell<bool> {
-    let prefix = element.html_element_prefix().expect("a popover is an HTML element");
-    // SAFETY: The element lives for as long as the popover algorithms hold it.
-    unsafe { &*core::ptr::from_ref(&prefix.popover_showing_or_hiding) }
+fn popover_showing_or_hiding(element: NodeRef) -> bool {
+    element
+        .html_element_prefix()
+        .expect("a popover is an HTML element")
+        .popover_showing_or_hiding()
+}
+
+fn set_popover_showing_or_hiding(element: NodeRef, value: bool) {
+    element
+        .html_element_prefix()
+        .expect("a popover is an HTML element")
+        .set_popover_showing_or_hiding(value);
 }
 
 /// Whether the algorithms throw an exception, rather than return, where the element is no valid popover.
@@ -390,7 +401,7 @@ fn check_popover_validity(
     //    - ignoreDomState is false and expectedDocument is not null and element's node document is not
     //      expectedDocument;
     //    - element is a dialog element and its is modal flag is set to true; or
-    //    - FIXME: element's fullscreen flag is set,
+    //    - element's fullscreen flag is set,
     //    then:
     //    1. If throwExceptions is true, then throw an "InvalidStateError" DOMException.
     //    2. Return false.
@@ -399,6 +410,7 @@ fn check_popover_validity(
         || !hooks::is_fully_active(main_thread, document)
         || (ignore_dom_state == IgnoreDomState::No && expected_document.is_some_and(|expected| expected != document))
         || (element.class_id() == NodeClassId::HTMLDialogElement && dialog::is_modal(element))
+        || crate::dom::fullscreen::fullscreen_flag(element)
     {
         if throw_exceptions == ThrowExceptions::Yes {
             return Err(PopoverException::InvalidState);
@@ -414,7 +426,7 @@ fn check_popover_validity(
 fn clear_popover_showing_or_hiding(element: NodeRef, nested: bool) {
     // If nestedShow is false, then set element's popover showing or hiding to false.
     if !nested {
-        popover_showing_or_hiding(element).set(false);
+        set_popover_showing_or_hiding(element, false);
     }
 }
 
@@ -458,13 +470,13 @@ pub(crate) fn show_popover(
     assert!(!top_layer::is_in_top_layer(element));
 
     // 5. Let nestedShow be element's popover showing or hiding.
-    let nested_show = popover_showing_or_hiding(element).get();
+    let nested_show = popover_showing_or_hiding(element);
 
     // 6. Let fireEvents be the boolean negation of nestedShow.
     let fire_events = if nested_show { FireEvents::No } else { FireEvents::Yes };
 
     // 7. Set element's popover showing or hiding to true.
-    popover_showing_or_hiding(element).set(true);
+    set_popover_showing_or_hiding(element, true);
 
     // 8. Let cleanupShowingFlag be the following steps:
     //    1. If nestedShow is false, then set element's popover showing or hiding to false.
@@ -481,6 +493,7 @@ pub(crate) fn show_popover(
 
     // 10. If the result of running check popover validity given element, false, throwExceptions, document, and false is
     //     false, then run cleanupShowingFlag and return.
+    // NB: The showing flag is cleaned up when the check throws, too.
     if !check_popover_validity(
         main_thread,
         element,
@@ -488,7 +501,9 @@ pub(crate) fn show_popover(
         throw_exceptions,
         Some(document),
         IgnoreDomState::No,
-    )? {
+    )
+    .inspect_err(|_| cleanup_showing_flag())?
+    {
         cleanup_showing_flag();
         return Ok(());
     }
@@ -616,7 +631,9 @@ pub(crate) fn show_popover(
             throw_exceptions,
             Some(document),
             IgnoreDomState::No,
-        )? {
+        )
+        .inspect_err(|_| cleanup_showing_flag())?
+        {
             cleanup_showing_flag();
             return Ok(());
         }
@@ -735,10 +752,10 @@ pub(crate) fn hide_popover(
     let document = element.document();
 
     // 3. Let nestedHide be element's popover showing or hiding.
-    let nested_hide = popover_showing_or_hiding(element).get();
+    let nested_hide = popover_showing_or_hiding(element);
 
     // 4. Set element's popover showing or hiding to true.
-    popover_showing_or_hiding(element).set(true);
+    set_popover_showing_or_hiding(element, true);
 
     // 5. If nestedHide is true, then set fireEvents to false.
     if nested_hide {

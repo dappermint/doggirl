@@ -31,18 +31,17 @@ pub(crate) fn object_bounding_box_content_units_transform(
     arena: &impl PaintRead,
     resource_box: NodeSlotId,
 ) -> AffineTransform {
-    let bounding_box = css_pixel_rect_of(
-        paintable_geometry::committed_object_bounding_box_of_svg_resource_target(arena, resource_box)
-            .unwrap_or_default(),
-    );
+    // NB: The bounding box keeps the precision of the geometry it is of, which objectBoundingBox units scale up.
+    let bounding_box = paintable_geometry::committed_object_bounding_box_of_svg_resource_target(arena, resource_box)
+        .unwrap_or_default();
     AffineTransform {
         values: [
-            bounding_box.width.to_float(),
+            bounding_box.width,
             0.0,
             0.0,
-            bounding_box.height.to_float(),
-            bounding_box.x.to_float(),
-            bounding_box.y.to_float(),
+            bounding_box.height,
+            bounding_box.x,
+            bounding_box.y,
         ],
     }
 }
@@ -151,10 +150,7 @@ fn clip_area_for_box(arena: &impl PaintRead, clip_box: NodeSlotId) -> CssPixelRe
 }
 
 fn css_box_clip_path_box(arena: &impl PaintRead, target: NodeSlotId) -> Option<(NodeSlotId, AffineTransform)> {
-    if arena
-        .node_kind_if_live(target)
-        .is_none_or(style_queries::kind_is_svg_element_box)
-    {
+    if !style_queries::is_clipped_as_css_box(arena, target) {
         return None;
     }
     let clip_box = first_child_paintable_of_kind(arena, target, NodeKind::SVGClipBox)?;
@@ -169,6 +165,13 @@ fn css_box_clip_path_box(arena: &impl PaintRead, target: NodeSlotId) -> Option<(
 }
 
 fn lone_shape_of_clip_path(arena: &impl PaintRead, clip_box: NodeSlotId) -> Option<NodeSlotId> {
+    // NB: A clipping path that is clipped itself is more than its shape.
+    if arena
+        .node_style_if_live(clip_box)
+        .is_some_and(|style| style_queries::clip_path_has_value(style.mask()))
+    {
+        return None;
+    }
     let mut contributing_children = arena.children(clip_box).filter(|&child| {
         arena.paintable_row_is_populated(child)
             && arena.node_kind_if_live(child).is_some_and(node_painting::is_svg)

@@ -9,6 +9,7 @@
 #include <AK/Vector.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/System.h>
 #include <LibFetch/Fetch/Engine/EngineCommand.h>
 #include <LibFetch/Fetch/Engine/EngineCommandSink.h>
 #include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
@@ -16,15 +17,12 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGfx/Palette.h>
 #include <LibGfx/SystemTheme.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
+#include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -38,6 +36,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WorkerEnvironmentSettingsObject.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerLocation.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -380,7 +379,7 @@ private:
         m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
     }
 
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override
     {
         Base::visit_edges(visitor);
         visitor.visit(m_page);
@@ -406,6 +405,7 @@ static Web::HTML::SerializedEnvironmentSettingsObject outside_settings(URL::URL 
         .api_base_url = url,
         .origin = url.origin(),
         .has_cross_site_ancestor = false,
+        .is_part_of_the_browser = false,
         .policy_container = {},
         .cross_origin_isolated_capability = Web::HTML::CanUseCrossOriginIsolatedAPIs::No,
         .prohibits_mixed_security_contexts = Web::MixedContent::ProhibitsMixedSecurityContexts::DoesNotRestrictMixedSecurityContexts,
@@ -465,20 +465,14 @@ public:
         auto page = GC::Ref { page_client->page() };
         m_page = page;
 
-        auto execution_context = Web::Bindings::create_a_new_javascript_realm(
-            JS::VM::the(),
-            Web::HTML::CrossOriginIsolationMode::None,
-            [page](JS::Realm& realm) -> GC::Ref<JS::Object> {
-                return Web::Bindings::create_global_object_wrapper(realm, GC::Ref { *GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page) });
-            },
-            nullptr);
+        auto execution_context = Web::Bindings::create_a_new_javascript_realm(Web::HTML::CrossOriginIsolationMode::None, GC::Heap::the().allocate<Web::HTML::DedicatedWorkerGlobalScope>(page));
 
-        m_global_scope = Web::Bindings::impl_from<Web::HTML::WorkerGlobalScope>(execution_context->realm()->global_object());
+        m_global_scope = &as<Web::HTML::WorkerGlobalScope>(Web::Bindings::global_of_realm_execution_context(execution_context));
         m_global_scope->set_url(url);
         m_global_scope->owner_set().append(outside.global.get<Web::HTML::SerializedWorkerGlobalScope>());
 
         m_settings = Web::HTML::WorkerEnvironmentSettingsObject::setup(page, move(execution_context), outside, Web::HighResolutionTime::unsafe_shared_current_time(), url.origin(), Web::HTML::EnvironmentId::generate());
-        m_global_scope->set_location(GC::Heap::the().allocate<Web::HTML::WorkerLocation>(*m_global_scope));
+        m_global_scope->set_location(Web::HTML::WorkerLocation::create(*m_global_scope));
         m_settings->execution_ready = true;
     }
 
@@ -490,14 +484,12 @@ public:
         auto script = Web::HTML::ClassicScript::create("worker.js"sv, move(source), *m_settings, url);
         (void)script->run();
 
-        auto& global_object = m_settings->realm().global_object();
-        JS::PropertyKey result_key { "testResult"_utf16_fly_string };
-        Web::HTML::current_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(global_object, result_key), [](JS::Object& global_object, JS::PropertyKey const& result_key) {
-            return !global_object.get_without_side_effects(result_key).is_undefined();
+        Web::HTML::current_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(m_settings), [](auto& settings) {
+            return Web::Bindings::evaluate_script_for_testing(*settings, "globalThis.testResult"_utf16).type != Web::Bindings::ScriptResultForTesting::Type::Undefined;
         }));
 
-        auto result = global_object.get_without_side_effects(result_key).to_utf16_string_without_side_effects();
-        return MUST(result.utf16_view().to_utf8());
+        auto result = Web::Bindings::evaluate_script_for_testing(*m_settings, "globalThis.testResult"_utf16);
+        return MUST(result.string.utf16_view().to_utf8());
     }
 
     // What happens when a worker closes, as far as the host of the worker has a part in it.
@@ -518,11 +510,11 @@ public:
         auto algorithms = Web::Fetch::Infrastructure::FetchAlgorithms::create(move(input));
 
         auto steps = GC::create_function(GC::Heap::the(), GC::captures(*m_settings, *m_global_scope, request, algorithms), [](auto& settings, auto& global_scope, auto& request, auto& algorithms) {
-            Web::HTML::TemporaryExecutionContext execution_context { settings.realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            (void)Web::Fetch::Fetching::fetch(settings.realm(), request, algorithms);
+            Web::HTML::TemporaryExecutionContext execution_context { settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            (void)Web::Fetch::Fetching::fetch(settings, request, algorithms);
             as<Web::HTML::DedicatedWorkerGlobalScope>(global_scope).close();
         });
-        Web::HTML::queue_global_task(Web::HTML::Task::Source::Unspecified, m_settings->realm().global_object(), steps);
+        Web::HTML::queue_global_task(Web::HTML::Task::Source::Unspecified, *m_settings, steps);
         Core::EventLoop::current().exec();
         return request;
     }
@@ -545,8 +537,8 @@ public:
         auto algorithms = Web::Fetch::Infrastructure::FetchAlgorithms::create(Web::Fetch::Infrastructure::FetchAlgorithms::Input { Web::Fetch::Engine::BodyIntent::DrainAndDiscard });
 
         {
-            Web::HTML::TemporaryExecutionContext execution_context { m_settings->realm(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-            (void)Web::Fetch::Fetching::fetch(m_settings->realm(), request, algorithms);
+            Web::HTML::TemporaryExecutionContext execution_context { *m_settings, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            (void)Web::Fetch::Fetching::fetch(*m_settings, request, algorithms);
         }
         Web::HTML::current_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(request), [](auto& request) {
             return request->done();
@@ -559,7 +551,7 @@ public:
     void shut_down()
     {
         m_global_scope->clear_map_of_active_timers();
-        Web::HTML::MessagePort::disentangle_ports_of_realm(Web::HTML::relevant_realm(*m_global_scope));
+        Web::HTML::MessagePort::disentangle_ports_of_environment(Web::HTML::relevant_settings_object(*m_global_scope));
         m_global_scope->owner_set().clear();
         Web::FileAPI::remove_entries_of_environment(*m_settings, *m_page);
 
@@ -602,7 +594,7 @@ static Vector<NonnullRefPtr<Threading::Thread>> start_agent_threads(size_t threa
             callback(i);
             return static_cast<intptr_t>(0);
         });
-        thread->set_stack_size(JS::VM::MINIMUM_THREAD_STACK_SIZE);
+        thread->set_stack_size(Web::Bindings::agent_thread_stack_size());
         thread->start();
         threads.append(move(thread));
     }
@@ -666,7 +658,11 @@ TEST_CASE(an_agent_keeps_working_after_another_shut_down)
     Atomic<bool> first_is_down { false };
     auto wait_for = [](Atomic<bool>& flag) {
         while (!flag.load())
+#if defined(AK_OS_WINDOWS)
+            (void)Core::System::sleep_ms(0);
+#else
             sched_yield();
+#endif
     };
 
     run_on_agent_threads(2, [&](size_t index) {
@@ -784,12 +780,6 @@ TEST_CASE(interned_style_values_are_shared_between_threads)
 }
 #endif
 
-TEST_CASE(main_thread_vm_refuses_a_worker)
-{
-    set_up_process();
-    EXPECT_DEATH("main_thread_vm() without a window agent", (void)Web::Bindings::main_thread_vm());
-}
-
 // NB: This comes last, as the window agent stays for the life of the process.
 TEST_CASE(agents_run_beside_a_window_agent)
 {
@@ -797,15 +787,15 @@ TEST_CASE(agents_run_beside_a_window_agent)
 
     Core::EventLoop event_loop;
     Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
-    auto realm = Web::Bindings::create_a_principal_javascript_realm();
-    auto& window_vm = Web::Bindings::main_thread_vm();
+    auto& window_settings = Web::Bindings::create_a_window_for_testing().relevant_settings_object();
+    auto& window_heap = GC::Heap::the();
 
     Atomic<size_t> running_agents { 4 };
     auto agent_work = [&](size_t) {
         Core::EventLoop agent_event_loop;
         TestAgent agent;
         check_pass(agent.run_pass(), 1);
-        EXPECT_NE(&JS::VM::the(), &window_vm);
+        EXPECT_NE(&GC::Heap::the(), &window_heap);
         check_pass(agent.run_pass(), 2);
         agent.close_and_shut_down();
         running_agents.fetch_sub(1);
@@ -822,26 +812,14 @@ TEST_CASE(agents_run_beside_a_window_agent)
 
     size_t window_runs = 0;
     while (running_agents.load() > 0 || window_runs == 0) {
-        auto script = JS::Script::parse(source.utf16_view(), *realm);
-        VERIFY(!script.is_error());
-        auto result = window_vm.run(script.value());
-        VERIFY(!result.is_error());
-        EXPECT_EQ(result.value().as_double(), 41.0);
+        auto result = Web::Bindings::evaluate_script_for_testing(window_settings, source);
+        VERIFY(result.type == Web::Bindings::ScriptResultForTesting::Type::Number);
+        EXPECT_EQ(result.number, 41.0);
         ++window_runs;
     }
 
     for (auto& thread : threads)
         MUST(thread->join());
-    EXPECT_EQ(&JS::VM::the(), &window_vm);
+    EXPECT_EQ(&GC::Heap::the(), &window_heap);
     EXPECT_EQ(s_failures.load(), 0u);
-}
-
-TEST_CASE(main_thread_vm_refuses_the_thread_of_an_agent)
-{
-    run_on_agent_threads(1, [](size_t) {
-        Core::EventLoop event_loop;
-        TestAgent agent;
-        EXPECT_DEATH("main_thread_vm() on the thread of a worker", (void)Web::Bindings::main_thread_vm());
-        agent.close_and_shut_down();
-    });
 }

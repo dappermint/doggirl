@@ -13,13 +13,15 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Vm};
+use libjs_rust::api::Vm;
 
 use super::storage_area_mirror::{
     RemoteChanges, Requester, StorageAreaConnection, StorageAreaMirror, StorageAreaMirrorClient, StorageEndpointType,
     set_storage_area_mirror_client,
 };
 use super::storage_manager::StorageManager;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::cell_into_abi;
 use crate::html::storage::{StorageType, dispatch_storage_events};
 
@@ -51,7 +53,11 @@ unsafe extern "C" {
 
 /// A new StorageManager in the realm, the StorageManager object of the realm's settings object.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_storage_api_create_storage_manager(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub extern "C" fn web_rust_storage_api_create_storage_manager(
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    let vm = settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(settings_object).realm();
     cell_into_abi(StorageManager::create(vm, realm))
 }
 
@@ -201,13 +207,13 @@ fn dispatch(vm: &Vm, changes: Option<RemoteChanges>) {
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments, reason = "a change has these parts")]
 pub extern "C" fn web_rust_storage_api_storage_area_did_change(
-    vm: &Vm,
     id: u64,
     key: Option<Utf16String>,
     old_value: Option<Utf16String>,
     new_value: Option<Utf16String>,
     url: ak::Span<'_, u8>,
 ) {
+    let vm = Vm::of_this_thread();
     let changes = StorageAreaMirror::did_change(
         id,
         key,
@@ -231,12 +237,12 @@ pub extern "C" fn web_rust_storage_api_storage_area_did_acknowledge_write(id: u6
 /// The VM must be live, and `keys` and `values` must each point to `count` strings that C++ hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_storage_api_storage_area_did_refuse_write(
-    vm: &Vm,
     id: u64,
     keys: *const usize,
     values: *const usize,
     count: usize,
 ) {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller hands over the strings.
     let (keys, values) = unsafe { (adopt_strings(keys, count), adopt_strings(values, count)) };
     dispatch(vm, StorageAreaMirror::did_refuse_write(id, keys, values));
@@ -249,12 +255,12 @@ pub unsafe extern "C" fn web_rust_storage_api_storage_area_did_refuse_write(
 /// The VM must be live, and `keys` and `values` must each point to `count` strings that C++ hands over.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_rust_storage_api_storage_area_did_reset(
-    vm: &Vm,
     id: u64,
     keys: *const usize,
     values: *const usize,
     count: usize,
 ) {
+    let vm = Vm::of_this_thread();
     // SAFETY: The caller hands over the strings.
     let (keys, values) = unsafe { (adopt_strings(keys, count), adopt_strings(values, count)) };
     dispatch(vm, StorageAreaMirror::did_reset(id, keys, values));

@@ -263,6 +263,15 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         display_attributes.append(static_cast<u32>(adapter_luid));
     }
 #    endif
+#    if defined(AK_OS_MACOS)
+    // By default ANGLE's Metal backend writes an empty inline assembly statement into every loop body, so that the
+    // Metal compiler does not delete loops that never end. In a shader compiled without fast math, which is any
+    // shader that calls isnan() or isinf(), that statement can make the loops several times slower. With this
+    // feature ANGLE marks only the loops it cannot prove to end. ANGLE keeps the pointer, hence the static array.
+    static char const* angle_features_to_enable[] = { "ensureLoopForwardProgress", nullptr };
+    display_attributes.append(EGL_FEATURE_OVERRIDES_ENABLED_ANGLE);
+    display_attributes.append(reinterpret_cast<EGLAttrib>(angle_features_to_enable));
+#    endif
     display_attributes.append(EGL_NONE);
 
     auto display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, reinterpret_cast<void*>(EGL_DEFAULT_DISPLAY), display_attributes.data());
@@ -397,7 +406,7 @@ static void with_texture_bound(GLenum target, GLuint texture, Callback callback)
 void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, Gfx::IntSize size, Gfx::PaintingSurface::Origin origin)
 {
     color_buffer.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::create(size));
-    color_buffer.painting_surface = Gfx::PaintingSurface::create_from_shared_image_buffer(*color_buffer.shared_image_buffer, *m_skia_backend_context, origin);
+    color_buffer.painting_surface = MUST(Gfx::PaintingSurface::create_from_shared_image_buffer(*color_buffer.shared_image_buffer, *m_skia_backend_context, origin));
     color_buffer.presentable_surface = PresentableSurface::create_over_iosurface(*color_buffer.painting_surface, origin, *color_buffer.shared_image_buffer);
 
     EGLint const surface_attributes[] = {

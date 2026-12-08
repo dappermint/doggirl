@@ -8,9 +8,9 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/ElementResizeAction.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ResizeHandle.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 
 namespace Web::Painting {
@@ -49,7 +49,8 @@ MouseAction ResizeHandle::handle_pointer_event(Utf16FlyString const& type, unsig
         if (!m_resize_action)
             return MouseAction::None;
     } else if (button != UIEvents::MouseButton::Primary) {
-        return MouseAction::None;
+        // NB: Another button pressed or released during a resize leaves the resize going, until primary is released.
+        return m_resize_action ? MouseAction::CaptureInput : MouseAction::None;
     }
 
     auto element = m_element.ptr();

@@ -6,21 +6,21 @@
 
 #pragma once
 
-#ifdef USE_VULKAN_DMABUF_IMAGES
+#include <AK/Platform.h>
 
-#    include <AK/ConditionVariable.h>
+#if defined(USE_VULKAN_DMABUF_IMAGES) || defined(AK_OS_WINDOWS)
+
 #    include <AK/FixedArray.h>
-#    include <AK/HashMap.h>
-#    include <AK/Mutex.h>
 #    include <AK/NumericLimits.h>
-#    include <AK/Queue.h>
 #    include <LibMediaCodecs/CodecID.h>
+#    include <LibMediaCodecs/Codecs/H265.h>
+#    include <LibMediaCodecs/DecodeCompletionQueue.h>
 #    include <LibMediaCodecs/FFmpeg/FFmpegFunctions.h>
 #    include <LibMediaCodecs/FFmpeg/VideoFramesAwaitingOutput.h>
 #    include <LibMediaCodecs/VideoDecoder.h>
 #    include <LibMediaCodecs/VideoFramePool.h>
 #    include <LibMediaCodecs/VideoSurface.h>
-#    include <LibThreading/Forward.h>
+#    include <LibMediaCodecs/VideoSurfaceCache.h>
 
 namespace FFMPEG_ABI_NAMESPACE {
 
@@ -30,6 +30,10 @@ AVHWFramesContext& frames_context_of(AVFrame const&);
 u8 bit_depth_of(AVHWFramesContext const&);
 // Whether the library lays out the structs that hardware decoding uses as the headers this was compiled against do.
 bool library_matches_these_headers(FFmpegFunctions const&);
+// The decoders of an acceleration share one device context around the process's device for each FFmpeg, since a context
+// only works with the FFmpeg that made it. The first decoder to ask describes the device, and the context lives as long
+// as the process does.
+DecoderErrorOr<AVBufferRef*> shared_device_context(FFmpegFunctions const&, AVHWDeviceType, StringView acceleration_name, Function<void(AVHWDeviceContext&)> const& describe_device);
 
 // Keeps a decoded frame out of FFmpeg's pool, so that it is not decoded over while it is held anywhere.
 class HardwareFrameContents final : public VideoSurfaceContents {
@@ -62,6 +66,7 @@ public:
     virtual void signal_end_of_stream() override;
     virtual DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_next_output(ColorMetadata const& container_color_metadata, Optional<AK::Duration> target = {}) override;
     virtual void flush() override;
+    virtual String name() const override { return m_name; }
 
 protected:
     struct DecodingFrame {
@@ -70,7 +75,6 @@ protected:
         VideoFramesAwaitingOutput::Frame timing;
         // The codec context that decoded the frame can be replaced before the frame goes out.
         CodingIndependentCodePoints cicp;
-        u64 generation { 0 };
         // What the acceleration noted about the frame when FFmpeg handed it out.
         u64 completion_value { 0 };
     };
@@ -104,6 +108,9 @@ protected:
     // Runs on the completion thread. The frame stays the decoding frame's to free unless this takes it.
     virtual DecoderErrorOr<DecodedOutput> complete_frame(DecodingFrame&) = 0;
 
+    // Takes the decoding frame's frame, to be held until the output's frame is released.
+    DecodedOutput output_holding_frame(DecodingFrame&, NonnullRefPtr<VideoSurface>);
+
     // Only the completion thread calls this. A frames context recycles its surfaces, so each one's export is kept by its
     // key and reused when the surface comes back.
     DecoderErrorOr<NonnullRefPtr<VideoSurface>> cached_surface_for_frame(AVFrame const&, u64 key, Function<DecoderErrorOr<NonnullRefPtr<VideoSurface>>()> const& create);
@@ -122,16 +129,14 @@ private:
 
     DecoderErrorOr<void> decode_coded_frame(CodedFrame const&, u64 key);
     DecoderErrorOr<void> receive_decoded_frames(EndOfStreamIsFinal = EndOfStreamIsFinal::Yes);
-    void wait_until_frames_decoding_are_fewer_than(size_t);
-    void enqueue_decoding_frame(DecodingFrame);
-    void free_decoding_frames(Vector<DecodingFrame>&);
-    void complete_frames_until_exit();
+    void free_decoding_frames(Vector<DecodingFrame>);
 
     FFmpegFunctions const& m_functions;
     StringView m_acceleration_name;
     AVHWDeviceType m_device_type;
     AVPixelFormat m_pixel_format;
     CodecID m_codec_id;
+    String m_name;
     // The process keeps the device context alive.
     AVBufferRef* m_device_context { nullptr };
     AVCodecContext* m_codec_context { nullptr };
@@ -141,6 +146,8 @@ private:
 
     // Only the caller's thread uses these.
     VideoFramesAwaitingOutput m_frames_awaiting_output;
+    // Set for an H.265 stream.
+    Optional<Codecs::H265::BaseLayerRestriction> m_base_layer_restriction;
     Optional<DecoderError> m_pixel_format_error;
     // Replacing the codec context starts it from the latest configuration the stream has carried.
     FixedArray<u8> m_codec_configuration;
@@ -153,22 +160,11 @@ private:
     AVBufferRef* m_codec_frames_context { nullptr };
     bool m_received_end_of_stream { false };
 
-    mutable Mutex m_mutex;
-    ConditionVariable m_condition { m_mutex };
-    Queue<DecodingFrame> m_decoding_frames;
-    bool m_frame_is_completing { false };
-    Vector<DecodedOutput> m_outputs;
-    Optional<DecoderError> m_decode_failure;
-    bool m_completed_end_of_stream { false };
-    bool m_caller_is_waiting_for_output { false };
-    bool m_completion_thread_should_exit { false };
-    u64 m_generation { 0 };
-    Function<void(DecodeCompletion)> m_decode_completed_callback;
-    RefPtr<Threading::Thread> m_completion_thread;
+    DecodeCompletionQueue<DecodingFrame, DecodedOutput> m_completion_queue;
 
     // Only the completion thread uses these. The context is referenced so that a new one can't take its address.
     AVBufferRef* m_frames_context_of_surfaces { nullptr };
-    HashMap<u64, NonnullRefPtr<VideoSurface>> m_surfaces_by_key;
+    VideoSurfaceCache m_surface_cache;
 };
 
 }

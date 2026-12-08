@@ -384,42 +384,6 @@ void SVGAnimationElement::update_animation()
         m_time_events_last_checked_time = current_presentation_time();
 }
 
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onbegin
-void SVGAnimationElement::set_onbegin(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::beginEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onbegin
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onbegin()
-{
-    return event_handler_attribute(HTML::EventNames::beginEvent);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onend
-void SVGAnimationElement::set_onend(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::endEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onend
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onend()
-{
-    return event_handler_attribute(HTML::EventNames::endEvent);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onrepeat
-void SVGAnimationElement::set_onrepeat(GC::Ptr<WebIDL::CallbackType> value)
-{
-    set_event_handler_attribute(HTML::EventNames::repeatEvent, value);
-}
-
-// https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__onrepeat
-GC::Ptr<WebIDL::CallbackType> SVGAnimationElement::onrepeat()
-{
-    return event_handler_attribute(HTML::EventNames::repeatEvent);
-}
-
 // https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__getStartTime
 WebIDL::ExceptionOr<float> SVGAnimationElement::get_start_time()
 {
@@ -428,7 +392,7 @@ WebIDL::ExceptionOr<float> SVGAnimationElement::get_start_time()
     // INVALID_STATE_ERR is thrown.
     auto begin_time = is_connected() && time_container() ? interval_begin_time() : Optional<double> {};
     if (!begin_time.has_value())
-        return WebIDL::InvalidStateError::create(HTML::relevant_realm(*this), "The animation element has no current interval"_utf16);
+        return WebIDL::InvalidStateError::create("The animation element has no current interval"_utf16);
     return static_cast<float>(*begin_time / 1000.);
 }
 
@@ -452,7 +416,7 @@ WebIDL::ExceptionOr<float> SVGAnimationElement::get_simple_duration()
     // NB: The exception is a DOMException with code NOT_SUPPORTED_ERR.
     auto duration = simple_duration();
     if (isinf(duration))
-        return WebIDL::NotSupportedError::create(HTML::relevant_realm(*this), "The simple duration is indefinite"_utf16);
+        return WebIDL::NotSupportedError::create("The simple duration is indefinite"_utf16);
     return static_cast<float>(duration / 1000.);
 }
 
@@ -553,7 +517,7 @@ void SVGAnimationElement::queue_time_event(Animations::RustFFI::TimeEventType ty
                                                                 .current_time = {},
                                                                 .timeline_time = {},
                                                                 .scheduled_event_time = {},
-                                                                .time_stamp = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*this)),
+                                                                .time_stamp = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)),
                                                             });
 }
 
@@ -571,7 +535,7 @@ void SVGAnimationElement::dispatch_pending_time_event(Animations::RustFFI::FfiPe
         VERIFY_NOT_REACHED();
     }();
     auto& document = this->document();
-    auto event = create_time_event(HTML::relevant_realm(*this), type, document.window() ? document.window()->window().ptr() : nullptr, pending_event.detail, pending_event.time_stamp);
+    auto event = create_time_event(type, document.window() ? document.window()->window().ptr() : nullptr, pending_event.detail, pending_event.time_stamp);
     dispatch_event(event);
 }
 

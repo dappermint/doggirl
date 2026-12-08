@@ -9,7 +9,6 @@
 #include <LibCore/EventLoop.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
 #include <LibWeb/WebAudio/RustFFI.h>
 
@@ -63,17 +62,12 @@ static void* create_render_node(u64 node_id, size_t quantum_size, size_t channel
         callbacks);
 }
 
-extern "C" void web_audio_media_destination_create_stream(MediaCapture::MediaStream**, MediaCapture::MediaStreamTrack**);
+extern "C" MediaCapture::MediaStreamTrack* web_audio_media_destination_create_track();
 extern "C" RustFFI::FfiSharedCppObject web_audio_media_destination_create_state(MediaCapture::MediaStreamTrack*, u64, u32, u32, void**);
 extern "C" void web_audio_media_destination_clear_drain(MediaStreamDestinationSharedState*);
-extern "C" JS::Object* web_audio_media_destination_wrap_stream(JS::Realm*, MediaCapture::MediaStream*);
-void web_audio_media_destination_create_stream(MediaCapture::MediaStream** out_stream, MediaCapture::MediaStreamTrack** out_track)
+MediaCapture::MediaStreamTrack* web_audio_media_destination_create_track()
 {
-    auto track = MediaCapture::MediaStreamTrack::create(Bindings::MediaStreamTrackKind::Audio, "MediaStreamAudioDestinationNode"_utf16);
-    auto stream = MediaCapture::MediaStream::create();
-    stream->add_track(track);
-    *out_stream = stream.ptr();
-    *out_track = track.ptr();
+    return MediaCapture::MediaStreamTrack::create(Bindings::MediaStreamTrackKind::Audio, "MediaStreamAudioDestinationNode"_utf16).ptr();
 }
 RustFFI::FfiSharedCppObject web_audio_media_destination_create_state(MediaCapture::MediaStreamTrack* track, u64 node_id, u32 channel_count, u32 sample_rate, void** render_node)
 {
@@ -96,7 +90,18 @@ RustFFI::FfiSharedCppObject web_audio_media_destination_create_state(MediaCaptur
     // The drain callback runs (and is later cleared) exclusively on the control thread; it is
     // the only place a GC root crosses into the shared state, so the render thread never
     // touches GC-managed memory.
-    shared_state->drain = [track = GC::make_root(*track), ring = shared_state->ring, sample_rate, chunk = Vector<float>()]() mutable {
+    shared_state->drain = [track = GC::make_root(*track), ring = shared_state->ring, sample_rate, chunk = Vector<float>(), next_captured_at = Optional<MonotonicTime>()]() mutable {
+        // The render thread doesn't say when it rendered what is in the ring, and renders ahead in bursts. So the audio
+        // is timed on from when it was first drained, by how much of it there has been, and timed anew when it gets
+        // further ahead of now than a burst would take it. Rendering ahead never puts the audio behind, so audio that
+        // falls behind after a pause in rendering is timed anew soon, before live playback would drop it as late.
+        static constexpr auto maximum_lead = AK::Duration::from_milliseconds(250);
+        static constexpr auto maximum_lag = AK::Duration::from_milliseconds(50);
+        auto now = MonotonicTime::now();
+        auto rendered_by_now = now - AK::Duration::from_time_units(static_cast<i64>(ring->frames_available()), 1, sample_rate);
+        if (!next_captured_at.has_value() || next_captured_at.value() > now + maximum_lead || rendered_by_now - next_captured_at.value() > maximum_lag)
+            next_captured_at = rendered_by_now;
+
         // Forward the rendered audio to the track in render-quantum-sized chunks — the
         // granularity real-time consumers pace themselves against.
         auto channel_count = ring->channel_count();
@@ -105,7 +110,8 @@ RustFFI::FfiSharedCppObject web_audio_media_destination_create_state(MediaCaptur
             auto frame_count = ring->try_pop(chunk);
             if (frame_count == 0)
                 break;
-            track->deliver_audio_frames(chunk.data(), frame_count, static_cast<u8>(channel_count), sample_rate);
+            track->deliver_audio_frames(chunk.data(), frame_count, static_cast<u8>(channel_count), sample_rate, next_captured_at.value());
+            next_captured_at = next_captured_at.value() + AK::Duration::from_time_units(static_cast<i64>(frame_count), 1, sample_rate);
         }
     };
 
@@ -113,6 +119,5 @@ RustFFI::FfiSharedCppObject web_audio_media_destination_create_state(MediaCaptur
     return { &shared_state.leak_ref(), [](void* state) { static_cast<MediaStreamDestinationSharedState*>(state)->ref(); }, [](void* state) { static_cast<MediaStreamDestinationSharedState*>(state)->unref(); } };
 }
 void web_audio_media_destination_clear_drain(MediaStreamDestinationSharedState* state) { state->drain = nullptr; }
-JS::Object* web_audio_media_destination_wrap_stream(JS::Realm* realm, MediaCapture::MediaStream* stream) { return Bindings::wrap(Bindings::host_defined_wrapper_world(*realm), *realm, GC::Ref { *stream }).ptr(); }
 
 }

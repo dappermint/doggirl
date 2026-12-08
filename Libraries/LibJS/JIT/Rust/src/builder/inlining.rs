@@ -699,6 +699,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     pc: self.function.pc,
                     inlined_frame_bytes,
                     stores_operands: false,
+                    through_call: false,
                 };
                 return self
                     .build_call_without_inlined_frames(instruction, op, &inputs)
@@ -713,12 +714,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 pc: self.function.pc,
                 inlined_frame_bytes: 0,
                 stores_operands: stores_operands && !inputs.is_empty(),
+                through_call: false,
             };
             return self
                 .build_generic_node_with_inputs(instruction, info, op, &inputs, None)
                 .map(Some);
         }
         if let Some(function) = feedback.function_prototype_call_target() {
+            if let Some(flow) = self.try_native_call_through_call(instruction, function, &feedback)? {
+                return Ok(Some(flow));
+            }
             // NB: The generic call compares its callee with it.
             self.embed(function);
             return Ok(None);
@@ -727,6 +732,78 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return self.try_direct_call_of_constant(instruction);
         };
         self.build_direct_call(instruction, target, None)
+    }
+
+    /// Builds a `Call` of `Function.prototype.call`, the function
+    /// `call_function`, whose feedback saw it forward every call to a single
+    /// native function that JIT code can call directly, as a `CallNative`
+    /// node that calls that function itself, with the arguments shifted
+    /// like `call` shifts them, or returns `None`, having built nothing, if
+    /// it cannot. The code exits unless the callee is `call_function` and
+    /// its `this` value is the native function.
+    fn try_native_call_through_call(
+        &mut self,
+        instruction: &Instruction,
+        call_function: CellId,
+        feedback: &CallFeedbackSnapshot,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            argument_count,
+            callee,
+            this_value,
+            arguments,
+            ..
+        } = instruction
+        else {
+            return Ok(None);
+        };
+        let Some(native) = feedback
+            .forwarded
+            .filter(|forwarded| forwarded.forwarding == Forwarding::Call)
+            .and_then(|forwarded| forwarded.native_call)
+            .filter(|native| native.entry.is_some())
+        else {
+            return Ok(None);
+        };
+        if !self.may_speculate(ExitKind::BadCallTarget) {
+            return Ok(None);
+        }
+        let Handling::Generic(info) = handling(OpCode::Call) else {
+            unreachable!("calls are generic instructions");
+        };
+        // NB: The node always takes the callee, the `this` value and the
+        //     arguments as inputs, which its slow path stores to their frame
+        //     slots for the generic call.
+        let mut inputs = ZoneVec::with_capacity_in(arguments.len() + 2, self.work);
+        inputs.extend([*callee, *this_value]);
+        inputs.extend(arguments.iter().copied());
+        let without_frames = self.inlined_frame_bytes_of_call(&inputs);
+        if without_frames.is_none() && !self.call_takes_inputs(&inputs) {
+            return Ok(None);
+        }
+        self.check_callee(*callee, call_function)?;
+        self.check_callee(*this_value, native.function)?;
+        let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
+        self.reserve_call_frame(slots_offset + 8 * u64::from(argument_count.saturating_sub(1)));
+        self.embed(call_function);
+        self.embed(native.function);
+        self.embed(native.realm);
+        // NB: A call of a function of another realm makes this code's realm current again when it returns.
+        self.embed(self.runtime.realm);
+        let op = Op::CallNative {
+            executable: self.function.index,
+            pc: self.function.pc,
+            inlined_frame_bytes: without_frames.unwrap_or(0),
+            stores_operands: false,
+            through_call: true,
+        };
+        if without_frames.is_some() {
+            return self
+                .build_call_without_inlined_frames(instruction, op, &inputs)
+                .map(Some);
+        }
+        self.build_generic_node_with_inputs(instruction, info, op, &inputs, None)
+            .map(Some)
     }
 
     /// Builds a `Call` of a function the code holds as a constant, like a
@@ -896,33 +973,45 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// `inputs` as inputs: the bytes of those frames, which the call leaves
     /// room for below its callee's frame (see `Op::CallDirect`).
     ///
-    /// Stack walks that only look at the realms and scripts of frames do
-    /// not see those frames, so they must all run in the compiled
-    /// function's script (inlined callees run in its realm). The legacy
+    /// Those frames must all run in the compiled function's script (see
+    /// `inlined_frames_run_in_compiled_function_script()`). The legacy
     /// `arguments` of those that have them come from their frame states, so
     /// their arguments must all be values.
     pub(super) fn inlined_frame_bytes_of_call(&self, inputs: &[Operand]) -> Option<u32> {
         let call = self.function.inline.as_ref()?;
         if inputs.len() > crate::codegen::DIRECT_CALL_MAX_INPUTS
             || inputs.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || !self.inlined_frames_run_in_compiled_function_script()
         {
             return None;
         }
-        let compiled_function_fields = self.callers.first()?.executable.function_fields?;
+        u32::try_from(call.frame_bytes).ok()
+    }
+
+    /// Whether the inlined callee being built and the inlined callees it is
+    /// in all run in the compiled function's script, or are builtins.
+    ///
+    /// Stack walks that only look at the realms and scripts of frames do
+    /// not see the frames of inlined calls that calls run without, so they
+    /// must all run in the compiled function's script (inlined callees run
+    /// in its realm).
+    pub(super) fn inlined_frames_run_in_compiled_function_script(&self) -> bool {
+        let Some(compiled_function_fields) = self
+            .callers
+            .first()
+            .and_then(|caller| caller.executable.function_fields)
+        else {
+            return false;
+        };
         let runs_like_compiled_function = |executable: &crate::snapshot::ExecutableSnapshot| {
             executable.builtin
                 || executable
                     .function_fields
                     .is_some_and(|fields| fields.has_script_or_module_of(&compiled_function_fields))
         };
-        let inlined = core::iter::once(&self.function).chain(self.callers.iter().skip(1));
-        if !inlined
-            .into_iter()
+        core::iter::once(&self.function)
+            .chain(self.callers.iter().skip(1))
             .all(|function| runs_like_compiled_function(function.executable))
-        {
-            return None;
-        }
-        u32::try_from(call.frame_bytes).ok()
     }
 
     /// Builds a direct or native call in an inlined callee that runs without
@@ -1057,6 +1146,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some(index) = forwarded.inline_executable else {
             return Ok(None);
         };
+        // NB: Calls through `call` and `apply` that went to closures of one
+        //     function check the function they call is one of them, and
+        //     inline it with the environments of the closure called.
+        let forwarded_closures = feedback.flags & call_feedback_flags::FORWARDED_CLOSURES != 0;
         let call = match forwarded.forwarding {
             // NB: Callbacks are inlined into the builtin they were passed to.
             Forwarding::Callback => return Ok(None),
@@ -1064,10 +1157,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 if self.constant_intrinsic(*callee) != Some(Intrinsic::FunctionPrototypeCall) {
                     return Ok(None);
                 }
-                InlinedCallSite {
-                    callee: Some(*this_value),
-                    ..InlinedCallSite::through_call(index, arguments, *argument_count, *dst, self.work)
-                }
+                let call = InlinedCallSite::through_call(index, arguments, *argument_count, *dst, self.work);
+                self.forwarded_call_target(call, *this_value, forwarded_closures)?
             }
             Forwarding::Apply => {
                 let [this, forwarded_arguments] = *arguments else {
@@ -1086,10 +1177,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     ),
                     None => return Ok(None),
                 };
-                InlinedCallSite {
-                    callee: Some(*this_value),
-                    ..InlinedCallSite::forwarded(index, InlineValue::Operand(*this), arguments, count, *dst)
-                }
+                let call = InlinedCallSite::forwarded(index, InlineValue::Operand(*this), arguments, count, *dst);
+                self.forwarded_call_target(call, *this_value, forwarded_closures)?
             }
             Forwarding::Bound => {
                 let Some(bound_function) = feedback.target else {
@@ -1137,6 +1226,29 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
         };
         self.inline_call(call)
+    }
+
+    /// `call`, a call through `Function.prototype.call` or `apply` of the
+    /// function in `function`, checking it is the function the calls went
+    /// to, or with `closures`, any closure of that function's code.
+    fn forwarded_call_target(
+        &mut self,
+        call: InlinedCallSite<'a>,
+        function: Operand,
+        closures: bool,
+    ) -> Result<InlinedCallSite<'a>, CompileFailure> {
+        if !closures {
+            return Ok(InlinedCallSite {
+                callee: Some(function),
+                ..call
+            });
+        }
+        let closure = self.read(function)?;
+        Ok(InlinedCallSite {
+            closure: Some(closure),
+            check_closure: true,
+            ..call
+        })
     }
 
     /// Inlines a `Call` of a function the code holds as a constant, which
@@ -2117,7 +2229,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             InlineValue::Constant(bits) => Ok(self.constant(bits)),
             InlineValue::Node(node) => Ok(node),
             InlineValue::FrameArgument(index) => {
-                let index = self.constant(value::int32(index.cast_signed()));
+                let index = self.int32_constant(index.cast_signed());
                 let arguments_base = self.function.layout.arguments_base();
                 Ok(self.emit_checked(Op::LoadArgument { arguments_base }, &[index], Some(Repr::Tagged)))
             }
@@ -2407,7 +2519,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .iter()
             .any(|argument| matches!(argument, InlineValue::FrameArgument(_)))
         {
-            let count = self.emit(Op::ArgumentCount, &[], Some(Repr::Tagged));
+            let count = self.emit(Op::ArgumentCount, &[], Some(Repr::Int32));
+            let count = self.tagged(count);
             self.emit_checked(
                 Op::CheckValue {
                     expected: value::int32(passed_argument_count.cast_signed()),

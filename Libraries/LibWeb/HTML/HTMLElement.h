@@ -35,7 +35,7 @@ enum class ContentEditableState : u8 {
 
 // NB: libweb_rust defines, allocates and destroys every element whose class is HTMLElement, see
 //     Rust/src/dom/element_objects.rs. Its subclasses with members of their own C++ allocates.
-class WEB_API HTMLElement
+class WEB_API AK_COMPACT_EMPTY_BASES HTMLElement
     : public DOM::Element
     , public HTML::GlobalEventHandlers
     , public HTML::HTMLOrSVGOrMathMLElement<HTMLElement>
@@ -48,13 +48,10 @@ public:
     virtual bool is_focusable() const override;
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-iscontenteditable
     bool is_content_editable() const { return is_editable_or_editing_host(); }
-    ContentEditableState content_editable_state() const { return m_content_editable_state; }
+    ContentEditableState content_editable_state() const { return static_cast<ContentEditableState>(m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_CONTENT_EDITABLE_MASK); }
 
     Utf16String inner_text();
     void set_inner_text(Utf16View const&);
-
-    [[nodiscard]] Utf16String outer_text();
-    WebIDL::ExceptionOr<void> set_outer_text(Utf16View const&);
 
     int offset_top() const;
     int offset_left() const;
@@ -116,6 +113,23 @@ public:
     // Has the painted output of this form-associated element follow its disabled state, which may have changed.
     void disabled_state_may_have_changed();
 
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
+    // NB: libweb_rust works out the value of the elements of a class whose C++ class does not override these, see
+    //     form_value in Rust/src/dom/element_steps.rs.
+    virtual Utf16String form_value() const { return optional_value_from_rust().value_or({}); }
+    virtual Optional<Utf16String> optional_value() const { return optional_value_from_rust(); }
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset-control
+    // NB: libweb_rust invokes the reset algorithm of an element, and calls this only for an element whose class
+    //     overrides it, see Rust/src/html/form_controls.rs.
+    virtual void reset_algorithm() { VERIFY_NOT_REACHED(); }
+
+    virtual void clear_algorithm();
+
+    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
+    virtual bool is_mutable() const { return true; }
+
     virtual Optional<ARIA::Role> default_role() const override;
     virtual Optional<Utf16String> default_aria_state_or_property_value(Utf16FlyString const&) const override;
     Optional<GC::RootVector<GC::Ref<DOM::Element>>> default_aria_state_or_property_elements(Utf16FlyString const&) const;
@@ -134,7 +148,7 @@ public:
         Showing,
     };
     // NB: libweb_rust writes the popover visibility state, see Rust/src/html/popover.rs.
-    PopoverVisibilityState popover_visibility_state() const { return m_popover_visibility_state; }
+    PopoverVisibilityState popover_visibility_state() const { return (m_html_element_state & DOM::RustFFI::HTML_ELEMENT_STATE_POPOVER_SHOWING) ? PopoverVisibilityState::Showing : PopoverVisibilityState::Hidden; }
 
     bool is_inert() const { return has_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT); }
 
@@ -166,7 +180,17 @@ public:
     static u8 rust_aria_step(DOM::Node*, DOM::RustFFI::AriaStep);
     static bool rust_offset_parent_step(void const* read, DOM::Node*, DOM::RustFFI::OffsetParentStep);
 
+    // The event target whose event handler of the name the event handler IDL attributes of HTML::GlobalEventHandlers
+    // get and set on the element.
+    GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name);
+
+    static void update_inertness_after_modal_blocking_change(HTMLElement& dialog);
+    static HTMLElement const* blocking_modal_dialog(DOM::Document const&);
+    static void update_inertness_after_assigned_slot_change(DOM::Node& slottable, DOM::Node* old_slot, DOM::Node* new_slot);
+
 protected:
+    virtual void did_lose_focus() override;
+
     explicit HTMLElement(DOM::VtableProbe);
     explicit HTMLElement(DOM::RustMadePrefix);
     virtual ~HTMLElement() override;
@@ -176,13 +200,16 @@ protected:
     virtual void inserted() override;
 
     void set_inert(bool inert) { set_element_core_flag(DOM::RustFFI::ELEMENT_IS_INERT, inert); }
-    void set_subtree_inertness(bool is_inert);
+    static void update_inertness(DOM::Node& root, HTMLElement const* blocking_modal_dialog);
+    static void update_inertness_where_stale(DOM::Node&, HTMLElement const* blocking_modal_dialog);
 
     [[nodiscard]] Utf16String get_the_text_steps();
 
     static void set_own_inline_style(DOM::Element&, CSS::CSSStyleProperties const& defaults);
 
     virtual void computed_properties_changed() override;
+    virtual bool needs_preparation_for_style_computation() const override;
+    virtual void prepare_for_style_computation() override;
 
 private:
     // Gives the slider track of a progress or meter element the style of the element's appearance.
@@ -200,32 +227,12 @@ private:
     RareData* html_element_rare_data();
     RareData const* html_element_rare_data() const;
 
-    virtual FormAssociatedElement::RareData* form_associated_rare_data() override;
-    virtual FormAssociatedElement::RareData const* form_associated_rare_data() const override;
-    virtual FormAssociatedElement::RareData& ensure_form_associated_rare_data() override;
+    friend class FormAssociatedElement;
+    FormAssociatedElement::RareData* form_associated_rare_data();
+    FormAssociatedElement::RareData const* form_associated_rare_data() const;
+    FormAssociatedElement::RareData& ensure_form_associated_rare_data();
 
-    // ^FormAssociatedElement
-    virtual HTMLElement& form_associated_element_to_html_element() override { return *this; }
-
-    // ^HTML::GlobalEventHandlers
-    virtual GC::Ptr<DOM::EventTarget> global_event_handlers_to_event_target(Utf16FlyString const& event_name) override;
     virtual void did_receive_focus() override;
-    virtual void did_lose_focus() override;
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#attr-contenteditable
-    ContentEditableState m_content_editable_state { ContentEditableState::Inherit };
-
-    // https://html.spec.whatwg.org/multipage/interaction.html#click-in-progress-flag
-    // NB: Only libweb_rust reads and writes this.
-    bool m_click_in_progress { false };
-
-    // Popover API
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-visibility-state
-    PopoverVisibilityState m_popover_visibility_state { PopoverVisibilityState::Hidden };
-
-    // https://html.spec.whatwg.org/multipage/popover.html#popover-showing-or-hiding
-    bool m_popover_showing_or_hiding { false };
 };
 
 // https://html.spec.whatwg.org/multipage/scripting.html#template-contents, which libweb_rust keeps, see

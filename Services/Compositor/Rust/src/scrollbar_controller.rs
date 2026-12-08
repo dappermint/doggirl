@@ -191,8 +191,9 @@ impl ScrollbarController {
 
         self.scrollbars = scrollbars.to_vec();
         self.visibilities = visibilities;
-        self.hovered_scrollbar_index =
-            hovered_scrollbar_identity.and_then(|identity| find_scrollbar_index(&self.scrollbars, &identity));
+        self.hovered_scrollbar_index = hovered_scrollbar_identity
+            .and_then(|identity| find_scrollbar_index(&self.scrollbars, &identity))
+            .filter(|&index| !self.scrollbars[index].ignores_pointer_input);
         self.captured_scrollbar_index =
             captured_scrollbar_identity.and_then(|identity| find_scrollbar_index(&self.scrollbars, &identity));
         if self.captured_scrollbar_index.is_none() {
@@ -243,8 +244,45 @@ impl ScrollbarController {
         scroll_state_snapshot: &ScrollStateSnapshot,
         position: FloatPoint,
     ) -> Option<usize> {
+        self.scrollbar_at(
+            async_scroll_tree,
+            visual_context_tree,
+            scroll_state_snapshot,
+            position,
+            false,
+        )
+    }
+
+    // The scrollbar that the pointer hovers, which can be one that has faded out: Hovering shows it.
+    pub fn hit_test_scrollbar_for_hover(
+        &self,
+        async_scroll_tree: &AsyncScrollTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
+        position: FloatPoint,
+    ) -> Option<usize> {
+        self.scrollbar_at(
+            async_scroll_tree,
+            visual_context_tree,
+            scroll_state_snapshot,
+            position,
+            true,
+        )
+    }
+
+    fn scrollbar_at(
+        &self,
+        async_scroll_tree: &AsyncScrollTree,
+        visual_context_tree: &Arc<VisualContextTree>,
+        scroll_state_snapshot: &ScrollStateSnapshot,
+        position: FloatPoint,
+        includes_hidden_scrollbars: bool,
+    ) -> Option<usize> {
         for (i, scrollbar) in self.scrollbars.iter().enumerate().rev() {
-            if scrollbar.scroller_stable_node_id.is_none() || !self.is_shown(i) {
+            if scrollbar.ignores_pointer_input
+                || scrollbar.scroller_stable_node_id.is_none()
+                || (!includes_hidden_scrollbars && !self.is_shown(i))
+            {
                 continue;
             }
             if async_scroll_tree
@@ -511,8 +549,7 @@ impl ScrollbarController {
             }
 
             let was_held_shown = visibility.is_held_shown;
-            // Hovering a hidden scrollbar does not show it. Only a scroll does.
-            visibility.is_held_shown = expanded && (scrolled || visibility.fade.opacity() > 0.0);
+            visibility.is_held_shown = expanded;
             if visibility.is_held_shown {
                 visibility.fade.jump_to(1.0);
                 visibility.fade_out_time = None;
@@ -687,7 +724,7 @@ mod tests {
         assert!(controller.is_shown(0));
         assert_eq!(controller.next_fade_out_time(), None);
 
-        // Turning it off lets the scrollbar fade as after activity, and hovering doesn't bring a faded one back.
+        // Turning it off lets the scrollbar fade as after activity.
         assert!(controller.set_scrollbars_always_shown(false, now));
         let fade_start = now + ScrollbarController::SHOWN_DURATION_AFTER_ACTIVITY;
         assert_eq!(controller.next_fade_out_time(), Some(fade_start));
@@ -697,8 +734,56 @@ mod tests {
         assert!(controller.is_shown(0));
         controller.advance_fades(fade_start + OverlayFade::DURATION);
         assert!(!controller.is_shown(0));
-        controller.set_hovered_scrollbar(Some(0));
-        controller.update_visibility(&snapshot, fade_start + OverlayFade::DURATION);
+    }
+
+    #[test]
+    fn hovering_a_hidden_scrollbar_shows_it_until_the_pointer_leaves() {
+        let snapshot = ScrollStateSnapshot::from_device_offsets(vec![FloatPoint::default()]);
+        let mut controller = ScrollbarController::new(false);
+        controller.set_scrollbars(&[AsyncScrollbar {
+            scroll_node_index: VISUAL_VIEWPORT_NODE_INDEX,
+            track_rect: IntRect::new(90, 0, 10, 100),
+            expanded_gutter_rect: IntRect::new(86, 0, 14, 100),
+            vertical: true,
+            ..Default::default()
+        }]);
+        let now = MonotonicTime::from_nanoseconds(1_000_000_000);
+        controller.update_visibility(&snapshot, now);
         assert!(!controller.is_shown(0));
+
+        controller.set_hovered_scrollbar(Some(0));
+        controller.update_visibility(&snapshot, now);
+        assert!(controller.is_shown(0));
+        assert_eq!(controller.next_fade_out_time(), None);
+
+        let left = now + ScrollbarController::SHOWN_DURATION_AFTER_ACTIVITY;
+        controller.set_hovered_scrollbar(None);
+        controller.update_visibility(&snapshot, left);
+        let fade_start = left + ScrollbarController::SHOWN_DURATION_AFTER_ACTIVITY;
+        assert_eq!(controller.next_fade_out_time(), Some(fade_start));
+        controller.advance_fades(fade_start);
+        controller.advance_fades(fade_start + OverlayFade::DURATION);
+        assert!(!controller.is_shown(0));
+    }
+
+    #[test]
+    fn a_hovered_scrollbar_that_stops_taking_pointer_input_is_no_longer_hovered() {
+        let scrollbar = AsyncScrollbar {
+            scroll_node_index: VISUAL_VIEWPORT_NODE_INDEX,
+            track_rect: IntRect::new(90, 0, 10, 100),
+            expanded_gutter_rect: IntRect::new(86, 0, 14, 100),
+            vertical: true,
+            ..Default::default()
+        };
+        let mut controller = ScrollbarController::new(false);
+        controller.set_scrollbars(std::slice::from_ref(&scrollbar));
+        controller.set_hovered_scrollbar(Some(0));
+        assert!(controller.is_expanded(0));
+
+        controller.set_scrollbars(&[AsyncScrollbar {
+            ignores_pointer_input: true,
+            ..scrollbar
+        }]);
+        assert!(!controller.is_expanded(0));
     }
 }

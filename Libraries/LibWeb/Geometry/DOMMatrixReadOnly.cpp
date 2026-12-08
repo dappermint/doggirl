@@ -6,13 +6,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/Geometry/DOMMatrixReadOnly.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::Geometry {
 
@@ -21,7 +19,6 @@ extern "C" {
 // Defined in Bindings/Rust/src/geometry/exports.rs.
 void web_dom_matrix_read_only_elements(void const* matrix, Array<double, 16>* out_elements);
 bool web_dom_matrix_read_only_is_2d(void const* matrix);
-bool web_dom_matrix_read_only_to_string(void const* matrix, FlatPtr* out_string);
 
 // What Bindings/Rust/src/geometry/dom_matrix_read_only.rs asks of LibWeb.
 bool web_dom_matrix_parse_transform_list(FlatPtr transform_list, Array<double, 16>* out_elements, bool* out_is_2d);
@@ -79,14 +76,6 @@ Array<double, 16> DOMMatrixReadOnly::elements() const
 bool DOMMatrixReadOnly::is2d() const
 {
     return web_dom_matrix_read_only_is_2d(this);
-}
-
-WebIDL::ExceptionOr<Utf16String> DOMMatrixReadOnly::to_string() const
-{
-    FlatPtr string = 0;
-    if (!web_dom_matrix_read_only_to_string(this, &string))
-        return WebIDL::InvalidStateError::create("Cannot stringify non-finite matrix values"_utf16);
-    return Utf16String::adopt_raw(string);
 }
 
 }

@@ -13,11 +13,11 @@
 #include <AK/RefCounted.h>
 #include <AK/String.h>
 #include <AK/Weakable.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Engine/NetworkActivity.h>
 #include <LibFetch/Fetch/Engine/NetworkActivityObservers.h>
-#include <LibFetch/Fetch/Engine/NetworkInterception.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
+#include <LibWebCommon/Fetch/Engine/NetworkInterception.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebDriver/BiDi.h>
 #include <LibWebCommon/WebDriver/Error.h>
@@ -44,11 +44,8 @@ class WEBVIEW_API BiDiObservedFetch final
     , public Weakable<BiDiObservedFetch> {
 public:
     struct Owner {
-        // Answers the interception, once.
-        Function<void(Web::Fetch::Engine::ContinuationId, Web::Fetch::Engine::NetworkDecision)> resolve_network_interception;
-        // The time the fetch ended, or 0 while it has not.
-        Function<double()> end_time;
-        Function<void(double)> set_end_time;
+        // Answers the interception, once, and calls on_answered, if given, with whether the fetch took the answer.
+        Function<void(Web::Fetch::Engine::ContinuationId, Web::Fetch::Engine::NetworkDecision, Function<void(bool was_taken)> on_answered)> resolve_network_interception;
     };
 
     static NonnullRefPtr<BiDiObservedFetch> create(Owner owner) { return adopt_ref(*new BiDiObservedFetch(move(owner))); }

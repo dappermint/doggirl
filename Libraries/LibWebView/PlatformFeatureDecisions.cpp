@@ -79,6 +79,13 @@ static bool vaapi_is_on_an_amd_gpu_without_mesa_24_2(SystemFacts const& facts)
     return !mesa_version.has_value() || *mesa_version < PlatformFeatures::packed_version(24, 2, 0);
 }
 
+// https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/eedf8f0165fe6523be692c5a91ebf6744808335d
+// The fix came without a new version, so the first version that is sure to have it is the next one after it.
+static bool system_ffmpeg_refuses_early_videotoolbox_alpha_layers(SystemFacts const& facts)
+{
+    return facts.system_ffmpeg.has_value() && facts.system_ffmpeg->avcodec_version < FFmpegFacts::version(62, 30, 100);
+}
+
 static constexpr Array s_blocklist_rules {
     BlocklistRule {
         "vulkan-software-rasterizer"sv,
@@ -121,6 +128,12 @@ static constexpr Array s_blocklist_rules {
         Feature::VAAPIVideo,
         "AMD GPUs decode video incorrectly through VA-API drivers other than Mesa's from 24.2 (https://bugzilla.mozilla.org/show_bug.cgi?id=1837140)"sv,
         vaapi_is_on_an_amd_gpu_without_mesa_24_2,
+    },
+    BlocklistRule {
+        "system-ffmpeg-alpha-layer-parameter-sets"sv,
+        Feature::SystemFFmpegH265AlphaLayers,
+        "The system FFmpeg predates 62.30.100 and may refuse the parameter sets of H.265 alpha layers that early VideoToolbox encoders wrote"sv,
+        system_ffmpeg_refuses_early_videotoolbox_alpha_layers,
     },
 };
 
@@ -218,6 +231,23 @@ static Optional<String> missing_capability(Feature feature, SystemFacts const& f
         return missing_vaapi_codec(facts, &PlatformFeatures::VAAPIFacts::h264, "H.264"sv);
     case Feature::VAAPIVideoSystemFFmpegH265:
         return missing_vaapi_codec(facts, &PlatformFeatures::VAAPIFacts::h265, "HEVC"sv);
+    case Feature::Direct3DVideoImport:
+    case Feature::D3D12Video:
+    case Feature::D3D12VideoMediaFoundation:
+    case Feature::D3D12VideoMediaFoundationH264:
+    case Feature::D3D12VideoMediaFoundationH265:
+    case Feature::D3D12VideoBundledFFmpeg:
+    case Feature::D3D12VideoBundledFFmpegVP9:
+    case Feature::D3D12VideoBundledFFmpegAV1:
+        // The probe describes no Direct3D device, so the Compositor and the decoders find out for themselves whether
+        // the GPU can decode a stream and show the frames.
+        return {};
+    case Feature::SystemFFmpegH265AlphaLayers:
+        if (!facts.system_ffmpeg.has_value())
+            return "No system FFmpeg was found"_string;
+        if (facts.system_ffmpeg->avcodec_version < FFmpegFacts::version(62, 0, 0))
+            return MUST(String::formatted("The system FFmpeg does not decode alpha layers, libavcodec {}", facts.system_ffmpeg->avcodec_version_string()));
+        return {};
     }
     VERIFY_NOT_REACHED();
 }

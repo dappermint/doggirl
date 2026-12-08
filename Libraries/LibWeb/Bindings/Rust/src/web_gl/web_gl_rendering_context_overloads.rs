@@ -6,21 +6,22 @@
 
 //! https://registry.khronos.org/webgl/specs/latest/1.0/#5.14
 //!
-//! The operations of a WebGL 1 context that a WebGL 2 context has more overloads of.
+//! The operations of a WebGL 1 context that a WebGL 2 context has more overloads of, and those the two share.
 
 use libjs_rust::api::{Gc, TypedArrayBase, TypedArrayKind};
 
-use super::buffer_source::{destination_bytes, list_bytes, source_bytes, write_checked};
+use super::buffer_source::{destination_bytes, source_bytes, write_checked};
 use super::byte_ranges::size_of_zero_filled_texture;
 use super::constants::{
     GL_ALPHA, GL_FLOAT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LUMINANCE, GL_LUMINANCE_ALPHA,
     GL_OUT_OF_MEMORY, GL_RGB, GL_RGBA, GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT_4_4_4_4, GL_UNSIGNED_SHORT_5_5_5_1,
     GL_UNSIGNED_SHORT_5_6_5,
 };
-use super::state::{RenderingContext, WebGL1};
+use super::proxy::recorder::Proxy;
+use super::state::{RenderingContext, TextureTargets, UploadSource, Version, WebGL1};
 use super::types::Float32List;
 use super::web_gl_uniform_location::WebGLUniformLocation;
-use crate::bindings::conversions::{ArrayBufferView, CppInterface};
+use crate::bindings::conversions::{ArrayBufferView, BufferSource, CppInterface};
 use crate::bindings::interface::Ref;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::image_bitmap::ImageBitmap;
@@ -48,68 +49,9 @@ pub(crate) enum Int32List {
     reason = "the operations have the arguments of the GL functions"
 )]
 impl RenderingContext<WebGL1> {
-    pub(crate) fn buffer_data_with_size(
-        &self,
-        _: &mut CallContext,
-        target: u32,
-        size: i64,
-        usage: u32,
-    ) -> WebIdlResult<()> {
-        self.proxy.buffer_data(target, size, None, usage);
-        Ok(())
-    }
-
-    pub(crate) fn buffer_data(
-        &self,
-        _: &mut CallContext,
-        target: u32,
-        data: Option<AllowSharedBufferSource>,
-        usage: u32,
-    ) -> WebIdlResult<()> {
-        // https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.5
-        // If the passed data is null then an INVALID_VALUE error is generated.
-        let Some(data) = data else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Ok(bytes) = source_bytes(data.into(), 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let size = i64::from(bytes.gl_size());
-        // SAFETY: Recording the command neither runs script nor allocates a cell.
-        unsafe {
-            self.upload_through_nullable_pointer(&bytes, |bytes| {
-                self.proxy.buffer_data(target, size, bytes, usage);
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn buffer_sub_data(
-        &self,
-        _: &mut CallContext,
-        target: u32,
-        offset: i64,
-        data: AllowSharedBufferSource,
-    ) -> WebIdlResult<()> {
-        let Ok(bytes) = source_bytes(data.into(), 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let size = i64::from(bytes.gl_size());
-        // SAFETY: Recording the command neither runs script nor allocates a cell.
-        unsafe {
-            self.upload(&bytes, |bytes| {
-                self.proxy.buffer_sub_data(target, offset, size, bytes);
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) fn compressed_tex_image2d(
         &self,
-        _: &mut CallContext,
+        cx: &mut CallContext,
         target: u32,
         level: i32,
         internalformat: u32,
@@ -118,41 +60,12 @@ impl RenderingContext<WebGL1> {
         border: i32,
         data: ArrayBufferView,
     ) -> WebIdlResult<()> {
-        if !self
-            .enabled_compressed_texture_formats
-            .borrow()
-            .contains(&internalformat)
-        {
-            self.set_error(GL_INVALID_ENUM);
-            return Ok(());
-        }
-        let Ok(bytes) = source_bytes(data.into(), 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let size = bytes.gl_size();
-        // SAFETY: Recording the command neither runs script nor allocates a cell.
-        unsafe {
-            self.upload(&bytes, |bytes| {
-                self.proxy.compressed_tex_image2d_robust_angle(
-                    target,
-                    level,
-                    internalformat,
-                    width,
-                    height,
-                    border,
-                    size,
-                    size,
-                    bytes,
-                );
-            });
-        }
-        Ok(())
+        self.compressed_tex_image2d_with_offset(cx, target, level, internalformat, width, height, border, data, 0, 0)
     }
 
     pub(crate) fn compressed_tex_sub_image2d(
         &self,
-        _: &mut CallContext,
+        cx: &mut CallContext,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -162,24 +75,9 @@ impl RenderingContext<WebGL1> {
         format: u32,
         data: ArrayBufferView,
     ) -> WebIdlResult<()> {
-        if !self.enabled_compressed_texture_formats.borrow().contains(&format) {
-            self.set_error(GL_INVALID_ENUM);
-            return Ok(());
-        }
-        let Ok(bytes) = source_bytes(data.into(), 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let size = bytes.gl_size();
-        // SAFETY: Recording the command neither runs script nor allocates a cell.
-        unsafe {
-            self.upload(&bytes, |bytes| {
-                self.proxy.compressed_tex_sub_image2d_robust_angle(
-                    target, level, xoffset, yoffset, width, height, format, size, size, bytes,
-                );
-            });
-        }
-        Ok(())
+        self.compressed_tex_sub_image2d_with_offset(
+            cx, target, level, xoffset, yoffset, width, height, format, data, 0, 0,
+        )
     }
 
     pub(crate) fn read_pixels(
@@ -227,6 +125,9 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         pixels: Option<ArrayBufferView>,
     ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
         if !self.validate_texture_upload_type(r#type, pixels) {
             return Ok(());
         }
@@ -313,24 +214,6 @@ impl RenderingContext<WebGL1> {
         Ok(())
     }
 
-    pub(crate) fn tex_image2d_with_source(
-        &self,
-        _: &mut CallContext,
-        target: u32,
-        level: i32,
-        internalformat: i32,
-        format: u32,
-        r#type: u32,
-        source: TexImageSource,
-    ) -> WebIdlResult<()> {
-        let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
-            return Ok(());
-        };
-        self.proxy
-            .tex_image2d_from_bitmap(target, level, internalformat, format, r#type, frame, upload);
-        Ok(())
-    }
-
     pub(crate) fn tex_sub_image2d(
         &self,
         _: &mut CallContext,
@@ -344,6 +227,9 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         pixels: Option<ArrayBufferView>,
     ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
         let Some(pixels) = pixels else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
@@ -402,6 +288,233 @@ impl RenderingContext<WebGL1> {
         true
     }
 
+    pub(crate) fn uniform1fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 1, Proxy::uniform1fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform2fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 2, Proxy::uniform2fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform3fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 3, Proxy::uniform3fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform4fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 4, Proxy::uniform4fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform1iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 1, Proxy::uniform1iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform2iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 2, Proxy::uniform2iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform3iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 3, Proxy::uniform3iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform4iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, 0, 0, 4, Proxy::uniform4iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix2fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        value: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &value, 0, 0, 2 * 2, |proxy, location, count, values| {
+            proxy.uniform_matrix2fv(location, count, transpose, values);
+        });
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix3fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        value: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &value, 0, 0, 3 * 3, |proxy, location, count, values| {
+            proxy.uniform_matrix3fv(location, count, transpose, values);
+        });
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix4fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        value: Float32List,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &value, 0, 0, 4 * 4, |proxy, location, count, values| {
+            proxy.uniform_matrix4fv(location, count, transpose, values);
+        });
+        Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the operations have the arguments of the GL functions"
+)]
+impl<V: Version> RenderingContext<V> {
+    pub(crate) fn buffer_data_with_size(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        size: i64,
+        usage: u32,
+    ) -> WebIdlResult<()> {
+        self.proxy.buffer_data(target, size, None, usage);
+        Ok(())
+    }
+
+    pub(crate) fn buffer_data(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        data: Option<AllowSharedBufferSource>,
+        usage: u32,
+    ) -> WebIdlResult<()> {
+        // https://registry.khronos.org/webgl/specs/latest/1.0/#5.14.5
+        // If the passed data is null then an INVALID_VALUE error is generated.
+        let Some(data) = data else {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        };
+        self.buffer_data_from_source(target, data.into(), 0, 0, usage);
+        Ok(())
+    }
+
+    pub(crate) fn buffer_data_from_source(
+        &self,
+        target: u32,
+        source: BufferSource,
+        src_offset: u64,
+        length: u32,
+        usage: u32,
+    ) {
+        let Ok(bytes) = source_bytes(source, src_offset, length) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        let size = i64::from(bytes.gl_size());
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload_through_nullable_pointer(&bytes, |bytes| {
+                self.proxy.buffer_data(target, size, bytes, usage);
+            });
+        }
+    }
+
+    pub(crate) fn buffer_sub_data(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        offset: i64,
+        data: AllowSharedBufferSource,
+    ) -> WebIdlResult<()> {
+        self.buffer_sub_data_from_source(target, offset, data.into(), 0, 0);
+        Ok(())
+    }
+
+    pub(crate) fn buffer_sub_data_from_source(
+        &self,
+        target: u32,
+        dst_byte_offset: i64,
+        source: BufferSource,
+        src_offset: u64,
+        length: u32,
+    ) {
+        let Ok(bytes) = source_bytes(source, src_offset, length) else {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        };
+        let size = i64::from(bytes.gl_size());
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload(&bytes, |bytes| {
+                self.proxy.buffer_sub_data(target, dst_byte_offset, size, bytes);
+            });
+        }
+    }
+
+    pub(crate) fn tex_image2d_with_source(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        format: u32,
+        r#type: u32,
+        source: TexImageSource,
+    ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::Image(&source))? {
+            return Ok(());
+        }
+        let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
+            return Ok(());
+        };
+        self.proxy
+            .tex_image2d_from_bitmap(target, level, internalformat, format, r#type, frame, upload);
+        Ok(())
+    }
+
     pub(crate) fn tex_sub_image2d_with_source(
         &self,
         _: &mut CallContext,
@@ -413,6 +526,9 @@ impl RenderingContext<WebGL1> {
         r#type: u32,
         source: TexImageSource,
     ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::Image(&source))? {
+            return Ok(());
+        }
         let Some((frame, upload)) = self.read_texture_image_source(&source, format, r#type)? else {
             return Ok(());
         };
@@ -421,270 +537,82 @@ impl RenderingContext<WebGL1> {
         Ok(())
     }
 
-    pub(crate) fn uniform1fv(
+    pub(crate) fn compressed_tex_image2d_with_offset(
         &self,
         _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Float32List,
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        src_data: ArrayBufferView,
+        src_offset: u64,
+        src_length_override: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
             return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
+        }
+        if !self.compressed_texture_format_is_enabled(internalformat) {
             return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
+        }
+        let Ok(bytes) = source_bytes(src_data.into(), src_offset, src_length_override) else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
         };
-        self.proxy
-            .uniform1fv(location_handle, values.gl_count(), values.as_bytes());
+        let size = bytes.gl_size();
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload(&bytes, |bytes| {
+                self.proxy.compressed_tex_image2d_robust_angle(
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    border,
+                    size,
+                    size,
+                    bytes,
+                );
+            });
+        }
         Ok(())
     }
 
-    pub(crate) fn uniform2fv(
+    pub(crate) fn compressed_tex_sub_image2d_with_offset(
         &self,
         _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Float32List,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        src_data: ArrayBufferView,
+        src_offset: u64,
+        src_length_override: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
             return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
+        }
+        if !self.compressed_texture_format_is_enabled(format) {
             return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
+        }
+        let Ok(bytes) = source_bytes(src_data.into(), src_offset, src_length_override) else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
         };
-        let Some(count) = values.gl_count_of_whole_groups_of(2) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform2fv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform3fv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Float32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(3) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform3fv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform4fv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Float32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(4) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform4fv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform1iv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Int32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform1iv(location_handle, values.gl_count(), values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform2iv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Int32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(2) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform2iv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform3iv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Int32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(3) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform3iv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform4iv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        v: Int32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        let Ok(values) = list_bytes(&v, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(4) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy.uniform4iv(location_handle, count, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform_matrix2fv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        transpose: bool,
-        value: Float32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 2 * 2;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix2fv(location_handle, count, transpose, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform_matrix3fv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        transpose: bool,
-        value: Float32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 3 * 3;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix3fv(location_handle, count, transpose, values.as_bytes());
-        Ok(())
-    }
-
-    pub(crate) fn uniform_matrix4fv(
-        &self,
-        _: &mut CallContext,
-        location: Option<Ref<WebGLUniformLocation>>,
-        transpose: bool,
-        value: Float32List,
-    ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
-        let Some(location_handle) = self.uniform_location_handle(location) else {
-            return Ok(());
-        };
-        const MATRIX_SIZE: usize = 4 * 4;
-        let Ok(values) = list_bytes(&value, 0, 0) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        let Some(count) = values.gl_count_of_whole_groups_of(MATRIX_SIZE) else {
-            self.set_error(GL_INVALID_VALUE);
-            return Ok(());
-        };
-        self.proxy
-            .uniform_matrix4fv(location_handle, count, transpose, values.as_bytes());
+        let size = bytes.gl_size();
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload(&bytes, |bytes| {
+                self.proxy.compressed_tex_sub_image2d_robust_angle(
+                    target, level, xoffset, yoffset, width, height, format, size, size, bytes,
+                );
+            });
+        }
         Ok(())
     }
 }

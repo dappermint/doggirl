@@ -7,14 +7,64 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/File.h>
+#include <LibGfx/VulkanContext.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibMediaCodecs/VideoDecoder.h>
 #include <LibMediaCodecs/VideoFrame.h>
 #include <LibMediaCodecs/VideoSurface.h>
+#include <LibPlatformFeatures/ProcessFeatures.h>
 #include <LibTest/TestCase.h>
 
 #include "TestMediaCommon.h"
+
+#ifdef AK_OS_WINDOWS
+#    include <LibMediaCodecs/Direct3D12/D3D12VideoDevice.h>
+
+#    include <AK/Windows.h>
+#    include <d3d12.h>
+#    include <wrl/client.h>
+#endif
+
+// Sets up the process's features once, as a VideoDecoderServer with nothing blocked would. Each suite runs in its own
+// process.
+static inline void initialize_video_decoder_server_features(StringView features)
+{
+    static bool is_initialized = false;
+    if (is_initialized)
+        return;
+    PlatformFeatures::ProcessFeatures::initialize_for_current_process(MUST(PlatformFeatures::ProcessFeatures::from_string(PlatformFeatures::FeatureProcess::VideoDecoderServer, features)));
+    is_initialized = true;
+}
+
+#ifdef USE_VULKAN
+// Creates the process's device on the first of the machine's Vulkan devices that it can be created on.
+static inline bool create_on_first_capable_vulkan_device(u32 api_version, Function<bool(VkPhysicalDevice)> const& create_on)
+{
+    VkApplicationInfo application_info {};
+    application_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    application_info.apiVersion = api_version;
+    VkInstanceCreateInfo instance_info {};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.pApplicationInfo = &application_info;
+    VkInstance instance = VK_NULL_HANDLE;
+    if (vkCreateInstance(&instance_info, nullptr, &instance) != VK_SUCCESS)
+        return false;
+    ScopeGuard destroy_instance = [&] { vkDestroyInstance(instance, nullptr); };
+
+    u32 count = 0;
+    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    Vector<VkPhysicalDevice> physical_devices;
+    physical_devices.resize(count);
+    vkEnumeratePhysicalDevices(instance, &count, physical_devices.data());
+    for (auto* physical_device : physical_devices) {
+        if (create_on(physical_device))
+            return true;
+    }
+    return false;
+}
+#endif
 
 // Decodes test files through one hardware decoder. A machine whose GPU or driver cannot decode or export a stream
 // skips its test, so these only fail where decoding goes wrong.
@@ -24,9 +74,26 @@ struct HardwareDecodedFrame {
     AK::Duration timestamp;
     Gfx::Size<u32> size;
     u8 bit_depth { 0 };
-    u32 drm_format { 0 };
+    // A DRM format on Linux, and a DXGI format on Windows.
+    u32 surface_format { 0 };
     Gfx::IntSize surface_size;
 };
+
+static inline u32 surface_format_of(Media::VideoSurface const& surface)
+{
+#if defined(AK_OS_LINUX)
+    return surface.dma_buf().drm_format;
+#elif defined(AK_OS_WINDOWS)
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+    auto* device = Media::D3D12VideoDevice::the()->device();
+    if (FAILED(device->OpenSharedHandle(surface.shared_texture_handle().native(), IID_PPV_ARGS(&texture))))
+        return DXGI_FORMAT_UNKNOWN;
+    return texture->GetDesc().Format;
+#else
+    (void)surface;
+    return 0;
+#endif
+}
 
 struct HardwareDecoding {
     NonnullOwnPtr<Media::VideoDecoder> decoder;
@@ -67,7 +134,7 @@ struct HardwareDecoding {
             auto frame = frame_result.release_value();
             HardwareDecodedFrame decoded { frame->timestamp(), frame->size(), frame->bit_depth(), 0, {} };
             if (auto surface = frame->surface()) {
-                decoded.drm_format = surface->dma_buf().drm_format;
+                decoded.surface_format = surface_format_of(*surface);
                 decoded.surface_size = surface->size();
             }
             frames.append(decoded);
@@ -137,7 +204,7 @@ static inline bool skips_frames_the_driver_cannot_export(HardwareDecoding const&
     return true;
 }
 
-static inline void expect_every_frame_exported(StringView acceleration_name, StringView path, Media::CodecID codec_id, HardwareDecoderFactory const& create_decoder, u8 bit_depth, u32 drm_format)
+static inline void expect_every_frame_exported(StringView acceleration_name, StringView path, Media::CodecID codec_id, HardwareDecoderFactory const& create_decoder, u8 bit_depth, u32 surface_format)
 {
     auto decoding = open_hardware_decoding(acceleration_name, path, codec_id, create_decoder);
     if (!decoding.has_value())
@@ -155,7 +222,7 @@ static inline void expect_every_frame_exported(StringView acceleration_name, Str
         if (i > 0)
             EXPECT(frames[i - 1].timestamp < frame.timestamp);
         EXPECT_EQ(frame.bit_depth, bit_depth);
-        EXPECT_EQ(frame.drm_format, drm_format);
+        EXPECT_EQ(frame.surface_format, surface_format);
         EXPECT(frame.size.width() <= static_cast<u32>(frame.surface_size.width()));
         EXPECT(frame.size.height() <= static_cast<u32>(frame.surface_size.height()));
     }

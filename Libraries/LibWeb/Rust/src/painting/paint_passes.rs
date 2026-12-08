@@ -10,7 +10,9 @@
 use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
-use crate::painting::host::{FfiPaintPreparationHostCallbacks, FfiVisualContextTreeInputs, RootBackgroundSource};
+use crate::painting::host::{
+    FfiPaintPreparationHostCallbacks, FfiSvgPaintResourceResolution, FfiVisualContextTreeInputs, RootBackgroundSource,
+};
 use crate::painting::paint_read::PaintRead;
 use crate::painting::svg_paint_resources::{PublishedSvgFilter, PublishedSvgPaintServer, SvgPaintResourceKind};
 use crate::painting::visual_context::compositor_scroll_table::{
@@ -450,43 +452,55 @@ fn resolve_svg_paint_resource_requests(
     read: &BegunRead,
     callbacks: &FfiPaintPreparationHostCallbacks,
     requests: Vec<SvgPaintResourceRequest>,
-) -> Vec<ResolvedSvgPaintResource> {
-    requests
+) -> (Vec<ResolvedSvgPaintResource>, bool) {
+    let mut not_yet = false;
+    let resolved = requests
         .into_iter()
-        .map(|request| match request {
+        .filter_map(|request| match request {
             SvgPaintResourceRequest::PaintServer { slot, kind } => {
                 let mut published = PublishedSvgPaintServer::None;
-                callbacks.resolve_svg_paint_server(
+                let resolution = callbacks.resolve_svg_paint_server(
                     main_thread,
                     read,
                     slot,
                     kind == SvgPaintResourceKind::Stroke,
                     &mut published,
                 );
-                ResolvedSvgPaintResource::PaintServer { slot, kind, published }
+                if resolution == FfiSvgPaintResourceResolution::NotYet {
+                    not_yet = true;
+                    return None;
+                }
+                Some(ResolvedSvgPaintResource::PaintServer { slot, kind, published })
             }
             SvgPaintResourceRequest::Filter { slot, kind, urls } => {
                 let mut published = PublishedSvgFilter::default();
                 for url in &urls {
                     let mut candidate = PublishedSvgFilter::default();
-                    let found =
-                        callbacks.resolve_svg_filter(main_thread, read, slot, url.pointer().cast(), &mut candidate);
-                    published = if found {
-                        candidate
-                    } else {
-                        PublishedSvgFilter {
-                            failed: true,
-                            ..Default::default()
+                    match callbacks.resolve_svg_filter(main_thread, read, slot, url.pointer().cast(), &mut candidate) {
+                        FfiSvgPaintResourceResolution::Resolved => {
+                            published = candidate;
+                            if published.failed {
+                                break;
+                            }
                         }
-                    };
-                    if published.failed {
-                        break;
+                        FfiSvgPaintResourceResolution::NotFound => {
+                            published = PublishedSvgFilter {
+                                failed: true,
+                                ..Default::default()
+                            };
+                            break;
+                        }
+                        FfiSvgPaintResourceResolution::NotYet => {
+                            not_yet = true;
+                            return None;
+                        }
                     }
                 }
-                ResolvedSvgPaintResource::Filter { slot, kind, published }
+                Some(ResolvedSvgPaintResource::Filter { slot, kind, published })
             }
         })
-        .collect()
+        .collect();
+    (resolved, not_yet)
 }
 
 /// Brings the paint and hit testing properties of `host`'s document up to date with its render state in `read`: the
@@ -608,8 +622,11 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
             if let Some(outcome) = &prep_outcome {
                 apply_prep_outcome(main_thread, host, &callbacks, outcome);
             }
-            let resolved = resolve_svg_paint_resource_requests(main_thread, read, &callbacks, requests);
+            let (resolved, not_yet) = resolve_svg_paint_resource_requests(main_thread, read, &callbacks, requests);
             let svg_paint_resources_changed = run(read, host, PassEffect::StalesPaintPreparation, |arena| {
+                if not_yet {
+                    arena.svg_paint_resources_mut().note_changed();
+                }
                 publish_resolved_svg_paint_resources(arena, resolved)
             });
             let started = painting_timing_enabled().then(std::time::Instant::now);
@@ -734,8 +751,11 @@ fn sync_svg_paint_resources(
     let Some(requests) = requests else {
         return Some(false);
     };
-    let resolved = resolve_svg_paint_resource_requests(main_thread, read, callbacks, requests);
+    let (resolved, not_yet) = resolve_svg_paint_resource_requests(main_thread, read, callbacks, requests);
     Some(run(read, host, PassEffect::StalesPaintPreparation, |arena| {
+        if not_yet {
+            arena.svg_paint_resources_mut().note_changed();
+        }
         publish_resolved_svg_paint_resources(arena, resolved)
     }))
 }
@@ -747,15 +767,17 @@ pub(crate) fn prepare_for_rendering(
     root_background_source: RootBackgroundSource,
     sticky_inputs: Option<&FfiVisualContextTreeInputs>,
 ) -> RenderingPreparation {
-    let background_source_changed = arena.update_root_background_source(root_background_source);
+    let (background_source_changed, background_clips_changed) =
+        arena.update_root_background_source(root_background_source);
     // This settles all overflow left to recalculate, including the root's: the root background covers
     // the viewport united with it, so a flip in its scrollability is seen here rather than while
     // recording holds the paint state.
     let clamped_scroll_offsets = crate::painting::scrollable_overflow::update_scrollable_overflow(arena);
     let changed = std::mem::replace(&mut arena.scrollable_overflow.geometry_changed, false);
-    let flipped = std::mem::replace(&mut arena.scrollable_overflow.scrollability_changed, false);
+    let needs_visual_context_update =
+        std::mem::take(&mut arena.scrollable_overflow.needs_visual_context_update) || background_clips_changed;
     let mut visual_context_values_changed = false;
-    if let Some(inputs) = sticky_inputs.filter(|_| changed && !flipped) {
+    if let Some(inputs) = sticky_inputs.filter(|_| changed && !needs_visual_context_update) {
         visual_context_values_changed = arena.with_visual_context_state_lent(|arena, state| {
             let mut values_changed = false;
             if let Some(tree) = state.tree.as_mut() {
@@ -773,7 +795,7 @@ pub(crate) fn prepare_for_rendering(
     RenderingPreparation {
         outcome: RenderingPreparationOutcome {
             requires_display_list_recording: changed || background_source_changed,
-            requires_visual_context_update: flipped,
+            requires_visual_context_update: needs_visual_context_update,
             visual_context_values_changed,
         },
         clamped_scroll_offsets,

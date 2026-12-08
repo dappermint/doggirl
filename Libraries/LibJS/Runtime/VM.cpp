@@ -11,14 +11,12 @@
 #include <LibJS/Runtime/ArrayBufferABIConversions.h>
 #include <LibJS/Runtime/Environment.h>
 #include <LibJS/Runtime/ExecutionContext.h>
-#include <LibJS/Runtime/FinalizationRegistry.h>
 #include <LibJS/Runtime/JobCallback.h>
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/PromiseCapability.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <LibJS/ScriptAndModuleABIConversions.h>
-#include <LibJS/SourceTextModule.h>
 
 extern "C" void js_vm_note_htmldda_objects_may_exist(JSVM*);
 
@@ -36,14 +34,6 @@ static_assert(to_underlying(EngineErrorKind::TypeError) == JS_ERROR_KIND_TYPE_ER
 static_assert(to_underlying(EngineErrorKind::URIError) == JS_ERROR_KIND_URI_ERROR);
 static_assert(to_underlying(EngineErrorKind::AggregateError) == JS_ERROR_KIND_AGGREGATE_ERROR);
 static_assert(to_underlying(EngineErrorKind::SuppressedError) == JS_ERROR_KIND_SUPPRESSED_ERROR);
-
-static_assert(to_underlying(HandledByHost::Handled) == JS_HANDLED_BY_HOST_HANDLED);
-static_assert(to_underlying(HandledByHost::Unhandled) == JS_HANDLED_BY_HOST_UNHANDLED);
-
-static_assert(to_underlying(CompilationType::DirectEval) == JS_COMPILATION_TYPE_DIRECT_EVAL);
-static_assert(to_underlying(CompilationType::IndirectEval) == JS_COMPILATION_TYPE_INDIRECT_EVAL);
-static_assert(to_underlying(CompilationType::Function) == JS_COMPILATION_TYPE_FUNCTION);
-static_assert(to_underlying(CompilationType::Timer) == JS_COMPILATION_TYPE_TIMER);
 
 static_assert(to_underlying(Promise::RejectionOperation::Reject) == JS_PROMISE_REJECTION_OPERATION_REJECT);
 static_assert(to_underlying(Promise::RejectionOperation::Handle) == JS_PROMISE_REJECTION_OPERATION_HANDLE);
@@ -108,93 +98,11 @@ static StackTraceElement stack_trace_element_from_abi(JSDebuggerStackFrame const
     return { execution_context_from_abi(stack_frame.execution_context), source_range_from_abi(stack_frame.source_range) };
 }
 
-static ImportedModuleReferrer imported_module_referrer_from_abi(JSImportedModuleReferrer referrer)
-{
-    switch (referrer.kind) {
-    case JS_IMPORTED_MODULE_REFERRER_SCRIPT:
-        return script_from_abi(static_cast<JSScript*>(referrer.record));
-    case JS_IMPORTED_MODULE_REFERRER_CYCLIC_MODULE:
-        return module_from_abi<CyclicModule>(static_cast<JSModule*>(referrer.record));
-    case JS_IMPORTED_MODULE_REFERRER_REALM:
-        return GC::Ref { cell_ref_from_abi<Realm>(static_cast<JSRealm*>(referrer.record)) };
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-static ImportedModulePayload imported_module_payload_from_abi(JSImportedModulePayload payload)
-{
-    switch (payload.kind) {
-    case JS_IMPORTED_MODULE_PAYLOAD_GRAPH_LOADING_STATE:
-        return GC::Ref { cell_ref_from_abi<GraphLoadingState>(payload.record) };
-    case JS_IMPORTED_MODULE_PAYLOAD_PROMISE_CAPABILITY:
-        return GC::Ref { cell_ref_from_abi<PromiseCapability>(payload.record) };
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-static void append_utf16_string_to_sink(JSStringSink const& sink, Utf16View string)
-{
-    if (!string.has_latin1_storage()) {
-        sink.append(sink.context, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
-        return;
-    }
-    Vector<u16> code_units;
-    code_units.ensure_capacity(string.length_in_code_units());
-    for (size_t index = 0; index < string.length_in_code_units(); ++index)
-        code_units.unchecked_append(string.code_unit_at(index));
-    sink.append(sink.context, code_units.data(), code_units.size());
-}
-
-// The goal of a spin of the event loop, which the runtime keeps on its own stack, and which holds no cell edges.
-struct SpinGoalCondition {
-    JSGoalCondition condition;
-    void* context;
-};
-
-}
-
-GC_UNTRACED_CAPTURE(JS::SpinGoalCondition);
-
-namespace JS {
-
-// The runtime calls the VM's host hooks and its agent through these, each with the facade's VM or agent as its data.
+// The runtime calls the VM's host hooks through these, each with the facade's VM as its data.
 struct HostHookThunks {
     static VM& vm_of(void* data)
     {
         return *static_cast<VM*>(data);
-    }
-
-    static JSCompletion ensure_can_add_private_element(void* data, JSVM*, JSObject* object)
-    {
-        return completion_to_abi(vm_of(data).host_ensure_can_add_private_element(object_from_abi(object)));
-    }
-
-    static JSCompletion ensure_can_compile_strings(void* data, JSVM*, JSEnsureCanCompileStringsArguments const* arguments)
-    {
-        Vector<Utf16String> parameter_strings;
-        parameter_strings.ensure_capacity(arguments->parameter_string_count);
-        for (size_t index = 0; index < arguments->parameter_string_count; ++index)
-            parameter_strings.unchecked_append(Utf16String::from_utf16(utf16_view_from_abi(arguments->parameter_strings[index])));
-
-        return completion_to_abi(vm_of(data).host_ensure_can_compile_strings(
-            cell_ref_from_abi<Realm>(arguments->callee_realm),
-            parameter_strings,
-            utf16_view_from_abi(arguments->body_string),
-            utf16_view_from_abi(arguments->code_string),
-            static_cast<CompilationType>(arguments->compilation_type),
-            values_from_abi(arguments->parameter_args, arguments->parameter_arg_count),
-            value_from_abi(arguments->body_arg)));
-    }
-
-    static bool get_code_for_eval(void* data, JSVM*, JSObject* argument, JSValue* code)
-    {
-        auto code_string = vm_of(data).host_get_code_for_eval(object_from_abi(argument));
-        if (!code_string)
-            return false;
-        *code = value_to_abi(Value { code_string.ptr() });
-        return true;
     }
 
     static void promise_rejection_tracker(void* data, JSVM*, JSObject* promise, u8 operation)
@@ -205,11 +113,6 @@ struct HostHookThunks {
     static JSCompletion call_job_callback(void* data, JSVM*, JSJobCallback* job_callback, JSValue this_value, JSValue const* arguments, size_t argument_count)
     {
         return completion_to_abi(vm_of(data).host_call_job_callback(cell_ref_from_abi<JobCallback>(job_callback), value_from_abi(this_value), values_from_abi(arguments, argument_count)));
-    }
-
-    static void enqueue_finalization_registry_cleanup_job(void* data, JSVM*, JSObject* finalization_registry)
-    {
-        vm_of(data).host_enqueue_finalization_registry_cleanup_job(cell_ref_from_abi<FinalizationRegistry>(finalization_registry));
     }
 
     static void enqueue_promise_job(void* data, JSVM*, JSPromiseJob* job, JSRealm* realm)
@@ -227,81 +130,28 @@ struct HostHookThunks {
     {
         return cell_to_abi<JSJobCallback>(*vm_of(data).host_make_job_callback(cell_ref_from_abi<FunctionObject>(callable)));
     }
-
-    static void get_import_meta_properties(void* data, JSVM*, JSModule* module, JSImportMetaPropertySink* properties)
-    {
-        auto& vm = vm_of(data);
-        auto import_meta_properties = vm.host_get_import_meta_properties(module_from_abi<SourceTextModule>(module));
-        for (auto const& property : import_meta_properties)
-            properties->append(properties->context, *property_key_to_abi(property.key), value_to_abi(property.value));
-    }
-
-    static void get_supported_import_attributes(void* data, JSVM*, JSStringSink* attribute_keys)
-    {
-        for (auto const& key : vm_of(data).host_get_supported_import_attributes())
-            append_utf16_string_to_sink(*attribute_keys, key.utf16_view());
-    }
-
-    static void load_imported_module(void* data, JSVM*, JSImportedModuleReferrer referrer, JSModuleRequest const* module_request, void* host_defined, JSImportedModulePayload payload)
-    {
-        vm_of(data).host_load_imported_module(
-            imported_module_referrer_from_abi(referrer),
-            module_request_from_abi(*module_request),
-            static_cast<GC::Cell*>(host_defined),
-            imported_module_payload_from_abi(payload));
-    }
-
-    static void unrecognized_date_string(void* data, JSVM*, JSUtf16View date_string)
-    {
-        vm_of(data).host_unrecognized_date_string(utf16_view_from_abi(date_string));
-    }
-
-    static JSCompletion resize_array_buffer(void* data, JSVM*, JSObject* buffer, size_t new_byte_length)
-    {
-        return completion_to_abi(vm_of(data).host_resize_array_buffer(array_buffer_from_abi(buffer), new_byte_length));
-    }
-
-    static JSCompletion grow_shared_array_buffer(void* data, JSVM*, JSObject* buffer, size_t new_byte_length)
-    {
-        return completion_to_abi(vm_of(data).host_grow_shared_array_buffer(array_buffer_from_abi(buffer), new_byte_length));
-    }
-
-    static void on_unimplemented_property_access(void* data, JSVM*, JSObject* object, JSPropertyKey key)
-    {
-        auto& vm = vm_of(data);
-        if (vm.on_unimplemented_property_access)
-            vm.on_unimplemented_property_access(object_from_abi(object), lent_property_key_from_abi(key));
-    }
-
-    static void spin_event_loop_until(void* data, JSVM*, JSGoalCondition goal_condition, void* goal_context)
-    {
-        auto& agent = *static_cast<Agent*>(data);
-        agent.spin_event_loop_until(GC::create_function(VM::the().heap(), GC::captures(SpinGoalCondition { goal_condition, goal_context }), [](SpinGoalCondition& goal) {
-            return goal.condition(goal.context);
-        }));
-    }
 };
 
 // The hooks that VM has no member for keep the runtime's own behavior.
 static constexpr JSVmHostHooks s_host_hook_thunks {
-    .ensure_can_add_private_element = HostHookThunks::ensure_can_add_private_element,
-    .ensure_can_compile_strings = HostHookThunks::ensure_can_compile_strings,
-    .get_code_for_eval = HostHookThunks::get_code_for_eval,
+    .ensure_can_add_private_element = nullptr,
+    .ensure_can_compile_strings = nullptr,
+    .get_code_for_eval = nullptr,
     .promise_rejection_tracker = HostHookThunks::promise_rejection_tracker,
     .call_job_callback = HostHookThunks::call_job_callback,
-    .enqueue_finalization_registry_cleanup_job = HostHookThunks::enqueue_finalization_registry_cleanup_job,
+    .enqueue_finalization_registry_cleanup_job = nullptr,
     .enqueue_promise_job = HostHookThunks::enqueue_promise_job,
     .promise_job_queue_is_empty = HostHookThunks::promise_job_queue_is_empty,
     .make_job_callback = HostHookThunks::make_job_callback,
-    .get_import_meta_properties = HostHookThunks::get_import_meta_properties,
+    .get_import_meta_properties = nullptr,
     .finalize_import_meta = nullptr,
-    .get_supported_import_attributes = HostHookThunks::get_supported_import_attributes,
-    .load_imported_module = HostHookThunks::load_imported_module,
-    .unrecognized_date_string = HostHookThunks::unrecognized_date_string,
-    .resize_array_buffer = HostHookThunks::resize_array_buffer,
-    .grow_shared_array_buffer = HostHookThunks::grow_shared_array_buffer,
+    .get_supported_import_attributes = nullptr,
+    .load_imported_module = nullptr,
+    .unrecognized_date_string = nullptr,
+    .resize_array_buffer = nullptr,
+    .grow_shared_array_buffer = nullptr,
     .system_utc_epoch_nanoseconds = nullptr,
-    .on_unimplemented_property_access = HostHookThunks::on_unimplemented_property_access,
+    .on_unimplemented_property_access = nullptr,
 };
 
 NonnullRefPtr<VM> VM::create()
@@ -339,12 +189,11 @@ VM::~VM()
 {
     VERIFY(s_the == this);
 
-    // The hooks and the agent may hold roots, which have to go before the heap does.
+    // The hooks may hold roots, which have to go before the heap does, and the data of the embedder's agent may not
+    // outlive the VM.
     js_vm_set_agent(vm_abi(*this), nullptr);
     js_vm_set_embedder(vm_abi(*this), nullptr, nullptr);
-    m_agent = nullptr;
     clear_host_hooks();
-    on_unimplemented_property_access = nullptr;
 
     js_vm_destroy_at(vm_abi(*this));
 
@@ -358,31 +207,32 @@ void VM::unref() const
         delete const_cast<VM*>(this);
 }
 
+// NB: An embedder whose Rust code owns the VM of its thread creates it with js_embedder_create_vm(), which hands out a
+//     reference to it, and gives that reference up with js_embedder_release_vm() on the same thread.
+extern "C" {
+JS_API void js_embedder_create_vm();
+JS_API void js_embedder_release_vm();
+}
+
+void js_embedder_create_vm()
+{
+    auto vm = VM::create();
+    vm->ref();
+}
+
+void js_embedder_release_vm()
+{
+    VM::the().unref();
+}
+
 void VM::install_default_host_hooks()
 {
-    host_load_imported_module = [this](ImportedModuleReferrer referrer, ModuleRequest const& module_request, GC::Ptr<GC::Cell> load_state, ImportedModulePayload payload) {
-        ModuleRequestForABI abi_module_request { module_request };
-        js_vm_default_host_load_imported_module(vm_abi(*this), imported_module_referrer_to_abi(referrer), abi_module_request.ptr(), load_state.ptr(), imported_module_payload_to_abi(payload));
-    };
-
-    host_get_import_meta_properties = [](SourceTextModule&) -> GC::RootHashMap<PropertyKey, Value> {
-        return {};
-    };
-
-    host_get_supported_import_attributes = [] {
-        return Vector<Utf16String> { "type"_utf16 };
-    };
-
     // The runtime tracks no rejections for an embedder by itself.
     host_promise_rejection_tracker = [](Promise&, Promise::RejectionOperation) {
     };
 
     host_call_job_callback = [this](JobCallback& job_callback, Value this_value, ReadonlySpan<Value> arguments) -> ThrowCompletionOr<Value> {
         return completion_from_abi<Value>(js_vm_default_host_call_job_callback(vm_abi(*this), cell_to_abi<JSJobCallback>(job_callback), value_to_abi(this_value), reinterpret_cast<JSValue const*>(arguments.data()), arguments.size()));
-    };
-
-    host_enqueue_finalization_registry_cleanup_job = [this](FinalizationRegistry& finalization_registry) {
-        js_vm_default_host_enqueue_finalization_registry_cleanup_job(vm_abi(*this), object_to_abi(finalization_registry));
     };
 
     host_enqueue_promise_job = [this](PromiseJob job, GC::Ptr<Realm> realm) {
@@ -396,47 +246,14 @@ void VM::install_default_host_hooks()
     host_make_job_callback = [this](FunctionObject& function_object) {
         return JobCallback::create(*this, function_object, nullptr);
     };
-
-    host_get_code_for_eval = [](Object const&) -> GC::Ptr<PrimitiveString> {
-        return {};
-    };
-
-    host_ensure_can_compile_strings = [](Realm&, ReadonlySpan<Utf16String>, Utf16View, Utf16View, CompilationType, ReadonlySpan<Value>, Value) -> ThrowCompletionOr<void> {
-        return {};
-    };
-
-    host_ensure_can_add_private_element = [](Object&) -> ThrowCompletionOr<void> {
-        return {};
-    };
-
-    host_resize_array_buffer = [this](ArrayBuffer& buffer, size_t new_byte_length) -> ThrowCompletionOr<HandledByHost> {
-        return completion_from_abi<HandledByHost>(js_vm_default_host_resize_array_buffer(vm_abi(*this), array_buffer_to_abi(buffer), new_byte_length));
-    };
-
-    host_grow_shared_array_buffer = [this](ArrayBuffer& buffer, size_t new_byte_length) -> ThrowCompletionOr<HandledByHost> {
-        return completion_from_abi<HandledByHost>(js_vm_default_host_grow_shared_array_buffer(vm_abi(*this), array_buffer_to_abi(buffer), new_byte_length));
-    };
-
-    host_unrecognized_date_string = [](Utf16View) {
-    };
 }
 
 void VM::clear_host_hooks()
 {
-    host_load_imported_module = nullptr;
-    host_get_import_meta_properties = nullptr;
-    host_get_supported_import_attributes = nullptr;
     host_promise_rejection_tracker = nullptr;
     host_call_job_callback = nullptr;
-    host_enqueue_finalization_registry_cleanup_job = nullptr;
     host_enqueue_promise_job = nullptr;
     host_make_job_callback = nullptr;
-    host_get_code_for_eval = nullptr;
-    host_ensure_can_compile_strings = nullptr;
-    host_ensure_can_add_private_element = nullptr;
-    host_resize_array_buffer = nullptr;
-    host_grow_shared_array_buffer = nullptr;
-    host_unrecognized_date_string = nullptr;
     host_promise_job_queue_is_empty = nullptr;
 }
 
@@ -532,11 +349,6 @@ void VM::push_execution_context_growing_the_stack(ExecutionContext& execution_co
     js_execution_context_push(vm_abi(*this), execution_context_to_abi(execution_context));
 }
 
-void VM::finish_execution_generation()
-{
-    js_vm_finish_execution_generation(vm_abi(*this));
-}
-
 Vector<StackTraceElement> VM::stack_trace() const
 {
     Vector<StackTraceElement> stack_trace;
@@ -550,21 +362,9 @@ Vector<StackTraceElement> VM::stack_trace() const
     return stack_trace;
 }
 
-void VM::set_keeps_long_stack_traces(bool keeps_long_stack_traces)
-{
-    js_vm_set_keeps_long_stack_traces(vm_abi(*this), keeps_long_stack_traces);
-}
-
 Optional<SourceRange> VM::innermost_source_range() const
 {
     return source_range_from_abi(js_vm_innermost_source_range(vm_abi(*this)));
-}
-
-Optional<SourceRange> VM::take_throw_site_of(Value value)
-{
-    auto throw_site = source_range_from_abi(js_vm_throw_site_of(vm_abi(*this), value_to_abi(value)));
-    js_vm_forget_throw_site_of(vm_abi(*this), value_to_abi(value));
-    return throw_site;
 }
 
 ThrowCompletionOr<GC::Ptr<Environment>> VM::resolve_binding(Utf16FlyString const& name, Strict strict, GC::Ptr<Environment> environment)
@@ -594,75 +394,6 @@ Completion VM::throw_engine_error(EngineErrorKind kind, Utf16String message)
 void VM::set_source_text_syntaxes(StackFrameSyntax stack_frames, NativeFunctionSourceSyntax native_functions)
 {
     js_vm_set_source_text_syntaxes(to_underlying(stack_frames), to_underlying(native_functions));
-}
-
-void VM::set_async_wait_hooks(AsyncWaitHooks hooks)
-{
-    JSAsyncWaitHooks abi_hooks {};
-    abi_hooks.data = new AsyncWaitHooks(hooks);
-    abi_hooks.wake = [](void* data, JSAsyncWaitQueue const* queue) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.wake(hooks.data, reinterpret_cast<AsyncWaitQueue const*>(queue));
-    };
-    abi_hooks.destroy = [](void* data) {
-        auto* hooks = static_cast<AsyncWaitHooks*>(data);
-        hooks->destroy(hooks->data);
-        delete hooks;
-    };
-    abi_hooks.enqueue_resolution = [](void* data, JSVM*, u64 id, JSRealm* realm) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.enqueue_resolution(hooks.data, id, *reinterpret_cast<Realm*>(realm));
-    };
-    abi_hooks.schedule_timeout = [](void* data, JSVM*, u64 id, JSRealm* realm, double milliseconds) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        return hooks.schedule_timeout(hooks.data, id, *reinterpret_cast<Realm*>(realm), milliseconds);
-    };
-    abi_hooks.cancel_timeout = [](void* data, JSVM*, JSRealm* realm, i32 timer) {
-        auto& hooks = *static_cast<AsyncWaitHooks*>(data);
-        hooks.cancel_timeout(hooks.data, *reinterpret_cast<Realm*>(realm), timer);
-    };
-    js_vm_set_async_wait_hooks(vm_abi(*this), &abi_hooks);
-}
-
-void VM::dispatch_async_wait_queue(AsyncWaitQueue const* queue)
-{
-    js_async_wait_queue_dispatch(reinterpret_cast<JSAsyncWaitQueue const*>(queue));
-}
-
-void VM::release_async_wait_queue(AsyncWaitQueue const* queue)
-{
-    js_async_wait_queue_release(reinterpret_cast<JSAsyncWaitQueue const*>(queue));
-}
-
-void VM::resolve_async_wait(u64 id)
-{
-    js_vm_resolve_async_wait(vm_abi(*this), id);
-}
-
-void VM::timeout_async_wait(u64 id)
-{
-    js_vm_timeout_async_wait(vm_abi(*this), id);
-}
-
-void VM::async_wait_timer_fired(u64 id)
-{
-    js_vm_async_wait_timer_fired(vm_abi(*this), id);
-}
-
-void VM::set_agent(OwnPtr<Agent> agent)
-{
-    m_agent = move(agent);
-    if (!m_agent) {
-        js_vm_set_agent(vm_abi(*this), nullptr);
-        return;
-    }
-
-    JSAgent abi_agent {
-        .can_block = m_agent->can_block() == Agent::CanBlock::Yes,
-        .spin_event_loop_until = HostHookThunks::spin_event_loop_until,
-        .data = m_agent.ptr(),
-    };
-    js_vm_set_agent(vm_abi(*this), &abi_agent);
 }
 
 void VM::save_execution_context_stack()
@@ -699,22 +430,6 @@ ScriptOrModule VM::get_active_script_or_module() const
 
     // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
     return script_or_module;
-}
-
-void* InterpreterStack::top() const
-{
-    static_assert(JS_LAYOUT_VM_INTERPRETER_STACK_TOP_SIZE == sizeof(void*));
-    return m_vm.engine_head_field<void*>(JS_LAYOUT_VM_INTERPRETER_STACK_TOP_OFFSET);
-}
-
-ExecutionContext* InterpreterStack::allocate(u32 registers_and_locals_count, ReadonlySpan<Value> constants, u32 arguments_count)
-{
-    return execution_context_from_abi(js_execution_context_interpreter_stack_allocate(vm_abi(m_vm), registers_and_locals_count, constants.size(), arguments_count));
-}
-
-void InterpreterStack::deallocate(void* mark)
-{
-    js_execution_context_interpreter_stack_deallocate(vm_abi(m_vm), mark);
 }
 
 }

@@ -104,7 +104,7 @@ View::View(InitialState initial_state)
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
     m_display_id = initial_state.display_id;
-    m_screen_shows_high_dynamic_range = initial_state.screen_shows_high_dynamic_range;
+    m_high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom;
     set_scales_frames_to_fit(initial_state.scales_frames_to_fit);
     m_backing_stores = make<BackingStoresInUI>(*this);
     forward_callbacks_to_ui(initial_state.is_tab);
@@ -116,9 +116,9 @@ View::View(InitialState initial_state)
     set_page_background_color_to_system_canvas(m_websites_prefer_dark);
 }
 
-void View::initialize(Optional<WebView::CanonicalTraversable&> traversable)
+ErrorOr<void> View::initialize(Optional<WebView::CanonicalTraversable&> traversable)
 {
-    initialize_tab(Web::HTML::VisibilityState::Hidden, traversable);
+    return initialize_tab(Web::HTML::VisibilityState::Hidden, traversable);
 }
 
 View::InitialState View::initial_state_for_related_view() const
@@ -128,7 +128,7 @@ View::InitialState View::initial_state_for_related_view() const
         .device_pixel_ratio = device_pixel_ratio(),
         .maximum_frames_per_second = maximum_frames_per_second(),
         .display_id = display_id(),
-        .screen_shows_high_dynamic_range = m_screen_shows_high_dynamic_range,
+        .high_dynamic_range_headroom = m_high_dynamic_range_headroom,
         .system_theme = m_system_theme,
         .screen_rects = m_screen_rects,
         .owner_view_id = {},
@@ -614,6 +614,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    on_pointer_lock_change = [this](bool locked, String const& host) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_pointer_lock_change(view_id(), locked, host);
+        else if (locked)
+            did_capture_pointer();
+    };
+
     on_request_color_picker = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -626,6 +633,23 @@ void View::forward_callbacks_to_ui(bool is_tab)
             push_state_to_ui();
             ui->async_view_cancel_permission_prompt(view_id(), arguments...);
         }
+    };
+
+    on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
+        auto* ui = ConnectionFromUI::the();
+        if (!ui) {
+            on_answer(false);
+            return;
+        }
+        auto answer_id = m_next_answer_id++;
+        m_pending_answers.set(answer_id, move(on_answer));
+        push_state_to_ui();
+        ui->async_view_request_paste_confirmation(view_id(), answer_id);
+    };
+
+    on_cancel_paste_confirmation = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_cancel_paste_confirmation(view_id());
     };
 
     on_tab_indicator_change = [this](auto const&... arguments) {

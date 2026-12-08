@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 
 /// What the system does for a region. Addresses and sizes are multiples of the page size.
 #[cfg(all(unix, not(miri)))]
-mod system {
+pub(crate) mod system {
     use core::ffi::CStr;
     use core::ptr::NonNull;
 
@@ -23,12 +23,12 @@ mod system {
     }
 
     /// Maps `size` bytes that nothing can access, at `address` in place of what is mapped there, or anywhere if it is
-    /// null.
+    /// null. Returns `None` if the system refuses the mapping.
     ///
     /// # Safety
     ///
-    /// Unless `address` is null, the range must be inside a mapping from `reserve()` that nothing reads or writes.
-    unsafe fn map_inaccessible(address: *mut libc::c_void, size: usize, name: &CStr) -> *mut libc::c_void {
+    /// Unless `address` is null, the range must be inside a reservation that nothing reads or writes.
+    unsafe fn map_inaccessible(address: *mut libc::c_void, size: usize, name: &CStr) -> Option<NonNull<u8>> {
         let fixed = if address.is_null() { 0 } else { libc::MAP_FIXED };
         // SAFETY: A new mapping at an address of the system's choosing has no preconditions, and the caller keeps the
         //         contract for a mapping in place of another.
@@ -42,8 +42,10 @@ mod system {
                 0,
             )
         };
-        assert_ne!(mapping, libc::MAP_FAILED, "mapping address space for a column failed");
-        // NB: The name tells the memory of columns apart in /proc/<pid>/smaps. A kernel that cannot name mappings
+        if mapping == libc::MAP_FAILED {
+            return None;
+        }
+        // NB: The name tells the memory of regions apart in /proc/<pid>/smaps. A kernel that cannot name mappings
         //     fails the call, which changes nothing.
         #[cfg(target_os = "linux")]
         // SAFETY: The range is the mapping made above, and the kernel copies the name.
@@ -58,54 +60,72 @@ mod system {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = name;
-        mapping
+        Some(NonNull::new(mapping.cast()).expect("no mapping is at address zero"))
     }
 
     /// Reserves `size` bytes of address space, which is no memory yet.
     pub fn reserve(size: usize, name: &CStr) -> NonNull<u8> {
+        try_reserve(size, name).expect("mapping address space for a region failed")
+    }
+
+    /// Reserves `size` bytes of address space, which is no memory yet, or returns `None` if the system has none left.
+    pub fn try_reserve(size: usize, name: &CStr) -> Option<NonNull<u8>> {
         // SAFETY: The address is null.
-        let mapping = unsafe { map_inaccessible(core::ptr::null_mut(), size, name) };
-        NonNull::new(mapping.cast()).expect("no mapping is at address zero")
+        unsafe { map_inaccessible(core::ptr::null_mut(), size, name) }
     }
 
     /// Makes a range memory that can be read and written. The memory holds zeros.
     ///
     /// # Safety
     ///
-    /// The range must be inside a mapping from `reserve()`, and not be memory already.
+    /// The range must be inside a reservation from `reserve()` or `try_reserve()`, and not be memory already.
     pub unsafe fn commit(address: NonNull<u8>, size: usize) {
         // SAFETY: The caller keeps the contract.
-        let result = unsafe { libc::mprotect(address.as_ptr().cast(), size, libc::PROT_READ | libc::PROT_WRITE) };
-        assert_eq!(result, 0, "the system has no memory for a column");
+        let committed = unsafe { try_commit(address, size) };
+        assert!(committed, "the system has no memory for a region");
+    }
+
+    /// Makes a range memory that can be read and written, as `commit()` does, or returns false if the system has
+    /// no memory for it.
+    ///
+    /// # Safety
+    ///
+    /// The range must be inside a reservation from `reserve()` or `try_reserve()`, and not be memory already.
+    pub unsafe fn try_commit(address: NonNull<u8>, size: usize) -> bool {
+        // SAFETY: The caller keeps the contract.
+        unsafe { libc::mprotect(address.as_ptr().cast(), size, libc::PROT_READ | libc::PROT_WRITE) == 0 }
     }
 
     /// Gives the memory of a range back to the system. The range stays reserved.
     ///
     /// # Safety
     ///
-    /// The range must be inside a mapping from `reserve()`, and nothing may read or write it until `commit()`.
+    /// The range must be inside a reservation from `reserve()` or `try_reserve()`, and nothing may read or write it
+    /// until it is committed again.
     pub unsafe fn decommit(address: NonNull<u8>, size: usize, name: &CStr) {
         // NB: A new mapping in place of the pages drops them at once on every Unix. Advice to the kernel either leaves
         //     the pages for it to take later, or is not the same call everywhere.
         // SAFETY: The caller keeps the contract.
-        unsafe { map_inaccessible(address.as_ptr().cast(), size, name) };
+        unsafe { map_inaccessible(address.as_ptr().cast(), size, name) }
+            .expect("giving the memory of a region back failed");
     }
 
-    /// Gives the address space of a mapping back.
+    /// Gives the address space of a reservation back.
     ///
     /// # Safety
     ///
-    /// `base` and `size` must be those of a mapping from `reserve()` that nothing uses anymore.
+    /// `base` and `size` must be those of a reservation from `reserve()` or `try_reserve()` that nothing uses
+    /// anymore.
     pub unsafe fn release(base: NonNull<u8>, size: usize) {
         // SAFETY: The caller keeps the contract.
         let result = unsafe { libc::munmap(base.as_ptr().cast(), size) };
-        assert_eq!(result, 0, "unmapping the address space of a column failed");
+        assert_eq!(result, 0, "unmapping the address space of a region failed");
     }
 }
 
 /// What the system does for a region. Addresses and sizes are multiples of the page size.
 #[cfg(all(windows, not(miri)))]
-mod system {
+pub(crate) mod system {
     use core::ffi::{CStr, c_void};
     use core::ptr::NonNull;
 
@@ -115,11 +135,25 @@ mod system {
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_GUARD: u32 = 0x100;
+
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        _allocation_base: *mut c_void,
+        _allocation_protect: u32,
+        _partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        _kind: u32,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn VirtualAlloc(address: *mut c_void, size: usize, allocation_type: u32, protect: u32) -> *mut c_void;
         fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+        fn VirtualQuery(address: *const c_void, information: *mut MemoryBasicInformation, length: usize) -> usize;
     }
 
     pub fn page_size() -> usize {
@@ -127,10 +161,14 @@ mod system {
     }
 
     /// Reserves `size` bytes of address space, which is no memory yet.
-    pub fn reserve(size: usize, _name: &CStr) -> NonNull<u8> {
+    pub fn reserve(size: usize, name: &CStr) -> NonNull<u8> {
+        try_reserve(size, name).expect("reserving address space for a region failed")
+    }
+
+    pub fn try_reserve(size: usize, _name: &CStr) -> Option<NonNull<u8>> {
         // SAFETY: A reservation at an address of the system's choosing has no preconditions.
         let base = unsafe { VirtualAlloc(core::ptr::null_mut(), size, MEM_RESERVE, PAGE_NOACCESS) };
-        NonNull::new(base.cast()).expect("reserving address space for a column failed")
+        NonNull::new(base.cast())
     }
 
     /// Makes a range memory that can be read and written. The memory holds zeros.
@@ -140,8 +178,38 @@ mod system {
     /// The range must be inside a reservation from `reserve()`, and not be memory already.
     pub unsafe fn commit(address: NonNull<u8>, size: usize) {
         // SAFETY: The caller keeps the contract.
-        let result = unsafe { VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!result.is_null(), "the system has no memory for a column");
+        let committed = unsafe { try_commit(address, size) };
+        assert!(committed, "the system has no memory for a region");
+    }
+
+    pub unsafe fn try_commit(address: NonNull<u8>, size: usize) -> bool {
+        unsafe { !VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE).is_null() }
+    }
+
+    pub unsafe fn try_commit_guard(address: NonNull<u8>, size: usize) -> bool {
+        unsafe { !VirtualAlloc(address.as_ptr().cast(), size, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() }
+    }
+
+    pub unsafe fn start_of_memory_up_to(low: NonNull<u8>, high: usize) -> usize {
+        let mut address = low.addr().get();
+        while address < high {
+            let mut information = core::mem::MaybeUninit::<MemoryBasicInformation>::uninit();
+            let information = unsafe {
+                let written = VirtualQuery(
+                    core::ptr::without_provenance(address),
+                    information.as_mut_ptr(),
+                    size_of::<MemoryBasicInformation>(),
+                );
+                assert_ne!(written, 0, "querying the memory of a region failed");
+                information.assume_init()
+            };
+            let end = information.base_address.addr() + information.region_size;
+            if end >= high && information.state == MEM_COMMIT && information.protect & PAGE_GUARD == 0 {
+                return address;
+            }
+            address = end;
+        }
+        high
     }
 
     /// Gives the memory of a range back to the system. The range stays reserved.
@@ -152,7 +220,7 @@ mod system {
     pub unsafe fn decommit(address: NonNull<u8>, size: usize, _name: &CStr) {
         // SAFETY: The caller keeps the contract.
         let result = unsafe { VirtualFree(address.as_ptr().cast(), size, MEM_DECOMMIT) };
-        assert_ne!(result, 0, "giving the memory of a column back failed");
+        assert_ne!(result, 0, "giving the memory of a region back failed");
     }
 
     /// Gives the address space of a reservation back.
@@ -163,7 +231,7 @@ mod system {
     pub unsafe fn release(base: NonNull<u8>, _size: usize) {
         // SAFETY: The caller keeps the contract.
         let result = unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
-        assert_ne!(result, 0, "releasing the address space of a column failed");
+        assert_ne!(result, 0, "releasing the address space of a region failed");
     }
 }
 

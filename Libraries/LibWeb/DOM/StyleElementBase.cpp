@@ -7,6 +7,7 @@
  */
 
 #include <AK/ScopeGuard.h>
+#include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -18,6 +19,7 @@
 #include <LibWeb/DOM/StyleElementBase.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventNames.h>
+#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/HTMLStyleElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -143,7 +145,7 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
         return;
     }
 
-    // 5. If the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked" when executed upon the style element, "style", and the style element's child text content, then return. [CSP]
+    // 5. If the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked" when executed upon element, "style", and element's child text content, then return. [CSP]
     auto child_text = style_element.child_text_content();
     if (ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(style_element, ContentSecurityPolicy::Directives::Directive::InlineType::Style, child_text.utf16_view()) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
         record_deferred_detachment();
@@ -171,14 +173,12 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
     //            Left at its default value.
     //        CSS rules
     //          Left uninitialized.
-    auto text_content = style_element.text_content();
-    auto text_content_view = text_content.has_value() ? text_content->utf16_view() : u""sv;
     auto media_attribute = style_element.attribute(HTML::AttributeNames::media);
     auto media_attribute_view = media_attribute.has_value() ? media_attribute->utf16_view() : u""sv;
     auto title_attribute = style_element.in_a_document_tree() ? style_element.attribute(HTML::AttributeNames::title) : Optional<Utf16String> {};
     m_style_sheet_scope = &style_element.document_or_shadow_root_style_scope();
     m_associated_css_style_sheet = m_style_sheet_scope->create_a_css_style_sheet(
-        text_content_view,
+        child_text.utf16_view(),
         &style_element,
         media_attribute_view,
         title_attribute.has_value() ? title_attribute.release_value() : Utf16String {},
@@ -259,12 +259,12 @@ void StyleElementBase::finished_loading_critical_subresources(AnyFailed any_fail
         if (success)
             element.dispatch_event(DOM::Event::create(
                 HTML::EventNames::load,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
         // 2. Otherwise, fire an event named error at element.
         else
             element.dispatch_event(DOM::Event::create(
                 HTML::EventNames::error,
-                HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(element))));
+                HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
         // NB: A load or error handler can replace the sheet and start blocking for its new resources.
         if (style_element_base->m_style_sheet_update_generation != style_sheet_update_generation)
             return;
@@ -367,12 +367,6 @@ void StyleElementBase::clear_associated_css_style_sheet_parser_blocking_state()
     m_associated_css_style_sheet_is_blocking_scripts = false;
 }
 
-// https://www.w3.org/TR/cssom/#dom-linkstyle-sheet
-CSS::CSSStyleSheet* StyleElementBase::cssom_sheet() const
-{
-    return m_associated_css_style_sheet ? &m_associated_css_style_sheet->cssom_sheet() : nullptr;
-}
-
 CSS::StyleSheetState* StyleElementBase::sheet()
 {
     // The sheet attribute must return the associated CSS style sheet for the node or null if there is no associated CSS style sheet.
@@ -386,38 +380,52 @@ CSS::StyleSheetState const* StyleElementBase::sheet() const
     return m_associated_css_style_sheet.ptr();
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#dom-style-disabled
-bool StyleElementBase::disabled()
-{
-    // 1. If this does not have an associated CSS style sheet, return false.
-    if (!sheet())
-        return false;
-
-    // 2. If this's associated CSS style sheet's disabled flag is set, return true.
-    if (sheet()->disabled())
-        return true;
-
-    // 3. Return false.
-    return false;
-}
-
-// https://html.spec.whatwg.org/multipage/semantics.html#dom-style-disabled
-void StyleElementBase::set_disabled(bool disabled)
-{
-    // 1. If this does not have an associated CSS style sheet, return.
-    if (!sheet())
-        return;
-
-    // 2. If the given value is true, set this's associated CSS style sheet's disabled flag.
-    //    Otherwise, unset this's associated CSS style sheet's disabled flag.
-    sheet()->set_disabled(disabled);
-}
-
-void StyleElementBase::visit_style_element_edges(JS::Cell::Visitor& visitor)
+void StyleElementBase::visit_style_element_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_associated_css_style_sheet);
     if (m_style_sheet_scope)
         visitor.visit(m_style_sheet_scope->node());
+}
+
+// The steps that the Rust implementation of LinkStyle and of the style elements runs in C++, as link_style.rs numbers
+// them.
+enum class LinkStyleSteps : u8 {
+    Sheet,
+    SheetDisabled,
+    SetSheetDisabled,
+};
+
+extern "C" {
+// Called by Bindings/Rust/src/css/link_style.rs.
+WEB_API FlatPtr web_link_style_steps(Node*, LinkStyleSteps, bool value);
+}
+
+// Returns the CSSStyleSheet of the associated CSS style sheet of the node, or null if there is none; 0 if a style
+// element has no associated CSS style sheet, 1 if its disabled flag is unset, or 2 if it is set; or sets or unsets that
+// flag of a style element's associated CSS style sheet, if it has one.
+FlatPtr web_link_style_steps(Node* node, LinkStyleSteps steps, bool value)
+{
+    switch (steps) {
+    case LinkStyleSteps::Sheet: {
+        CSS::StyleSheetState* sheet = nullptr;
+        if (auto* style_element = node->fast_as<StyleElementBase>())
+            sheet = style_element->sheet();
+        else
+            sheet = as<HTML::HTMLLinkElement>(*node).sheet().ptr();
+        return sheet ? bit_cast<FlatPtr>(&sheet->cssom_sheet()) : 0;
+    }
+    case LinkStyleSteps::SheetDisabled: {
+        auto const* sheet = node->fast_as<StyleElementBase>()->sheet();
+        if (!sheet)
+            return 0;
+        return sheet->disabled() ? 2 : 1;
+    }
+    case LinkStyleSteps::SetSheetDisabled:
+        if (auto* sheet = node->fast_as<StyleElementBase>()->sheet())
+            sheet->set_disabled(value);
+        return 0;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 template<>

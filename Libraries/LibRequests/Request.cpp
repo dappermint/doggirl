@@ -15,19 +15,29 @@
 
 namespace Requests {
 
-static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size)
-{
-    ArmedScopeGuard close_fd = [fd] {
-        (void)Core::System::close(fd);
-    };
+// Teardown waits for the outermost callback to return, as the code around it still uses the request's state.
+class Request::CallbackScope {
+public:
+    explicit CallbackScope(Request& request)
+        : m_request(request)
+    {
+        m_request->enter_callback();
+    }
 
+    ~CallbackScope() { m_request->leave_callback(); }
+
+private:
+    NonnullRefPtr<Request> m_request;
+};
+
+static Optional<Core::ImmutableBytes> map_body_file(Core::Handle file, u64 offset, u64 size)
+{
     if (!AK::is_within_range<off_t>(offset) || !AK::is_within_range<size_t>(size)) {
         dbgln("Request: Received body file outside mappable range");
         return {};
     }
 
-    close_fd.disarm();
-    auto payload = Core::ImmutableBytes::map_from_fd_range_and_close(fd, "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
+    auto payload = Core::ImmutableBytes::map_from_handle_range(move(file), "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
     if (payload.is_error()) {
         dbgln("Request: Failed to map body file: {}", payload.error());
         return {};
@@ -36,18 +46,19 @@ static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size
     return payload.release_value();
 }
 
-ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(int reader_fd)
+#if !defined(AK_OS_WINDOWS)
+ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(IPC::File reader)
 {
-#if defined(AK_OS_WINDOWS)
-    auto local_socket = TRY(Core::LocalSocket::adopt_fd(reader_fd));
-    auto notifier = local_socket->notifier();
-    VERIFY(notifier);
-    return adopt_own(*new ReadStream(move(local_socket), notifier.release_nonnull()));
-#else
+    auto reader_fd = reader.take_fd();
     auto file = TRY(Core::File::adopt_fd(reader_fd, Core::File::OpenMode::Read));
     auto notifier = Core::Notifier::construct(reader_fd, Core::Notifier::Type::Read);
     return adopt_own(*new ReadStream(move(file), move(notifier)));
+}
 #endif
+
+ReadStream::~ReadStream()
+{
+    m_notifier->close();
 }
 
 Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransferLeaseKey> transfer_lease)
@@ -57,11 +68,7 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
 {
 }
 
-Request::~Request()
-{
-    if (m_fd != -1 && !m_fd_is_owned_by_read_stream)
-        (void)Core::System::close(m_fd);
-}
+Request::~Request() = default;
 
 int Request::request_server_client_id() const
 {
@@ -80,7 +87,7 @@ bool Request::stop()
     auto on_stop = move(m_on_stop);
     auto teardown = move(on_teardown);
 
-    defer_teardown();
+    tear_down();
 
     if (had_active_request && on_stop)
         on_stop();
@@ -155,7 +162,7 @@ void Request::deliver_file_backed_payload()
     if (m_mode != Mode::Unbuffered || !has_file_backed_response_body())
         return;
 
-    NonnullRefPtr protector { *this };
+    CallbackScope scope { *this };
     auto payload = *m_internal_stream_data->file_backed_payload;
 
     while (!m_body_delivery_paused) {
@@ -197,10 +204,10 @@ void Request::schedule_file_backed_delivery()
     });
 }
 
-void Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
+void Request::set_response_pipe(Badge<Requests::RequestClient>, IPC::File response_pipe)
 {
-    VERIFY(m_fd == -1);
-    m_fd = fd;
+    VERIFY(!m_response_pipe.has_value() && !m_response_pipe_is_owned_by_read_stream);
+    m_response_pipe = move(response_pipe);
 
     if (m_internal_stream_data)
         attach_read_stream();
@@ -209,11 +216,11 @@ void Request::set_request_fd(Badge<Requests::RequestClient>, int fd)
 void Request::attach_read_stream()
 {
     VERIFY(m_internal_stream_data);
-    if (m_fd == -1 || m_fd_is_owned_by_read_stream)
+    if (!m_response_pipe.has_value())
         return;
 
-    auto read_stream = MUST(ReadStream::create(m_fd));
-    m_fd_is_owned_by_read_stream = true;
+    auto read_stream = MUST(ReadStream::create(m_response_pipe.release_value()));
+    m_response_pipe_is_owned_by_read_stream = true;
     auto notifier = read_stream->notifier();
     notifier->on_activation = move(m_internal_stream_data->read_notifier->on_activation);
     notifier->set_enabled(!m_body_delivery_paused);
@@ -221,9 +228,9 @@ void Request::attach_read_stream()
     m_internal_stream_data->read_stream = move(read_stream);
 }
 
-void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value()) {
         if (m_internal_stream_data)
             m_body_delivery_error = NetworkError::CacheReadFailed;
@@ -244,9 +251,9 @@ void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 
     deliver_file_backed_payload();
 }
 
-void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value())
         return;
 
@@ -259,6 +266,7 @@ void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, int f
     if (!m_internal_stream_data)
         return;
 
+    CallbackScope scope { *this };
     m_internal_stream_data->cached_payload = payload.release_value();
     if (m_internal_stream_data->on_cached_body_available)
         m_internal_stream_data->on_cached_body_available(*m_internal_stream_data->cached_payload);
@@ -326,6 +334,7 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
 {
     m_finished = true;
 
+    CallbackScope scope { *this };
     auto effective_network_error = m_body_delivery_error.has_value() ? m_body_delivery_error : network_error;
     if (on_finish)
         on_finish(total_size, timing_info, effective_network_error);
@@ -335,36 +344,63 @@ void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRef
 {
     m_response_url = move(url);
     m_http_version = move(http_version);
+    CallbackScope scope { *this };
     if (on_headers_received)
         on_headers_received(move(response_headers), response_code, reason_phrase, cache_state);
 }
 
 void Request::did_transfer(Badge<RequestClient>)
 {
+    tear_down_and_report(TeardownReason::Transferred);
+}
+
+void Request::tear_down_and_report(TeardownReason reason)
+{
     m_transfer_lease.clear();
     auto on_stop = move(m_on_stop);
     auto teardown = move(on_teardown);
 
-    defer_teardown();
+    tear_down();
 
     if (on_stop)
         on_stop();
     if (teardown)
-        teardown(TeardownReason::Transferred);
+        teardown(reason);
 }
 
-void Request::defer_teardown()
+void Request::tear_down()
 {
     if (m_internal_stream_data && m_internal_stream_data->read_notifier)
         m_internal_stream_data->read_notifier->set_enabled(false);
     m_mode = Mode::Unknown;
-    Core::deferred_invoke([self = NonnullRefPtr(*this)] {
-        self->on_headers_received = nullptr;
-        self->on_finish = nullptr;
-        self->on_upload_progress = nullptr;
-        self->m_internal_buffered_data = nullptr;
-        self->m_internal_stream_data = nullptr;
-    });
+    if (m_callback_depth > 0) {
+        m_teardown_pending = true;
+        return;
+    }
+    finish_teardown();
+}
+
+void Request::finish_teardown()
+{
+    m_teardown_pending = false;
+    on_headers_received = nullptr;
+    on_finish = nullptr;
+    on_upload_progress = nullptr;
+    m_internal_buffered_data = nullptr;
+    m_internal_stream_data = nullptr;
+}
+
+void Request::enter_callback()
+{
+    ++m_callback_depth;
+}
+
+void Request::leave_callback()
+{
+    VERIFY(m_callback_depth > 0);
+    --m_callback_depth;
+    if (m_callback_depth == 0 && m_teardown_pending)
+        finish_teardown();
 }
 
 void Request::set_up_internal_stream_data(DataReceived on_data_available)
@@ -373,7 +409,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
     m_internal_stream_data = make<InternalStreamData>();
     m_internal_stream_data->on_data_available = move(on_data_available);
-    m_internal_stream_data->read_notifier = Core::Notifier::construct(fd(), Core::Notifier::Type::Read);
+    m_internal_stream_data->read_notifier = Core::Notifier::construct(Core::Notifier::Kind::Pipe, Core::Handle {}, Core::Notifier::Type::Read);
     m_internal_stream_data->read_notifier->set_enabled(!m_body_delivery_paused);
     attach_read_stream();
 
@@ -409,7 +445,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
             m_on_stop = nullptr;
             on_teardown = nullptr;
             user_on_finish(m_internal_stream_data->total_size, m_internal_stream_data->timing_info, m_internal_stream_data->network_error);
-            defer_teardown();
+            tear_down();
         }
     };
 
@@ -428,7 +464,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         if (!m_internal_stream_data || !m_internal_stream_data->read_stream)
             return;
 
-        NonnullRefPtr protector { *this };
+        CallbackScope scope { *this };
 
         if (buffer.is_empty())
             buffer.resize(buffer_size);
@@ -455,7 +491,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
             m_internal_stream_data->delivered_size += read_bytes.size();
             m_internal_stream_data->on_data_available(ResponseData::from_bytes(read_bytes));
-            if (!m_internal_stream_data || !m_internal_stream_data->read_stream)
+            if (m_mode == Mode::Unknown || !m_internal_stream_data->read_stream)
                 return;
             account_body_delivery(read_bytes.size());
             if (m_body_delivery_paused)

@@ -1,9 +1,9 @@
 
 // https://w3c.github.io/webrtc-pc/#rtctrackevent
 
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface RTCTrackEvent : Event {
-    [FIXME] constructor(DOMString type, RTCTrackEventInit eventInitDict);
+    constructor(DOMString type, RTCTrackEventInit eventInitDict);
     readonly attribute RTCRtpReceiver receiver;
     readonly attribute MediaStreamTrack track;
     [SameObject] readonly attribute FrozenArray<MediaStream> streams;
@@ -11,10 +11,8 @@ interface RTCTrackEvent : Event {
 };
 
 dictionary RTCTrackEventInit : EventInit {
-    // FIXME: spec types are RTCRtpReceiver / MediaStreamTrack /
-    //        sequence<MediaStream> / RTCRtpTransceiver respectively.
-    required object receiver;
-    required object track;
-    sequence<object> streams = [];
-    required object transceiver;
+    required RTCRtpReceiver receiver;
+    required MediaStreamTrack track;
+    sequence<MediaStream> streams = [];
+    required RTCRtpTransceiver transceiver;
 };

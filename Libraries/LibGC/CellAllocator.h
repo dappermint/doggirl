@@ -187,6 +187,7 @@ public:
     bool is_conditional_destructor() const { return m_descriptor.is_conditional_destructor(); }
     bool is_conditional_finalize() const { return m_descriptor.is_conditional_finalize(); }
     bool is_local_block(HeapBlock const&) const;
+    bool has_local_block() const;
     bool has_blocks_pending_sweep() const;
 
     IntrusiveListNode<CellAllocator> m_list_node;

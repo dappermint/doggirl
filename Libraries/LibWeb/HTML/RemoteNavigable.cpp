@@ -7,6 +7,8 @@
 #include <AK/NeverDestroyed.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/HTMLEmbedElement.h>
+#include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/PreparedNavigationDescriptor.h>
@@ -95,8 +97,7 @@ void RemoteNavigable::replace_child(Navigable& child, GC::Ref<Navigable> replace
 GC::Ptr<WindowProxy> RemoteNavigable::active_window_proxy()
 {
     if (!m_window_proxy) {
-        m_window_proxy = WindowProxy::create(vm().empty_realm());
-        m_window_proxy->set_window(active_window());
+        m_window_proxy = WindowProxy::create(active_window());
     }
     return m_window_proxy;
 }
@@ -160,6 +161,7 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 {
     auto was_delaying_the_load_event_of_its_container = m_replicated_state.delays_the_load_event_of_its_container;
     auto previous_compositor_context_id = m_replicated_state.compositor_context_id;
+    auto previous_natural_size = m_replicated_state.natural_size_of_active_document;
     m_replicated_state = move(state);
     DOM::Document::invalidate_full_activity();
 
@@ -182,6 +184,17 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
     }
     if (was_delaying_the_load_event_of_its_container != m_replicated_state.delays_the_load_event_of_its_container)
         container->document().schedule_html_parser_end_check();
+    if (previous_natural_size != m_replicated_state.natural_size_of_active_document)
+        give_natural_size_to_container();
+}
+
+void RemoteNavigable::give_natural_size_to_container()
+{
+    auto container = this->container();
+    if (auto* embed = as_if<HTMLEmbedElement>(container.ptr()))
+        embed->set_natural_size_of_content_document(m_replicated_state.natural_size_of_active_document);
+    else if (auto* object = as_if<HTMLObjectElement>(container.ptr()))
+        object->set_natural_size_of_content_document(m_replicated_state.natural_size_of_active_document);
 }
 
 ReplicatedContainerState RemoteNavigable::container_state() const
@@ -202,11 +215,6 @@ bool RemoteNavigable::is_script_closable() const
 
     return m_replicated_state.top_level_is_created_by_web_content
         || m_replicated_state.top_level_session_history_entry_count == 1;
-}
-
-bool RemoteNavigable::has_session_history_entry_and_ready_for_navigation() const
-{
-    return m_replicated_state.has_session_history_entry_and_ready_for_navigation;
 }
 
 bool RemoteNavigable::delays_the_load_event_of_its_container() const
@@ -240,7 +248,7 @@ WebIDL::ExceptionOr<void> RemoteNavigable::continue_navigation_in_active_documen
     auto fetch_client = settings_object_of_fetch_client(navigation.source_snapshot_params->fetch_client);
     if (!fetch_client)
         return {};
-    auto& source_document = window_from_global_object(fetch_client->global_object())->associated_document();
+    auto& source_document = as_if<HTML::Window>(fetch_client->global_object_impl())->associated_document();
     auto source_navigable = source_document.navigable();
     if (!source_navigable)
         return {};

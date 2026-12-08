@@ -30,8 +30,7 @@ class HTMLImageElement final
     : public HTMLElement
     , public LazyLoadingElement<HTMLImageElement>
     , public Layout::ImageProvider
-    , public DOM::ViewportClient
-    , public DecodedImageData::Client {
+    , public DOM::ViewportClient {
     WEB_WRAPPABLE(HTMLImageElement, HTMLElement);
     LAZY_LOADING_ELEMENT(HTMLImageElement);
 
@@ -43,6 +42,20 @@ public:
     virtual ~HTMLImageElement() override;
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
+    // NB: The local names that attribute_changed() acts on beyond those of HTMLElement. libweb_rust leaves out the call
+    //     for a name that neither it nor a base class acts on, see GC::CellConstructionHook in DOM/Node.h, so a name
+    //     the override starts to act on must be added here.
+    static constexpr auto own_attribute_change_step_names = to_array<StringView>({
+        "alt"sv,
+        "crossorigin"sv,
+        "decoding"sv,
+        "loading"sv,
+        "referrerpolicy"sv,
+        "sizes"sv,
+        "src"sv,
+        "srcset"sv,
+        "usemap"sv,
+    });
 
     Optional<Utf16String> alternative_text() const override
     {
@@ -73,7 +86,6 @@ public:
     Utf16String current_src() const;
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
-    GC::Ref<WebIDL::Promise> decode() const;
     void decode(GC::Ref<WebIDL::Promise>) const;
 
     GC::Ptr<HTMLMapElement> associated_map_element();
@@ -143,6 +155,8 @@ private:
     virtual void inserted() override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<DOM::Node> old_ancestor) override;
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
+    virtual bool needs_preparation_for_style_computation() const override;
+    virtual void prepare_for_style_computation() override;
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attributes
     virtual bool supports_dimension_attributes() const override { return true; }
@@ -171,8 +185,8 @@ private:
     void set_needs_layout_update_or_repaint_after_image_data_change();
     void record_box_kind();
 
-    virtual void decoded_image_data_did_update() override;
-    virtual bool decoded_image_data_may_be_rendered() const override { return has_layout_box(); }
+    // ^Layout::ImageProvider
+    virtual DOM::Element const* element_showing_image() const override { return this; }
 
     Optional<DOM::DocumentLoadEventDelayer> m_load_event_delayer;
 

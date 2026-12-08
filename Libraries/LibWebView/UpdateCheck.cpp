@@ -7,7 +7,6 @@
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
 #include <AK/CharacterTypes.h>
-#include <AK/GenericShorthands.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -42,10 +41,6 @@ static constexpr auto longest_timer_wait = AK::Duration::from_seconds(24 * 60 * 
 
 // Restarting Ladybird soon after a check does not check again.
 static constexpr auto shortest_wait_before_check_at_start = AK::Duration::from_seconds(5 * 60);
-
-// The system updates a package by itself, so an automatic check only reminds the user of a release that the system has
-// left uninstalled for this long.
-static constexpr auto package_update_grace_period = AK::Duration::from_seconds(14 * 24 * 60 * 60);
 
 static constexpr i64 STATE_VERSION = 1;
 static constexpr auto VERSION_KEY = "version"sv;
@@ -119,21 +114,14 @@ static Optional<String> current_windows_version()
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 
 // releases.json names architectures the way that each kind of package does.
-static Optional<StringView> architecture_name(InstallMethod install_method, Architecture architecture)
+static Optional<StringView> architecture_name(InstallMethodTraits const& install_method, Architecture architecture)
 {
-    if (architecture == Architecture::Other)
-        return {};
-
-    switch (install_method) {
-    case InstallMethod::MacOSApp:
-        return architecture == Architecture::AArch64 ? "arm64"sv : "x86_64"sv;
-    case InstallMethod::DEB:
-        return architecture == Architecture::AArch64 ? "arm64"sv : "amd64"sv;
-    case InstallMethod::RPM:
-    case InstallMethod::Flatpak:
-    case InstallMethod::AppImage:
-        return architecture == Architecture::AArch64 ? "aarch64"sv : "x86_64"sv;
-    case InstallMethod::Source:
+    switch (architecture) {
+    case Architecture::X86_64:
+        return install_method.x86_64_name;
+    case Architecture::AArch64:
+        return install_method.aarch64_name;
+    case Architecture::Other:
         return {};
     }
     VERIFY_NOT_REACHED();
@@ -146,9 +134,10 @@ static bool contains_string(Optional<JsonArray const&> array, StringView string)
     });
 }
 
+// A system without a version_id, such as Arch Linux, is a rolling release that installs the package on any version.
 static bool repository_installs_on(Optional<JsonObject const&> repository, SystemDescription const& system, StringView architecture)
 {
-    if (!repository.has_value() || !system.os_release.id.has_value() || !system.os_release.version_id.has_value())
+    if (!repository.has_value() || !system.os_release.id.has_value())
         return false;
 
     auto systems = repository->get_array("systems"sv);
@@ -157,9 +146,11 @@ static bool repository_installs_on(Optional<JsonObject const&> repository, Syste
             return false;
         auto const& entry = value.as_object();
         auto id = entry.get_string("id"sv);
-        auto version_id = entry.get_string("version_id"sv);
-        return id.has_value() && *id == *system.os_release.id && version_id.has_value() && *version_id == *system.os_release.version_id
-            && contains_string(entry.get_array("architectures"sv), architecture);
+        if (!id.has_value() || *id != *system.os_release.id)
+            return false;
+        if (auto version_id = entry.get_string("version_id"sv); version_id.has_value() && version_id != system.os_release.version_id)
+            return false;
+        return contains_string(entry.get_array("architectures"sv), architecture);
     });
 }
 
@@ -178,9 +169,12 @@ static bool runs_on_macos_version(JsonObject const& download, Optional<String> c
 
 static bool release_installs_on(JsonObject const& release, SystemDescription const& system)
 {
-    auto architecture = architecture_name(system.install_method, system.architecture);
+    auto const& install_method = install_method_traits(system.install_method);
+    auto architecture = architecture_name(install_method, system.architecture);
     auto downloads = release.get_array("downloads"sv);
-    auto repositories = release.get_object("repositories"sv);
+    Optional<JsonObject const&> repository;
+    if (auto repositories = release.get_object("repositories"sv); repositories.has_value() && install_method.repository.has_value())
+        repository = repositories->get_object(*install_method.repository);
 
     auto has_download = [&](auto matches) {
         return downloads.has_value() && any_of(downloads->values(), [&](JsonValue const& value) {
@@ -189,28 +183,22 @@ static bool release_installs_on(JsonObject const& release, SystemDescription con
     };
 
     switch (system.install_method) {
-    case InstallMethod::MacOSApp:
-        return architecture.has_value() && has_download([&](JsonObject const& download) {
-            return download.get_string("platform"sv) == "macOS"sv && download.get_string("architecture"sv) == *architecture
-                && runs_on_macos_version(download, system.macos_version);
-        });
-    case InstallMethod::DEB:
-        return architecture.has_value() && repositories.has_value()
-            && repository_installs_on(repositories->get_object("apt"sv), system, *architecture);
-    case InstallMethod::RPM:
-        return architecture.has_value() && repositories.has_value()
-            && repository_installs_on(repositories->get_object("rpm"sv), system, *architecture);
-    case InstallMethod::Flatpak: {
-        if (!architecture.has_value() || !repositories.has_value())
-            return false;
-        auto flatpak = repositories->get_object("flatpak"sv);
-        return flatpak.has_value() && contains_string(flatpak->get_array("architectures"sv), *architecture);
-    }
     case InstallMethod::AppImage:
         return architecture.has_value() && has_download([&](JsonObject const& download) {
             auto name = download.get_string("name"sv);
             return download.get_string("platform"sv) == "Linux"sv && download.get_string("architecture"sv) == *architecture
                 && name.has_value() && name->bytes_as_string_view().ends_with(".AppImage"sv);
+        });
+    case InstallMethod::DEB:
+    case InstallMethod::Pacman:
+    case InstallMethod::RPM:
+        return architecture.has_value() && repository_installs_on(repository, system, *architecture);
+    case InstallMethod::Flatpak:
+        return architecture.has_value() && repository.has_value() && contains_string(repository->get_array("architectures"sv), *architecture);
+    case InstallMethod::MacOSApp:
+        return architecture.has_value() && has_download([&](JsonObject const& download) {
+            return download.get_string("platform"sv) == "macOS"sv && download.get_string("architecture"sv) == *architecture
+                && runs_on_macos_version(download, system.macos_version);
         });
     case InstallMethod::Source:
         return has_download([](JsonObject const& download) { return download.get_string("platform"sv) == "source"sv; });
@@ -218,7 +206,7 @@ static bool release_installs_on(JsonObject const& release, SystemDescription con
     VERIFY_NOT_REACHED();
 }
 
-ErrorOr<Optional<String>> newest_release_for_system(StringView releases_json, SystemDescription const& system, Optional<UnixDateTime> published_before)
+ErrorOr<Optional<String>> newest_release_for_system(StringView releases_json, SystemDescription const& system)
 {
     auto json = TRY(JsonValue::from_string(releases_json));
     if (!json.is_object())
@@ -239,11 +227,6 @@ ErrorOr<Optional<String>> newest_release_for_system(StringView releases_json, Sy
         auto parsed_version = parse_version(*version);
         if (!parsed_version.has_value() || !release_installs_on(release, system))
             continue;
-        if (published_before.has_value()) {
-            auto published = UnixDateTime::parse("%Y-%m-%dT%H:%M:%SZ"sv, release.get_string("published"sv).value_or({}), true);
-            if (!published.has_value() || *published > *published_before)
-                continue;
-        }
         if (!newest.has_value() || compare_versions(*parsed_version, newest_version) > 0) {
             newest = *version;
             newest_version = parsed_version.release_value();
@@ -332,7 +315,7 @@ static ByteString update_check_header(SystemDescription const& system, StringVie
     else if (system.architecture == Architecture::AArch64)
         append_member(builder, "arch"sv, "aarch64"sv);
 
-    append_member(builder, "pkg"sv, install_method_name(system.install_method));
+    append_member(builder, "pkg"sv, install_method_traits(system.install_method).name);
     if (counted._new)
         append_member(builder, "new"sv, {});
     if (counted.day)
@@ -598,9 +581,7 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
     auto triggers = move(m_waiting_triggers);
 
     auto system = describe_current_system();
-    auto is_package = first_is_one_of(system.install_method, InstallMethod::DEB, InstallMethod::RPM, InstallMethod::Flatpak);
     Optional<String> newest;
-    Optional<String> overdue;
     auto succeeded = false;
     if (payload.is_error()) {
         warnln("Unable to check for updates: {}", payload.error());
@@ -608,7 +589,6 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
         warnln("Unable to check for updates: {}", release.error());
     } else {
         newest = release.release_value();
-        overdue = is_package ? MUST(newest_release_for_system(payload.value(), system, UnixDateTime::now() - package_update_grace_period)) : newest;
         succeeded = true;
     }
 
@@ -622,14 +602,11 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
         write_state(state);
     }
 
-    // An automatic check of a package reminds the user once a release has gone uninstalled for the grace period, and then
-    // names the newest release, as that is the one that the system's updater installs.
     for (auto trigger : triggers) {
         UpdateCheckResult result;
-        auto outdated_by = trigger == UpdateCheckTrigger::Automatic ? overdue : newest;
         if (!succeeded)
             result.kind = UpdateCheckResult::Kind::Failed;
-        else if (outdated_by.has_value() && (trigger == UpdateCheckTrigger::Debug || is_newer_version(*outdated_by, BROWSER_VERSION ""sv)))
+        else if (newest.has_value() && (trigger == UpdateCheckTrigger::Debug || is_newer_version(*newest, BROWSER_VERSION ""sv)))
             result = { .kind = UpdateCheckResult::Kind::UpdateAvailable, .update = AvailableUpdate { *newest, system.install_method } };
         else
             result.kind = UpdateCheckResult::Kind::UpToDate;

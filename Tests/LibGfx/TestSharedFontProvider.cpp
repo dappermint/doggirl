@@ -38,13 +38,13 @@ static IPC::File copy_bytes_to_file(ReadonlyBytes bytes)
 {
     auto buffer = MUST(Core::AnonymousBuffer::create_with_size(bytes.size()));
     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
-    return MUST(IPC::File::clone_fd(buffer.fd()));
+    return IPC::File::adopt_handle(MUST(buffer.handle().duplicate()));
 }
 
 static NonnullOwnPtr<Core::MappedFile> map_bytes(ReadonlyBytes bytes)
 {
     auto file = copy_bytes_to_file(bytes);
-    return MUST(Core::MappedFile::map_from_fd_range_and_close(file.take_fd(), "font catalog test"sv, 0, bytes.size()));
+    return MUST(Core::MappedFile::map_from_shared_memory(file.take_handle(), "font catalog test"sv, bytes.size()));
 }
 
 static ByteBuffer make_catalog()
@@ -123,11 +123,11 @@ TEST_CASE(opens_catalog_faces_lazily_and_caches_them)
     auto provider = MUST(Gfx::SharedFontProvider::create(map_bytes(catalog), 9, move(callbacks)));
     EXPECT_EQ(open_count, 0u);
 
-    auto first_font = provider->get_font("Brokered Test"_fly_string, 12, 400, Gfx::FontWidth::Normal, 0);
+    auto first_font = provider->get_font("Brokered Test"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0);
     EXPECT(first_font);
     EXPECT_EQ(open_count, 1u);
 
-    auto second_font = provider->get_font("Brokered Test"_fly_string, 16, 400, Gfx::FontWidth::Normal, 0);
+    auto second_font = provider->get_font("Brokered Test"_utf16_fly_string, 16, 400, Gfx::FontWidth::Normal, 0);
     EXPECT(second_font);
     EXPECT_EQ(open_count, 1u);
 
@@ -148,8 +148,8 @@ TEST_CASE(negatively_caches_failed_catalog_face_opens)
     };
 
     auto provider = MUST(Gfx::SharedFontProvider::create(map_bytes(catalog), 9, move(callbacks)));
-    EXPECT(!provider->get_font("Brokered Test"_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
-    EXPECT(!provider->get_font("Brokered Test"_fly_string, 16, 400, Gfx::FontWidth::Normal, 0));
+    EXPECT(!provider->get_font("Brokered Test"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
+    EXPECT(!provider->get_font("Brokered Test"_utf16_fly_string, 16, 400, Gfx::FontWidth::Normal, 0));
     EXPECT_EQ(open_count, 1u);
 }
 
@@ -172,7 +172,7 @@ TEST_CASE(empty_catalog_preserves_platform_broker_fallback)
 
     provider = Gfx::SharedFontProvider::create_empty(9, move(callbacks));
     EXPECT(!provider.is_error());
-    auto font = provider.value()->get_font("Platform Alias"_fly_string, 12, 400, Gfx::FontWidth::Normal, 0);
+    auto font = provider.value()->get_font("Platform Alias"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0);
     EXPECT(font);
     EXPECT_EQ(match_count, 1u);
 
@@ -195,7 +195,7 @@ TEST_CASE(catalog_file_factory_preserves_callbacks_during_fallback)
     auto file = copy_bytes_to_file(malformed);
     auto provider = MUST(Gfx::SharedFontProvider::create_from_catalog_file_or_empty(move(file), malformed.size(), 9, move(callbacks)));
 
-    EXPECT(provider->get_font("Platform Alias"_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
+    EXPECT(provider->get_font("Platform Alias"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
     EXPECT_EQ(match_count, 1u);
 }
 
@@ -210,7 +210,7 @@ TEST_CASE(catalog_file_factory_handles_mapping_failure)
 
     auto provider = MUST(Gfx::SharedFontProvider::create_from_catalog_file_or_empty({}, 1, 9, move(callbacks)));
 
-    EXPECT(provider->get_font("Platform Alias"_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
+    EXPECT(provider->get_font("Platform Alias"_utf16_fly_string, 12, 400, Gfx::FontWidth::Normal, 0));
     EXPECT_EQ(match_count, 1u);
 }
 
@@ -222,7 +222,7 @@ TEST_CASE(unknown_width_uses_normal_variation_width)
     };
 
     auto provider = MUST(Gfx::SharedFontProvider::create_empty(9, move(callbacks)));
-    auto font = provider->get_font("Platform Alias"_fly_string, 12, 400, 99, 0);
+    auto font = provider->get_font("Platform Alias"_utf16_fly_string, 12, 400, 99, 0);
     EXPECT(font);
 
     auto variation_width = font->variation_settings().axes.get(Gfx::FourCC("wdth"));
@@ -234,7 +234,7 @@ TEST_CASE(caches_code_point_fallback_matches_and_misses)
 {
     size_t match_count = 0;
     Gfx::SharedFontProviderCallbacks callbacks;
-    callbacks.match_font_for_code_point = [&](u32 code_point, u16, u16, u8, bool) {
+    callbacks.match_font_for_code_point = [&](u32 code_point, String const&, u16, u16, u8, bool) {
         ++match_count;
         if (code_point == 'A')
             return open_test_font(94);
@@ -242,16 +242,16 @@ TEST_CASE(caches_code_point_fallback_matches_and_misses)
     };
 
     auto provider = MUST(Gfx::SharedFontProvider::create_empty(9, move(callbacks)));
-    EXPECT(provider->get_font_for_code_point('A', 12, 400, Gfx::FontWidth::Normal, 0, false));
-    EXPECT(provider->get_font_for_code_point('A', 16, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(provider->get_font_for_code_point('A', {}, 12, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(provider->get_font_for_code_point('A', {}, 16, 400, Gfx::FontWidth::Normal, 0, false));
     EXPECT_EQ(match_count, 1u);
 
-    EXPECT(!provider->get_font_for_code_point('B', 12, 400, Gfx::FontWidth::Normal, 0, false));
-    EXPECT(!provider->get_font_for_code_point('B', 16, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(!provider->get_font_for_code_point('B', {}, 12, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(!provider->get_font_for_code_point('B', {}, 16, 400, Gfx::FontWidth::Normal, 0, false));
     EXPECT_EQ(match_count, 2u);
 
-    EXPECT(provider->get_font_for_code_point('A', 12, 700, Gfx::FontWidth::Normal, 0, false));
-    EXPECT(provider->get_font_for_code_point('A', 12, 400, Gfx::FontWidth::Normal, 0, true));
+    EXPECT(provider->get_font_for_code_point('A', {}, 12, 700, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(provider->get_font_for_code_point('A', {}, 12, 400, Gfx::FontWidth::Normal, 0, true));
     EXPECT_EQ(match_count, 4u);
 }
 
@@ -261,13 +261,13 @@ TEST_CASE(opens_platform_fonts_by_name_in_process)
     // A platform font is opened by its PostScript name in the client, and every Mac has Helvetica.
     size_t match_count = 0;
     Gfx::SharedFontProviderCallbacks callbacks;
-    callbacks.match_font_for_code_point = [&](u32, u16, u16, u8, bool) {
+    callbacks.match_font_for_code_point = [&](u32, String const&, u16, u16, u8, bool) {
         ++match_count;
         return platform_test_font(96, "Helvetica"_string);
     };
 
     auto provider = MUST(Gfx::SharedFontProvider::create_empty(9, move(callbacks)));
-    auto font = provider->get_font_for_code_point('A', 12, 400, Gfx::FontWidth::Normal, 0, false);
+    auto font = provider->get_font_for_code_point('A', {}, 12, 400, Gfx::FontWidth::Normal, 0, false);
     EXPECT(font);
     EXPECT_EQ(font->typeface().postscript_name(), "Helvetica"_string);
     auto identifier = font->typeface().system_font_identifier();
@@ -284,14 +284,14 @@ TEST_CASE(negatively_caches_platform_fonts_that_do_not_open)
 {
     size_t match_count = 0;
     Gfx::SharedFontProviderCallbacks callbacks;
-    callbacks.match_font_for_code_point = [&](u32, u16, u16, u8, bool) {
+    callbacks.match_font_for_code_point = [&](u32, String const&, u16, u16, u8, bool) {
         ++match_count;
         return platform_test_font(97, "Ladybird-NoSuchFont"_string);
     };
 
     auto provider = MUST(Gfx::SharedFontProvider::create_empty(9, move(callbacks)));
-    EXPECT(!provider->get_font_for_code_point('A', 12, 400, Gfx::FontWidth::Normal, 0, false));
-    EXPECT(!provider->get_font_for_code_point('A', 16, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(!provider->get_font_for_code_point('A', {}, 12, 400, Gfx::FontWidth::Normal, 0, false));
+    EXPECT(!provider->get_font_for_code_point('A', {}, 16, 400, Gfx::FontWidth::Normal, 0, false));
     EXPECT_EQ(match_count, 1u);
 }
 
@@ -348,13 +348,13 @@ TEST_CASE(path_provider_finds_a_symbol_face_last)
     Gfx::PathFontProvider provider;
     provider.load_all_fonts_from_uri(MUST(String::formatted("file://{}/Tests/LibGfx/test-inputs/fonts", LADYBIRD_SOURCE_DIR)));
 
-    auto font = provider.get_font("Symbol Face Test"_fly_string, 12, 400, 5, 0);
+    auto font = provider.get_font("Symbol Face Test"_utf16_fly_string, 12, 400, 5, 0);
     EXPECT(font);
     if (font)
         EXPECT_EQ(font->typeface().collection_index(), 1u);
 
     Vector<u32> indices;
-    provider.for_each_typeface_with_family_name("Symbol Face Test"_fly_string, [&](Gfx::Typeface const& typeface) {
+    provider.for_each_typeface_with_family_name("Symbol Face Test"_utf16_fly_string, [&](Gfx::Typeface const& typeface) {
         indices.append(typeface.collection_index());
     });
     EXPECT_EQ(indices, (Vector<u32> { 1, 0 }));

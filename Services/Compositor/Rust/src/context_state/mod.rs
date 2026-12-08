@@ -45,7 +45,7 @@ use libcompositing_rust::scrolling::*;
 use libcompositing_rust::time::{Duration, MonotonicTime};
 use libcompositing_rust::visual_context::VisualContextTree;
 use libcompositing_rust::visual_context::{ClipNodeData, EffectNodeData};
-use libgfx_rust::{FloatPoint, IntRect, IntSize, Orientation};
+use libgfx_rust::{FloatPoint, FloatSize, IntRect, IntSize, Orientation};
 use scroller_moves::{ScrollerMoveCause, VisualViewportMoveCause};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -96,8 +96,7 @@ impl ContextUpdateResult {
     }
 }
 
-/// A step of a wheel gesture at a position in this context's device pixels. The delta is in CSS pixels, with the axes
-/// already swapped for Shift.
+/// A step of a wheel gesture at a position in this context's device pixels. The delta is in CSS pixels.
 pub struct WheelStep {
     pub position: FloatPoint,
     pub delta_in_css_pixels: FloatPoint,
@@ -174,6 +173,8 @@ pub struct ScrollCapabilities {
     pub scrolls_elastically: bool,
     pub scrollbar_track_press_jumps: bool,
     pub scrollbars_always_shown: bool,
+    // Whether user scrolls jump to their destinations rather than animating there, as reduced motion asks.
+    pub user_scrolls_jump: bool,
     pub touchpad_gesture_end: TouchpadGestureEnd,
 }
 
@@ -184,6 +185,7 @@ impl Default for ScrollCapabilities {
             scrolls_elastically: false,
             scrollbar_track_press_jumps: false,
             scrollbars_always_shown: false,
+            user_scrolls_jump: false,
             touchpad_gesture_end: TouchpadGestureEnd::AfterIdleDelay,
         }
     }
@@ -343,11 +345,13 @@ pub struct ContextState {
     scrollbar_press_scroll_operation: Option<AsyncScrollOperationID>,
     scrollbar_paging: Option<ScrollbarPaging>,
     scrollbar_track_press_jumps: bool,
+    user_scrolls_jump: bool,
     presentation_synthesizes_scroll_momentum: bool,
     scrollbar_paging_timer_is_armed: bool,
     pointer_in_nested_contexts: PointerInNestedContexts,
     pointer_position: Option<FloatPoint>,
     animated_content_was_under_pointer: bool,
+    reported_raster_scale_of_embedding: Option<f64>,
     scroll_fling_controller: ScrollFlingController,
     last_reported_scroll_momentum_step: Option<MouseEvent>,
     reported_scroll_momentum_was_interrupted: bool,
@@ -447,11 +451,13 @@ impl ContextState {
             scrollbar_press_scroll_operation: Default::default(),
             scrollbar_paging: Default::default(),
             scrollbar_track_press_jumps: Default::default(),
+            user_scrolls_jump: Default::default(),
             presentation_synthesizes_scroll_momentum: Default::default(),
             scrollbar_paging_timer_is_armed: Default::default(),
             pointer_in_nested_contexts: Default::default(),
             pointer_position: Default::default(),
             animated_content_was_under_pointer: Default::default(),
+            reported_raster_scale_of_embedding: None,
             scroll_fling_controller: Default::default(),
             last_reported_scroll_momentum_step: Default::default(),
             reported_scroll_momentum_was_interrupted: Default::default(),
@@ -465,6 +471,22 @@ impl ContextState {
     }
     pub fn web_content_client_id(&self) -> WebContentClientId {
         self.web_content_client_id
+    }
+    /// Tells the main thread the scale the parent of a nested context draws it at, by which it decodes the images the
+    /// context shows, each time that changes.
+    pub fn report_raster_scale_of_embedding(&mut self, raster_scale: FloatSize) {
+        let raster_scale = f64::from(raster_scale.width.max(raster_scale.height));
+        if self.reported_raster_scale_of_embedding == Some(raster_scale) || !raster_scale.is_finite() {
+            return;
+        }
+        self.reported_raster_scale_of_embedding = Some(raster_scale);
+        self.host.post_to_web_content(
+            self.web_content_client_id,
+            compositor_web_content_client::messages::RasterScaleOfEmbeddingChanged {
+                context_id: self.context_id,
+                raster_scale,
+            },
+        );
     }
     pub fn can_dispatch_input_to_web_content(&self) -> bool {
         self.page_id.is_some()

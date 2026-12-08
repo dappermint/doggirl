@@ -45,6 +45,7 @@ pub(super) fn native_child_indices<'a>(
                 | ParsedRuleKind::Supports
                 | ParsedRuleKind::Container
                 | ParsedRuleKind::Scope
+                | ParsedRuleKind::StartingStyle
                 | ParsedRuleKind::Layer
                 | ParsedRuleKind::Function
                 | ParsedRuleKind::Page
@@ -203,6 +204,7 @@ impl NativeRuleType {
             | NativeRuleType::Supports
             | NativeRuleType::Container
             | NativeRuleType::Scope
+            | NativeRuleType::StartingStyle
             | NativeRuleType::LayerBlock
             | NativeRuleType::Page
             | NativeRuleType::Keyframes => Some(enclosing),
@@ -225,6 +227,7 @@ impl ParsedRule {
             ParsedRuleKind::Supports => NativeRuleType::Supports,
             ParsedRuleKind::Container => NativeRuleType::Container,
             ParsedRuleKind::Scope => NativeRuleType::Scope,
+            ParsedRuleKind::StartingStyle => NativeRuleType::StartingStyle,
             ParsedRuleKind::Layer if self.has_block => NativeRuleType::LayerBlock,
             ParsedRuleKind::Layer => NativeRuleType::LayerStatement,
             ParsedRuleKind::Function => NativeRuleType::Function,

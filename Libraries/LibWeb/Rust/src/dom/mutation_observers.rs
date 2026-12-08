@@ -20,9 +20,10 @@
 //! node's list holds registered observers, transient ones too; and on each document, which record types its observers
 //! have ever asked for, and whether something but its observers hears of every mutation in it.
 //!
-//! The MutationObserver objects, their record queues, the MutationRecord objects and the mutation observer microtask
-//! stay C++'s: queuing a mutation record works out the interested observers here, and calls into C++ only when there
-//! are some, or when something but the observers hears of the mutation.
+//! The MutationObserver objects, their record queues and the MutationRecord objects are the bindings crate's, which
+//! changes the lists through the functions here, and the mutation observer microtask is C++'s: queuing a mutation record
+//! works out the interested observers here, and calls into C++ only when there are some, or when something but the
+//! observers hears of the mutation.
 
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -40,6 +41,8 @@ use super::node_core::DOCUMENT_OBSERVES_ATTRIBUTES;
 use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
 use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
 use super::node_core::NodeMember;
+use super::node_core::TEXT_RARE_DATA_CORE_OFFSET;
+use super::node_core::TextCore;
 use super::node_ref::NodeRef;
 use super::rare_extras::RARE_DATA_EXTRAS_OFFSET;
 use super::rare_extras::RareExtrasField;
@@ -106,7 +109,7 @@ pub struct InterestedObserver {
     pub mapped_old_value: bool,
 }
 
-/// An opaque DOM::MutationObserver.
+/// An opaque MutationObserver, a cell of the bindings crate.
 #[repr(C)]
 pub struct MutationObserverCell {
     _opaque: core::cell::UnsafeCell<[u8; 0]>,
@@ -431,6 +434,28 @@ impl RareDataField {
         // SAFETY: Node::RareData keeps the field at the offset, which Node.cpp asserts, and lives as long as its node.
         Some(unsafe { &*rare_data.add(RARE_DATA_EXTRAS_OFFSET).cast() })
     }
+
+    /// The core of a Text node in its rare data, or none where the node has no rare data.
+    ///
+    /// # Safety
+    ///
+    /// The field must be that of a Text node, whose rare data is a DOM::Text::RareData.
+    #[inline(always)]
+    pub(super) unsafe fn text_core<'a>(&self) -> Option<&'a TextCore> {
+        let rare_data = self.0.get();
+        if rare_data.is_null() {
+            return None;
+        }
+        // SAFETY: Guaranteed by the caller: Text::RareData keeps the core at the offset, which Text.cpp asserts, and
+        //         lives as long as its node.
+        Some(unsafe { &*rare_data.add(TEXT_RARE_DATA_CORE_OFFSET).cast() })
+    }
+
+    /// Points the field at `rare_data`, for a test tree, which owns it.
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, rare_data: *mut u8) {
+        self.0.set(rare_data);
+    }
 }
 
 /// The registered observer list of `node`, or none where it has none yet.
@@ -451,6 +476,7 @@ fn append_registered_observer(main_thread: &mut MainThread<'_>, node: NodeRef, i
         .push(init);
     node.core().set_has_registered_observers(true);
     note_observed_types(node, options);
+    node.document_core().count_registered_observer_append();
 }
 
 /// Has the document of `node` note the record types a registered observer with the options `options` asks for.
@@ -493,6 +519,10 @@ pub(crate) fn has_observed_inclusive_ancestor(node: NodeRef) -> bool {
     false
 }
 
+/// The DOCUMENT_OBSERVES_* flags of all types of records.
+const DOCUMENT_OBSERVES_ANY: u8 =
+    DOCUMENT_OBSERVES_CHILD_LIST | DOCUMENT_OBSERVES_ATTRIBUTES | DOCUMENT_OBSERVES_CHARACTER_DATA;
+
 /// The DOCUMENT_OBSERVES_* flag of records of `record_type`.
 #[inline(always)]
 fn observes_flag(record_type: MutationRecordType) -> u8 {
@@ -515,7 +545,38 @@ fn record_may_reach_an_observer(target: NodeRef, record_type: MutationRecordType
 ///
 /// `facts` holds the type, name, namespace and oldValue. The caller roots the nodes of `added_nodes` and
 /// `removed_nodes`.
+#[inline(always)]
 pub(crate) fn queue_a_mutation_record(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    facts: &MutationRecordFacts,
+    added_nodes: &[NodeRef],
+    removed_nodes: &[NodeRef],
+    previous_sibling: Option<NodeRef>,
+    next_sibling: Option<NodeRef>,
+) {
+    // OPTIMIZATION: Without anyone in the document who hears of every mutation, and without an observer of this type in
+    //               it, nothing hears of the record, which one test of the document's flags tells where the record is
+    //               queued.
+    if target.document_core().flags() & (DOCUMENT_HAS_MUTATION_LISTENER | observes_flag(facts.record_type)) == 0 {
+        return;
+    }
+    queue_a_mutation_record_for_listeners_or_observers(
+        main_thread,
+        target,
+        facts,
+        added_nodes,
+        removed_nodes,
+        previous_sibling,
+        next_sibling,
+    );
+}
+
+/// The steps of queue_a_mutation_record() for a document with someone who hears of every mutation, or with an observer
+/// of the record's type.
+/// https://dom.spec.whatwg.org/#queue-a-mutation-record
+#[inline(never)]
+fn queue_a_mutation_record_for_listeners_or_observers(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,
     facts: &MutationRecordFacts,
@@ -653,10 +714,22 @@ pub(crate) fn queue_a_tree_mutation_record(
     );
 }
 
+/// Whether adding transient registered observers given a node and `parent` may add any: whether an inclusive ancestor of
+/// `parent` has a registered observer. Only script registers an observer.
+///
+/// OPTIMIZATION: Only the registered observers of parent's inclusive ancestors add any. Every registered observer asks
+///               for at least one type of record, which the node document of the node it is registered on has noted,
+///               see note_observed_types(). So without a noted type, the document has no registered observer, which
+///               one test of its flags tells without the walk up from parent.
+#[inline]
+pub(crate) fn may_add_transient_registered_observers(parent: NodeRef) -> bool {
+    parent.document_core().flags() & DOCUMENT_OBSERVES_ANY != 0 && has_observed_inclusive_ancestor(parent)
+}
+
 /// https://dom.spec.whatwg.org/#add-transient-registered-observers
 pub(crate) fn add_transient_registered_observers(main_thread: &mut MainThread<'_>, node: NodeRef, parent: NodeRef) {
-    // OPTIMIZATION: Only the registered observers of parent's inclusive ancestors add any.
-    if !has_observed_inclusive_ancestor(parent) {
+    // OPTIMIZATION: See may_add_transient_registered_observers().
+    if !may_add_transient_registered_observers(parent) {
         return;
     }
 
@@ -779,7 +852,7 @@ pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(element: &N
     queue_a_mutation_record(&mut main_thread, target, facts, &[], &[], None, None);
 }
 
-/// Which registered observers rust_dom_remove_registered_observers() removes.
+/// Which registered observers remove_registered_observers_of() removes.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegisteredObserversToRemove {
@@ -799,8 +872,7 @@ pub enum RegisteredObserversToRemove {
 /// # Safety
 ///
 /// The node and the observer must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_has_registered_observer(target: &NodeCell, observer: &MutationObserverCell) -> bool {
+pub unsafe fn has_registered_observer_of(target: &NodeCell, observer: &MutationObserverCell) -> bool {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
@@ -823,8 +895,7 @@ pub unsafe extern "C" fn rust_dom_has_registered_observer(target: &NodeCell, obs
 ///
 /// The node and the observer must be live, the strings must be live for the call, and the call must be made on the main
 /// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_set_registered_observer(
+pub unsafe fn set_registered_observer(
     target: &NodeCell,
     observer: &MutationObserverCell,
     options: u8,
@@ -870,8 +941,7 @@ pub unsafe extern "C" fn rust_dom_set_registered_observer(
 /// # Safety
 ///
 /// The nodes and the observer must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove_registered_observers(
+pub unsafe fn remove_registered_observers_of(
     node: &NodeCell,
     observer: &MutationObserverCell,
     which: RegisteredObserversToRemove,

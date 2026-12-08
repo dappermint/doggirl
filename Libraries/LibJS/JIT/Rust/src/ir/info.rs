@@ -375,7 +375,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         OpKind::Generic => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
         OpKind::CallDirect | OpKind::CallNative => OpMeta::PURE.with_properties(P::RUNS_ANYTHING).never_empty(),
         OpKind::CallNativeAccessor => OpMeta::PURE.with_properties(P::RUNS_ANYTHING),
-        OpKind::ArgumentCount => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)).never_empty(),
+        OpKind::ArgumentCount => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)),
         OpKind::LoadFrameField => OpMeta::PURE.with_properties(P::reading(Locations::FRAME)),
         OpKind::LoadArgument => OpMeta::PURE
             .with_properties(P::reading(Locations::FRAME))
@@ -705,7 +705,6 @@ impl Op<'_> {
             | Op::IsCallable
             | Op::ToBoolean
             | Op::PrimitiveToString
-            | Op::LoadArgument { .. }
             | Op::CheckInt32
             | Op::CheckNumber
             | Op::CheckElements { .. }
@@ -753,7 +752,8 @@ impl Op<'_> {
                 super::AccessorPart::Getter => I::TAGGED,
                 super::AccessorPart::Setter => I::TAGGED_2,
             },
-            Op::BoxInt32
+            Op::LoadArgument { .. }
+            | Op::BoxInt32
             | Op::CheckNonNegativeInt32
             | Op::CheckUint32IsInt32
             | Op::BranchOnPc { .. }
@@ -876,6 +876,7 @@ impl BranchCondition {
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
             | BranchCondition::GeneratorObject
+            | BranchCondition::ProxyObject
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet

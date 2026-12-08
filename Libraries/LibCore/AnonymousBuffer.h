@@ -12,6 +12,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Types.h>
 #include <LibCore/Export.h>
+#include <LibCore/Handle.h>
 
 namespace Core {
 
@@ -19,18 +20,21 @@ namespace Core {
 class CORE_API AnonymousBufferImpl final : public AtomicRefCounted<AnonymousBufferImpl> {
 public:
     static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(size_t);
-    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(int fd, size_t);
+    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(Handle, size_t);
     ~AnonymousBufferImpl();
 
-    int fd() const { return m_fd; }
+    Handle const& handle() const { return m_handle; }
+#if !defined(AK_OS_WINDOWS)
+    int fd() const { return m_handle.fd(); }
+#endif
     size_t size() const { return m_size; }
     void* data() { return m_data; }
     void const* data() const { return m_data; }
 
 private:
-    AnonymousBufferImpl(int fd, size_t, void*);
+    AnonymousBufferImpl(Handle, size_t, void*);
 
-    int m_fd { -1 };
+    Handle m_handle;
     size_t m_size { 0 };
     void* m_data { nullptr };
 };
@@ -38,7 +42,10 @@ private:
 class CORE_API AnonymousBuffer {
 public:
     static ErrorOr<AnonymousBuffer> create_with_size(size_t);
+    static ErrorOr<AnonymousBuffer> create_from_handle(Handle, size_t);
+#if !defined(AK_OS_WINDOWS)
     static ErrorOr<AnonymousBuffer> create_from_anon_fd(int fd, size_t);
+#endif
 
     AnonymousBuffer() = default;
 
@@ -56,7 +63,14 @@ public:
     // Worth calling only on a buffer about to be read in full.
     void populate_for_reading() const;
 
+    Handle const& handle() const
+    {
+        VERIFY(m_impl);
+        return m_impl->handle();
+    }
+#if !defined(AK_OS_WINDOWS)
     int fd() const { return m_impl ? m_impl->fd() : -1; }
+#endif
     size_t size() const { return m_impl ? m_impl->size() : 0; }
 
     ReadonlyBytes bytes() const

@@ -20,7 +20,7 @@ class WEB_API AbortController final : public Bindings::RustInterfaceCell {
 public:
     static GC::Ref<AbortController> create();
     GC::Ref<AbortSignal> signal() const;
-    void abort(JS::Realm&, Optional<JS::Value> reason);
+    void abort_with_serialized_reason(HTML::EnvironmentSettingsObject&, Optional<ByteBuffer> const& serialized_abort_reason);
 };
 
 }

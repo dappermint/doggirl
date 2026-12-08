@@ -106,7 +106,7 @@ private:
     virtual void translator_close_session(u64 session_id) override;
     virtual void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) override;
     virtual void translator_open_language_download_settings() override;
-    virtual void microphone_request_authorization() override;
+    virtual void capture_request_authorization(WebView::CaptureDevice device) override;
     virtual void default_browser_make_default() override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
     virtual void gamepad_set_polling(bool polling) override;
@@ -229,8 +229,11 @@ private:
     virtual void view_minimize_window(u64 view_id) override;
     virtual void view_fullscreen_window(u64 view_id) override;
     virtual void view_exit_fullscreen_window(u64 view_id) override;
+    virtual void view_pointer_lock_change(u64 view_id, bool locked, String host) override;
     virtual void view_request_color_picker(u64 view_id, Color current_color) override;
     virtual void view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
+    virtual void view_request_paste_confirmation(u64 view_id, u64 answer_id) override;
+    virtual void view_cancel_paste_confirmation(u64 view_id) override;
     virtual void view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) override;
     virtual void view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) override;

@@ -25,6 +25,11 @@ use crate::stage::MainThread;
 
 /// Where DOM::Event embeds its core, in bytes from the start of the event's cell, which Event.cpp asserts.
 pub const EVENT_CORE_OFFSET: usize = 32;
+/// Where DOM::Event keeps the GC::Member that names its target, in bytes from the start of the event's cell.
+pub const EVENT_TARGET_MEMBER_OFFSET: usize = EVENT_CORE_OFFSET + offset_of!(EventCore, target);
+
+/// Where UIEvents::UIEvent keeps its detail, in bytes from the start of the event's cell, which UIEvent.cpp asserts.
+pub const UI_EVENT_DETAIL_OFFSET: usize = 128;
 
 /// The values of the eventPhase attribute, which C++ names DOM::Event::Phase.
 /// https://dom.spec.whatwg.org/#dom-event-eventphase
@@ -117,6 +122,16 @@ impl EventPathItem {
     #[inline(always)]
     pub(super) fn invocation_target_in_shadow_tree(&self) -> bool {
         self.invocation_target_in_shadow_tree.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn root_of_closed_tree(&self) -> bool {
+        self.root_of_closed_tree.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_in_closed_tree(&self) -> bool {
+        self.slot_in_closed_tree.get()
     }
 }
 
@@ -354,6 +369,15 @@ impl EventCore {
         self.related_target.set(related_target);
     }
 
+    /// # Safety
+    ///
+    /// See [`EventCore::target`].
+    #[inline(always)]
+    pub(super) unsafe fn current_target(&self) -> Option<EventTargetRef> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { EventTargetRef::from_member(&self.current_target) }
+    }
+
     #[inline(always)]
     pub(super) fn set_current_target(&self, current_target: Option<EventTargetRef>) {
         self.current_target.set(current_target);
@@ -365,8 +389,18 @@ impl EventCore {
     }
 
     #[inline(always)]
+    pub(super) fn event_phase(&self) -> u8 {
+        self.event_phase.get()
+    }
+
+    #[inline(always)]
     pub(super) fn bubbles(&self) -> bool {
         self.bubbles.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn cancelable(&self) -> bool {
+        self.cancelable.get()
     }
 
     #[inline(always)]
@@ -392,6 +426,21 @@ impl EventCore {
     #[inline(always)]
     pub(super) fn is_trusted(&self) -> bool {
         self.is_trusted.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_is_trusted(&self, is_trusted: bool) {
+        self.is_trusted.set(is_trusted);
+    }
+
+    #[inline(always)]
+    pub(super) fn initialized(&self) -> bool {
+        self.initialized.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn dispatch(&self) -> bool {
+        self.dispatch.get()
     }
 
     #[inline(always)]

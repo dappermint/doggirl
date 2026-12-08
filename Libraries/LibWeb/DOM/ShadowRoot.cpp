@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Iterator.h>
 #include <LibWeb/Bindings/Sanitizer.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleSheetList.h>
@@ -70,6 +69,8 @@ void ShadowRoot::adopted_from(Document& old_document)
     // tree-scoped name lookups), so adoption has to move this shadow root to the new document's list.
     old_document.unregister_shadow_root({}, *this);
     document().register_shadow_root({}, *this);
+    // NB: Unlike a new root, this one may bring sheets along.
+    document().note_style_sheet_set_change();
     if (m_shadow_root_core.flags & RustFFI::SHADOW_ROOT_HAS_SLOTS_NEEDING_ASSIGNMENT) {
         old_document.remove_shadow_root_needing_slot_assignment({}, *this);
         document().add_shadow_root_needing_slot_assignment({}, *this);
@@ -134,18 +135,6 @@ GC::Ptr<Element> ShadowRoot::retargeted_picture_in_picture_element() const
 
     // 4. Return null.
     return nullptr;
-}
-
-// https://dom.spec.whatwg.org/#dom-shadowroot-onslotchange
-void ShadowRoot::set_onslotchange(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::slotchange, event_handler);
-}
-
-// https://dom.spec.whatwg.org/#dom-shadowroot-onslotchange
-WebIDL::CallbackType* ShadowRoot::onslotchange()
-{
-    return event_handler_attribute(HTML::EventNames::slotchange);
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-shadowroot-innerhtml
@@ -249,7 +238,7 @@ void ShadowRoot::visit_edges(Visitor& visitor)
     visitor.visit(m_custom_element_registry);
 }
 
-GC::Ref<WebIDL::ObservableArray> ShadowRoot::adopted_style_sheets() const
+GC::Ref<GC::ForeignCell> ShadowRoot::adopted_style_sheets() const
 {
     if (!m_adopted_style_sheets)
         m_adopted_style_sheets = create_adopted_style_sheets_list(const_cast<ShadowRoot&>(*this));
@@ -387,7 +376,7 @@ WebIDL::ExceptionOr<void> set_html_unsafe(DOM::ShadowRoot& shadow_root, Variant<
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot setHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_setHTMLUnsafe));
@@ -402,7 +391,7 @@ WebIDL::ExceptionOr<void> append_html_unsafe(DOM::ShadowRoot& shadow_root, Varia
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot appendHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_appendHTMLUnsafe));
@@ -417,7 +406,7 @@ WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::ShadowRoot& shadow_root, Vari
     // 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted type compliant input algorithm
     //    with this's relevant global object, html, options, and "ShadowRoot prependHTMLUnsafe".
     auto const [compliant_html, compliant_options] = TRY(TrustedTypes::get_trusted_type_compliant_input(
-        HTML::relevant_global_object(shadow_root),
+        HTML::relevant_settings_object(shadow_root),
         html,
         options,
         TrustedTypes::InjectionSink::ShadowRoot_prependHTMLUnsafe));
@@ -429,27 +418,6 @@ WebIDL::ExceptionOr<void> prepend_html_unsafe(DOM::ShadowRoot& shadow_root, Vari
 GC::Ref<CSS::StyleSheetList> style_sheets(DOM::ShadowRoot& shadow_root)
 {
     return shadow_root.style_sheets();
-}
-
-JS::Value adopted_style_sheets(DOM::ShadowRoot& shadow_root)
-{
-    return DOM::AdoptedStyleSheetsAccess::adopted_style_sheets(shadow_root)->array_object();
-}
-
-WebIDL::ExceptionOr<void> set_adopted_style_sheets(DOM::ShadowRoot& shadow_root, JS::Value new_value)
-{
-    auto adopted_style_sheets = DOM::AdoptedStyleSheetsAccess::adopted_style_sheets(shadow_root);
-    adopted_style_sheets->clear();
-
-    auto iterator_record = TRY(JS::get_iterator(shadow_root.vm(), new_value, JS::IteratorHint::Sync));
-    while (true) {
-        auto next = TRY(JS::iterator_step_value(shadow_root.vm(), iterator_record));
-        if (!next.has_value())
-            break;
-        TRY(adopted_style_sheets->append(*next));
-    }
-
-    return {};
 }
 
 }

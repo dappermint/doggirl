@@ -12,8 +12,8 @@
 #include <AK/OwnPtr.h>
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Utf16View.h>
+#include <LibGC/Cell.h>
 #include <LibHTTP/Forward.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
@@ -24,8 +24,8 @@
 
 namespace Web::HTML {
 
-class WEB_API IncrementalDocumentParser final : public JS::Cell {
-    GC_CELL(IncrementalDocumentParser, JS::Cell);
+class WEB_API IncrementalDocumentParser final : public GC::Cell {
+    GC_CELL(IncrementalDocumentParser, GC::Cell);
     GC_DECLARE_ALLOCATOR(IncrementalDocumentParser);
 
 public:
@@ -45,7 +45,7 @@ private:
     void start_incremental_read();
     void process_body_chunk(ByteBuffer);
     void process_end_of_body();
-    void process_body_error(JS::Value);
+    void process_body_error();
     void process_link_headers_after_first_task();
     ErrorOr<bool> change_encoding(StringView);
 

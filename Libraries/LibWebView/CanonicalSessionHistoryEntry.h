@@ -31,16 +31,6 @@ struct CanonicalNestedHistory {
     Vector<NonnullRefPtr<CanonicalSessionHistoryEntry>> entries;
 };
 
-struct PopulatedDocument {
-    NonnullRefPtr<CanonicalDocument> document;
-    // The origin of a document the hosting process creates for inline content in place of the response.
-    Optional<URL::Origin> inline_content_origin {};
-    // The origin of the PDF viewer, if the hosting process may show the response in it.
-    Optional<URL::Origin> pdf_viewer_origin {};
-    // Whether the UI process accepted the hosting process's report of an origin of its own for the document.
-    bool reported_an_origin_of_its_own { false };
-};
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state-2
 class WEBVIEW_API CanonicalDocumentState final : public RefCounted<CanonicalDocumentState> {
 public:
@@ -51,7 +41,6 @@ public:
     ~CanonicalDocumentState();
 
     Web::HTML::SessionHistoryDocumentStateDescriptor descriptor() const;
-    void save_the_state_of_the_populated_document();
 
     // NB: The identity the processes hosting the document state's documents give it.
     Web::HTML::CrossProcessId id;
@@ -62,7 +51,7 @@ public:
     // AD-HOC: The document populated for the document state becomes its document when its entry is activated. A reload
     //         populates the document state of the active session history entry, whose document stays the navigable's
     //         active document until then.
-    Optional<PopulatedDocument> populated_document;
+    RefPtr<CanonicalDocument> populated_document;
 
     Variant<Web::HTML::SerializedPolicyContainer, Web::HTML::DocumentStateClient> history_policy_container { Web::HTML::DocumentStateClient::Tag };
     Web::Fetch::Infrastructure::RequestReferrerType request_referrer { Web::Fetch::Infrastructure::RequestReferrer::Client };
@@ -104,8 +93,6 @@ public:
     static ErrorOr<NonnullRefPtr<CanonicalSessionHistoryEntry>> create_from_descriptor(Web::HTML::SessionHistoryEntryDescriptor const&, DocumentStates&, UpdateDocumentState = UpdateDocumentState::No);
 
     ~CanonicalSessionHistoryEntry();
-
-    ErrorOr<void> update_from_descriptor(Web::HTML::SessionHistoryEntryDescriptor const&);
 
     Web::HTML::SessionHistoryEntryDescriptor descriptor() const;
     Web::HTML::SessionHistoryEntryIdentity identity() const { return { document_state->id, navigation_api_id }; }

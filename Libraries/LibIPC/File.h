@@ -10,6 +10,11 @@
 #include <AK/Noncopyable.h>
 #include <AK/StdLibExtras.h>
 #include <LibCore/Forward.h>
+#include <LibCore/Handle.h>
+
+#if defined(AK_OS_WINDOWS)
+#    include <LibIPC/Attachment.h>
+#endif
 
 namespace IPC {
 
@@ -20,23 +25,45 @@ public:
     File() = default;
 
     static File adopt_file(NonnullOwnPtr<Core::File> file);
+    static File adopt_handle(Core::Handle);
+    static File adopt_socket(Core::SocketHandle);
+#if !defined(AK_OS_WINDOWS)
     static File adopt_fd(int fd);
     static ErrorOr<File> clone_fd(int fd);
+#endif
 
     File(File&& other);
     File& operator=(File&& other);
 
+    ErrorOr<File> clone() const;
+
     ~File();
 
-    int fd() const { return m_fd; }
+#if !defined(AK_OS_WINDOWS)
+    int fd() const;
+#endif
 
     // This is 'const' since generated IPC messages expose all parameters by const reference.
-    [[nodiscard]] int take_fd() const { return exchange(m_fd, -1); }
+#if !defined(AK_OS_WINDOWS)
+    [[nodiscard]] int take_fd() const;
+#endif
+    [[nodiscard]] Core::Handle take_handle() const;
+
+#if defined(AK_OS_WINDOWS)
+    static File adopt_attachment(Attachment);
+    [[nodiscard]] Attachment take_attachment() const;
+#endif
 
 private:
+#if defined(AK_OS_WINDOWS)
+    explicit File(Attachment);
+
+    mutable Attachment m_attachment;
+#else
     explicit File(int fd);
 
     mutable int m_fd { -1 };
+#endif
 };
 
 }

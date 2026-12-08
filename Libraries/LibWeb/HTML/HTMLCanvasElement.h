@@ -17,6 +17,14 @@
 
 namespace Web::HTML {
 
+// https://html.spec.whatwg.org/multipage/canvas.html#convert-rendering-context-options
+using RenderingContextSettings = Variant<CanvasRenderingContext2DSettings, Bindings::ImageBitmapRenderingContextSettings, WebGL::ContextAttributes, Empty>;
+
+// NB: The settings that the Rust bindings convert the options of getContext() to, in
+//     Libraries/LibWeb/Bindings/Rust/src/html/html_canvas_element.rs.
+struct RenderingContextSettingsFromRust;
+RenderingContextSettings rendering_context_settings_from_rust(RenderingContextSettingsFromRust const&);
+
 class HTMLCanvasElement final
     : public HTMLElement
     , public CanvasHost {
@@ -34,7 +42,7 @@ public:
     virtual ImageBitmapRenderingContext* canvas_bitmap_renderer_context() const override;
     virtual Page& canvas_page() override;
     virtual DOM::EventTarget& canvas_event_target() override { return *this; }
-    virtual JS::Object& canvas_relevant_global_object() const override;
+    virtual EnvironmentSettingsObject& canvas_relevant_settings_object() const override;
     virtual GC::Ptr<Bindings::Wrappable> canvas_relevant_global_impl() const override;
     virtual void did_change_canvas_content() override;
     virtual void did_create_canvas_backing_storage() override;
@@ -45,7 +53,7 @@ public:
     virtual Optional<Gfx::DecodedImageFrame> get_srgb_frame_from_surface() override;
     virtual bool is_origin_clean() const override;
 
-    JS::ThrowCompletionOr<RenderingContext> get_context(Utf16View type, JS::Value options);
+    WebIDL::ExceptionOr<RenderingContext> get_context(Utf16View type, RenderingContextSettings const&);
     enum class HasOrCreatedContext {
         No,
         Yes,
@@ -65,8 +73,8 @@ public:
     WEB_API static void placeholder_frame_committed(Compositing::CanvasId, Gfx::IntSize, bool origin_clean);
     virtual void attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
-    WebIDL::ExceptionOr<Utf16String> to_data_url(Utf16View type, Optional<JS::Value> quality);
-    WebIDL::ExceptionOr<void> to_blob(GC::Ref<WebIDL::CallbackType> callback, Utf16View type, Optional<JS::Value> quality);
+    WebIDL::ExceptionOr<Utf16String> to_data_url(Utf16View type, Optional<double> quality);
+    WebIDL::ExceptionOr<void> to_blob(GC::Ref<WebIDL::CallbackType> callback, Utf16View type, Optional<double> quality);
 
     WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStream>> capture_stream(Optional<double> frame_request_rate);
 
@@ -95,9 +103,9 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
 
     template<typename ContextType>
-    JS::ThrowCompletionOr<HasOrCreatedContext> create_webgl_context(JS::Value options);
+    HasOrCreatedContext create_webgl_context(WebGL::ContextAttributes const&);
     HasOrCreatedContext create_bitmap_renderer_context(bool alpha);
-    JS::ThrowCompletionOr<void> throw_if_control_transferred_to_offscreen() const;
+    WebIDL::ExceptionOr<void> throw_if_control_transferred_to_offscreen() const;
     void reset_context_to_default_state();
     void notify_context_about_canvas_size_change();
     void did_commit_placeholder_frame(Gfx::IntSize, bool origin_clean);

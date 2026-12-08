@@ -202,7 +202,7 @@ impl TransformStream {
             let controller = this
                 .controller()
                 .expect("a transform stream that is set up has a controller");
-            let result = start.invoke(Some(transformer), &[Value::from_object(wrap(cx, controller))])?;
+            let result = start.invoke(cx.vm(), Some(transformer), &[Value::from_object(wrap(cx, controller))])?;
             resolve_promise(cx.vm(), start_promise, result);
         }
         // 13. Otherwise, resolve startPromise with undefined.
@@ -281,6 +281,27 @@ impl TransformStream {
             flush_algorithm_wrapper,
             cancel_algorithm_wrapper,
         );
+    }
+
+    /// https://streams.spec.whatwg.org/#create-an-identity-transformstream, in the realm of the context.
+    /// NB: Fetching sets the stream up with a flushAlgorithm as well, which is FlushAlgorithm::ReturnsResolvedUndefined
+    ///     for none.
+    pub(crate) fn create_identity(cx: &CallContext, flush_algorithm: FlushAlgorithm) -> Ref<Self> {
+        // 1. Let transformStream be a new TransformStream.
+        let transform_stream = allocate(cx.vm(), |_| Self::new(cx.realm()));
+
+        // 2. Set up transformStream with transformAlgorithm set to an algorithm which, given chunk, enqueues chunk in
+        //    transformStream.
+        Self::set_up(
+            transform_stream,
+            cx,
+            TransformAlgorithm::Identity(transform_stream),
+            flush_algorithm,
+            CancelAlgorithm::ReturnsResolvedUndefined,
+        );
+
+        // 3. Return transformStream.
+        transform_stream
     }
 
     // https://streams.spec.whatwg.org/#transformstream-enqueue

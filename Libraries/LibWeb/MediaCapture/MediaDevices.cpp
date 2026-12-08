@@ -5,15 +5,14 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/Hex.h>
+#include <AK/Random.h>
 #include <LibAudio/AudioDevices.h>
 #include <LibCamera/Devices.h>
+#include <LibCrypto/Authentication/HMAC.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Root.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/Error.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
@@ -62,22 +61,12 @@ GC_DEFINE_ALLOCATOR(MediaDevices);
 
 static void resolve_media_stream_promise(WebIDL::Promise& promise, GC::Ref<MediaStream> stream)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    WebIDL::resolve_promise(promise, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, stream));
+    WebIDL::resolve_promise(promise, stream);
 }
 
 static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& result_list)
 {
-    auto& realm = HTML::relevant_realm(*promise.promise());
-    GC::Ref<JS::Array> array = MUST(JS::Array::create(realm, result_list.size()));
-    for (size_t index = 0; index < result_list.size(); ++index) {
-        JS::PropertyKey property_index { index };
-        if (array->create_data_property(property_index, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, result_list[index])).is_error()) {
-            WebIDL::reject_promise(promise, WebIDL::OperationError::create(realm, "Failed to build enumerateDevices result"_utf16));
-            return;
-        }
-    }
-    WebIDL::resolve_promise(promise, array);
+    WebIDL::resolve_promise<MediaDeviceInfo>(promise, result_list.span());
 }
 
 GC::Ref<MediaDevices> MediaDevices::create(HTML::Window& window)
@@ -90,6 +79,7 @@ GC::Ref<MediaDevices> MediaDevices::create(HTML::Window& window)
 MediaDevices::MediaDevices(HTML::Window& window)
     : DOM::EventTarget()
     , m_window(window)
+    , m_group_id_salt(generate_random_uuid().to_byte_string())
 {
     m_audio_device_cache_listener_id = Audio::AudioDevices::the().add_devices_changed_listener([this] {
         did_observe_audio_device_cache_update();
@@ -105,13 +95,10 @@ MediaDevices::MediaDevices(HTML::Window& window)
 
 void MediaDevices::initialize_pending_request_state_change_listener()
 {
-    auto& realm = m_window->principal_realm();
-    auto pending_request_state_change_callback_function = JS::NativeFunction::create(realm, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& media_devices, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+    auto pending_request_state_change_callback = WebIDL::create_native_callback(m_window->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](MediaDevices& media_devices, DOM::Event*) {
         media_devices.process_pending_enumerate_devices_requests();
         media_devices.process_pending_get_user_media_requests();
-        return JS::js_undefined(); }), 0, Utf16FlyString {}, &realm);
-
-    auto pending_request_state_change_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*pending_request_state_change_callback_function, realm);
+    }));
     m_pending_request_state_change_listener = DOM::IDLEventListener::create(pending_request_state_change_callback);
 
     m_window->associated_document().add_event_listener(HTML::EventNames::visibilitychange, m_pending_request_state_change_listener, {});
@@ -209,7 +196,7 @@ void MediaDevices::system_focus_changed()
 {
     // 11.7 While hasSystemFocus is false, the User Agent MUST wait to proceed to the next step until a task queued to set
     //      hasSystemFocus to the result of the has system focus algorithm, would set hasSystemFocus to true.
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_global_object(*m_window),
+    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*m_window),
         GC::create_function(heap(), GC::captures(GC::Ref(*this)), [](auto& media_devices) {
             media_devices->process_pending_enumerate_devices_requests();
             media_devices->process_pending_get_user_media_requests();
@@ -227,29 +214,39 @@ bool MediaDevices::is_in_view() const
     return document.is_fully_active() && document.visibility_state() == HTML::VisibilityState::Visible;
 }
 
-bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const
+bool MediaDevices::is_capturing() const
 {
-    for (auto const& device : m_stored_device_list) {
-        if (device.kind != kind)
-            continue;
-
-        auto live = m_devices_live_map.get(device.dom_device_id);
-        if (live.value_or(false))
+    for (auto const& weak_track : m_media_stream_track_sources) {
+        if (auto track = weak_track.ptr(); track && track->track_ready_state() == MediaStreamTrackState::Live)
             return true;
     }
+    return false;
+}
 
+bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const
+{
+    for (auto const& weak_track : m_media_stream_track_sources) {
+        auto track = weak_track.ptr();
+        if (track && track->track_ready_state() == MediaStreamTrackState::Live && track->is_video() == (kind == VIDEO_INPUT_KIND))
+            return true;
+    }
     return false;
 }
 
 // https://w3c.github.io/mediacapture-main/#set-device-information-exposure-0
 void MediaDevices::set_device_information_exposure(bool audio_requested, bool video_requested, bool value)
 {
+    auto previous_devices = create_list_of_device_info_objects(m_stored_device_list);
+    auto& settings = HTML::relevant_settings_object(*m_window);
+
     // 1. If "video" is in requestedTypes, run the following sub-steps.
     if (video_requested) {
         // 1.1 Set mediaDevices.[[canExposeCameraInfo]] to value.
         m_can_expose_camera_info = value;
 
-        // FIXME: 1.2 If value is true and if device exposure can be extended with "microphone", set mediaDevices.[[canExposeMicrophoneInfo]] to true.
+        // 1.2 If value is true and if device exposure can be extended with "microphone", set mediaDevices.[[canExposeMicrophoneInfo]] to true.
+        if (value && PermissionsAPI::permission_state(Web::Permissions::PermissionName::Microphone, settings) == PermissionsAPI::PermissionState::Granted)
+            m_can_expose_microphone_info = true;
     }
 
     // 2. If "audio" is in requestedTypes, run the following sub-steps.
@@ -257,14 +254,27 @@ void MediaDevices::set_device_information_exposure(bool audio_requested, bool vi
         // 2.1 Set mediaDevices.[[canExposeMicrophoneInfo]] to value.
         m_can_expose_microphone_info = value;
 
-        // FIXME: 2.2 If value is true and if device exposure can be extended with "camera", set mediaDevices.[[canExposeCameraInfo]] to true.
+        // 2.2 If value is true and if device exposure can be extended with "camera", set mediaDevices.[[canExposeCameraInfo]] to true.
+        if (value && PermissionsAPI::permission_state(Web::Permissions::PermissionName::Camera, settings) == PermissionsAPI::PermissionState::Granted)
+            m_can_expose_camera_info = true;
     }
+    run_device_change_notification_steps(current_device_snapshot(), previous_devices);
     process_pending_enumerate_devices_requests();
     process_pending_get_user_media_requests();
 }
 
 void MediaDevices::enumerate_devices(GC::Ref<WebIDL::Promise> promise)
 {
+    // AD-HOC: The exposure flags initially hide device details until capture. With a grant for this origin,
+    //         expose that kind on the first enumeration so the page can select a device before opening it.
+    auto& settings = HTML::relevant_settings_object(*m_window);
+    if (settings.top_level_origin.has_value() && settings.top_level_origin->is_same_origin(settings.origin())) {
+        if (PermissionsAPI::permission_state(Web::Permissions::PermissionName::Camera, settings) == PermissionsAPI::PermissionState::Granted)
+            m_can_expose_camera_info = true;
+        if (PermissionsAPI::permission_state(Web::Permissions::PermissionName::Microphone, settings) == PermissionsAPI::PermissionState::Granted)
+            m_can_expose_microphone_info = true;
+    }
+
     // 2. Let proceed be the result of device enumeration can proceed with this.
     if (!device_enumeration_can_proceed()) {
         m_pending_enumerate_devices_requests.append({ promise });
@@ -285,6 +295,26 @@ void MediaDevices::enumerate_devices(GC::Ref<WebIDL::Promise> promise)
     queue_enumerate_devices_task(promise);
 }
 
+static Utf16String salted_identifier(ByteString const& salt, Utf16String const& identifier)
+{
+    if (identifier.is_empty())
+        return {};
+    auto bytes = identifier.to_byte_string();
+    auto digest = MUST(::Crypto::Authentication::hmac(::Crypto::Hash::HashKind::SHA256, salt.view().bytes(), bytes.view().bytes()));
+    auto encoded = encode_hex(digest.bytes());
+    return Utf16String::from_utf8(encoded.view());
+}
+
+ByteString MediaDevices::device_id_salt()
+{
+    auto salt = m_window->page().client().page_did_request_media_device_salt(HTML::relevant_settings_object(*m_window).id);
+    if (!salt.is_empty())
+        return salt;
+    if (m_fallback_device_id_salt.is_empty())
+        m_fallback_device_id_salt = generate_random_uuid().to_byte_string();
+    return m_fallback_device_id_salt;
+}
+
 // https://w3c.github.io/mediacapture-main/#dom-mediadevices-enumeratedevices
 GC::RootVector<GC::Ref<MediaDeviceInfo>> MediaDevices::create_list_of_device_info_objects(Vector<StoredDevice> const& device_list)
 {
@@ -302,6 +332,7 @@ GC::RootVector<GC::Ref<MediaDeviceInfo>> MediaDevices::create_list_of_device_inf
     auto const& document = m_window->associated_document();
     (void)document;
 
+    ByteString device_salt;
     auto create_device_info_object = [&](StoredDevice const& device) -> Optional<GC::Ref<MediaDeviceInfo>> {
         Optional<MediaDeviceKind> kind;
         if (device.kind == "audioinput"sv)
@@ -328,7 +359,10 @@ GC::RootVector<GC::Ref<MediaDeviceInfo>> MediaDevices::create_list_of_device_inf
             group_id = {};
         }
 
-        return MediaDeviceInfo::create(move(device_id), *kind, move(label), move(group_id));
+        auto exposed_group = device_id.is_empty() ? Utf16String {} : salted_identifier(m_group_id_salt, group_id.is_empty() ? device_id : group_id);
+        if (!device_id.is_empty() && device_salt.is_empty())
+            device_salt = device_id_salt();
+        return MediaDeviceInfo::create(salted_identifier(device_salt, device_id), *kind, move(label), move(exposed_group));
     };
 
     // 4. Run the following sub steps for each discovered device in deviceList, device.
@@ -446,8 +480,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
     auto audio_input_devices = Audio::AudioDevices::the().input_devices();
 
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Root(promise), media_devices, move(device_id_constraint), move(audio_input_devices), move(video_request)), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& audio_input_devices, auto& video_request) {
-        auto& realm = WebIDL::promise_realm(*promise);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
         auto reject_not_found = [&](Utf16String const& message) {
             WebIDL::reject_promise(*promise, WebIDL::NotFoundError::create(message));
@@ -485,8 +518,9 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
         //         device can only be looked for once the permission is granted.
         auto device_ids_are_known = any_of(candidate_set, [](auto const& device) { return !device.dom_device_id.is_empty(); });
         if (device_id_constraint.has_value() && device_id_constraint->is_required && device_ids_are_known) {
+            auto salt = media_devices->device_id_salt();
             candidate_set.remove_all_matching([&](auto const& device) {
-                return !device_id_constraint->device_ids.contains_slow(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
+                return !device_id_constraint->device_ids.contains_slow(salted_identifier(salt, Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view())));
             });
 
             if (candidate_set.is_empty()) {
@@ -515,8 +549,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
         // 11.5.1 Request permission to use a PermissionDescriptor with its name member set to the permission name associated with kind.
         auto& settings_object = HTML::relevant_settings_object(*media_devices->m_window);
         PermissionsAPI::request_permission_with_user_prompt(microphone_permission, settings_object, GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, device_id_constraint, stream, video_request), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& stream, auto& video_request, PermissionsAPI::PermissionState microphone_permission_result) {
-            auto& realm = WebIDL::promise_realm(*promise);
-            HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
             // AD-HOC: The prompt may outlive the document, and capture must not start for one the user has left.
             if (!media_devices->m_window->associated_document().is_fully_active()) {
@@ -534,8 +567,7 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
             // AD-HOC: The input devices' names and ids reach this process only once the Browser has told its AudioServer
             // of the grant, so finalSet is gathered again from a list fetched after it.
             media_devices->run_with_fresh_audio_device_list(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, device_id_constraint, stream, video_request), [](auto& promise, auto& media_devices, auto& device_id_constraint, auto& stream, auto& video_request) {
-                auto& realm = WebIDL::promise_realm(*promise);
-                HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                 // AD-HOC: The user may have taken the permission away while the device list was fetched, and no track
                 //         is created for a document that may no longer capture.
@@ -547,9 +579,10 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
 
                 auto final_set = Audio::AudioDevices::the().input_devices();
                 if (device_id_constraint.has_value()) {
+                    auto salt = media_devices->device_id_salt();
                     auto matching_devices = final_set;
                     matching_devices.remove_all_matching([&](auto const& device) {
-                        return !device_id_constraint->device_ids.contains_slow(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
+                        return !device_id_constraint->device_ids.contains_slow(salted_identifier(salt, Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view())));
                     });
                     if (!matching_devices.is_empty()) {
                         final_set = move(matching_devices);
@@ -598,15 +631,14 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
                     Utf16String::from_utf8_with_replacement_character(granted_device.label.view()));
 
                 MediaTrackSettings settings;
-                settings.device_id = granted_device_id;
+                settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
                 settings.sample_rate = granted_device.sample_rate_hz;
                 settings.channel_count = granted_device.channel_count;
                 track->set_settings(move(settings));
-                track->set_media_devices({}, *media_devices);
+                track->set_media_devices({}, *media_devices, granted_device_id);
 
                 track->start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
-                    auto& realm = WebIDL::promise_realm(*promise);
-                    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                     if (access.is_error()) {
                         WebIDL::reject_promise(*promise, device_access_failure(access.error()));
@@ -661,8 +693,7 @@ void MediaDevices::queue_enumerate_devices_task(GC::Ref<WebIDL::Promise> promise
     GC::Ref<MediaDevices> media_devices = *this;
 
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Root(promise), media_devices), [](auto& promise, auto& media_devices) {
-        auto& realm = WebIDL::promise_realm(*promise);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
         auto result_list = media_devices->create_list_of_device_info_objects(media_devices->m_stored_device_list);
         resolve_media_device_info_list_promise(*promise, result_list);
@@ -684,7 +715,7 @@ void MediaDevices::process_pending_enumerate_devices_requests()
             return;
     }
 
-    run_device_change_notification_steps(current_device_snapshot());
+    run_device_change_notification_steps(current_device_snapshot(), create_list_of_device_info_objects(m_stored_device_list));
 
     GC::RootVector pending_requests { move(m_pending_enumerate_devices_requests) };
     for (auto& request : pending_requests)
@@ -712,7 +743,7 @@ void MediaDevices::process_pending_get_user_media_requests()
 }
 
 // https://w3c.github.io/mediacapture-main/#dfn-device-change-notification-steps
-void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> const& device_list)
+void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> const& device_list, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& last_exposed_devices)
 {
     // When new media input and/or output devices are made available to the User Agent, or any available
     // input and/or output device becomes unavailable, or the system default for input and/or output
@@ -724,7 +755,6 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
         return;
 
     // 1. Let lastExposedDevices be the result of creating a list of device info objects with mediaDevices and mediaDevices.[[storedDeviceList]].
-    GC::RootVector<GC::Ref<MediaDeviceInfo>> last_exposed_devices = create_list_of_device_info_objects(m_stored_device_list);
 
     // 2. Let deviceList be the list of all media input and/or output devices available to the User Agent.
     // device_list is the caller-provided snapshot.
@@ -737,10 +767,7 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
     if (new_exposed_devices.size() == last_exposed_devices.size()) {
         bool exposed_devices_match = true;
         for (size_t i = 0; i < new_exposed_devices.size(); ++i) {
-            if (new_exposed_devices[i]->kind() != last_exposed_devices[i]->kind()
-                || new_exposed_devices[i]->device_id() != last_exposed_devices[i]->device_id()
-                || new_exposed_devices[i]->label() != last_exposed_devices[i]->label()
-                || new_exposed_devices[i]->group_id() != last_exposed_devices[i]->group_id()) {
+            if (!new_exposed_devices[i]->matches(*last_exposed_devices[i])) {
                 exposed_devices_match = false;
                 break;
             }
@@ -755,12 +782,12 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
     // 6. Queue a task that fires an event named devicechange, using the DeviceChangeEvent constructor
     //    with devices initialized to newExposedDevices, at mediaDevices.
     // FIXME: Dispatch DeviceChangeEvent with devices once DeviceChangeEvent is implemented in LibWeb.
-    auto& relevant_global_object = HTML::relevant_global_object(*m_window);
+    auto& relevant_settings_object = HTML::relevant_settings_object(*m_window);
     HTML::queue_global_task(HTML::Task::Source::DOMManipulation,
-        relevant_global_object,
-        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), GC::Ref(relevant_global_object)), [](auto& media_devices, auto& relevant_global_object) {
+        relevant_settings_object,
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(*this), GC::Ref(relevant_settings_object)), [](auto& media_devices, auto& relevant_settings_object) {
             media_devices->dispatch_event(DOM::Event::create(HTML::EventNames::devicechange,
-                HighResolutionTime::current_high_resolution_time(*relevant_global_object)));
+                HighResolutionTime::current_high_resolution_time(*relevant_settings_object)));
         }));
 }
 
@@ -774,8 +801,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 1. Let constraints be the method's first argument.
     if (!constraints.has_value()) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "getUserMedia requires constraints"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "getUserMedia requires constraints"_utf16 });
         return;
     }
 
@@ -809,8 +835,7 @@ void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constr
 
     // 3. If requestedMediaTypes is the empty set, return a promise rejected with a TypeError.
     if (!audio_requested && !video_requested) {
-        auto& realm = WebIDL::promise_realm(promise);
-        WebIDL::reject_promise(promise, JS::TypeError::create(realm, "No media types requested"sv));
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "No media types requested"_utf16 });
         return;
     }
 
@@ -875,15 +900,13 @@ void MediaDevices::finish_get_user_media(GC::Ref<WebIDL::Promise> promise, GC::R
     }
 
     // 11.12 Resolve p with stream and abort these steps.
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     resolve_media_stream_promise(promise, stream);
 }
 
 void MediaDevices::fail_get_user_media(WebIDL::Promise& promise, MediaStream& stream, GC::Ref<WebIDL::DOMException> exception)
 {
-    auto& realm = WebIDL::promise_realm(promise);
-    HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+    HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
     // AD-HOC: The page never sees the stream, so nothing else would stop a microphone it already has a track of.
     for (auto const& track : stream.get_tracks())
@@ -919,8 +942,9 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
         // FIXME: Fail with an OverconstrainedError where no camera can do what a required constraint asks.
         auto device_ids_are_known = any_of(candidate_set, [](auto const& device) { return !device.dom_device_id.is_empty(); });
         if (device_id_constraint.has_value() && device_id_constraint->is_required && device_ids_are_known) {
+            auto salt = media_devices->device_id_salt();
             candidate_set.remove_all_matching([&](auto const& device) {
-                return !device_id_constraint->device_ids.contains_slow(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
+                return !device_id_constraint->device_ids.contains_slow(salted_identifier(salt, Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view())));
             });
             if (candidate_set.is_empty()) {
                 media_devices->fail_get_user_media(promise, stream, WebIDL::NotFoundError::create("Requested camera not found"_utf16));
@@ -973,9 +997,10 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                 // 11.3.8 Add all candidates from candidateSet to finalSet.
                 auto final_set = Camera::Devices::the().devices();
                 if (auto const& device_id_constraint = video_request.device_id_constraint; device_id_constraint.has_value()) {
+                    auto salt = media_devices->device_id_salt();
                     auto matching_devices = final_set;
                     matching_devices.remove_all_matching([&](auto const& device) {
-                        return !device_id_constraint->device_ids.contains_slow(Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view()));
+                        return !device_id_constraint->device_ids.contains_slow(salted_identifier(salt, Utf16String::from_utf8_with_replacement_character(device.dom_device_id.view())));
                     });
                     if (!matching_devices.is_empty()) {
                         final_set = move(matching_devices);
@@ -1039,8 +1064,7 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                             return;
                         }
 
-                        auto& realm = WebIDL::promise_realm(*promise);
-                        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                         // 11.9.3 Let grantedDevice be finalCandidate's source device.
                         // 11.9.4 Using grantedDevice's deviceId, deviceId, set mediaDevices.[[devicesLiveMap]][deviceId]
@@ -1055,14 +1079,14 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                         auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, Utf16String::from_utf8_with_replacement_character(device.label.view()));
                         // NB: Use the CameraServer's output settings after cropping and scaling to the request.
                         MediaTrackSettings settings;
-                        settings.device_id = granted_device_id;
+                        settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
                         settings.width = source->width();
                         settings.height = source->height();
                         settings.frame_rate = source->frame_rate();
                         if (source->height() != 0)
                             settings.aspect_ratio = static_cast<double>(source->width()) / source->height();
                         track->set_settings(move(settings));
-                        track->set_media_devices({}, *media_devices);
+                        track->set_media_devices({}, *media_devices, granted_device_id);
                         track->set_video_picture_source(source);
 
                         // 11.9.6 Add track to stream's track set.
@@ -1090,17 +1114,6 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
         });
         PermissionsAPI::request_permission_with_user_prompt(camera_permission, settings_object, on_camera_permission_decided, device_is_named);
     }));
-}
-
-// https://w3c.github.io/mediacapture-main/#dom-mediadevices-ondevicechange
-WebIDL::CallbackType* MediaDevices::ondevicechange()
-{
-    return event_handler_attribute(HTML::EventNames::devicechange);
-}
-
-void MediaDevices::set_ondevicechange(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::devicechange, event_handler);
 }
 
 Vector<MediaDevices::StoredDevice> MediaDevices::current_device_snapshot()
@@ -1213,6 +1226,11 @@ void MediaDevices::end_tracks_of_removed_devices()
 // https://w3c.github.io/mediacapture-main/#dfn-device-permission-revocation-algorithm
 void MediaDevices::end_tracks_without_permission()
 {
+    auto& settings = HTML::relevant_settings_object(*m_window);
+    if (PermissionsAPI::permission_state(Web::Permissions::PermissionName::Microphone, settings) != PermissionsAPI::PermissionState::Granted)
+        m_can_expose_microphone_info = false;
+    if (PermissionsAPI::permission_state(Web::Permissions::PermissionName::Camera, settings) != PermissionsAPI::PermissionState::Granted)
+        m_can_expose_camera_info = false;
     // NB: A track's source is the microphone or a camera, so every live track ends once the document may no longer use
     //     the one it has.
     GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
@@ -1262,9 +1280,9 @@ void MediaDevices::end_tracks(GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_t
 
     // When a MediaStreamTrack track ends for any reason other than the stop() method being invoked, the User Agent
     // MUST queue a task that runs the following steps:
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(*m_window),
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*m_window),
         GC::create_function(heap(), GC::captures(move(tracks_to_end), m_window), [](auto& tracks, auto& window) {
-            HTML::TemporaryExecutionContext execution_context { window->principal_realm(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+            HTML::TemporaryExecutionContext execution_context { window->relevant_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
             // 1. If the track's [[ReadyState]] slot has the value "ended", abort these steps.
             // 2. Set track's [[ReadyState]] slot to "ended".
             // 3. Notify track's source that track is ended so that the source may be stopped, unless other MediaStreamTrack objects depend on it.

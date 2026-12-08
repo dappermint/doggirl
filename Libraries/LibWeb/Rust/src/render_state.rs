@@ -540,7 +540,8 @@ pub(crate) enum RowWrite {
     /// What a row holds, but neither its style record, what it is, nor the row a node is bound to (see
     /// [`crate::layout::LayoutNodeArena::rows_identity_version`]).
     Rows,
-    /// The style record of the rows the writes name, or of anonymous rows, too (see [`ChangeQueue::may_write_style_of`]).
+    /// The style record of the rows the writes name, the other rows built for their nodes, or anonymous rows, too (see
+    /// [`ChangeQueue::may_write_style_of`]).
     NamedStyles,
     /// Any row's style record too.
     Styles,
@@ -752,7 +753,14 @@ impl ChangeQueue {
         match self.moves.get().rows {
             RowWrite::None | RowWrite::Rows => false,
             RowWrite::NamedStyles => {
-                self.styled_rows.borrow().contains(&id)
+                let styled_rows = self.styled_rows.borrow();
+                // A style write to the row bound to a node writes the other rows built for the node too.
+                styled_rows.contains(&id)
+                    || (rows.generated_for(id) == 0
+                        && rows
+                            .style_node(id)
+                            .and_then(|node| rows.bound_row(node))
+                            .is_some_and(|bound| styled_rows.contains(&bound)))
                     || (self.restyles_anonymous_rows.get() && rows.flags(id) & NodeFlag::Anonymous as u32 != 0)
             }
             RowWrite::Styles | RowWrite::Identities => true,
@@ -928,15 +936,9 @@ pub(crate) fn stack_has_room_for_render_job(tree_depth: u32) -> bool {
     /// The stack a job on a render state takes at most per level of the tree it recurses through, as it builds and
     /// lays out boxes, with room to spare for the boxes a level adds: release builds took about 1.5 KiB per element,
     /// and debug builds about 2 KiB.
-    #[cfg(debug_assertions)]
     const STACK_PER_TREE_LEVEL: usize = 16 * 1024;
-    #[cfg(not(debug_assertions))]
-    const STACK_PER_TREE_LEVEL: usize = 4 * 1024;
     /// The stack a job on a render state takes beside its recursion through the tree, with room to spare.
-    #[cfg(debug_assertions)]
     const STACK_BESIDE_RECURSION: usize = 1024 * 1024;
-    #[cfg(not(debug_assertions))]
-    const STACK_BESIDE_RECURSION: usize = 512 * 1024;
     unsafe extern "C" {
         safe fn web_current_thread_stack_base() -> usize;
     }
@@ -1338,7 +1340,7 @@ mod tests {
         host.note_paint_preparation_is_current();
         measure();
         assert!(!host.paint_preparation_is_current());
-        assert!(host.with_arena_for_test(|arena| arena.scrollable_overflow.scrollability_changed));
+        assert!(host.with_arena_for_test(|arena| arena.scrollable_overflow.needs_visual_context_update));
 
         // A read that settles nothing leaves the preparation as it is.
         host.note_paint_preparation_is_current();

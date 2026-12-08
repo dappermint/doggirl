@@ -14,6 +14,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/CMYKBitmap.h>
 #include <LibGfx/ColorSpace.h>
+#include <LibGfx/GainMap.h>
 #include <LibGfx/Size.h>
 #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
 
@@ -30,23 +31,27 @@ public:
 
     Metadata() = default;
     virtual ~Metadata() = default;
-
-    HashMap<StringView, String> const& main_tags() const
-    {
-        if (m_main_tags.is_empty())
-            fill_main_tags();
-
-        // This is designed to be used in a general GUI, don't include too much information here.
-        VERIFY(m_main_tags.size() < 8);
-
-        return m_main_tags;
-    }
-
-protected:
-    virtual void fill_main_tags() const { }
-
-    mutable HashMap<StringView, String> m_main_tags;
 };
+
+// The size of a frame decoded at 1/denominator of an image's size, rounded up as libjpeg rounds it.
+inline IntSize reduced_size(IntSize size, u8 denominator)
+{
+    return { ceil_div(size.width(), static_cast<int>(denominator)), ceil_div(size.height(), static_cast<int>(denominator)) };
+}
+
+// Of the reductions an image can be decoded at, 1/8, 1/4 and 1/2, the denominator of the smallest whose frame still
+// covers ideal_size, or 1 if none does.
+inline u8 reduction_denominator_covering(IntSize size, Optional<IntSize> ideal_size)
+{
+    if (!ideal_size.has_value() || ideal_size->is_empty())
+        return 1;
+    for (int denominator : { 8, 4, 2 }) {
+        auto reduced = reduced_size(size, denominator);
+        if (reduced.width() >= ideal_size->width() && reduced.height() >= ideal_size->height())
+            return static_cast<u8>(denominator);
+    }
+    return 1;
+}
 
 enum class NaturalFrameFormat {
     RGB,
@@ -80,7 +85,13 @@ public:
 
     // Frames are decoded in the ImageDecoder and handed to the processes that show them, so a plugin decodes each frame
     // it returns straight into a shareable bitmap. The pixels then never sit in the decoder's own heap.
+    // ideal_size is how large the frame is needed, in the coordinates of size(). An image that can be decoded at reduced
+    // sizes is decoded at the smallest one that still covers it (see reduction_denominator_covering()); any other
+    // image is decoded at its full size.
     virtual ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) = 0;
+
+    // Whether frame() decodes this image at a reduced size when the ideal size given lets it.
+    virtual bool can_decode_at_reduced_sizes() { return false; }
 
     // Returns the duration of a frame in milliseconds without decoding pixel data.
     // Not all formats support this; the default returns 0.
@@ -89,6 +100,8 @@ public:
         (void)index;
         return 0;
     }
+
+    virtual ErrorOr<Optional<GainMap>> gain_map() { return OptionalNone {}; }
 
     virtual Optional<Metadata const&> metadata() { return OptionalNone {}; }
 
@@ -116,6 +129,8 @@ public:
     size_t first_animated_frame_index() const { return m_plugin->first_animated_frame_index(); }
 
     ErrorOr<ImageFrameDescriptor> frame(size_t index, Optional<IntSize> ideal_size = {}) const { return m_plugin->frame(index, ideal_size); }
+    bool can_decode_at_reduced_sizes() const { return m_plugin->can_decode_at_reduced_sizes(); }
+    ErrorOr<Optional<GainMap>> gain_map() const { return m_plugin->gain_map(); }
     int frame_duration(size_t index) const { return m_plugin->frame_duration(index); }
 
     Optional<Metadata const&> metadata() const { return m_plugin->metadata(); }

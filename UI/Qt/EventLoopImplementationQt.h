@@ -6,15 +6,20 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Badge.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/kmalloc.h>
 #include <LibCore/EventLoopImplementation.h>
+#include <LibCore/Handle.h>
 
 class QAbstractEventDispatcher;
 class QEvent;
 class QEventLoop;
 class QSocketNotifier;
+#if defined(AK_OS_WINDOWS)
+class QWinEventNotifier;
+#endif
 
 namespace Ladybird {
 
@@ -42,7 +47,7 @@ public:
     virtual void unregister_signal(int) override;
 
 #if defined(AK_OS_WINDOWS)
-    virtual void register_process(pid_t, ESCAPING Function<void(pid_t)> exit_handler) override;
+    virtual ErrorOr<void> register_process(Core::Process const&, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler) override;
     virtual void unregister_process(pid_t pid) override;
 #endif
 
@@ -52,8 +57,13 @@ private:
     static void handle_signal(int);
 
     NonnullOwnPtr<EventLoopImplementationQtEventTarget> m_main_thread_event_target;
+#if defined(AK_OS_WINDOWS)
+    QWinEventNotifier* m_signal_event_notifier { nullptr };
+    Core::Handle m_signal_event;
+#else
     QSocketNotifier* m_signal_socket_notifier { nullptr };
-    int m_signal_socket_fds[2] = { -1, -1 };
+    Array<Core::SocketHandle, 2> m_signal_sockets;
+#endif
 };
 
 class EventLoopImplementationQt final : public Core::EventLoopImplementation {

@@ -204,11 +204,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         content_units_transform_in_recorded_space.values[4] *= device_scale;
         content_units_transform_in_recorded_space.values[5] *= device_scale;
         let mut target_to_enclosing_space = target_to_enclosing_space;
-        if self
-            .source
-            .node_kind_if_live(target)
-            .is_some_and(|kind| !crate::painting::style_queries::kind_is_svg_element_box(kind))
-        {
+        if crate::painting::style_queries::is_clipped_as_css_box(self.source, target) {
             // A CSS box records in absolute layout pixels.
             let origin = crate::painting::paintable_geometry::absolute_border_box_rect(self.source, target).location();
             target_to_enclosing_space = multiply_affine(
@@ -254,6 +250,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         let suspended_force_dark = self.recorder.suspend_force_dark();
         // FIXME: Respect `image-rendering` here.
         let inputs = crate::painting::record::paint::background_resolution::BackgroundPaintInputs {
+            part: crate::painting::visual_context::BackgroundPart::Box,
             resolved,
             // https://drafts.csswg.org/css-backgrounds-3/#corner-clipping
             // Although border images are not affected by border-radius, other effects that clip painting or event
@@ -417,6 +414,24 @@ impl<O: Observer> PaintRecorder<'_, O> {
                 to_group_space.map_rect(walk.consumer_clip_rect)
             });
 
+        // NB: The clipping path that clips a <clipPath> applies to the element the <clipPath> clips, in its user space,
+        //     not in the space objectBoundingBox content units give the <clipPath>'s content.
+        let mut masks_to_enclosing_space = to_enclosing_space;
+        if self.source.node_kind_if_live(svg_box) == Some(NodeKind::SVGClipBox)
+            && crate::painting::paintable_geometry::committed_svg_resource_content_units_are_object_bounding_box(
+                self.source,
+                svg_box,
+            )
+        {
+            let mut content_units_transform =
+                crate::painting::svg_masking::object_bounding_box_content_units_transform(self.source, svg_box);
+            let device_scale = self.inputs.device_pixels_per_css_pixel as f32;
+            content_units_transform.values[4] *= device_scale;
+            content_units_transform.values[5] *= device_scale;
+            if let Some(inverse) = content_units_transform.inverse() {
+                masks_to_enclosing_space = multiply_affine(masks_to_enclosing_space, inverse);
+            }
+        }
         let mut mask_groups: Vec<(OpenRecorderGroup, MaskData, usize)> = Vec::new();
         for mask in facts
             .mask_layers
@@ -425,7 +440,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         {
             let clip_depth = self.recorder.ambient_inline_clip_depth();
             self.recorder
-                .push_ambient_inline_clips(&[transformed_int_rect_clip(to_enclosing_space, mask.rect)]);
+                .push_ambient_inline_clips(&[transformed_int_rect_clip(masks_to_enclosing_space, mask.rect)]);
             mask_groups.push((self.recorder.begin_isolated_group(), *mask, clip_depth));
         }
 
@@ -485,7 +500,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             self.record_referenced_svg_mask_or_clip_content(
                 svg_box,
                 mask.origin,
-                to_enclosing_space,
+                masks_to_enclosing_space,
                 walk.consumer_clip_rect,
             );
             self.recorder.finish_group_with_effects(

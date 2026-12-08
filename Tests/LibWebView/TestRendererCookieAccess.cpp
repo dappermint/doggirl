@@ -216,7 +216,7 @@ TEST_CASE(renderer_cookie_access)
         .source_snapshot_params = Web::HTML::create_navigation_source_snapshot_without_a_source_document(),
         .target_snapshot_params = {},
         .csp_navigation_type = Web::ContentSecurityPolicy::Directives::NavigationType::Other,
-        .history_handling = Web::Bindings::NavigationHistoryBehavior::Auto,
+        .history_handling = Web::HTML::HistoryHandlingBehavior::Push,
         .user_involvement = Web::HTML::UserNavigationInvolvement::None,
         .navigation_id = "navigation"_utf16,
         .navigation_timing_type = Web::Bindings::NavigationTimingType::Navigate,
@@ -224,7 +224,7 @@ TEST_CASE(renderer_cookie_access)
     navigation_view->traversable().set_ongoing_navigation({
         .url = victim_url,
         .navigation_id = "navigation"_utf16,
-        .state = WebView::CanonicalNavigation::CreatingNavigationParams { loader },
+        .state = WebView::CanonicalNavigation::Populating { loader },
         .page = &navigation_view->page(),
     });
     expect_rejected("using another renderer's navigation to create a RequestServer client"sv, [&](auto& stub, auto) {

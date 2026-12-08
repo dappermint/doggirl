@@ -11,11 +11,11 @@
 #include <AK/Variant.h>
 #include <LibFetch/ContentSecurityPolicy/RequestViolation.h>
 #include <LibFetch/Fetch/Engine/BodyPresentation.h>
-#include <LibFetch/Fetch/Engine/FetchTimingSeed.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Engine/NetworkActivity.h>
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibWebCommon/Fetch/Engine/FetchTimingSeed.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
 
 namespace Web::Fetch::Engine::Event {
@@ -101,6 +101,13 @@ struct ViolationReport {
     ContentSecurityPolicy::RequestViolation violation;
 };
 
+// Asks the fetch's agent to run handle fetch for the request, and to resolve the continuation with what it returns.
+struct HandleFetch {
+    ContinuationId continuation_id;
+    NonnullRefPtr<Infrastructure::Request> request;
+    NonnullRefPtr<Infrastructure::FetchParams const> fetch_params;
+};
+
 // The fetch's last event: its engine will send nothing more for it.
 struct FetchEnded { };
 
@@ -123,6 +130,7 @@ using EngineEvent = Variant<
     Event::TransportActivity,
     Event::FetchNetworkActivity,
     Event::ViolationReport,
+    Event::HandleFetch,
     Event::FetchEnded>;
 
 }

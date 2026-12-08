@@ -15,8 +15,8 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
 #if defined(AK_COMPILER_CLANG)
-#    pragma GCC diagnostic ignored "-Wc99-extensions"
-#    pragma GCC diagnostic ignored "-Wgnu-statement-expression"
+#    pragma clang diagnostic ignored "-Wc99-extensions"
+#    pragma clang diagnostic ignored "-Wgnu-statement-expression"
 #endif
 #pragma GCC diagnostic ignored "-Wextra-semi"
 #pragma GCC diagnostic ignored "-Wsign-compare"
@@ -31,6 +31,12 @@
 #include <spa/pod/builder.h>
 #include <spa/utils/names.h>
 #include <spa/utils/result.h>
+
+// Older PipeWire's headers don't name the dummy video converter. A build against them still preloads it from a newer
+// PipeWire, and an older one, which lacks it, just fails to load it.
+#ifndef SPA_NAME_VIDEO_CONVERT_DUMMY
+#    define SPA_NAME_VIDEO_CONVERT_DUMMY "video.convert.dummy"
+#endif
 
 // The cameras as PipeWire has them: every node of class Video/Source, whoever provides it (V4L2, libcamera, or another
 // program). This is also how a camera comes through the desktop's camera portal, which hands over a PipeWire
@@ -82,6 +88,8 @@ u32 spa_format_from(PixelFormat format)
         return SPA_VIDEO_FORMAT_NV12;
     case PixelFormat::YUY2:
         return SPA_VIDEO_FORMAT_YUY2;
+    case PixelFormat::BGRA:
+        return SPA_VIDEO_FORMAT_BGRA;
     }
     VERIFY_NOT_REACHED();
 }
@@ -234,7 +242,6 @@ public:
     PipeWireStream(pw_thread_loop* loop, NonnullRefPtr<CameraStreamListener> listener)
         : m_loop(loop)
         , m_listener(move(listener))
-        , m_started_at(MonotonicTime::now())
     {
     }
 
@@ -395,7 +402,7 @@ private:
                     .height = m_height,
                     .data = { static_cast<u8 const*>(data.data) + offset, size },
                     .bytes_per_row = bytes_per_row,
-                    .timestamp = MonotonicTime::now() - m_started_at,
+                    .captured_at = MonotonicTime::now(),
                 });
             }
         }
@@ -404,7 +411,6 @@ private:
 
     pw_thread_loop* m_loop { nullptr };
     NonnullRefPtr<CameraStreamListener> m_listener;
-    MonotonicTime m_started_at;
     pw_stream* m_stream { nullptr };
     spa_hook m_stream_listener {};
     PixelFormat m_format { PixelFormat::I420 };

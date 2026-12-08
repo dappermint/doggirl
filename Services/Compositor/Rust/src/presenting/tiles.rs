@@ -14,9 +14,9 @@ use super::layers::LayerCompositingInFrame;
 use super::{PresentingEnvironment, inflated, rect_of_size, size_of};
 use crate::host::ContextTimer;
 use crate::raster_host::{RasterHost, SurfaceBlend, SurfaceSampling};
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
-use libcompositing_rust::display_list::layers::{BarrierCutsOfCell, LayerIdentity, SpaceToFrame};
+use libcompositing_rust::display_list::layers::{LayerIdentity, SpaceToFrame};
 use libcompositing_rust::display_list::tile_keys::{ContentHash, TileCoverage};
 use libcompositing_rust::display_list::tiles::{
     CellRange, TILE_BORDER_IN_DEVICE_PIXELS, TileCoord, entries_within, with_tile_border,
@@ -35,10 +35,24 @@ const MAXIMUM_SPARE_SURFACE_COUNT: usize = 4;
 pub(super) struct TileShownInFrame {
     pub(super) coord: TileCoord,
     pub(super) content_hash: ContentHash,
+    pub(super) extended_range_headroom: Option<f32>,
+    /// What the surface of an extended-range tile tells the window server it uses. The window server gives the display
+    /// no more headroom than its layers say they use, so a tile that told it the headroom it is rastered for would
+    /// keep the display at that headroom.
+    pub(super) headroom_gain_maps_of_context_reach: f32,
     pub(super) part_of_cell_needed: IntRect,
-    pub(super) cuts: BarrierCutsOfCell,
     pub(super) raster_margin_in_device_pixels: Option<i32>,
     pub(super) coverage: TileCoverage,
+}
+
+impl TileShownInFrame {
+    fn pixel_range(&self) -> PixelRange {
+        if self.extended_range_headroom.is_some() {
+            PixelRange::Extended
+        } else {
+            PixelRange::Standard
+        }
+    }
 }
 
 struct PooledTile {
@@ -208,7 +222,7 @@ pub(super) struct LayerTiles {
     /// Whether a layer took or let go of tiles, or the pixels of pooled tiles changed, since spare tiles were last
     /// evicted.
     changed_since_eviction: bool,
-    raster_scratch_surface: Option<Rc<PaintingSurface>>,
+    raster_scratch_surfaces: [Option<Rc<PaintingSurface>>; 2],
     spare_surfaces: SpareSurfaces,
 }
 
@@ -448,11 +462,9 @@ impl LayerTiles {
             self.changed_since_eviction = true;
         }
         let size = size_of(painting.rect);
-        let Some(surface) = self
-            .spare_surfaces
-            .take(size, usable)
-            .or_else(|| create_tile_surface_on_backend_of(env.raster, size, like, true).filter(usable))
-        else {
+        let Some(surface) = self.spare_surfaces.take(size, usable).or_else(|| {
+            create_tile_surface_on_backend_of(env.raster, size, like, true, PixelRange::Standard).filter(usable)
+        }) else {
             return false;
         };
         let (raster, target) = (env.raster, surface.painting_surface());
@@ -569,7 +581,7 @@ impl LayerTiles {
     }
 
     pub(super) fn release_raster_scratch_surface(&mut self) {
-        self.raster_scratch_surface = None;
+        self.raster_scratch_surfaces = Default::default();
     }
 
     /// Keeps the tiles the layer shows and those it may show again soon, and rasters the shown tiles that lack current
@@ -581,7 +593,7 @@ impl LayerTiles {
         like: &Rc<PaintingSurface>,
         layer: LayerToRaster<'_>,
         holder_count_by_content_hash: &HashMap<ContentHash, usize>,
-        replay_tiles: impl Fn(&Rc<PaintingSurface>, &[&TileShownInFrame]),
+        replay_tiles: impl Fn(&Rc<PaintingSurface>, &[&TileShownInFrame], Option<f32>),
         mut record_raster: Option<impl FnMut(TileCoord, RasterCause, IntRect)>,
     ) -> RasteredLayer {
         let LayerToRaster {
@@ -605,10 +617,6 @@ impl LayerTiles {
         let held = self.held_by_layer.entry(identity).or_default();
         let tile_pool = &mut self.pool;
         let spare_surfaces = &mut self.spare_surfaces;
-        let surface_can_be_drawn_and_shown = |surface: &Rc<PresentableSurface>| {
-            surface.painting_surface().shares_backend_with(like)
-                && (!shown_by_window_server || surface.can_be_shown_by_window_server())
-        };
 
         let held_tile_count_before = held.by_cell.len();
         debug_assert!(shown.is_sorted_by_key(|tile| tile.coord));
@@ -622,6 +630,12 @@ impl LayerTiles {
 
         let mut tiles_to_raster: Vec<TileToRaster> = Vec::new();
         for (shown_tile_index, tile) in shown.iter().enumerate() {
+            let pixel_range = tile.pixel_range();
+            let surface_can_be_drawn_and_shown = |surface: &Rc<PresentableSurface>| {
+                surface.pixel_range() == pixel_range
+                    && surface.painting_surface().shares_backend_with(like)
+                    && (!shown_by_window_server || surface.can_be_shown_by_window_server())
+            };
             let held_content_hash = held.by_cell.get(&tile.coord).copied();
             let raster_cause_for_overlay = records_rasters.then(|| {
                 let tile_held_at_cell = held_content_hash.and_then(|held_content_hash| {
@@ -710,8 +724,14 @@ impl LayerTiles {
                     let surface = surface_held_by_this_layer_alone
                         .or_else(|| spare_surfaces.take(surface_size, surface_can_be_drawn_and_shown))
                         .or_else(|| {
-                            create_tile_surface_on_backend_of(raster, surface_size, like, window_server_shows_tiles)
-                                .filter(surface_can_be_drawn_and_shown)
+                            create_tile_surface_on_backend_of(
+                                raster,
+                                surface_size,
+                                like,
+                                window_server_shows_tiles,
+                                pixel_range,
+                            )
+                            .filter(surface_can_be_drawn_and_shown)
                         });
                     let Some(surface) = surface else {
                         held.by_cell.remove(&tile.coord);
@@ -777,13 +797,15 @@ impl LayerTiles {
                 })
         };
 
-        for batch in batch_tiles_to_raster_by_cuts(shown, &tiles_to_raster) {
+        for batch in batch_tiles_to_raster_by_headroom(shown, &tiles_to_raster) {
             let batch_tiles: Vec<&TileShownInFrame> = batch
                 .iter()
                 .map(|&position_in_tiles_to_raster| {
                     &shown[tiles_to_raster[position_in_tiles_to_raster].shown_tile_index]
                 })
                 .collect();
+            let headroom = batch_tiles[0].extended_range_headroom;
+            let pixel_range = batch_tiles[0].pixel_range();
             let largest_raster_margin_if_every_one_is_known = batch_tiles.iter().try_fold(0i32, |largest, tile| {
                 Some(largest.max(tile.raster_margin_in_device_pixels?))
             });
@@ -793,14 +815,14 @@ impl LayerTiles {
                 raster.translate(&surface, -rect_surface_holds.x as f32, -rect_surface_holds.y as f32);
                 raster.clip_rect(&surface, rect_surface_holds);
                 raster.clear(&surface, clear_color);
-                replay_tiles(&surface, &batch_tiles);
+                replay_tiles(&surface, &batch_tiles, headroom);
                 raster.restore_to_count(&surface, save_count);
                 true
             } else {
-                // A backdrop filter reading by an unknown reach needs every shown tile cut alike replayed.
+                // A backdrop filter reading by an unknown reach needs every shown tile of the layer replayed.
                 let tiles_replayed: Vec<&TileShownInFrame> = match largest_raster_margin_if_every_one_is_known {
                     Some(_) => batch_tiles.clone(),
-                    None => shown.iter().filter(|tile| tile.cuts == batch_tiles[0].cuts).collect(),
+                    None => shown.iter().collect(),
                 };
                 let raster_margin = largest_raster_margin_if_every_one_is_known.unwrap_or(0);
                 let mut scratch_rect_in_space = bounds_held_by(&self.pool, &tiles_replayed).inflated_edges(
@@ -818,10 +840,11 @@ impl LayerTiles {
                     .map(|tile| pooled_surface_and_rect_it_holds(&self.pool, tile))
                     .collect();
                 let scratch = raster_scratch_surface_of_size(
-                    &mut self.raster_scratch_surface,
+                    &mut self.raster_scratch_surfaces[pixel_range as usize],
                     env,
                     size_of(scratch_rect_in_space),
                     like,
+                    pixel_range,
                 );
                 if let Some(scratch) = &scratch {
                     replay_into_scratch_and_copy_into_tiles(
@@ -831,7 +854,7 @@ impl LayerTiles {
                         scratch_rect_in_space,
                         clear_color,
                         &|target| {
-                            replay_tiles(target, &tiles_replayed);
+                            replay_tiles(target, &tiles_replayed, headroom);
                         },
                     );
                 }
@@ -855,8 +878,15 @@ impl LayerTiles {
                     RasterCause::PaintedStraightIntoTheFrame,
                     pooled.held_part_of_cell,
                 );
-            } else if let Some(cause) = tile_to_raster.raster_cause_for_overlay {
-                record(tile.coord, cause, pooled.held_part_of_cell);
+            } else {
+                if tile.extended_range_headroom.is_some()
+                    && let Some(surface) = pooled.surface()
+                {
+                    raster.set_surface_content_headroom(surface, tile.headroom_gain_maps_of_context_reach);
+                }
+                if let Some(cause) = tile_to_raster.raster_cause_for_overlay {
+                    record(tile.coord, cause, pooled.held_part_of_cell);
+                }
             }
         }
         RasteredLayer {
@@ -871,13 +901,14 @@ fn raster_scratch_surface_of_size(
     env: &PresentingEnvironment<'_>,
     size: IntSize,
     like: &Rc<PaintingSurface>,
+    pixel_range: PixelRange,
 ) -> Option<Rc<PaintingSurface>> {
     let cached_surface_fits = raster_scratch_surface
         .as_ref()
         .is_some_and(|surface| surface.size() == size && surface.shares_backend_with(like));
     if !cached_surface_fits {
         *raster_scratch_surface = None;
-        *raster_scratch_surface = Some(create_surface_on_backend_of(env.raster, size, like)?);
+        *raster_scratch_surface = Some(create_surface_on_backend_of(env.raster, size, like, pixel_range)?);
     }
     env.host.set_timer(
         env.context_id,
@@ -921,10 +952,11 @@ fn create_surface_on_backend_of(
     raster: &RasterHost,
     size: IntSize,
     like: &Rc<PaintingSurface>,
+    pixel_range: PixelRange,
 ) -> Option<Rc<PaintingSurface>> {
     let inherits_lcd_text = true;
     raster
-        .create_surface(size, Some(like), inherits_lcd_text)
+        .create_surface(size, Some(like), inherits_lcd_text, pixel_range)
         .filter(|surface| surface.shares_backend_with(like))
 }
 
@@ -935,15 +967,20 @@ fn create_tile_surface_on_backend_of(
     size: IntSize,
     like: &Rc<PaintingSurface>,
     window_server_shows_tiles: bool,
+    pixel_range: PixelRange,
 ) -> Option<Rc<PresentableSurface>> {
     let surface_window_server_can_show = window_server_shows_tiles
-        .then(|| raster.create_presentable_surface(size, like))
+        .then(|| raster.create_presentable_surface(size, like, pixel_range))
         .flatten()
         .filter(|surface| {
             surface.can_be_shown_by_window_server() && surface.painting_surface().shares_backend_with(like)
         });
-    surface_window_server_can_show
-        .or_else(|| create_surface_on_backend_of(raster, size, like).map(PresentableSurface::shown_by_no_window_server))
+    if pixel_range == PixelRange::Extended {
+        return surface_window_server_can_show;
+    }
+    surface_window_server_can_show.or_else(|| {
+        create_surface_on_backend_of(raster, size, like, pixel_range).map(PresentableSurface::shown_by_no_window_server)
+    })
 }
 
 fn raster_cause_of(
@@ -1031,13 +1068,16 @@ struct TileToRaster {
     was_rastered: bool,
 }
 
-fn batch_tiles_to_raster_by_cuts(shown: &[TileShownInFrame], tiles_to_raster: &[TileToRaster]) -> Vec<Vec<usize>> {
-    let mut batches: Vec<(&BarrierCutsOfCell, Vec<usize>)> = Vec::new();
+fn batch_tiles_to_raster_by_headroom(shown: &[TileShownInFrame], tiles_to_raster: &[TileToRaster]) -> Vec<Vec<usize>> {
+    let mut batches: Vec<(&TileShownInFrame, Vec<usize>)> = Vec::new();
     for (position_in_tiles_to_raster, tile_to_raster) in tiles_to_raster.iter().enumerate() {
-        let cuts = &shown[tile_to_raster.shown_tile_index].cuts;
-        match batches.iter_mut().find(|(batch_cuts, _)| *batch_cuts == cuts) {
+        let tile = &shown[tile_to_raster.shown_tile_index];
+        match batches
+            .iter_mut()
+            .find(|(first_tile, _)| first_tile.extended_range_headroom == tile.extended_range_headroom)
+        {
             Some((_, batch)) => batch.push(position_in_tiles_to_raster),
-            None => batches.push((cuts, vec![position_in_tiles_to_raster])),
+            None => batches.push((tile, vec![position_in_tiles_to_raster])),
         }
     }
     batches.into_iter().map(|(_, batch)| batch).collect()
@@ -1046,15 +1086,14 @@ fn batch_tiles_to_raster_by_cuts(shown: &[TileShownInFrame], tiles_to_raster: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcompositing_rust::display_list::layers::{LayerIndex, LayerPresentation, PlacementNodeIdentity};
+    use libcompositing_rust::display_list::layers::{CompositingIdentity, LayerIndex, LayerPresentation};
     use libgfx_rust::AffineTransform;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
 
     const LAYER: LayerIdentity = LayerIdentity::Painted {
-        node: PlacementNodeIdentity(1),
-        band_ordinal_in_node: 0,
-        above_barrier: None,
+        placement: CompositingIdentity(1),
+        ordinal: 0,
     };
 
     fn layer_composited_through(transform: AffineTransform) -> LayerCompositingInFrame {

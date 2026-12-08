@@ -11,6 +11,7 @@ set(SOURCES
     DisplayListRasterCache.cpp
     DrawnResources.cpp
     FontSkia.cpp
+    GainMapSkia.cpp
     ConnectionFromClient.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
@@ -70,6 +71,10 @@ if (HAS_FONTCONFIG)
     target_link_libraries(Compositor PRIVATE Fontconfig::Fontconfig)
 endif()
 
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE Direct3DCompletionFence.cpp)
+endif()
+
 if (HAS_VULKAN)
     target_sources(compositorservice PRIVATE SkiaVulkanMemoryAllocator.cpp)
     target_link_libraries(compositorservice PRIVATE Vulkan::Vulkan GPUOpen::VulkanMemoryAllocator)
@@ -79,12 +84,17 @@ if (USE_VULKAN_DMABUF_IMAGES)
     target_sources(compositorservice PRIVATE VideoFrameSkiaVulkan.cpp)
 endif()
 
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp)
+endif()
+
 if (APPLE)
     target_sources(compositorservice PRIVATE MainDispatchQueue.mm VideoFrameSkia.mm)
     target_link_libraries(compositorservice PUBLIC "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia" "-framework CoreVideo" "-framework IOSurface" "-framework QuartzCore")
 endif()
 
 if (WIN32)
+    target_link_libraries(compositorservice PRIVATE LibThreading dxgi)
     ladybird_windows_bin(Compositor CONSOLE)
 endif()
 

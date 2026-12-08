@@ -6,11 +6,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The error types of the namespace, https://webassembly.github.io/spec/js-api/#error-objects: objects implementing
-//! the NativeError Object Structure, https://tc39.es/ecma262/#sec-nativeerror-object-structure, whose prototypes and
-//! constructors every realm has its own of.
-
-use core::ffi::c_void;
+//! The error types of the namespace, https://webassembly.github.io/spec/js-api/#error-objects, with the SuspendError
+//! of https://webassembly.github.io/js-promise-integration/js-api/#error-objects: objects implementing the NativeError
+//! Object Structure, https://tc39.es/ecma262/#sec-nativeerror-object-structure, whose prototypes and constructors
+//! every realm has its own of.
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{
@@ -19,7 +18,6 @@ use libjs_rust::api::{
     ThrowCompletionOr, Value, Vm, completion_into_abi, get_function_realm, object_from_abi, vm_from_abi,
 };
 
-use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::realm_data::realm_data;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,16 +25,18 @@ pub(crate) enum WebAssemblyError {
     Compile,
     Link,
     Runtime,
+    Suspend,
 }
 
 impl WebAssemblyError {
-    pub(crate) const ALL: [Self; 3] = [Self::Compile, Self::Link, Self::Runtime];
+    pub(crate) const ALL: [Self; 4] = [Self::Compile, Self::Link, Self::Runtime, Self::Suspend];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Compile => "CompileError",
             Self::Link => "LinkError",
             Self::Runtime => "RuntimeError",
+            Self::Suspend => "SuspendError",
         }
     }
 
@@ -48,7 +48,8 @@ impl WebAssemblyError {
         match index {
             0 => Self::Compile,
             1 => Self::Link,
-            _ => Self::Runtime,
+            2 => Self::Runtime,
+            _ => Self::Suspend,
         }
     }
 }
@@ -61,13 +62,14 @@ const fn constructor_hooks<const ERROR: usize>() -> JSHostFunctionHooks {
     }
 }
 
-static CONSTRUCTOR_HOOKS: [JSHostFunctionHooks; 3] = [
+static CONSTRUCTOR_HOOKS: [JSHostFunctionHooks; 4] = [
     constructor_hooks::<{ WebAssemblyError::Compile as usize }>(),
     constructor_hooks::<{ WebAssemblyError::Link as usize }>(),
     constructor_hooks::<{ WebAssemblyError::Runtime as usize }>(),
+    constructor_hooks::<{ WebAssemblyError::Suspend as usize }>(),
 ];
 
-static CONSTRUCTOR_CLASSES: [JSHostClass; 3] = [
+static CONSTRUCTOR_CLASSES: [JSHostClass; 4] = [
     JSHostClass::new(
         JS_HOST_CLASS_FUNCTION,
         "CompileErrorConstructor",
@@ -87,6 +89,13 @@ static CONSTRUCTOR_CLASSES: [JSHostClass; 3] = [
         "RuntimeErrorConstructor",
         None,
         (&raw const CONSTRUCTOR_HOOKS[2]).cast(),
+        JS_HOST_CLASS_HAS_CONSTRUCTOR,
+    ),
+    JSHostClass::new(
+        JS_HOST_CLASS_FUNCTION,
+        "SuspendErrorConstructor",
+        None,
+        (&raw const CONSTRUCTOR_HOOKS[3]).cast(),
         JS_HOST_CLASS_HAS_CONSTRUCTOR,
     ),
 ];
@@ -228,19 +237,4 @@ fn native_error(vm: &Vm, new_target: Gc<Object>, error: WebAssemblyError) -> Thr
 
     // 5. Return O.
     Ok(object.upcast())
-}
-
-/// A CompileError with the message in the realm, for C++ code that throws one: the CSP check of
-/// HostEnsureCanCompileWasmBytes.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_web_assembly_create_compile_error(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    message: LentUtf16String<'_>,
-) -> *mut c_void {
-    let message = message.to_utf16_string();
-    let (prototype, _) = prototype_and_constructor(vm, realm, WebAssemblyError::Compile);
-    let error = Error::create_with_prototype(vm, realm, prototype);
-    error.set_message(vm, message);
-    error.as_ptr().cast()
 }

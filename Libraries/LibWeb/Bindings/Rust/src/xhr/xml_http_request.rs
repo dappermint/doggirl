@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use ak::Utf16String;
 use encoding_rs::{Encoding, UTF_8};
+use libhttp_rust::http::{is_header_name, is_header_value, normalize_header_value};
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, JSONObject, Object,
     PrimitiveString, Realm, Trace, Utf16View, Value, Visitor, Vm,
@@ -31,7 +32,9 @@ use super::xml_http_request_event_target::XMLHttpRequestEventTarget;
 use super::xml_http_request_upload::XMLHttpRequestUpload;
 use crate::bindings::conversions::{BufferSource, ByteString, CppInterface, UsvString};
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{
+    current_settings_object, relevant_settings_object, settings_object_of_realm,
+};
 use crate::bindings::event_target::{CppEvent, CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
@@ -44,7 +47,8 @@ use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::EventInit;
 use crate::domurl::url_input;
 use crate::domurl::url_search_params::URLSearchParams;
-use crate::fetch::body_init::{XMLHttpRequestBodyInit, safely_extract_body};
+use crate::fetch::body_init::{XMLHttpRequestBodyInit, new_stream_with_byte_reading_support, safely_extract_body};
+use crate::fetch::headers::is_forbidden_request_header;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::CppRequest;
@@ -73,39 +77,26 @@ unsafe extern "C" {
         bytes: *mut c_void,
         on_bytes: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
     );
-    fn web_xhr_normalize_header_value(
-        value: ak::Span<'_, u8>,
-        bytes: *mut c_void,
-        on_bytes: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
-    );
-    fn web_xhr_is_header_name(name: ak::Span<'_, u8>) -> bool;
-    fn web_xhr_is_header_value(value: ak::Span<'_, u8>) -> bool;
-    fn web_xhr_is_forbidden_request_header(name: ak::Span<'_, u8>, value: ak::Span<'_, u8>) -> bool;
     fn web_xhr_document_is_html_document(document: *mut c_void) -> bool;
-    fn web_xhr_document_as_body(realm: *mut c_void, document: *mut c_void) -> *mut c_void;
-    fn web_xhr_create_request(realm: *mut c_void, request: *const RequestAbi<'_>) -> *mut c_void;
+    fn web_xhr_document_as_body(stream: *mut c_void, document: *mut c_void) -> *mut c_void;
+    fn web_xhr_create_request(settings_object: *mut c_void, request: *const RequestAbi<'_>) -> *mut c_void;
     fn web_xhr_fetch(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         request: *mut c_void,
         xhr: *mut c_void,
         sync_send: *mut c_void,
         request_body_length: u64,
     ) -> *mut c_void;
     fn web_xhr_incrementally_read_body(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         response: *mut c_void,
         xhr: *mut c_void,
         request: *mut c_void,
         length: u64,
     );
     fn web_xhr_pause_until_sync_send_is_over(sync_send: *mut c_void);
-    fn web_html_get_an_xml_encoding(
-        bytes: ak::Span<'_, u8>,
-        label: *mut c_void,
-        on_label: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
-    );
     fn web_xhr_create_document_response(
-        global_object: *mut c_void,
+        relevant_settings_object: *mut c_void,
         response: *mut c_void,
         received_bytes: ak::Span<'_, u8>,
         final_mime: usize,
@@ -118,11 +109,6 @@ unsafe extern "C" {
 unsafe extern "C" fn on_bytes(bytes: *mut c_void, lent: ak::Span<'_, u8>) {
     // SAFETY: bytes is the vector of the caller, and LibWeb lends the bytes for the call.
     unsafe { *bytes.cast::<Vec<u8>>() = lent.as_slice().to_vec() };
-}
-
-unsafe extern "C" fn on_label(label: *mut c_void, lent: ak::Span<'_, u8>) {
-    // SAFETY: label is the label of the caller, and LibWeb lends the label for the call.
-    unsafe { *label.cast::<Option<Vec<u8>>>() = Some(lent.as_slice().to_vec()) };
 }
 
 // https://xhr.spec.whatwg.org/#xmlhttprequestresponsetype
@@ -577,7 +563,7 @@ fn current_global_object_is_window(vm: &Vm) -> bool {
 impl XMLHttpRequest {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>) -> Ref<Self> {
         let upload_object = XMLHttpRequestUpload::create(vm);
-        let fetch_controller = CppFetchController::create(realm.global_object());
+        let fetch_controller = CppFetchController::create();
         let xhr = allocate(vm, |_| Self {
             target: XMLHttpRequestEventTarget::new(),
             realm,
@@ -953,13 +939,8 @@ impl XMLHttpRequest {
             // NB: The encoding declaration names the encoding, which this finds the way the HTML Standard does when
             //     sniffing an encoding. Without one, charset stays null and is set to UTF-8 below, as the XML
             //     specification requires.
-            let mut xml_encoding: Option<Vec<u8>> = None;
-            // SAFETY: The bytes are lent for the call, and the label outlives it.
-            unsafe {
-                web_html_get_an_xml_encoding(ak::Span::new(&received_bytes), (&raw mut xml_encoding).cast(), on_label);
-            }
-            if let Some(xml_encoding) = xml_encoding {
-                charset = Encoding::for_label(&xml_encoding);
+            if let Some(xml_encoding) = libweb_rust::encoding_detection::get_an_xml_encoding(&received_bytes) {
+                charset = Encoding::for_label(xml_encoding.as_bytes());
             }
         }
 
@@ -1001,11 +982,11 @@ impl XMLHttpRequest {
         let final_encoding = self.final_encoding();
         let final_encoding_name = final_encoding.map_or("", Encoding::name);
         let received_bytes = self.received_bytes.borrow().clone();
-        // SAFETY: The global object and the response are live, and the bytes, the MIME type and the encoding are lent
+        // SAFETY: The settings object and the response are live, and the bytes, the MIME type and the encoding are lent
         //         for the call. LibWeb returns null or a live Document.
         let document = unsafe {
             let document = web_xhr_create_document_response(
-                self.relevant_global_object().as_ptr().cast(),
+                relevant_settings_object(self.relevant_global_object()).as_ptr(),
                 response.as_ptr(),
                 ak::Span::new(&received_bytes),
                 final_mime.raw_identity(),
@@ -1101,27 +1082,16 @@ impl XMLHttpRequest {
         let name = name.into_bytes();
 
         // 3. Normalize value.
-        let mut normalized_value = Vec::new();
-        // SAFETY: The value is lent for the call, and the normalized value outlives it.
-        unsafe {
-            web_xhr_normalize_header_value(
-                ak::Span::new(value.as_bytes()),
-                (&raw mut normalized_value).cast(),
-                on_bytes,
-            );
-        }
-        let value = normalized_value;
+        let value = normalize_header_value(value.as_bytes()).to_vec();
 
         // 4. If name is not a header name or value is not a header value, then throw a "SyntaxError" DOMException.
-        // SAFETY: The name is lent for the call.
-        if !unsafe { web_xhr_is_header_name(ak::Span::new(&name)) } {
+        if !is_header_name(&name) {
             return Err(Exception::Dom(
                 "SyntaxError",
                 Utf16String::from_ascii(b"Header name contains invalid characters."),
             ));
         }
-        // SAFETY: The value is lent for the call.
-        if !unsafe { web_xhr_is_header_value(ak::Span::new(&value)) } {
+        if !is_header_value(&value) {
             return Err(Exception::Dom(
                 "SyntaxError",
                 Utf16String::from_ascii(b"Header value contains invalid characters."),
@@ -1129,8 +1099,7 @@ impl XMLHttpRequest {
         }
 
         // 5. If (name, value) is a forbidden request-header, then return.
-        // SAFETY: The name and the value are lent for the call.
-        if unsafe { web_xhr_is_forbidden_request_header(ak::Span::new(&name), ak::Span::new(&value)) } {
+        if is_forbidden_request_header(&name, &value) {
             return Ok(());
         }
 
@@ -1315,11 +1284,13 @@ impl XMLHttpRequest {
 
             // 2. If body is a Document, then set this’s request body to body, serialized, converted, and UTF-8 encoded.
             if let DocumentOrXMLHttpRequestBodyInit::Document(document) = &body {
-                // SAFETY: The realm and the Document are live, and LibWeb returns a live body.
+                // NB: The byte sequence is extracted into a stream of the associated realm.
+                let stream = new_stream_with_byte_reading_support(vm, associated_realm);
+                // SAFETY: The stream and the Document are live, and LibWeb returns a live body.
                 let request_body = unsafe {
                     CppBody::from_raw(web_xhr_document_as_body(
-                        associated_realm.as_ptr().cast(),
-                        document.wrapper().as_ptr().cast(),
+                        cell_into_abi(stream),
+                        document.cell_ptr().as_ptr(),
                     ))
                 };
                 this.request_body.replace(Some(request_body));
@@ -1396,7 +1367,7 @@ impl XMLHttpRequest {
             else if let DocumentOrXMLHttpRequestBodyInit::Document(document) = &body {
                 // NOTE: A document can only be an HTML document or XML document.
                 // SAFETY: The Document is live.
-                let is_html_document = unsafe { web_xhr_document_is_html_document(document.wrapper().as_ptr().cast()) };
+                let is_html_document = unsafe { web_xhr_document_is_html_document(document.cell_ptr().as_ptr()) };
 
                 // 1. If body is an HTML document, then set (`Content-Type`, `text/html;charset=UTF-8`) in this’s author request headers.
                 // 2. Otherwise, if body is an XML document, set (`Content-Type`, `application/xml;charset=UTF-8`) in this’s author request headers.
@@ -1454,14 +1425,10 @@ impl XMLHttpRequest {
                 include_credentials: this.cross_origin_credentials.get(),
                 use_url_credentials: request_url.includes_credentials(),
             };
-            // SAFETY: The realm is live, the fields are lent for the call, and LibWeb hands over a reference to the
-            //         request.
-            unsafe {
-                CppRequest::adopt(web_xhr_create_request(
-                    associated_realm.as_ptr().cast(),
-                    &raw const request,
-                ))
-            }
+            let settings_object = relevant_settings_object(associated_realm.global_object());
+            // SAFETY: The settings object is live, the fields are lent for the call, and LibWeb hands over a reference
+            //         to the request.
+            unsafe { CppRequest::adopt(web_xhr_create_request(settings_object.as_ptr(), &raw const request)) }
         };
 
         // 7. Unset this’s upload complete flag.
@@ -1531,10 +1498,10 @@ impl XMLHttpRequest {
             // NB: See process_response().
 
             // 10. Set this’s fetch controller to the result of fetching req with processRequestBodyChunkLength set to processRequestBodyChunkLength, processRequestEndOfBody set to processRequestEndOfBody, and processResponse set to processResponse.
-            // SAFETY: The realm, the request and this are live, and LibWeb returns a live fetch controller.
+            // SAFETY: The settings object, the request and this are live, and LibWeb returns a live fetch controller.
             let fetch_controller = unsafe {
                 CppFetchController::from_raw(web_xhr_fetch(
-                    associated_realm.as_ptr().cast(),
+                    settings_object_of_realm(vm, associated_realm).as_ptr(),
                     request.as_ptr(),
                     cell_into_abi(*this),
                     core::ptr::null_mut(),
@@ -1566,10 +1533,11 @@ impl XMLHttpRequest {
             // NB: See process_response_consume_body().
 
             // 3. Set this’s fetch controller to the result of fetching req with processResponseConsumeBody set to processResponseConsumeBody and useParallelQueue set to true.
-            // SAFETY: The realm, the request, this and the flags are live, and LibWeb returns a live fetch controller.
+            // SAFETY: The settings object, the request, this and the flags are live, and LibWeb returns a live fetch
+            //         controller.
             let fetch_controller = unsafe {
                 CppFetchController::from_raw(web_xhr_fetch(
-                    associated_realm.as_ptr().cast(),
+                    settings_object_of_realm(vm, associated_realm).as_ptr(),
                     request.as_ptr(),
                     cell_into_abi(*this),
                     sync_send.as_ptr().cast(),
@@ -1610,8 +1578,7 @@ impl XMLHttpRequest {
             // AD-HOC: A request that timed out before its fetch set up the report timing steps has no timing to report.
             //         Spec issue: https://github.com/whatwg/xhr/issues/412
             if !this.timed_out.get() || fetch_controller.has_report_timing_steps() {
-                let current_realm = vm.current_realm().expect("send() runs in a realm");
-                fetch_controller.report_timing(current_realm.global_object());
+                fetch_controller.report_timing(&current_settings_object(vm));
             }
 
             // 8. Run handle response end-of-body for this.
@@ -1729,10 +1696,11 @@ impl XMLHttpRequest {
         // NB: See process_body_error().
 
         // 13. Incrementally read this’s response’s body, given processBodyChunk, processEndOfBody, processBodyError, and this’s relevant global object.
-        // SAFETY: The realm, the response and this are live, and the request is that of the algorithm that runs.
+        // SAFETY: The settings object, the response and this are live, and the request is that of the algorithm that
+        //         runs.
         unsafe {
             web_xhr_incrementally_read_body(
-                this.realm.as_ptr().cast(),
+                settings_object_of_realm(vm, this.realm).as_ptr(),
                 response.as_ptr(),
                 cell_into_abi(this),
                 request,

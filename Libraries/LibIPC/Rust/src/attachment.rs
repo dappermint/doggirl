@@ -86,7 +86,7 @@ impl Attachment {
         self.descriptor
     }
 
-    pub(crate) fn into_raw(self) -> i32 {
+    pub(crate) fn into_raw(self) -> (usize, crate::transport_windows::DescriptorKind) {
         self.descriptor.into_raw()
     }
 }

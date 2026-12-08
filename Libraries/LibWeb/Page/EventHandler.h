@@ -16,9 +16,9 @@
 #include <AK/RefPtr.h>
 #include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCompositing/Types.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/HoverEventData.h>
@@ -64,7 +64,7 @@ public:
     EventHandler(Badge<HTML::LocalNavigable>, HTML::LocalNavigable&);
     ~EventHandler();
 
-    void visit_edges(JS::Cell::Visitor& visitor) const;
+    void visit_edges(GC::Cell::Visitor& visitor) const;
 
     EventResult handle_mousedown(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, int click_count, Optional<Web::ScrollbarDraggedByCompositor> const& = {}, Optional<RemoteInputEventTarget>* remote_target = nullptr);
     EventResult handle_mousemove(CSSPixelPoint, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target = nullptr);
@@ -88,13 +88,25 @@ public:
     void set_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id, DOM::Element&);
     void clear_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id);
     EventResult insert_replacement_text(Utf16String const&);
-#if defined(AK_OS_MACOS)
     bool select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position);
-#endif
     void update_hover_at_last_known_mouse_position(Optional<i64> visual_animation_sample_time_nanoseconds = {});
+
+    struct MousePosition {
+        CSSPixelPoint visual_viewport_position;
+        CSSPixelPoint screen_position;
+    };
+    MousePosition last_known_mouse_position() const { return { m_last_known_mouse_visual_viewport_position.value_or({}), m_last_known_mouse_screen_position }; }
+    // A pointer capture ends as the pointer is locked, and so does a drag of a slider's thumb.
+    void release_mouse_pointer_capture(Badge<Page>)
+    {
+        m_mouse_pointer.pending_capture_target = nullptr;
+        m_mouse_pointer.slider_drag.clear();
+    }
     void update_hover_at(CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> hover_target = {});
     // Call once per rendering update, after its layout and before it paints.
     void update_hover_after_rendering_update();
+    // Called after nodes left parent, which is connected.
+    void did_remove_nodes_from(DOM::Node& parent);
     // Whether a frame that landed may have moved what is under the pointer: it has other hit-test items than the frame
     // before it, or it places the items it kept through other visual contexts.
     enum class FramePlacement {
@@ -127,7 +139,7 @@ public:
     EventResult handle_drag_and_drop_event(DragEvent::Type, CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Vector<HTML::SelectedFile> files);
     EventResult handle_pinch_event(CSSPixelPoint, PinchEvent const&, Optional<RemoteInputEventTarget>* remote_target);
     [[nodiscard]] EventResult perform_paste_action(Clipboard::PasteMode);
-    EventResult perform_paste_action(Vector<Clipboard::SystemClipboardItem> const& system_clipboard_data);
+    EventResult perform_paste_action(Vector<Clipboard::SystemClipboardItem> system_clipboard_data);
     // A null system_clipboard_data stands for content the UI process pastes in its place, like the primary selection.
     EventResult perform_paste_action(NonnullRefPtr<HTML::DragDataStore> const&, Vector<Clipboard::SystemClipboardItem> const* system_clipboard_data);
 
@@ -164,6 +176,9 @@ public:
     Optional<SelectionDragForLanes> selection_drag_for_lanes(Layout::BegunRead const&) const;
 
     void reset_mouse_input_tracking(Badge<Page>);
+    void end_primary_press(Badge<Page>);
+    // The hover stood still while the pointer was locked, and catches up with where the pointer rests.
+    void note_hover_may_be_stale_after_pointer_lock(Badge<Page>) { note_hover_may_be_stale(); }
     void reset_hover_for_document_replacement(Badge<HTML::LocalNavigable>);
 
     void update_middle_button_scroll(Badge<Page>, CSSPixelPoint screen_position);
@@ -217,6 +232,14 @@ private:
         GC::Weak<DOM::Node> target;
     };
     struct PointerState {
+        struct SliderDrag {
+            GC::Weak<HTML::HTMLInputElement> input;
+            Utf16String value_before_edit;
+        };
+        Optional<SliderDrag> slider_drag;
+        void start_slider_drag_for_press(DOM::Node&, CSSPixelPoint, u32 button, u32 modifiers);
+        void handle_slider_mouse_event(Utf16FlyString const&, CSSPixelPoint, u32 button);
+
         PointerProperties properties;
         bool active { false };
         bool is_primary { true };
@@ -233,6 +256,8 @@ private:
         Optional<PointerEventPosition> last_position;
         Optional<PointerEventSnapshot> last_event;
         GC::Weak<DOM::Node> hovered_node;
+        // The nearest connected ancestor of the hovered node when it was removed, which the pointer is still over.
+        GC::Weak<DOM::Node> removed_hovered_node_ancestor;
         GC::Weak<DOM::Node> down_target;
         GC::Weak<DOM::Node> nested_target;
         // https://w3c.github.io/pointerevents/#dfn-pending-pointer-capture-target-override
@@ -246,10 +271,11 @@ private:
     struct AdditionalPointerState : public RefCounted<AdditionalPointerState> {
         PointerState state;
     };
-    GC::Ref<UIEvents::PointerEvent> create_pointer_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement = {}) const;
+    GC::Ref<DOM::Event> create_pointer_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement = {}) const;
     void update_pointer_hover(Layout::BegunRead const&, PointerState&, GC::Ptr<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool dispatch_touch_event(PointerState&, DOM::Node&, Utf16FlyString const&, MouseEventCoordinates const&, CSSPixelPoint screen_position);
     bool has_pointer_capture_in_subtree(i32 pointer_id) const;
+    bool mouse_press_began_in_subtree() const;
     PointerState const* pointer_state(i32 pointer_id) const;
     PointerState* pointer_state(i32 pointer_id);
 
@@ -271,10 +297,13 @@ private:
         Layout::Node* layout_node(Layout::BegunRead const& read) const;
         GC::Ptr<DOM::Node> dom_node() const;
     };
+    // https://w3c.github.io/pointerlock/#dfn-pointer-lock-target, if it is in this handler's document. The events of the
+    // locked pointer go to it, as those of a captured pointer go to the pointer capture target override.
+    GC::Ptr<DOM::Element> pointer_lock_target() const;
     Optional<Target> target_for_mouse_position(CSSPixelPoint position, Optional<i64> visual_animation_sample_time_nanoseconds = {});
     GC::Ptr<DOM::Node> focus_candidate_for_position(Layout::BegunRead const& read, CSSPixelPoint) const;
 
-    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count);
+    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
     void run_activation_behavior(DOM::Node const&, unsigned button, unsigned modifiers);
 
     void maybe_show_context_menu(GC::Ref<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position, CSSPixelPoint viewport_position, unsigned buttons, unsigned modifiers);
@@ -294,8 +323,8 @@ private:
     bool select_context_menu_text(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&, DOM::Element const* link = nullptr);
     Optional<Editing::ContextMenuMisspelling> select_context_menu_misspelling(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
     static GC::Ptr<DOM::Range> context_menu_url_token_range(DOM::Text&, size_t offset);
-#if defined(AK_OS_MACOS)
     bool select_word_at_position(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
+#if defined(AK_OS_MACOS)
     void start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document&);
     void finish_selection_from_preserved_mousedown(DOM::Document&, CSSPixelPoint visual_viewport_position);
 #endif
@@ -335,6 +364,8 @@ private:
         GC::Ptr<DOM::Node> pointer_capture_target;
     };
     DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, RefPtr<Painting::ChromeWidget>, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    template<typename Callback>
+    Optional<EventResult> dispatch_mouse_event_to_captured_child(Layout::BegunRead const&, CSSPixelPoint, Callback&&);
     // Whether the next pointer event goes to a capturing element rather than to the hit test target.
     bool next_pointer_event_is_captured() const;
     enum class PointerCaptureEventsFired : u8 {
@@ -345,6 +376,7 @@ private:
     void fire_pointer_capture_event(Layout::BegunRead const&, PointerState&, Utf16FlyString const& event_name, DOM::Node& target);
     void release_pointer_capture_implicitly(Layout::BegunRead const&, PointerState&);
     void track_the_effective_position_of_the_legacy_mouse_pointer(GC::Ptr<DOM::Node>, Optional<DOM::HoverEventData> = {});
+    void move_effective_legacy_mouse_pointer_position(DOM::Document&, GC::Ptr<DOM::Node>, DOM::HoverEventData const&);
     void report_hovered_node_to_client(GC::Ptr<DOM::Node>);
     void report_hovered_link_to_client(GC::Ptr<DOM::Node>);
 
@@ -369,9 +401,15 @@ private:
     GC::Weak<DOM::Node> m_effective_legacy_mouse_pointer_position;
     PointerType m_effective_legacy_mouse_pointer_type { PointerType::Mouse };
     GC::Ptr<DOM::Node> m_native_mouse_hover_target;
+    // The nearest connected ancestors of the targets above when they were removed, which the pointer is still over.
+    GC::Ptr<DOM::Node> m_removed_legacy_mouse_target_ancestor;
+    GC::Ptr<DOM::Node> m_removed_native_mouse_hover_target_ancestor;
+    // The ancestor above while the pointer boundary events toward a new target are dispatched, before the mouse ones.
+    GC::Ptr<DOM::Node> m_legacy_mouse_boundary_ancestor_in_dispatch;
 
     GC::Weak<DOM::Node> m_last_mousedown_target;
     GC::Weak<DOM::Node> m_mousedown_target;
+    bool m_mousedown_was_locked { false };
     GC::Weak<HTML::LocalNavigable> m_nested_navigable_under_pointer;
     Optional<CSSPixelPoint> m_mousedown_visual_viewport_position;
     int m_mousedown_click_count { 0 };

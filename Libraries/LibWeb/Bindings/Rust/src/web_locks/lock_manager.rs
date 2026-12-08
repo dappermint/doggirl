@@ -13,6 +13,7 @@ use libjs_rust::api::{Gc, NativeFunction, PropertyKey, Realm, Trace, Value, Vm};
 use crate::bindings::callback::PromiseCallbackFunction;
 #[cfg(web_idl_bindings)]
 use crate::bindings::conversions::ToJs;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, wrap};
@@ -99,7 +100,9 @@ impl LockManager {
         callback: PromiseCallbackFunction,
     ) -> WebIdlResult<WebIdlPromise> {
         let vm = cx.vm();
-        let realm = self.realm;
+        // NB: The promises, the lock and the call of the callback are of the realm of the call, which is that of the
+        //     world of the caller, where this's relevant realm is that of the main world.
+        let realm = cx.realm();
 
         // 1. If options was not passed, then let options be a new LockOptions dictionary with default members.
         let options = options.unwrap_or_default();
@@ -227,6 +230,8 @@ impl LockManager {
     // https://w3c.github.io/web-locks/#dom-lockmanager-query
     pub(crate) fn query(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
         let vm = cx.vm();
+        // NB: The promise and its result are of the realm of the call, as those of request() are.
+        let realm = cx.realm();
 
         // 1. Let environment be this’s relevant settings object.
         let environment = &self.environment;
@@ -238,7 +243,7 @@ impl LockManager {
         {
             return Ok(create_rejected_promise_from_exception(
                 vm,
-                self.realm,
+                realm,
                 Exception::Dom(
                     "InvalidStateError",
                     Utf16String::from_utf8("Document is not fully active"),
@@ -251,7 +256,7 @@ impl LockManager {
         let Some(manager) = obtain_lock_manager(environment) else {
             return Ok(create_rejected_promise_from_exception(
                 vm,
-                self.realm,
+                realm,
                 Exception::Dom(
                     "SecurityError",
                     Utf16String::from_utf8("This environment has no storage key for locks"),
@@ -260,10 +265,10 @@ impl LockManager {
         };
 
         // 4. Let promise be a new promise.
-        let promise = create_promise(vm, self.realm);
+        let promise = create_promise(vm, realm);
 
         // 5. Enqueue the steps to snapshot the lock state for manager with promise to the lock task queue.
-        queue_web_locks_task(vm, self.realm, (NoCells(manager), promise), |vm, (manager, promise)| {
+        queue_web_locks_task(vm, realm, (NoCells(manager), promise), |vm, (manager, promise)| {
             Self::snapshot_lock_state(vm, &manager.0, promise);
         });
 
@@ -347,7 +352,7 @@ impl LockManager {
                         take_request(vm, request.id);
                         queue_web_locks_callback_task(vm, &request.callback, request, |vm, request| {
                             // 1. Let r be the result of invoking callback with null as the only argument.
-                            let r = request.callback.invoke(None, &[Value::NULL]);
+                            let r = request.callback.invoke(vm, None, &[Value::NULL]);
 
                             // 2. Resolve promise with r and abort these steps.
                             resolve_promise(vm, request.promise, Value::from_object(r.promise()));
@@ -447,7 +452,7 @@ impl LockManager {
                 // 2. Let r be the result of invoking callback with a new Lock object associated with lock as the only
                 //    argument.
                 let cx = CallContext::new(vm, lock.realm);
-                let r = callback.invoke(None, &[Value::from_object(wrap(&cx, Lock::create(vm, lock)))]);
+                let r = callback.invoke(vm, None, &[Value::from_object(wrap(&cx, Lock::create(vm, lock)))]);
 
                 // 3. Resolve waiting with r.
                 resolve_promise(vm, waiting, Value::from_object(r.promise()));
@@ -481,6 +486,11 @@ impl LockManager {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_web_locks_create_lock_manager(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
-    cell_into_abi(LockManager::create(vm, realm))
+pub extern "C" fn web_rust_web_locks_create_lock_manager(
+    environment: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+) -> *mut c_void {
+    // NB: The lock manager is created in the principal realm of the settings object, as script of every world shares
+    //     it.
+    let realm = CppEnvironmentSettingsObject::from_lent(environment).realm();
+    cell_into_abi(LockManager::create(Vm::of_this_thread(), realm))
 }

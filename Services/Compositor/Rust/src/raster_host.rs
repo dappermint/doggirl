@@ -11,12 +11,12 @@
 use crate::backing_stores::{FfiNewStore, NewStore, Publication, SharedImageToPublish, StoreKind};
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::host::WebContentClientId;
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::webgl::host::{
     ContextOptions, DefaultBuffers, ImageConversion, ImageConversionOutcome, PresentOutcome, VideoFrameCopy, WebGLHost,
 };
-use crate::window_server::{VideoColorMetadata, VideoFrameForWindowServer};
+use crate::window_server::{VideoColorMetadata, VideoFrameAlpha, VideoFrameForWindowServer};
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
 use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, DisplayListCommandType};
 use libcompositing_rust::display_list::storage::{
@@ -88,6 +88,8 @@ pub struct FfiVideoSinkContent {
     pub frame_surface: *mut c_void,
     pub frame_visible_size: IntSize,
     pub frame_color: FfiVideoColorMetadata,
+    pub frame_has_alpha: bool,
+    pub frame_alpha_is_premultiplied: bool,
 }
 
 /// SMPTE ST 2086 mastering display color volume, with chromaticities as x and y, and luminances in cd/m².
@@ -137,11 +139,14 @@ impl FfiVideoColorMetadata {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct FfiImageFrameContent {
     pub id: u64,
     pub pixel_generation: u64,
+    /// How many times brighter than SDR white the image gets with its gain map on a display with room for it. At most
+    /// 1 for an image without a gain map.
+    pub gain_map_headroom: f32,
 }
 
 /// The live content of a context as it is now: the canvases asked about, every video sink the context draws and every
@@ -176,7 +181,7 @@ pub struct VideoSinkContent {
 pub struct LiveContent {
     pub canvases: HashMap<u64, CanvasContent>,
     pub video_sinks: HashMap<u64, VideoSinkContent>,
-    pub image_frames: HashMap<u64, u64>,
+    pub image_frames: HashMap<u64, FfiImageFrameContent>,
 }
 
 /// What the display list and the visual context tree of a context draw, by their IDs: the fonts and the image frames,
@@ -211,6 +216,11 @@ pub struct FfiCanvas2DPainter {
     pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, ak::Span<'_, u8>),
 }
 
+#[cfg(unix)]
+pub type NativeHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type NativeHandle = std::os::windows::io::RawHandle;
+
 /// The entry points of the mechanism the core drives, and the object they are called on:
 /// `Compositor::RustFFI::FfiRasterHost`.
 #[repr(C)]
@@ -219,10 +229,10 @@ pub struct FfiRasterHost {
     pub host: *mut c_void,
 
     /// A new surface with one reference that the caller takes over, or null where it could not be made. The surface is
-    /// made like the one given, or for the GPU the compositor renders with where none is given. The last argument also
-    /// inherits LCD text for pixel-aligned copies.
+    /// made like the one given, or for the GPU the compositor renders with where none is given. It can also inherit
+    /// LCD text for pixel-aligned copies.
     pub create_surface:
-        unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface, bool) -> *const PaintingSurface,
+        unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface, bool, PixelRange) -> *const PaintingSurface,
     pub surface_save: unsafe extern "C" fn(*const PaintingSurface) -> i32,
     pub surface_restore_to_count: unsafe extern "C" fn(*const PaintingSurface, i32),
     pub surface_translate: unsafe extern "C" fn(*const PaintingSurface, f32, f32),
@@ -243,9 +253,16 @@ pub struct FfiRasterHost {
     pub flush_surface: unsafe extern "C" fn(*const PaintingSurface),
 
     /// Arguments: the host, the context, the surface, whose resources it draws with, whether it allows LCD text,
-    /// and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
-    pub begin_painting:
-        unsafe extern "C" fn(*mut c_void, u64, *const PaintingSurface, PaintingResources, bool, *mut FfiRasterPainter),
+    /// the gain map headroom (1.0 where it is disabled), and where the painter is written. The painting lasts until `end_painting`, and paintings nest.
+    pub begin_painting: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        *const PaintingSurface,
+        PaintingResources,
+        bool,
+        f32,
+        *mut FfiRasterPainter,
+    ),
     pub end_painting: unsafe extern "C" fn(*mut c_void),
 
     /// Makes a store of the context, writing what it made. Answers false where none could be made.
@@ -260,7 +277,9 @@ pub struct FfiRasterHost {
     /// A new surface of the size, made like the one given, with one reference that the caller takes over, or null
     /// where none could be made.
     pub create_presentable_surface:
-        unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface) -> *const PresentableSurface,
+        unsafe extern "C" fn(*mut c_void, IntSize, *const PaintingSurface, PixelRange) -> *const PresentableSurface,
+
+    pub set_iosurface_content_headroom: unsafe extern "C" fn(*mut c_void, f32),
 
     pub live_content: unsafe extern "C" fn(
         *mut c_void,
@@ -301,7 +320,8 @@ pub struct FfiRasterHost {
 
     /// Maps the shared memory of the descriptor, which it takes over, answering a mapping that `unmap_shared_memory`
     /// drops, or null where the descriptor does not hold that much. Writes where the memory is and its size.
-    pub map_shared_memory: unsafe extern "C" fn(*mut c_void, i32, u64, *mut *mut u8, *mut usize) -> *mut c_void,
+    pub map_shared_memory:
+        unsafe extern "C" fn(*mut c_void, NativeHandle, u64, *mut *mut u8, *mut usize) -> *mut c_void,
     pub unmap_shared_memory: unsafe extern "C" fn(*mut c_void),
     /// Arguments: the context, and the ids of the image frames that a display list or a visual context tree draws.
     /// Has the context hold those it lacks of the image frames its client registered, and answers whether it then
@@ -493,11 +513,18 @@ impl RasterHost {
         size: IntSize,
         like: Option<&Rc<PaintingSurface>>,
         inherits_lcd_text: bool,
+        pixel_range: PixelRange,
     ) -> Option<Rc<PaintingSurface>> {
         let like = like.map_or(std::ptr::null(), Rc::as_ptr);
         // SAFETY: The host outlives this, and hands over a new surface or null.
         unsafe {
-            PaintingSurface::adopted_from_ffi((self.0.create_surface)(self.host(), size, like, inherits_lcd_text))
+            PaintingSurface::adopted_from_ffi((self.0.create_surface)(
+                self.host(),
+                size,
+                like,
+                inherits_lcd_text,
+                pixel_range,
+            ))
         }
     }
 
@@ -565,6 +592,7 @@ impl RasterHost {
         surface: &Rc<PaintingSurface>,
         resources: PaintingResources,
         allows_lcd_text: bool,
+        gain_map_headroom: Option<f32>,
         paint: impl FnOnce(&mut FfiRasterPainter),
     ) {
         let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
@@ -576,6 +604,7 @@ impl RasterHost {
                 Rc::as_ptr(surface),
                 resources,
                 allows_lcd_text,
+                gain_map_headroom.unwrap_or(1.0),
                 painter.as_mut_ptr(),
             );
             painter.assume_init()
@@ -631,6 +660,7 @@ impl RasterHost {
         &self,
         size: IntSize,
         like: &Rc<PaintingSurface>,
+        pixel_range: PixelRange,
     ) -> Option<Rc<PresentableSurface>> {
         // SAFETY: The host outlives this, and hands over a new surface or null.
         unsafe {
@@ -638,8 +668,19 @@ impl RasterHost {
                 self.host(),
                 size,
                 Rc::as_ptr(like),
+                pixel_range,
             ))
         }
+    }
+
+    pub fn set_surface_content_headroom(&self, surface: &PresentableSurface, headroom: f32) {
+        #[cfg(target_os = "macos")]
+        if let Some(io_surface) = surface.io_surface() {
+            // SAFETY: The presentable surface keeps the IOSurface alive.
+            unsafe { (self.0.set_iosurface_content_headroom)(io_surface, headroom) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (surface, headroom);
     }
 
     pub fn live_content(&self, context_id: CompositorContextId, canvas_ids: &[u64]) -> LiveContent {
@@ -682,6 +723,11 @@ impl RasterHost {
                                 sink.frame_surface,
                                 sink.frame_visible_size,
                                 sink.frame_color.metadata(),
+                                match (sink.frame_has_alpha, sink.frame_alpha_is_premultiplied) {
+                                    (false, _) => VideoFrameAlpha::Opaque,
+                                    (true, true) => VideoFrameAlpha::Premultiplied,
+                                    (true, false) => VideoFrameAlpha::Straight,
+                                },
                             ))
                         }),
                     };
@@ -692,7 +738,7 @@ impl RasterHost {
                 .image_frames
                 .as_slice()
                 .iter()
-                .map(|image| (image.id, image.pixel_generation))
+                .map(|image| (image.id, *image))
                 .collect();
         }
         let mut content = LiveContent::default();
@@ -822,7 +868,7 @@ impl RasterHost {
         #[cfg(unix)]
         let descriptor = std::os::fd::IntoRawFd::into_raw_fd(file.0);
         #[cfg(windows)]
-        let descriptor = file.0.into_raw();
+        let descriptor = std::os::windows::io::IntoRawHandle::into_raw_handle(std::fs::File::from(file.0));
         let mut data = std::ptr::null_mut();
         let mut mapped_size = 0;
         // SAFETY: The host outlives this, and takes the descriptor over.

@@ -67,6 +67,31 @@ ErrorOr<Web::HTML::ReplicatedContainerState> decode(Decoder& decoder)
     };
 }
 
+static ErrorOr<void> encode_natural_size(Encoder& encoder, Web::CSS::SizeWithAspectRatio const& size)
+{
+    auto raw_value = [](Optional<Web::CSSPixels> value) { return value.map([](auto pixels) { return pixels.raw_value(); }); };
+    TRY(encoder.encode(raw_value(size.width)));
+    TRY(encoder.encode(raw_value(size.height)));
+    TRY(encoder.encode(raw_value(size.aspect_ratio.map([](auto ratio) { return ratio.numerator(); }))));
+    TRY(encoder.encode(raw_value(size.aspect_ratio.map([](auto ratio) { return ratio.denominator(); }))));
+    return {};
+}
+
+static ErrorOr<Web::CSS::SizeWithAspectRatio> decode_natural_size(Decoder& decoder)
+{
+    auto pixels = [](Optional<int> raw_value) { return raw_value.map([](int value) { return Web::CSSPixels::from_raw(value); }); };
+    Web::CSS::SizeWithAspectRatio size;
+    size.width = pixels(TRY(decoder.decode<Optional<int>>()));
+    size.height = pixels(TRY(decoder.decode<Optional<int>>()));
+    auto numerator = pixels(TRY(decoder.decode<Optional<int>>()));
+    auto denominator = pixels(TRY(decoder.decode<Optional<int>>()));
+    if (numerator.has_value() != denominator.has_value() || (denominator.has_value() && *denominator == 0))
+        return Error::from_string_literal("Invalid natural aspect ratio");
+    if (numerator.has_value())
+        size.aspect_ratio = Web::CSSPixelFraction(*numerator, *denominator);
+    return size;
+}
+
 template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::HostedNavigableState const& state)
 {
@@ -75,6 +100,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::HostedNavigableState const& st
     TRY(encoder.encode(state.container));
     TRY(encoder.encode(state.delays_the_load_event_of_its_container));
     TRY(encoder.encode(state.compositor_context_id));
+    TRY(encode_natural_size(encoder, state.natural_size_of_active_document));
     return {};
 }
 
@@ -87,6 +113,7 @@ ErrorOr<Web::HTML::HostedNavigableState> decode(Decoder& decoder)
         .container = TRY(decoder.decode<Web::HTML::ReplicatedContainerState>()),
         .delays_the_load_event_of_its_container = TRY(decoder.decode<bool>()),
         .compositor_context_id = TRY(decoder.decode<Optional<Web::CompositorContextId>>()),
+        .natural_size_of_active_document = TRY(decode_natural_size(decoder)),
     };
 }
 
@@ -97,6 +124,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::ReplicatedNavigableState const
     TRY(encoder.encode(state.active_document_url));
     TRY(encoder.encode(state.active_document_origin));
     TRY(encoder.encode(state.active_document_sandboxing_flag_set));
+    TRY(encoder.encode(state.active_document_iframe_referrer_policy));
     TRY(encoder.encode(state.active_document_is_fully_active));
     TRY(encoder.encode(state.active_window_has_sticky_activation));
     TRY(encoder.encode(state.top_level_creation_url));
@@ -113,8 +141,8 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::ReplicatedNavigableState const
     TRY(encoder.encode(state.is_closing));
     TRY(encoder.encode(state.container));
     TRY(encoder.encode(state.delays_the_load_event_of_its_container));
-    TRY(encoder.encode(state.has_session_history_entry_and_ready_for_navigation));
     TRY(encoder.encode(state.compositor_context_id));
+    TRY(encode_natural_size(encoder, state.natural_size_of_active_document));
     return {};
 }
 
@@ -126,6 +154,7 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .active_document_url = TRY(decoder.decode<URL::URL>()),
         .active_document_origin = TRY(decoder.decode<URL::Origin>()),
         .active_document_sandboxing_flag_set = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
+        .active_document_iframe_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
         .active_document_is_fully_active = TRY(decoder.decode<bool>()),
         .active_window_has_sticky_activation = TRY(decoder.decode<bool>()),
         .top_level_creation_url = TRY(decoder.decode<URL::URL>()),
@@ -142,8 +171,8 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .is_closing = TRY(decoder.decode<bool>()),
         .container = TRY(decoder.decode<Web::HTML::ReplicatedContainerState>()),
         .delays_the_load_event_of_its_container = TRY(decoder.decode<bool>()),
-        .has_session_history_entry_and_ready_for_navigation = TRY(decoder.decode<bool>()),
         .compositor_context_id = TRY(decoder.decode<Optional<Web::CompositorContextId>>()),
+        .natural_size_of_active_document = TRY(decode_natural_size(decoder)),
     };
 }
 

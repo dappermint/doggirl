@@ -23,10 +23,18 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
-#include <LibWeb/UIEvents/TouchEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 
 namespace Web::DOM {
+
+// NB: Step 13 of inner invoke, which the Rust bindings implement in
+//     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
+extern "C" bool web_dom_invoke_event_listener(WebIDL::CallbackType&, Event&);
+
+// NB: targetGlobal of inner invoke for an event whose currentTarget is not a node, if it is a Window: the
+//     currentTarget's relevant global object. The Rust bindings find it in
+//     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
+extern "C" EventTarget* web_dom_current_target_global(WebIDL::CallbackType&, Event&);
 
 // https://dom.spec.whatwg.org/#concept-event-listener-invoke
 static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString const& event_type)
@@ -58,7 +66,7 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
     auto* current_target_node = as_if<Node>(event.current_target().ptr());
     auto* target_global = current_target_node
         ? current_target_node->document().relevant_global_event_target().ptr()
-        : Bindings::current_target_global(callback, event);
+        : web_dom_current_target_global(callback, event);
 
     // 7. Let listenerGlobal be listener callback's associated realm's global object.
     auto* listener_window = Bindings::window_from_callback(callback);
@@ -93,13 +101,10 @@ static void run_listener(Event& event, DOMEventListener& listener, bool invocati
     // FIXME: 12. If listenerGlobal is a Window object, then record timing info for event listener given event and listener.
 
     // 13. Call a user object’s operation with listener’s callback, "handleEvent", « event », and event’s currentTarget attribute value.
-    auto result = Bindings::invoke_event_listener(callback, event);
-
     // If this throws an exception, then:
-    if (result.is_error()) {
-        // 1. Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
-        Bindings::report_exception_for_callback(callback, result.release_error().value());
-
+    //     1. Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
+    // NB: The Rust bindings do these steps, and answer whether the callback threw.
+    if (web_dom_invoke_event_listener(callback, event)) {
         // 2. Set legacyOutputDidListenersThrowFlag if given. (Only used by IndexedDB currently)
         legacy_output_did_listeners_throw = true;
     }
@@ -147,13 +152,12 @@ struct RustEventHooks {
     static void set_touch_target_list(Event* event, ReadonlySpan<GC::Member<EventTarget>> touch_targets)
     {
         event->set_touch_target_list(touch_targets);
-        if (auto* touch_event = as_if<UIEvents::TouchEvent>(*event))
-            touch_event->retarget_touch_lists();
+        UIEvents::retarget_touch_lists(*event);
     }
 
     static void set_target_of_coalesced_events(Event* event)
     {
-        as<UIEvents::PointerEvent>(*event).set_target_of_coalesced_events(event->target());
+        UIEvents::set_target_of_coalesced_events(*event);
     }
 
     static void run_legacy_pre_activation_behavior(EventTarget* activation_target)
@@ -221,7 +225,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
 
             // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution
             //    time, and interactionId.
-            timing_entry = EventTiming::initialize_event_timing(event, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*timing_window)), interaction_id);
+            timing_entry = EventTiming::initialize_event_timing(event, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*timing_window)), interaction_id);
         }
     }
 
@@ -246,7 +250,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
     u8 flags = 0;
     // 4. Let isActivationEvent be true, if event is a MouseEvent object and event's type attribute is "click";
     //    otherwise false.
-    bool is_mouse_event = is<UIEvents::MouseEvent>(event);
+    bool is_mouse_event = event.is_mouse_event();
     if (is_mouse_event && event.type() == HTML::EventNames::click)
         flags |= RustFFI::DISPATCH_IS_ACTIVATION_EVENT;
     if (event.type() == HTML::EventNames::load)
@@ -255,7 +259,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
         && (event.type() == UIEvents::EventNames::mousedown || event.type() == UIEvents::EventNames::mouseup
             || event.type() == UIEvents::EventNames::click || event.type() == UIEvents::EventNames::dblclick))
         flags |= RustFFI::DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL;
-    if (event.is_trusted() && is<UIEvents::PointerEvent>(event))
+    if (event.is_trusted() && event.is_pointer_event())
         flags |= RustFFI::DISPATCH_IS_TRUSTED_POINTER_EVENT;
 
     auto const* last_target = RustFFI::rust_dom_dispatch(&event, target.ptr(), target_override.ptr(), event.touch_target_list().span(), type_bits, event.type().raw_identity(), legacy_event_type.has_value() ? legacy_event_type->raw_identity() : 0, flags, &legacy_output_did_listeners_throw);
@@ -263,7 +267,7 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
     // https://w3c.github.io/event-timing/#sec-modifications-DOM
     // 1. Finalize event timing passing timingEntry, event, target, and the current high resolution time as inputs.
     if (timing_entry)
-        EventTiming::finalize_event_timing(timing_entry, event, const_cast<EventTarget&>(*last_target), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*timing_window)));
+        EventTiming::finalize_event_timing(timing_entry, event, const_cast<EventTarget&>(*last_target), HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*timing_window)));
 
     // 13. Return false if event's canceled flag is set; otherwise true.
     return !event.cancelled();

@@ -285,6 +285,11 @@ pub(super) struct PassContext<'a> {
     /// The font inputs of the document element's record from before the pass, which elements
     /// resolve root-relative lengths against unless the pass styles the document element.
     pub(super) held_root_font: Option<RootFontInputs>,
+    /// The element whose starting style the pass computes, which the rules inside `@starting-style` apply to.
+    /// https://drafts.csswg.org/css-transitions-2/#starting-style
+    pub(super) starting_style_of: Option<StyleNodeID>,
+    /// Whether a rule inside `@starting-style` applies to that element.
+    pub(super) matched_starting_style_rule: std::sync::atomic::AtomicBool,
     /// The font inputs of the document element where the pass styled it, which every element
     /// after it resolves root-relative lengths against.
     pub(super) root_font: std::sync::OnceLock<RootFontInputs>,
@@ -330,6 +335,8 @@ impl<'a> PassContext<'a> {
             cache_audit: super::self_check::Mode::Off,
             traces: false,
             held_root_font,
+            starting_style_of: None,
+            matched_starting_style_rule: Default::default(),
             root_font: Default::default(),
             root_font_moved: Default::default(),
             quirks_body_style: Default::default(),
@@ -519,6 +526,7 @@ pub(super) struct Statistics {
     /// styled, keeping their style otherwise.
     pub(super) moved_custom_properties: Vec<StyleNodeID>,
     /// How many of those it styled differently than before, in what their children compute from.
+    /// An element with no children counts as styled alike.
     pub(super) changed_elements: u64,
     /// Those elements.
     pub(super) children_moved: Vec<StyleNodeID>,
@@ -968,17 +976,28 @@ impl<'a> Scratch<'a> {
         let Some(before) = context.records.matches_of(node) else {
             return false;
         };
-        let stayed: SmallVec<[u32; 16]> = self
-            .matches
-            .iter()
-            .map(|matched| matched.entry)
-            .filter(|entry| before.binary_search(entry).is_ok())
-            .collect();
-        let flipped = reasons
-            .iter()
-            .zip(&self.reason_answers)
-            .filter(|&(reason, &holds)| holds != before.binary_search(reason).is_ok())
-            .map(|(&reason, _)| reason);
+        let mut stayed: SmallVec<[u32; 16]> = SmallVec::new();
+        let mut before_index = 0;
+        for matched in &self.matches {
+            let entry = matched.entry;
+            while before_index < before.len() && before[before_index] < entry {
+                before_index += 1;
+            }
+            if before_index < before.len() && before[before_index] == entry {
+                stayed.push(entry);
+            }
+        }
+        let mut flipped: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut before_index = 0;
+        for (&reason, &holds) in reasons.iter().zip(&self.reason_answers) {
+            while before_index < before.len() && before[before_index] < reason {
+                before_index += 1;
+            }
+            let held_before = before_index < before.len() && before[before_index] == reason;
+            if holds != held_before {
+                flipped.push(reason);
+            }
+        }
         all_lose_every_longhand(context.state, context.index, &[], flipped, &stayed)
     }
 
@@ -1817,6 +1836,11 @@ impl<'a> Scratch<'a> {
                 _ => {
                     let verdict = gate_verdict(context, gate, node, is_pseudo_element);
                     let holds = verdict.matches;
+                    if holds && index.gate(gate).in_starting_style {
+                        context
+                            .matched_starting_style_rule
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     reads.get_or_insert_default().add_reads(verdict);
                     last = Some((gate, holds));
                     holds
@@ -2342,12 +2366,6 @@ impl<'a> Scratch<'a> {
             .projection
             .shadow_root_of(node)
             .and_then(|shadow_root| state.scope_by_root.get(shadow_root));
-        let host_shadow_scope = state.projection.shadow_root_of(node).map(|shadow_root| {
-            state
-                .scope_by_root
-                .get(shadow_root)
-                .map(|inner| super::rules::ScopeKey::of(state, context.index, inner))
-        });
         Some(MatchedKey::new(
             state,
             node,
@@ -2367,7 +2385,6 @@ impl<'a> Scratch<'a> {
                 language: facts.language(),
                 directionality: facts.directionality(),
                 scope_key: super::rules::ScopeKey::of(state, context.index, node_tree_scope),
-                host_shadow_scope,
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
             node_tree_scope,
@@ -2409,12 +2426,6 @@ impl<'a> Scratch<'a> {
             .projection
             .shadow_root_of(node)
             .and_then(|shadow_root| state.scope_by_root.get(shadow_root));
-        let host_shadow_scope = state.projection.shadow_root_of(node).map(|shadow_root| {
-            state
-                .scope_by_root
-                .get(shadow_root)
-                .map(|inner| super::rules::ScopeKey::of(state, context.index, inner))
-        });
         Some(MatchedKey::new(
             state,
             node,
@@ -2434,7 +2445,6 @@ impl<'a> Scratch<'a> {
                 language: facts.language(),
                 directionality: facts.directionality(),
                 scope_key: super::rules::ScopeKey::of(state, context.index, node_tree_scope),
-                host_shadow_scope,
                 counter_style_environment: state.counter_style_environment_identity_of(node),
             },
             node_tree_scope,
@@ -2697,7 +2707,17 @@ fn gate_verdict(
     subject: StyleNodeID,
     subject_is_pseudo_element: bool,
 ) -> ContainerVerdict {
-    let conditions = context.index.gate(gate);
+    let gate = context.index.gate(gate);
+    if gate.in_starting_style && (subject_is_pseudo_element || context.starting_style_of != Some(subject)) {
+        return ContainerVerdict::default();
+    }
+    let conditions = &gate.containers[..];
+    if conditions.is_empty() {
+        return ContainerVerdict {
+            matches: true,
+            ..Default::default()
+        };
+    }
     context
         .state
         .container_conditions_verdict_with(
@@ -2823,13 +2843,14 @@ struct ComputedFacts {
 // buffer holds no reference between elements.
 unsafe impl Send for Scratch<'_> {}
 
-/// The scratch of every thread of the pool, plus one for a traversal on the calling thread.
+/// The scratch of every thread of the pool, plus one for a traversal on the calling thread. Each
+/// is boxed, as a scratch is large and moving it costs more than the pass of one element.
 /// Worker slots are allocated lazily so single-threaded passes pay neither a Vec allocation nor
 /// per-worker Mutex construction.
 struct Scratches<'a> {
     pool: Option<&'a rayon::ThreadPool>,
     calling_index: usize,
-    calling: Mutex<Option<Scratch<'a>>>,
+    calling: Mutex<Option<Box<Scratch<'a>>>>,
     workers: std::sync::OnceLock<Vec<Mutex<Option<Box<Scratch<'a>>>>>>,
 }
 
@@ -2844,8 +2865,8 @@ impl<'a> Scratches<'a> {
         }
     }
 
-    fn init_scratch(context: &PassContext<'a>, index: usize) -> Scratch<'a> {
-        let mut scratch = Scratch::new_for_slot(context, index);
+    fn init_scratch(context: &PassContext<'a>, index: usize) -> Box<Scratch<'a>> {
+        let mut scratch = Box::new(Scratch::new_for_slot(context, index));
         if context.uses_caches
             && let Some(cache) = context.group_caches.and_then(|caches| caches.get(index))
         {
@@ -2865,7 +2886,7 @@ impl<'a> Scratches<'a> {
             let mut slot = workers[worker_index]
                 .lock()
                 .expect("a thread's scratch is only ever held by that thread");
-            let scratch = slot.get_or_insert_with(|| Box::new(Self::init_scratch(context, worker_index)));
+            let scratch = slot.get_or_insert_with(|| Self::init_scratch(context, worker_index));
             return run(scratch);
         }
         let mut slot = self
@@ -3026,7 +3047,11 @@ fn style_trees<'scope, 'a: 'scope>(
                     true => CONTAINERS_MOVED,
                     false => 0,
                 };
-                let impact = match record_moved && hint & RESTYLE_DESCENDANTS == 0 {
+                // NB: An element with no children has nothing for its impact on them to act on.
+                let impact = match record_moved
+                    && hint & RESTYLE_DESCENDANTS == 0
+                    && context.state.projection.style_children(node).next().is_some()
+                {
                     true => context.records.child_impact(node),
                     false => ChildImpact::None,
                 };
@@ -3283,7 +3308,7 @@ fn style_queued<T: Sync>(
     }
     let mut statistics = Statistics::default();
     let mut styled_threads = 0u64;
-    let mut finish_scratch = |index: usize, mut scratch: Scratch<'_>| {
+    let mut finish_scratch = |index: usize, mut scratch: Box<Scratch<'_>>| {
         if context.uses_caches
             && let Some(cache) = context.group_caches.and_then(|caches| caches.get(index))
         {
@@ -3299,7 +3324,7 @@ fn style_queued<T: Sync>(
     if let Some(workers) = scratches.workers.into_inner() {
         for (index, slot) in workers.into_iter().enumerate() {
             if let Some(scratch) = slot.into_inner().expect("no thread panicked while styling") {
-                finish_scratch(index, *scratch);
+                finish_scratch(index, scratch);
             }
         }
     }
@@ -3328,7 +3353,7 @@ fn style_queued<T: Sync>(
 /// against the whole rule index whatever the display of the elements above it, for a read of the
 /// style of the last one. The elements after one left without a record are not styled.
 pub(super) fn style_chain(context: &PassContext<'_>, chain: &[StyleNodeID]) -> Statistics {
-    let mut scratch = Scratch::new(context);
+    let mut scratch = Box::new(Scratch::new(context));
     for &node in chain {
         scratch.style_element(context, node, None, PARENT_CHANGED);
         if !context.records.computed(node) {
@@ -3448,43 +3473,52 @@ impl Statistics {
 
     /// Add what a round resuming what this one suspended measured and gathered.
     pub(super) fn add_round(&mut self, round: Statistics) {
+        // NB: Most passes style on one thread, whose lists are taken whole rather than copied.
+        fn append<T>(list: &mut Vec<T>, round: Vec<T>) {
+            match list.is_empty() {
+                true => *list = round,
+                false => list.extend(round),
+            }
+        }
         let statistics = self;
         statistics.match_counters.add(&round.match_counters);
         statistics.cascade_counters.add(&round.cascade_counters);
-        statistics.font_requests.extend(round.font_requests);
-        statistics.random_requests.extend(round.random_requests);
-        statistics.waiting.extend(round.waiting);
-        statistics.suspended.extend(round.suspended);
-        statistics
-            .waiting_with_kept_matches
-            .extend(round.waiting_with_kept_matches);
-        statistics.waiting_pseudo_elements.extend(round.waiting_pseudo_elements);
-        statistics.styled.extend(round.styled);
-        statistics.traced_outcomes.extend(round.traced_outcomes);
-        statistics.moved_custom_properties.extend(round.moved_custom_properties);
+        append(&mut statistics.font_requests, round.font_requests);
+        append(&mut statistics.random_requests, round.random_requests);
+        append(&mut statistics.waiting, round.waiting);
+        append(&mut statistics.suspended, round.suspended);
+        append(
+            &mut statistics.waiting_with_kept_matches,
+            round.waiting_with_kept_matches,
+        );
+        append(&mut statistics.waiting_pseudo_elements, round.waiting_pseudo_elements);
+        append(&mut statistics.styled, round.styled);
+        append(&mut statistics.traced_outcomes, round.traced_outcomes);
+        append(&mut statistics.moved_custom_properties, round.moved_custom_properties);
         statistics.changed_elements += round.changed_elements;
-        statistics.children_moved.extend(round.children_moved);
-        statistics.deferred.extend(round.deferred);
-        statistics
-            .restyled_for_pseudo_elements
-            .extend(round.restyled_for_pseudo_elements);
+        append(&mut statistics.children_moved, round.children_moved);
+        append(&mut statistics.deferred, round.deferred);
+        append(
+            &mut statistics.restyled_for_pseudo_elements,
+            round.restyled_for_pseudo_elements,
+        );
         statistics.outcomes.add(&round.outcomes);
         statistics.cache_audit.add(round.cache_audit);
     }
 
     /// Add what a thread's scratch measured and gathered, returning its reusable buffers to `slot`.
-    fn add_recycling(&mut self, mut scratch: Scratch<'_>, slot: usize) {
+    fn add_recycling(&mut self, mut scratch: Box<Scratch<'_>>, slot: usize) {
         self.match_counters.add(&scratch.matcher.counters());
         self.cascade_counters.add(&scratch.cascade.statistics);
         self.add_round(std::mem::take(&mut scratch.statistics));
         if let Some(audit) = scratch.cache_audit.take() {
             self.cache_audit.add(*audit);
         }
-        scratch.recycle_buffers(slot);
+        (*scratch).recycle_buffers(slot);
     }
 
     /// Add what a thread's scratch measured and gathered.
-    fn add(&mut self, scratch: Scratch<'_>) {
+    fn add(&mut self, scratch: Box<Scratch<'_>>) {
         self.add_recycling(scratch, SCRATCH_BUFFER_POOL_SLOTS - 1);
     }
 }

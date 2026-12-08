@@ -5,43 +5,9 @@
 from typing import Literal
 from typing import Optional
 
-from Generators.libweb_bindings.context import GenerationContext
-from Generators.libweb_bindings.includes import GeneratedIncludes
 from Utils.webidl_parser import Interface
 
 SecurityCheckType = Literal["method", "getter", "setter"]
-
-
-def interface_needs_security_check(context: GenerationContext, interface: Interface) -> bool:
-    # NB: Only a Window or Location object can fail the security check, so other interfaces' impl_from() performs it
-    #     only once their implementation check fails.
-    for platform_interface_name in ("Window", "Location"):
-        platform_interface = context.interfaces.get(platform_interface_name)
-        if platform_interface is None:
-            continue
-        if any(
-            interface_in_chain.name == interface.name
-            for interface_in_chain in context.inheritance_stack(platform_interface)
-        ):
-            return True
-    return False
-
-
-# https://webidl.spec.whatwg.org/#implementation-check-an-object
-def implementation_check(js_value: Optional[str], identifier: str, type_: SecurityCheckType) -> str:
-    js_value_argument = f"{js_value}, " if js_value else ""
-    return f'impl_from(vm, {js_value_argument}u"{identifier}"sv, HTML::SecurityCheckType::{type_.capitalize()})'
-
-
-# https://webidl.spec.whatwg.org/#dfn-perform-a-security-check
-def perform_a_security_check(
-    includes: GeneratedIncludes,
-    js_value: str,
-    identifier: str,
-    type_: SecurityCheckType,
-) -> str:
-    includes.add("LibWeb/HTML/CrossOrigin/AbstractOperations.h")
-    return f'TRY(HTML::perform_a_security_check(vm, {js_value}, u"{identifier}"sv, HTML::SecurityCheckType::{type_.capitalize()}));'
 
 
 # https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginproperties-(-o-)
@@ -74,13 +40,28 @@ def window_member_is_cross_origin_accessible(interface: Interface, identifier: s
     return entry is not None and entry[1]
 
 
-def the_remote_window(includes: GeneratedIncludes, js_value: str) -> str:
-    # NOTE: A WindowProxy's [[Window]] may be a RemoteWindow standing for a Window hosted by another process. The
-    #       security check only lets a cross-origin accessible member through for it, and RemoteWindow declares that
-    #       member as Window does, so the steps below run on whichever of the two jsValue's [[Window]] is.
-    includes.add("LibWeb/HTML/CrossOrigin/AbstractOperations.h")
-    includes.add("LibWeb/HTML/RemoteWindow.h")
-    return f"auto remote_window = HTML::remote_window_from({js_value});"
+# https://html.spec.whatwg.org/multipage/nav-history-apis.html#crossoriginproperties-(-o-)
+# CrossOriginProperties(O) for a Location object O, likewise.
+CROSS_ORIGIN_LOCATION_PROPERTIES: dict[str, Optional[tuple[bool, bool]]] = {
+    "href": (False, True),
+    "replace": None,
+}
+
+
+def cross_origin_functions(interface_name: str) -> list[tuple[str, str]]:
+    """The functions of the cross-origin properties of a Window or a Location, as the identifier of each with "getter",
+    "setter" or "method", which the Rust bindings implement."""
+    properties = CROSS_ORIGIN_WINDOW_PROPERTIES if interface_name == "Window" else CROSS_ORIGIN_LOCATION_PROPERTIES
+    functions = []
+    for identifier, entry in properties.items():
+        if entry is None:
+            functions.append((identifier, "method"))
+            continue
+        if entry[0]:
+            functions.append((identifier, "getter"))
+        if entry[1]:
+            functions.append((identifier, "setter"))
+    return functions
 
 
 def on_the_window(call: str) -> str:

@@ -24,6 +24,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementationWindows.h>
 #include <LibCore/Notifier.h>
+#include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/TimeoutSet.h>
@@ -80,6 +81,7 @@ enum class CompletionType : u8 {
     Timer,
     Socket,
     PipeNotifier,
+    WaitableNotifier,
     Signal,
 };
 
@@ -253,7 +255,7 @@ struct AFD_POLL_INFO {
 struct EventLoopSocket {
     AK_ALLOC_WITH_KMALLOC;
 
-    int fd { -1 };
+    SOCKET socket { INVALID_SOCKET };
     // The socket that AFD polls, which differs from the socket itself when a layered service provider is installed.
     SOCKET base_socket { INVALID_SOCKET };
     Vector<Notifier*, 2> notifiers;
@@ -276,13 +278,20 @@ struct EventLoopPipeNotifier final : CompletionPacket {
     bool pipe_read_is_pending { false };
 };
 
+struct EventLoopWaitableNotifier final : CompletionPacket {
+    Notifier* notifier;
+    HANDLE object { nullptr };
+    OwnHandle wait_packet;
+    bool wait_packet_associated { false };
+};
+
 struct EventLoopProcess {
     AK_ALLOC_WITH_KMALLOC;
 
     OwnHandle process;
     pid_t pid;
     ULONG_PTR completion_key;
-    Function<void(pid_t)> exit_handler;
+    Function<void(pid_t, Optional<int> exit_code)> exit_handler;
     // Queued to the completion port of the thread that registered the process, once the process has exited.
     OwnHandle wait_packet;
 };
@@ -338,7 +347,7 @@ struct ThreadData {
     Vector<PolledSocket, 8> polled_sockets;
     bool socket_poll_is_pending { false };
 
-    HashMap<int, NonnullOwnPtr<EventLoopSocket>> sockets;
+    HashMap<SOCKET, NonnullOwnPtr<EventLoopSocket>> sockets;
     // These are only used to register and unregister. The event loop doesn't access these.
     HashMap<Notifier*, EventLoopSocket*> socket_notifiers;
     HashMap<Notifier*, NonnullOwnPtr<EventLoopPipeNotifier>> pipe_notifiers;
@@ -347,6 +356,9 @@ struct ThreadData {
     // activation has been handled, so that it activates again only if there is still something to read, as a poll()
     // would report.
     Vector<EventLoopPipeNotifier*, 8> pipe_notifiers_to_rearm;
+
+    HashMap<Notifier*, NonnullOwnPtr<EventLoopWaitableNotifier>> waitable_notifiers;
+    Vector<EventLoopWaitableNotifier*, 8> waitable_notifiers_to_rearm;
 
     // Owns the timer allocations; ids stay valid until unregister_timer even after a one-shot timer fires.
     HashMap<intptr_t, NonnullOwnPtr<EventLoopTimer>> timers;
@@ -455,7 +467,10 @@ static void handle_process_exit(OVERLAPPED_ENTRY const& entry)
     // were dequeued into this very batch and are not yet re-associated, which would fail the packet cancellation (and
     // leave dangling pointers in the batch).
     deferred_invoke([process = owned_process.release_value(), process_id] {
-        process->exit_handler(process_id);
+        Optional<int> exit_code;
+        if (DWORD code = 0; GetExitCodeProcess(process->process.handle, &code))
+            exit_code = static_cast<int>(code);
+        process->exit_handler(process_id, exit_code);
     });
 }
 
@@ -498,7 +513,7 @@ static void open_afd(ThreadData& thread_data)
         VERIFY(broker);
         poller = broker->open_socket_poller();
     }
-    thread_data.afd.handle = to_handle(MUST(poller));
+    thread_data.afd.handle = MUST(poller).release();
     VERIFY(CreateIoCompletionPort(thread_data.afd.handle, thread_data.iocp.handle, reinterpret_cast<ULONG_PTR>(&thread_data.socket_poll_packet), 0));
 }
 
@@ -521,7 +536,7 @@ static void start_socket_poll(ThreadData& thread_data, bool should_wait)
     VERIFY(!thread_data.socket_poll_is_pending);
     for (;;) {
         thread_data.polled_sockets.clear_with_capacity();
-        for (auto& [fd, socket] : thread_data.sockets) {
+        for (auto& [handle, socket] : thread_data.sockets) {
             if (!socket->is_closed)
                 thread_data.polled_sockets.append({ socket->base_socket, socket.ptr() });
         }
@@ -596,17 +611,12 @@ static void handle_socket_poll_completion(ThreadData& thread_data, ThreadEventQu
     }
 }
 
-static bool handle_is_overlapped(HANDLE handle)
+static void wait_for_waitable_object(ThreadData& thread_data, EventLoopWaitableNotifier& notifier_data)
 {
-    constexpr ULONG file_mode_information = 16;
-    constexpr ULONG synchronous_io_alert = 0x10;
-    constexpr ULONG synchronous_io_nonalert = 0x20;
-
-    IO_STATUS_BLOCK io_status {};
-    ULONG mode = 0;
-    NTSTATUS status = g_system.NtQueryInformationFile(handle, &io_status, &mode, sizeof(mode), file_mode_information);
+    VERIFY(!notifier_data.wait_packet_associated);
+    NTSTATUS status = g_system.NtAssociateWaitCompletionPacket(notifier_data.wait_packet.handle, thread_data.iocp.handle, notifier_data.object, &notifier_data, NULL, 0, 0, NULL);
     VERIFY(NT_SUCCESS(status));
-    return !(mode & (synchronous_io_alert | synchronous_io_nonalert));
+    notifier_data.wait_packet_associated = true;
 }
 
 static void read_pipe_until_readable(EventLoopPipeNotifier& notifier_data)
@@ -683,6 +693,13 @@ static void handle_completion(ThreadData& thread_data, OVERLAPPED_ENTRY const& e
         thread_data.pipe_notifiers_to_rearm.append(notifier_data);
         return;
     }
+    if (packet->type == CompletionType::WaitableNotifier) {
+        auto* notifier_data = static_cast<EventLoopWaitableNotifier*>(packet);
+        notifier_data->wait_packet_associated = false;
+        event_queue.post_event(notifier_data->notifier, Core::Event::Type::NotifierActivation);
+        thread_data.waitable_notifiers_to_rearm.append(notifier_data);
+        return;
+    }
     VERIFY_NOT_REACHED();
 }
 
@@ -715,6 +732,10 @@ size_t EventLoopImplementationWindows::pump(PumpMode pump_mode)
     for (auto* notifier_data : thread_data->pipe_notifiers_to_rearm)
         read_pipe_until_readable(*notifier_data);
     thread_data->pipe_notifiers_to_rearm.clear();
+
+    for (auto* notifier_data : thread_data->waitable_notifiers_to_rearm)
+        wait_for_waitable_object(*thread_data, *notifier_data);
+    thread_data->waitable_notifiers_to_rearm.clear();
 
     OVERLAPPED_ENTRY entries[completion_entry_count];
     ULONG entries_removed = 0;
@@ -758,12 +779,12 @@ void EventLoopImplementationWindows::wake()
     m_waker->wake();
 }
 
-static SOCKET base_socket(int fd)
+static SOCKET base_socket(SOCKET socket)
 {
     SOCKET base = INVALID_SOCKET;
     DWORD bytes = 0;
-    if (WSAIoctl(static_cast<SOCKET>(fd), SIO_BASE_HANDLE, NULL, 0, &base, sizeof(base), &bytes, NULL, NULL) == SOCKET_ERROR)
-        return static_cast<SOCKET>(fd);
+    if (WSAIoctl(socket, SIO_BASE_HANDLE, NULL, 0, &base, sizeof(base), &bytes, NULL, NULL) == SOCKET_ERROR)
+        return socket;
     return base;
 }
 
@@ -772,18 +793,19 @@ static void register_socket_notifier(ThreadData& thread_data, Notifier& notifier
     if (!thread_data.afd.handle)
         open_afd(thread_data);
 
-    auto& socket = *thread_data.sockets.ensure(notifier.fd(), [&] {
+    auto watched_socket = static_cast<SOCKET>(notifier.native_handle());
+    auto& socket = *thread_data.sockets.ensure(watched_socket, [&] {
         auto socket = make<EventLoopSocket>();
-        socket->fd = notifier.fd();
+        socket->socket = watched_socket;
         return socket;
     });
     // A socket that was closed under its notifiers may have had its handle reused since.
     if (socket.notifiers.is_empty() || socket.is_closed) {
-        socket.base_socket = base_socket(socket.fd);
+        socket.base_socket = base_socket(socket.socket);
         socket.is_closed = false;
         // WSAEventSelect(), which sockets used to be watched with, made them non-blocking, so this does too.
         u_long non_blocking = 1;
-        (void)ioctlsocket(static_cast<SOCKET>(socket.fd), FIONBIO, &non_blocking);
+        (void)ioctlsocket(socket.socket, FIONBIO, &non_blocking);
     }
     socket.notifiers.append(&notifier);
     thread_data.socket_notifiers.set(&notifier, &socket);
@@ -800,16 +822,13 @@ static void unregister_socket_notifier(ThreadData& thread_data, Notifier& notifi
         if (polled_socket.socket == &socket)
             polled_socket.socket = nullptr;
     }
-    thread_data.sockets.remove(socket.fd);
+    thread_data.sockets.remove(socket.socket);
 }
 
 static void register_pipe_notifier(ThreadData& thread_data, Notifier& notifier)
 {
-    auto* handle = to_handle(notifier.fd());
+    auto* handle = reinterpret_cast<HANDLE>(notifier.native_handle());
     VERIFY(!has_flag(notifier.type(), NotificationType::Write));
-    // A zero-byte read of a pipe that is not overlapped would block until there is data. Pipes from pipe2() are
-    // overlapped unless they are read by another process.
-    VERIFY(handle_is_overlapped(handle));
 
     auto notifier_data = make<EventLoopPipeNotifier>();
     notifier_data->type = CompletionType::PipeNotifier;
@@ -834,16 +853,47 @@ static void unregister_pipe_notifier(ThreadData& thread_data, NonnullOwnPtr<Even
     cancel_pipe_read(*notifier_data);
 }
 
+static void register_waitable_notifier(ThreadData& thread_data, Notifier& notifier)
+{
+    VERIFY(!has_flag(notifier.type(), NotificationType::Write));
+
+    auto notifier_data = make<EventLoopWaitableNotifier>();
+    notifier_data->type = CompletionType::WaitableNotifier;
+    notifier_data->notifier = &notifier;
+    notifier_data->object = reinterpret_cast<HANDLE>(notifier.native_handle());
+    NTSTATUS status = g_system.NtCreateWaitCompletionPacket(&notifier_data->wait_packet.handle, GENERIC_READ | GENERIC_WRITE, NULL);
+    VERIFY(NT_SUCCESS(status));
+    wait_for_waitable_object(thread_data, *notifier_data);
+    thread_data.waitable_notifiers.set(&notifier, move(notifier_data));
+}
+
+static void unregister_waitable_notifier(ThreadData& thread_data, NonnullOwnPtr<EventLoopWaitableNotifier> notifier_data)
+{
+    if (notifier_data->wait_packet_associated) {
+        NTSTATUS status = g_system.NtCancelWaitCompletionPacket(notifier_data->wait_packet.handle, TRUE);
+        VERIFY(NT_SUCCESS(status));
+    }
+    thread_data.waitable_notifiers_to_rearm.remove_first_matching([&](auto* entry) { return entry == notifier_data.ptr(); });
+}
+
 void EventLoopManagerWindows::register_notifier(Notifier& notifier)
 {
     auto* thread_data = ThreadData::the();
-    if (thread_data->socket_notifiers.contains(&notifier) || thread_data->pipe_notifiers.contains(&notifier))
+    if (thread_data->socket_notifiers.contains(&notifier) || thread_data->pipe_notifiers.contains(&notifier) || thread_data->waitable_notifiers.contains(&notifier))
         return;
 
-    if (!System::is_socket(notifier.fd()) && GetFileType(to_handle(notifier.fd())) == FILE_TYPE_PIPE)
-        register_pipe_notifier(*thread_data, notifier);
-    else
+    switch (notifier.kind()) {
+    case Notifier::Kind::Socket:
         register_socket_notifier(*thread_data, notifier);
+        return;
+    case Notifier::Kind::Pipe:
+        register_pipe_notifier(*thread_data, notifier);
+        return;
+    case Notifier::Kind::WaitableObject:
+        register_waitable_notifier(*thread_data, notifier);
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 void EventLoopManagerWindows::unregister_notifier(Notifier& notifier)
@@ -854,6 +904,8 @@ void EventLoopManagerWindows::unregister_notifier(Notifier& notifier)
 
     if (auto notifier_data = thread_data->pipe_notifiers.take(&notifier); notifier_data.has_value())
         unregister_pipe_notifier(*thread_data, notifier_data.release_value());
+    else if (auto waitable_notifier_data = thread_data->waitable_notifiers.take(&notifier); waitable_notifier_data.has_value())
+        unregister_waitable_notifier(*thread_data, waitable_notifier_data.release_value());
     else if (auto socket = thread_data->socket_notifiers.take(&notifier); socket.has_value())
         unregister_socket_notifier(*thread_data, notifier, **socket);
 }
@@ -927,23 +979,26 @@ void EventLoopManagerWindows::unregister_signal(int handler_id)
     }
 }
 
-void EventLoopManagerWindows::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+ErrorOr<void> EventLoopManagerWindows::register_process(Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
     auto* thread_data = ThreadData::the();
     VERIFY(thread_data);
 
+    // NB: Waiting for a process and reading its exit code take no more than the rights to do so. A job would tell of its
+    //     exit as well, but a process can only be put in a second job if neither job limits what it may do with windows,
+    //     and the sandbox of a helper is a job that does.
+    HANDLE process_handle = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), process.handle().native(), GetCurrentProcess(), &process_handle, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
+        return Error::from_windows_error();
+    OwnHandle owned_process_handle { process_handle };
+
+    auto pid = process.pid();
     s_processes.with_locked([&](auto& processes) {
         if (processes.contains(pid))
             return;
 
-        // NB: Waiting for a process takes no more than the right to wait for it. A job would tell of its exit as well, but
-        //     a process can only be put in a second job if neither job limits what it may do with windows, and the
-        //     sandbox of a helper is a job that does.
-        HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
-        VERIFY(process_handle);
-
         auto process_data = make<EventLoopProcess>();
-        process_data->process.handle = process_handle;
+        process_data->process = move(owned_process_handle);
         process_data->pid = pid;
         process_data->completion_key = allocate_process_completion_key();
         process_data->exit_handler = move(exit_handler);
@@ -952,11 +1007,12 @@ void EventLoopManagerWindows::register_process(pid_t pid, ESCAPING Function<void
         VERIFY(NT_SUCCESS(status));
         // A process is signaled once it has exited, and stays so, which queues the packet at once for one that already
         // has.
-        status = g_system.NtAssociateWaitCompletionPacket(process_data->wait_packet.handle, thread_data->iocp.handle, process_handle, reinterpret_cast<PVOID>(process_data->completion_key), reinterpret_cast<PVOID>(static_cast<intptr_t>(pid)), 0, 0, NULL);
+        status = g_system.NtAssociateWaitCompletionPacket(process_data->wait_packet.handle, thread_data->iocp.handle, process_data->process.handle, reinterpret_cast<PVOID>(process_data->completion_key), reinterpret_cast<PVOID>(static_cast<intptr_t>(pid)), 0, 0, NULL);
         VERIFY(NT_SUCCESS(status));
 
         processes.set(pid, move(process_data));
     });
+    return {};
 }
 
 void EventLoopManagerWindows::unregister_process(pid_t pid)

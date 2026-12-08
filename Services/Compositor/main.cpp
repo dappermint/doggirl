@@ -10,9 +10,11 @@
 #include <Compositor/MainDispatchQueue.h>
 #include <Compositor/Sandbox.h>
 #include <Compositor/SkiaBackendContext.h>
+#include <Compositor/VideoFrameSkia.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/InheritedHandles.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
@@ -87,10 +89,18 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Compositor::set_presentation_drm_format_modifiers(move(modifiers));
     }
 
+#if defined(AK_OS_WINDOWS)
+    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+        (void)crash_report.release_value().release();
+    }
+#else
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
             warnln("Could not install crash report handler: {}", result.error());
     }
+#endif
 
     if (wait_for_debugger)
         Core::Process::wait_for_debugger_and_break();
@@ -139,6 +149,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::YCbCrImport) && skia_backend_context->vulkan_context().can_sample_through_ycbcr_conversion) {
         gpu_device_identity = skia_backend_context->vulkan_context().device_identity;
         gpu_render_node = skia_backend_context->vulkan_context().render_node;
+        Compositor::allow_video_surface_import();
+    }
+#endif
+#ifdef AK_OS_MACOS
+    // Any GPU the Compositor paints with can sample an IOSurface, so importing one needs no device to be named.
+    Compositor::allow_video_surface_import();
+#endif
+#ifdef USE_DIRECTX
+    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::Direct3DVideoImport)) {
+        gpu_device_identity = Gfx::GpuDeviceIdentity::from_direct3d_adapter_luid(skia_backend_context->direct3d_context().adapter_luid());
+        Compositor::allow_video_surface_import();
     }
 #endif
 

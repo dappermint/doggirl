@@ -79,8 +79,6 @@ pub(super) struct MatchedContext {
     pub(super) directionality: StyleAtomID,
     /// The equivalence key of the element's tree scope, shared across shadow trees in one group.
     pub(super) scope_key: ScopeKey,
-    /// When the element hosts a shadow tree, the equivalence key of its shadow root's scope.
-    pub(super) host_shadow_scope: Option<Option<ScopeKey>>,
     /// The identity of the counter-style registry of the element's style scope, which its
     /// `list-style-type` or `content` may resolve counter styles against.
     pub(super) counter_style_environment: u64,
@@ -264,7 +262,6 @@ impl<'a> MatchedKey<'a> {
         context.adjustment_facts.hash(&mut hasher);
         context.pseudo_kind.hash(&mut hasher);
         context.scope_key.hash(&mut hasher);
-        context.host_shadow_scope.hash(&mut hasher);
         context.counter_style_environment.hash(&mut hasher);
         let context_hash = hasher.finish();
         for matched in matches
@@ -998,7 +995,6 @@ mod tests {
             language: facts.language(),
             directionality: facts.directionality(),
             scope_key: ScopeKey::DOCUMENT,
-            host_shadow_scope: None,
             counter_style_environment: 0,
         }
     }

@@ -21,6 +21,8 @@
 pub use libunicode_rust::character_types::PropertyKind;
 pub use libunicode_rust::character_types::ResolvedProperty;
 
+use ak::unicode_utils::code_point_to_utf16;
+
 /// A named capture group mapping derived from the pattern's named captures.
 /// <https://tc39.es/ecma262/#sec-parsepattern>
 #[derive(Debug, Clone)]
@@ -465,12 +467,9 @@ impl Program {
         let mut next_run: Option<(u32, Option<u32>, bool)> = None;
 
         for pc in (0..self.instructions.len()).rev() {
-            let index = match self.instructions[pc] {
-                Instruction::GreedyLoop { index, .. } | Instruction::LazyLoop(index) => index,
-                _ => {
-                    next_run = None;
-                    continue;
-                }
+            let (Instruction::GreedyLoop { index, .. } | Instruction::LazyLoop(index)) = self.instructions[pc] else {
+                next_run = None;
+                continue;
             };
             let simple_loop = &self.loops[index as usize];
 
@@ -508,29 +507,14 @@ impl Program {
     pub fn current_offset(&self) -> u32 {
         self.instructions.len() as u32
     }
-
-    pub fn patch_jump(&mut self, at: u32, target: u32) {
-        match &mut self.instructions[at as usize] {
-            Instruction::Jump(t) => *t = target,
-            Instruction::Split { prefer, .. } if *prefer == u32::MAX => *prefer = target,
-            Instruction::Split { other, .. } if *other == u32::MAX => *other = target,
-            inst => panic!("cannot patch non-jump instruction: {inst:?}"),
-        }
-    }
 }
 
 /// Encode a Unicode code point as WTF-16 into `out`.
 /// Returns `None` if the code point is out of range (> U+10FFFF).
 pub fn append_code_point_wtf16(out: &mut Vec<u16>, cp: u32) -> Option<()> {
-    if cp <= 0xFFFF {
-        out.push(cp as u16);
-        return Some(());
-    }
     if cp > 0x10FFFF {
         return None;
     }
-    let cp = cp - 0x10000;
-    out.push(0xD800 | ((cp >> 10) as u16));
-    out.push(0xDC00 | ((cp & 0x3FF) as u16));
+    code_point_to_utf16(cp, |code_unit| out.push(code_unit));
     Some(())
 }

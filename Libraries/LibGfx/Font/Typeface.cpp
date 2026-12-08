@@ -12,6 +12,7 @@
 #include <AK/Diagnostics.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
+#include <LibCore/File.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/Font/FontTable.h>
@@ -43,7 +44,7 @@ Optional<String> Typeface::postscript_name() const
     return face_name(harfbuzz_typeface(), HB_OT_NAME_ID_POSTSCRIPT_NAME);
 }
 
-FlyString const& Typeface::family() const
+Utf16FlyString const& Typeface::family() const
 {
     return description().family();
 }
@@ -202,27 +203,27 @@ void keep_recent_font(NonnullRefPtr<Font const> font)
 
 }
 
-NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis) const
+NonnullRefPtr<Font> Typeface::font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides) const
 {
     RefPtr<Font> font;
     {
         MutexLocker locker { m_fonts_mutex };
-        FontCacheKey key { point_size, variations.to_sorted_list(), shape_features, synthesis };
+        FontCacheKey key { point_size, variations.to_sorted_list(), shape_features, synthesis, metrics_overrides };
 
         // A font that another thread is destroying cannot be referenced any more, and a new font replaces it.
         if (auto it = m_fonts.find(key); it != m_fonts.end() && it->value->try_ref())
             return adopt_ref(*it->value);
 
-        font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis));
+        font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis, metrics_overrides));
         m_fonts.set(move(key), font.ptr());
     }
     keep_recent_font(*font);
     return font.release_nonnull();
 }
 
-NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis) const
+NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSettings const& variations, Gfx::ShapeFeatures const& shape_features, FontSynthesis synthesis, FontMetricsOverrides const& metrics_overrides) const
 {
-    auto font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis));
+    auto font = adopt_ref(*new Font(*this, point_size, point_size, variations, shape_features, synthesis, metrics_overrides));
     font->m_is_invisible = true;
     return font;
 }
@@ -230,7 +231,7 @@ NonnullRefPtr<Font> Typeface::invisible_font(float point_size, FontVariationSett
 void Typeface::forget_font(Font const& font) const
 {
     MutexLocker locker { m_fonts_mutex };
-    FontCacheKey key { font.point_size(), font.variation_settings().to_sorted_list(), font.features(), font.synthesis() };
+    FontCacheKey key { font.point_size(), font.variation_settings().to_sorted_list(), font.features(), font.synthesis(), font.metrics_overrides() };
     // Invisible variants are not in the cache, and a newer font may have replaced this one.
     if (auto it = m_fonts.find(key); it != m_fonts.end() && it->value == &font)
         m_fonts.remove(it);
@@ -378,13 +379,24 @@ ErrorOr<NonnullRefPtr<Gfx::Typeface const>> decode(Decoder& decoder)
         auto ttc_index = TRY(decoder.decode<u32>());
         if (!font_data.is_valid())
             return Error::from_string_literal("Typeface IPC data contained invalid font data");
-        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(move(font_data), ttc_index));
+        if (font_data.size() > Gfx::FFI::MAX_FONT_DATA_SIZE)
+            return Error::from_string_literal("Typeface IPC data contained too much font data");
+        // The sender can still write to the buffer it sent.
+        return TRY(Gfx::Typeface::try_load_from_anonymous_buffer(TRY(font_data.snapshot()), ttc_index));
     }
     case Gfx::Typeface::FontDataFormat::MappedFile: {
         auto file_path = TRY(decoder.decode<String>());
         auto ttc_index = TRY(decoder.decode<u32>());
 
-        auto typeface = TRY(Gfx::Typeface::try_load_from_mapped_file(TRY(Core::MappedFile::map(file_path)), ttc_index));
+        // The sender can also write to a file that it names.
+        auto file = TRY(Core::File::open(file_path, Core::File::OpenMode::Read));
+        auto size = TRY(file->size());
+        if (size > Gfx::FFI::MAX_FONT_DATA_SIZE)
+            return Error::from_string_literal("Typeface IPC data named a font file that is too large");
+        auto font_data = TRY(Core::AnonymousBuffer::create_with_size(size));
+        TRY(file->read_until_filled({ font_data.data<u8>(), font_data.size() }));
+
+        auto typeface = TRY(Gfx::Typeface::try_load_from_anonymous_buffer(move(font_data), ttc_index));
         typeface->set_file_path(move(file_path));
         return typeface;
     }

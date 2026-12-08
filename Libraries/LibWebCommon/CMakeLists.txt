@@ -24,12 +24,14 @@ set(SOURCES
     Gamepad/GamepadStateBuffer.cpp
     HighResolutionTime/Clocks.cpp
     HTML/AutoplayPolicy.cpp
+    IndexedDB/Backend.cpp
     NotificationsAPI/NotificationData.cpp
     HTML/BroadcastChannelMessage.cpp
     HTML/BrowsingContext.cpp
     HTML/CrossOrigin/OpenerPolicy.cpp
     HTML/CrossOrigin/OpenerPolicyEnforcement.cpp
     HTML/CrossProcessId.cpp
+    HTML/DocumentLoading.cpp
     HTML/EmbedderPolicy.cpp
     HTML/FileFilter.cpp
     HTML/HistoryOperation.cpp
@@ -133,6 +135,7 @@ invoke_py_generator(
 )
 
 compile_ipc(ContentSecurityPolicy/RemoteViolationDirective.ipc ContentSecurityPolicy/RemoteViolationDirectiveCodecs.h)
+compile_ipc(Fetch/Engine/NetworkActivity.ipc Fetch/Engine/NetworkActivityCodecs.h)
 compile_ipc(HTML/NavigationResponse.ipc HTML/NavigationResponseCodecs.h)
 compile_ipc(MixedContent/ProhibitsMixedSecurityContexts.ipc MixedContent/ProhibitsMixedSecurityContextsCodecs.h)
 compile_ipc(Page/AsyncScrollNodeStableID.ipc Page/AsyncScrollNodeStableIDCodecs.h)
@@ -141,6 +144,8 @@ compile_ipc(Page/InputRoutingDecision.ipc Page/InputRoutingDecisionCodecs.h)
 compile_ipc(Page/InputTrace.ipc Page/InputTraceCodecs.h)
 compile_ipc(Page/TextEditingCommand.ipc Page/TextEditingCommandCodecs.h)
 compile_ipc(PixelUnits.ipc PixelUnitsCodecs.h)
+compile_ipc(ServiceWorker/CacheStorageTypes.ipc ServiceWorker/CacheStorageTypesCodecs.h)
+compile_ipc(ServiceWorker/ServiceWorkerTypes.ipc ServiceWorker/ServiceWorkerTypesCodecs.h)
 compile_ipc(UIEvents/KeyCode.ipc UIEvents/KeyCodeCodecs.h)
 compile_ipc(UIEvents/MouseButton.ipc UIEvents/MouseButtonCodecs.h)
 compile_ipc(UpgradeInsecureRequests/InsecureRequestsPolicy.ipc UpgradeInsecureRequests/InsecureRequestsPolicyCodecs.h)
@@ -191,7 +196,7 @@ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEA
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)
 target_link_libraries(libwebcommon_rust INTERFACE LibUnicode LibRegex)
 get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
-set_property(SOURCE Fetch/Infrastructure/DataURL.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
+set_property(SOURCE Fetch/Infrastructure/DataURL.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
 
 if (ENABLE_INSTALL_HEADERS)

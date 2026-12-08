@@ -40,6 +40,12 @@ HTMLEmbedElement::HTMLEmbedElement(DOM::RustMadePrefix prefix)
 
 HTMLEmbedElement::~HTMLEmbedElement() = default;
 
+void HTMLEmbedElement::finalize()
+{
+    Base::finalize();
+    unregister_with_decoded_image_data_if_needed();
+}
+
 void HTMLEmbedElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
@@ -106,7 +112,7 @@ void HTMLEmbedElement::stop_loading()
 {
     ++m_setup_generation;
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this), {});
+        m_fetch_controller->abort(relevant_settings_object(*this));
     m_fetch_controller = nullptr;
     m_load_event_delayer.clear();
     if (!m_image_request && !m_content_navigable)
@@ -115,6 +121,7 @@ void HTMLEmbedElement::stop_loading()
     // NB: An image that is still being decoded from the response body delays the load event until it ends, so end it.
     if (m_image_request)
         m_image_request->response_body_fetch_was_stopped();
+    unregister_with_decoded_image_data_if_needed();
     m_image_request = nullptr;
 
     // 1. Destroy a child navigable given element.
@@ -134,6 +141,12 @@ CSS::ElementBoxKind HTMLEmbedElement::box_kind() const
     if (m_image_request && m_image_request->image_data())
         return CSS::ElementBoxKind::Image;
     return Base::box_kind();
+}
+
+// NB: An embed whose box is not an image box shows its document instead of its image.
+bool HTMLEmbedElement::decoded_image_data_may_be_rendered() const
+{
+    return has_layout_box() && box_kind() == CSS::ElementBoxKind::Image;
 }
 
 GC::Ptr<DecodedImageData> HTMLEmbedElement::decoded_image_data() const
@@ -264,14 +277,14 @@ void HTMLEmbedElement::run_setup_steps(u64 generation)
     // 4. Fetch request, with processResponse set to the following steps given response response:
     // NB: A fetch from an earlier run of these steps is no longer wanted, so abort it.
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this), {});
+        m_fetch_controller->abort(relevant_settings_object(*this));
     Fetch::Infrastructure::FetchAlgorithms::Input algorithms { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
     algorithms.process_response = GC::create_function(heap(), GC::captures(*this, generation), [](auto& self, auto generation, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         // 1. If another task has since been queued to run the embed element setup steps for element, then return.
         if (generation == self.m_setup_generation)
             self.handle_response(response, generation);
     });
-    m_fetch_controller = Fetch::Fetching::fetch(relevant_realm(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
+    m_fetch_controller = Fetch::Fetching::fetch(relevant_settings_object(*this), request, Fetch::Infrastructure::FetchAlgorithms::create(move(algorithms)));
 
     // Fetching the resource must delay the load event of element's node document.
     // NB: The delay that queue_setup_steps() started lasts until the response has been handled.
@@ -299,7 +312,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
     // AD-HOC: The spec leaves whatever a previous src loaded in place. Instead, display no plugin, as nothing loaded.
     auto handle_network_error = [&] {
         stop_loading();
-        dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this))));
+        dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this))));
     };
     // NB: A response without a URL has nothing to navigate to, so it's handled as a network error.
     if (response.is_network_error() || !response.url().has_value()) {
@@ -341,14 +354,16 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
         }
         destroy_the_child_navigable();
         m_natural_size = {};
+        unregister_with_decoded_image_data_if_needed();
         m_image_request = SharedResourceRequest::create_from_image_response_body(document(), *response.url(), *response.body(), !document().origin().is_same_origin(response.url()->origin()), {});
         auto complete = GC::create_function(heap(), GC::captures(*this, generation), [](auto& self, auto generation) {
             if (generation != self.m_setup_generation)
                 return;
+            self.register_with_decoded_image_data_if_needed();
             self.update_representation();
             self.m_load_event_delayer.clear();
             self.m_fetch_controller = nullptr;
-            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(self))));
+            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
         });
         auto discard = GC::create_function(heap(), GC::captures(*this, generation), [](auto& self, auto generation) {
             if (generation == self.m_setup_generation)
@@ -378,6 +393,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
     }
 
     //    Otherwise
+    unregister_with_decoded_image_data_if_needed();
     m_image_request = nullptr;
     m_natural_size = {};
 
@@ -400,7 +416,7 @@ void HTMLEmbedElement::handle_response(Fetch::Infrastructure::ResponseView& resp
     //     And the navigation fetches the document itself, so this fetch can stop.
     m_load_event_delayer.clear();
     if (m_fetch_controller)
-        m_fetch_controller->abort(relevant_realm(*this), {});
+        m_fetch_controller->abort(relevant_settings_object(*this));
     m_fetch_controller = nullptr;
 
     //        3. element now represents its content navigable.

@@ -7,11 +7,18 @@
 #include <AK/ConditionVariable.h>
 #include <AK/MemoryStream.h>
 #include <AK/Queue.h>
+#include <AK/Random.h>
+#include <AK/ScopeGuard.h>
+#include <LibCore/AnonymousBuffer.h>
+#include <LibCore/File.h>
 #include <LibCore/MappedFile.h>
+#include <LibCore/StandardPaths.h>
+#include <LibCore/System.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/Font/PathFontProvider.h>
 #include <LibGfx/Font/SystemFallbackFonts.h>
+#include <LibGfx/Font/SystemFontMatcher.h>
 #include <LibGfx/Font/Typeface.h>
 #ifdef AK_OS_MACOS
 #    include <LibGfx/Font/TypefaceCoreText.h>
@@ -235,18 +242,81 @@ TEST_CASE(failed_font_allows_loading_the_next_face)
     EXPECT(cascade->font_for_code_point('a').is_invisible());
 }
 
-#ifdef AK_OS_MACOS
 static NonnullRefPtr<Gfx::Typeface const> round_trip_typeface_through_ipc(Gfx::Typeface const& typeface)
 {
     IPC::MessageBuffer message_buffer;
     IPC::Encoder encoder { message_buffer };
     MUST(encoder.encode(typeface));
 
+    Queue<IPC::Attachment> attachments;
+    for (auto& attachment : message_buffer.take_attachments())
+        attachments.enqueue(move(attachment));
     auto data = message_buffer.take_data();
     FixedMemoryStream stream { data.span() };
-    Queue<IPC::Attachment> attachments;
     IPC::Decoder decoder { stream, attachments };
     return MUST(IPC::decode<NonnullRefPtr<Gfx::Typeface const>>(decoder));
+}
+
+TEST_CASE(decoded_typeface_keeps_its_font_data_when_the_sender_overwrites_the_shared_buffer)
+{
+    auto font_file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/colrv1-noname.ttf"sv)));
+    auto shared_font_data = MUST(Core::AnonymousBuffer::create_with_size(font_file->bytes().size()));
+    font_file->bytes().copy_to({ shared_font_data.data<u8>(), shared_font_data.size() });
+    auto typeface = MUST(Gfx::Typeface::try_load_from_anonymous_buffer(shared_font_data, 0));
+
+    auto decoded = round_trip_typeface_through_ipc(*typeface);
+    Bytes { shared_font_data.data<u8>(), shared_font_data.size() }.fill(0);
+    EXPECT(decoded->font_data() == font_file->bytes());
+}
+
+#ifndef AK_OS_WINDOWS
+TEST_CASE(decoded_typeface_keeps_its_font_data_when_the_sender_overwrites_the_named_file)
+{
+    auto font_file = MUST(Core::MappedFile::map(TEST_INPUT("fonts/colrv1-noname.ttf"sv)));
+    auto path = MUST(String::formatted("{}/ladybird-typeface-{:016x}", Core::StandardPaths::tempfile_directory(), get_random<u64>()));
+    MUST(MUST(Core::File::open(path, Core::File::OpenMode::Write))->write_until_depleted(font_file->bytes()));
+    ScopeGuard remove_file = [&] { MUST(Core::System::unlink(path)); };
+
+    auto typeface = MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(path)), 0));
+    typeface->set_file_path(path);
+
+    auto decoded = round_trip_typeface_through_ipc(*typeface);
+    auto zeros = MUST(ByteBuffer::create_zeroed(font_file->bytes().size()));
+    MUST(MUST(Core::File::open(path, Core::File::OpenMode::ReadWrite))->write_until_depleted(zeros));
+    EXPECT(decoded->font_data() == font_file->bytes());
+}
+#endif
+
+#ifdef AK_OS_MACOS
+TEST_CASE(code_point_fallback_searches_the_fallback_fonts_of_the_base_family)
+{
+    // Menlo has no U+2024 ONE DOT LEADER, and its fallback fonts give one as wide as its own glyphs.
+    auto base = Gfx::SystemFontMatcher::match_family_style("Menlo"sv, 400, Gfx::FontWidth::Normal, 0);
+    EXPECT(base.has_value());
+    auto fallback = Gfx::SystemFontMatcher::match_code_point(0x2024, "Menlo"sv, 400, Gfx::FontWidth::Normal, 0, false);
+    EXPECT(fallback.has_value());
+    if (!base.has_value() || !fallback.has_value())
+        return;
+    auto base_font = MUST(Gfx::SystemFontMatcher::load(*base))->font(10.5f);
+    auto fallback_font = MUST(Gfx::SystemFontMatcher::load(*fallback))->font(10.5f);
+    EXPECT_APPROXIMATE_WITH_ERROR(fallback_font->width(u"\u2024"sv), base_font->width(u"A"sv), 0.1f);
+}
+
+TEST_CASE(code_point_fallback_in_text_presentation_avoids_the_color_emoji_font)
+{
+    // U+267F WHEELCHAIR SYMBOL defaults to emoji presentation, and a monochrome font has it too.
+    auto family_of = [](u32 code_point, bool prefer_color_emoji) -> Optional<Utf16FlyString> {
+        auto match = Gfx::SystemFontMatcher::match_code_point(code_point, {}, 400, Gfx::FontWidth::Normal, 0, prefer_color_emoji);
+        if (!match.has_value())
+            return {};
+        return MUST(Gfx::SystemFontMatcher::load(*match))->family();
+    };
+    auto color_family = family_of(0x267F, true);
+    auto text_family = family_of(0x267F, false);
+    EXPECT(color_family.has_value());
+    EXPECT(text_family.has_value());
+    EXPECT_EQ(color_family.value_or({}), "Apple Color Emoji"sv);
+    EXPECT_NE(text_family.value_or({}), "Apple Color Emoji"sv);
 }
 
 TEST_CASE(system_ui_italic_keeps_its_slope_with_variations)
@@ -376,6 +446,7 @@ TEST_CASE(system_fallback_fonts_can_be_matched_on_several_threads)
     Gfx::clear_system_fallback_font_cache();
     IGNORE_USE_IN_ESCAPING_LAMBDA Gfx::SystemFallbackFontKey key {
         .code_point = 0x4e2d,
+        .base_family = {},
         .weight = 400,
         .width = Gfx::FontWidth::Normal,
         .slope = 0,
@@ -420,6 +491,7 @@ TEST_CASE(system_fallback_fonts_apply_the_requested_features)
     Gfx::clear_system_fallback_font_cache();
     Gfx::SystemFallbackFontKey key {
         .code_point = 'A',
+        .base_family = {},
         .weight = 400,
         .width = Gfx::FontWidth::Normal,
         .slope = 0,

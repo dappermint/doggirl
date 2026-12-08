@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QListWidget>
+#include <QPointer>
 #include <QScreen>
 #include <QScrollBar>
 #include <QVariant>
@@ -24,6 +25,21 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
 protected:
+    void keyboardSearch(QString const& text) override
+    {
+        Optional<size_t> current;
+        if (currentRow() >= 0)
+            current = currentRow();
+        auto match = m_type_ahead.find(utf16_string_from_qstring(text), count(), current, [&](size_t row) {
+            auto* candidate = item(row);
+            if (!candidate->flags().testFlag(Qt::ItemIsEnabled) || !candidate->data(Qt::UserRole).isValid())
+                return Utf16String {};
+            return utf16_string_from_qstring(candidate->text());
+        });
+        if (match.has_value())
+            setCurrentRow(static_cast<int>(*match));
+    }
+
     void keyPressEvent(QKeyEvent* event) override
     {
         if (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return) {
@@ -33,6 +49,9 @@ protected:
         }
         QListWidget::keyPressEvent(event);
     }
+
+private:
+    Web::HTML::SelectTypeAhead m_type_ahead;
 };
 
 SelectDropdown::SelectDropdown(QWidget* parent)
@@ -46,16 +65,44 @@ SelectDropdown::SelectDropdown(QWidget* parent)
     setFont(menu_font);
 }
 
+void SelectDropdown::keyPressEvent(QKeyEvent* event)
+{
+    auto text = event->text();
+    if (text.isEmpty() || !QChar::isPrint(text.toUcs4().value(0)) || (event->key() == Qt::Key_Space && !m_type_ahead.is_searching()) || event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) {
+        QMenu::keyPressEvent(event);
+        return;
+    }
+
+    auto const items = actions();
+    Optional<size_t> current;
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        if (activeAction() ? items[i] == activeAction() : items[i]->isChecked()) {
+            current = static_cast<size_t>(i);
+            break;
+        }
+    }
+    auto match = m_type_ahead.find(utf16_string_from_qstring(text), items.size(), current, [&](size_t index) {
+        auto* action = items[index];
+        if (!action->isEnabled() || !action->data().isValid())
+            return Utf16String {};
+        return utf16_string_from_qstring(unescape_ampersands(action->text()));
+    });
+    if (match.has_value())
+        setActiveAction(items[*match]);
+    event->accept();
+}
+
 void SelectDropdown::open(QPoint const& global_position, int minimum_width, Vector<Web::HTML::SelectItem> const& items)
 {
     m_suppress_close_report = false;
+    m_type_ahead = {};
     clear();
     setMinimumWidth(minimum_width);
 
     auto add_menu_item = [this](Web::HTML::SelectItemOption const& item_option, bool in_option_group) {
         auto label = in_option_group ? qformatted("    {}", item_option.label) : qstring_from_utf16_string(item_option.label);
 
-        QAction* action = new QAction(label, this);
+        QAction* action = new QAction(escape_ampersands(label), this);
         action->setCheckable(true);
         action->setChecked(item_option.selected);
         action->setDisabled(item_option.disabled);
@@ -66,7 +113,7 @@ void SelectDropdown::open(QPoint const& global_position, int minimum_width, Vect
     for (auto const& item : items) {
         if (item.has<Web::HTML::SelectItemOptionGroup>()) {
             auto const& item_option_group = item.get<Web::HTML::SelectItemOptionGroup>();
-            QAction* subtitle = new QAction(qstring_from_utf16_string(item_option_group.label), this);
+            QAction* subtitle = new QAction(escape_ampersands(qstring_from_utf16_string(item_option_group.label)), this);
             subtitle->setDisabled(true);
             addAction(subtitle);
 
@@ -93,7 +140,7 @@ void SelectDropdown::open(QPoint const& global_position, int minimum_width, Vect
         list->setSelectionMode(QAbstractItemView::SingleSelection);
         int row_height = 0;
         for (auto* action : menu_actions) {
-            auto* item = new QListWidgetItem(action->text(), list);
+            auto* item = new QListWidgetItem(unescape_ampersands(action->text()), list);
             item->setData(Qt::UserRole, action->data());
             auto size = actionGeometry(action).size();
             item->setSizeHint(size);
@@ -132,8 +179,14 @@ void SelectDropdown::open(QPoint const& global_position, int minimum_width, Vect
         list->setFocus();
     }
 
+    // NB: The menu's event loop can delete the dropdown, along with the view it reports to.
+    QPointer self { this };
+    auto* action = exec(global_position);
+    if (!self)
+        return;
+
     // A highlighted action alone does not indicate a choice: Escape and an outside click also dismiss the menu.
-    if (auto* action = exec(global_position); action && action->data().isValid())
+    if (action && action->data().isValid())
         chosen_item_id = action->data().toUInt();
 
     if (exchange(m_suppress_close_report, false))

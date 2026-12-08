@@ -11,7 +11,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Cache/Utilities.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -28,6 +27,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTMLTokenizerRustFFI.h>
+#include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
@@ -37,7 +37,7 @@ GC_DEFINE_ALLOCATOR(SpeculativeHTMLParser);
 
 GC::Ref<SpeculativeHTMLParser> SpeculativeHTMLParser::create(GC::Ref<DOM::Document> document, ParserScriptingMode scripting_mode)
 {
-    return document->relevant_settings_object().realm().create<SpeculativeHTMLParser>(document, scripting_mode);
+    return GC::Heap::the().allocate<SpeculativeHTMLParser>(document, scripting_mode);
 }
 
 SpeculativeHTMLParser::SpeculativeHTMLParser(GC::Ref<DOM::Document> document, ParserScriptingMode scripting_mode)
@@ -53,7 +53,7 @@ void SpeculativeHTMLParser::finalize()
     m_scanner = nullptr;
 }
 
-void SpeculativeHTMLParser::visit_edges(JS::Cell::Visitor& visitor)
+void SpeculativeHTMLParser::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_document);
@@ -146,7 +146,7 @@ CORSSettingAttribute cors_setting_from_preload_scanner(RustFfiPreloadScannerCors
     VERIFY_NOT_REACHED();
 }
 
-void issue_speculative_fetch(JS::Realm& realm, DOM::Document& document, URL::URL url, Optional<Fetch::Infrastructure::Request::Destination> destination, CORSSettingAttribute cors_setting)
+void issue_speculative_fetch(DOM::Document& document, URL::URL url, Optional<Fetch::Infrastructure::Request::Destination> destination, CORSSettingAttribute cors_setting)
 {
     auto request = create_potential_CORS_request(url, destination, cors_setting);
     request->set_client(document.relevant_settings_object().address());
@@ -195,7 +195,7 @@ void issue_speculative_fetch(JS::Realm& realm, DOM::Document& document, URL::URL
 
     // The fetch stays alive via ResourceLoader's GC::Root callbacks for the duration of the
     // network request, so we don't need to retain the FetchController.
-    (void)Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    (void)Fetch::Fetching::fetch(document.relevant_settings_object(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 Utf16String utf16_string_from_preload_scanner(RustFfiHtmlUtf16View view)
@@ -249,7 +249,7 @@ void issue_speculative_module_fetch(DOM::Document& document, URL::URL const& url
 
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DrainAndDiscard };
     auto algorithms = Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input));
-    (void)Fetch::Fetching::fetch(settings_object.realm(), request, algorithms);
+    (void)Fetch::Fetching::fetch(settings_object, request, algorithms);
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
@@ -273,6 +273,30 @@ void issue_speculative_module_script_fetch(DOM::Document& document, URL::URL con
 
 }
 
+// NB: A preconnect or dns-prefetch link fetches nothing, so it never goes into the list of speculative fetch URLs. Its
+//     effect is what the link element has when the normal HTML parser processes it.
+static void warm_up_connection(DOM::Document& document, URL::URL const& base_url, RustFfiPreloadScannerAction action, Utf16View const& href)
+{
+    if (!ResourceLoader::is_initialized() || document.is_decoded_svg())
+        return;
+
+    // https://html.spec.whatwg.org/multipage/links.html#preconnect
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-dns-prefetch:fetch-and-process-the-linked-resource-2
+    auto url = base_url.complete_url(href.to_utf8_but_should_be_ported_to_utf16());
+    if (!url.has_value())
+        return;
+
+    if (action == RustFfiPreloadScannerAction::Preconnect) {
+        // 4. If url's scheme is not an HTTP(S) scheme, then return.
+        if (!url->scheme().is_one_of("http"sv, "https"sv))
+            return;
+        ResourceLoader::the().preconnect(document, *url, document.fallback_base_url());
+        return;
+    }
+
+    ResourceLoader::the().prefetch_dns(document, *url, document.fallback_base_url());
+}
+
 void SpeculativeHTMLParser::process_preload_scanner_entry(RustFfiPreloadScannerEntry const& entry)
 {
     auto url_view = utf16_view_from_ffi(entry.url);
@@ -287,6 +311,11 @@ void SpeculativeHTMLParser::process_preload_scanner_entry(RustFfiPreloadScannerE
         //    - A base element.
         if (auto parsed = m_document->encoding_parse_url(Utf16String::from_utf16(url_view)); parsed.has_value())
             m_base_url = parsed.release_value();
+        return;
+
+    case RustFfiPreloadScannerAction::Preconnect:
+    case RustFfiPreloadScannerAction::DnsPrefetch:
+        warm_up_connection(*m_document, m_base_url, entry.action, url_view);
         return;
 
     case RustFfiPreloadScannerAction::Fetch:
@@ -323,7 +352,7 @@ void SpeculativeHTMLParser::process_preload_scanner_entry(RustFfiPreloadScannerE
     else if (entry.action == RustFfiPreloadScannerAction::ModuleScript)
         issue_speculative_module_script_fetch(*m_document, *url, entry);
     else
-        issue_speculative_fetch(m_document->relevant_settings_object().realm(), *m_document, *url, destination_from_preload_scanner(entry.destination), cors_setting_from_preload_scanner(entry.cors_setting));
+        issue_speculative_fetch(*m_document, *url, destination_from_preload_scanner(entry.destination), cors_setting_from_preload_scanner(entry.cors_setting));
 }
 
 }

@@ -6,6 +6,8 @@
 
 //! The steps of HTML elements that Rust runs, see dom/element_steps.rs.
 
+pub(crate) mod accessible_name;
+pub(crate) mod all_collection;
 pub(crate) mod aria_role;
 pub(crate) mod attr_associated;
 pub(crate) mod attribute_change_steps;
@@ -20,6 +22,7 @@ pub(crate) mod data_list;
 pub(crate) mod dates;
 pub(crate) mod details;
 pub(crate) mod dialog;
+pub(crate) mod directionality;
 pub(crate) mod field_set;
 pub(crate) mod focus;
 pub(crate) mod form;
@@ -37,10 +40,14 @@ pub(crate) mod input_state;
 pub(crate) mod label;
 pub(crate) mod legend;
 pub(crate) mod link;
+pub(crate) mod location;
 pub(crate) mod map;
+pub(crate) mod marquee;
 pub(crate) mod media;
+pub(crate) mod media_data;
 pub(crate) mod meta;
 pub(crate) mod microsyntaxes;
+pub(crate) mod named_properties;
 pub(crate) mod offset_parent;
 pub(crate) mod option;
 pub(crate) mod options_collection;
@@ -48,6 +55,10 @@ pub(crate) mod output;
 pub(crate) mod popover;
 pub(crate) mod presentational_hints;
 pub(crate) mod radio_button_group;
+pub(crate) mod radio_node_list;
+pub(crate) mod reflected_token_lists;
+pub(crate) mod script;
+pub(crate) mod scroll_into_view;
 pub(crate) mod select;
 pub(crate) mod selected_content;
 pub(crate) mod source;
@@ -59,3 +70,4 @@ pub(crate) mod text_area;
 pub(crate) mod text_control;
 pub(crate) mod text_directive;
 pub(crate) mod title;
+pub(crate) mod tokenized_features;

@@ -36,6 +36,7 @@ set(SOURCES
     DownloadStore.cpp
     ExternalURLHandler.cpp
     FaviconStore.cpp
+    FetchController.cpp
     FileDownloader.cpp
     FileSystemStore.cpp
     FontService.cpp
@@ -51,11 +52,9 @@ set(SOURCES
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
     MediaSessionCoordinator.cpp
-    NavigationFetch.cpp
     NavigationLoader.cpp
     NavigationParamsCreation.cpp
     NavigationRequest.cpp
-    NavigationRequestServerClient.cpp
     Omnibox.cpp
     OmniboxEngagement.cpp
     NotificationAttribution.cpp
@@ -64,6 +63,7 @@ set(SOURCES
     NowPlayingInfo.cpp
     PageBackingStores.cpp
     PageTranslation.cpp
+    PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
     PictureInPictureWindow.cpp
     PermissionManager.cpp
@@ -85,10 +85,21 @@ set(SOURCES
     RequestServerManager.cpp
     RequestServerSiteBindings.cpp
     SearchEngine.cpp
+    ServiceWorkerCacheStorage.cpp
+    ServiceWorkerCacheStore.cpp
+    ServiceWorkerNavigationBody.cpp
+    ServiceWorkerNavigationPreload.cpp
+    ServiceWorkerRegistry.cpp
+    ServiceWorkerScriptFetch.cpp
+    ServiceWorkerStore.cpp
+    ServiceWorkerStoredFiles.cpp
+    ServiceWorkerStoredValues.cpp
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
     SiteCompatibility.cpp
+    IndexedDBRegistry.cpp
+    IndexedDBStore.cpp
     StorageAreaRegistry.cpp
     StorageJar.cpp
     SystemDescription.cpp
@@ -141,15 +152,16 @@ endif()
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES HelperOutputRelay.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-    # Web notifications reach the desktop's notification daemon over the session bus. On Linux, the passkeys of the
-    # browser reach the keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth
-    # daemon over the system bus.
+    # Web notifications reach the desktop's notification daemon over the session bus, and a sandboxed browser's
+    # positions and external URLs go through the desktop portals on it. On Linux, the passkeys of the browser reach the
+    # keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth daemon over the system
+    # bus.
     pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
-    list(APPEND SOURCES DBusEventLoopConnection.cpp NotificationBackendFreedesktop.cpp)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp DesktopPortal.cpp GeolocationProviderPortal.cpp NotificationBackendFreedesktop.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})

@@ -1629,6 +1629,40 @@ impl RetainedRecords {
         cells.release();
     }
 
+    /// Drop any held match list that references an entry flagged in `is_dead`, without copying
+    /// pages or interning tables when live entry numbers did not change.
+    pub(super) fn drop_dead_matches(&mut self, is_dead: &[bool]) {
+        // NB: Elements sharing a style hold one list, which is checked once. The lists dropped are
+        //     kept until the end, so that no other list takes the place of one of them.
+        let mut checked: HashMap<*const u32, bool> = HashMap::default();
+        let mut dropped: Vec<MatchList> = Vec::new();
+        let mut has_dead = |matches: &MatchList| {
+            *checked.entry(matches.as_ptr()).or_insert_with(|| {
+                matches
+                    .iter()
+                    .any(|&entry| is_dead.get(entry as usize).copied().unwrap_or(false))
+            })
+        };
+        for page_index in 0..self.pages.len() {
+            if !self.pages[page_index].iter().any(|slot| {
+                slot.held
+                    .as_ref()
+                    .and_then(|held| held.matches.as_ref())
+                    .is_some_and(&mut has_dead)
+            }) {
+                continue;
+            }
+            for held in Arc::make_mut(&mut self.pages[page_index])
+                .iter_mut()
+                .filter_map(|slot| slot.held.as_mut())
+            {
+                if held.matches.as_ref().is_some_and(&mut has_dead) {
+                    dropped.extend(held.matches.take());
+                }
+            }
+        }
+    }
+
     /// Renumber the matches the records hold for a rebuilt rule index, where `renumbering` has the
     /// entry standing for each one of the index before. An element that matched an entry the
     /// rebuilt index lost holds no matches, and is matched against the whole index when restyled.
@@ -1857,6 +1891,9 @@ pub(super) struct Records<'a> {
     /// it then hands its children the composition the host lays over the record it holds, as one
     /// a reference pass computed anew does, custom property stores of its own included.
     composes_over_equal_records: Option<fn(&Record, &Record) -> bool>,
+    /// Whether children inherit the after-change styles of their parents, as a starting style does: the compositions
+    /// that hold no values of transitions, and the records beneath the others.
+    inherits_after_change_styles: bool,
 }
 
 impl<'a> Records<'a> {
@@ -1872,6 +1909,17 @@ impl<'a> Records<'a> {
             cells,
             previous,
             composes_over_equal_records: None,
+            inherits_after_change_styles: false,
+        }
+    }
+
+    /// These records, handing children the after-change styles of their parents: what an element's starting style
+    /// inherits.
+    /// https://drafts.csswg.org/css-transitions-2/#starting-style
+    pub(super) fn inheriting_after_change_styles(self) -> Self {
+        Self {
+            inherits_after_change_styles: true,
+            ..self
         }
     }
 
@@ -1885,13 +1933,29 @@ impl<'a> Records<'a> {
     }
 
     /// The view of the composition of the animations of `node` over the record it holds, where the
-    /// host composes them over that record, values of running transitions included: a child
-    /// inherits them as it inherits any animated value.
+    /// host composes them over that record, values of running transitions included unless these
+    /// records hand down after-change styles: a child inherits them as it inherits any animated
+    /// value.
     ///
     /// NB: A transition of the child decides against the after-change style, which inherits the
     ///     parent's after-change style: the decision takes the value beneath the transitions of
     ///     the ancestor the child inherits it from, as the records mark the values they inherit.
     pub(super) fn composition(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
+        let composition = self.composition_with_transitions(node)?;
+
+        // FIXME: A composition that holds values of both animations and transitions should hand down the values of its
+        //        animations alone, rather than none of them.
+        if self.inherits_after_change_styles
+            && composition
+                .animated_overlay
+                .is_some_and(|overlay| overlay.holds_values_of_transitions())
+        {
+            return None;
+        }
+        Some(composition)
+    }
+
+    fn composition_with_transitions(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
         let sets = &self.state.computed_group_sets;
         let record = self.get_shared(node)?;
         if let Some(view) = sets.composition_over_record(node, record) {
@@ -1916,6 +1980,8 @@ impl<'a> Records<'a> {
         };
         // NB: Only an element whose animations sampled custom properties asks whether its record
         //     holds the ones they were sampled over, which compares the records.
+        // FIXME: Where these records hand down after-change styles, hand down the values the animations of `node`
+        //        sampled without those of its transitions.
         if let Some(sampled) = self.sampled_custom_properties(node)
             && self.samples_custom_properties_of(node, record)
         {

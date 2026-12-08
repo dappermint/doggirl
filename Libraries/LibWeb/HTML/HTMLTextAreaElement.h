@@ -14,7 +14,6 @@
 #include <LibCore/Timer.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/HTML/AutocompleteElement.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWebCommon/WebIDL/Types.h>
@@ -23,18 +22,11 @@ namespace Web::HTML {
 
 class WEB_API HTMLTextAreaElement final
     : public HTMLElement
-    , public FormAssociatedTextControlElement
-    , public AutocompleteElement {
+    , public FormAssociatedTextControlElement {
     WEB_WRAPPABLE(HTMLTextAreaElement, HTMLElement);
-    AUTOCOMPLETE_ELEMENT(HTMLElement, HTMLTextAreaElement);
 
 public:
     virtual ~HTMLTextAreaElement() override;
-
-    Utf16FlyString type() const
-    {
-        return "textarea"_utf16_fly_string;
-    }
 
     // ^EventTarget
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-textarea-element
@@ -79,9 +71,6 @@ public:
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
     virtual bool is_mutable() const override;
 
-    GC::Ptr<DOM::Element> placeholder_element() { return m_placeholder_element; }
-    GC::Ptr<DOM::Element const> placeholder_element() const { return m_placeholder_element; }
-
     Optional<Utf16String> placeholder_value() const;
 
 private:
@@ -97,6 +86,7 @@ private:
     virtual i32 default_tab_index_value() const override;
 
     void create_shadow_tree_if_needed();
+    void create_placeholder_element_if_needed();
 
     void handle_maxlength_attribute();
 
@@ -105,10 +95,10 @@ private:
     // NB: libweb_rust finds this right after the bases of the element, see Rust/src/html/text_area.rs.
     DOM::RustFFI::TextAreaCore m_text_area_core {};
 
-    GC::Ptr<DOM::Element> m_placeholder_element;
-    GC::Ptr<DOM::Text> m_placeholder_text_node;
+    GC::Member<DOM::Element> m_placeholder_element;
+    GC::Member<DOM::Text> m_placeholder_text_node;
 
-    GC::Ptr<DOM::Element> m_inner_text_element;
+    GC::Member<DOM::Element> m_inner_text_element;
 
     // NB: A missing value means that no uncommitted user edit remains.
     Optional<Utf16String> m_value_before_first_user_edit;

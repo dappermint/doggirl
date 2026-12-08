@@ -379,6 +379,10 @@ fn get_by_value_impl(
         values.dst = asm_try!(vm, pc, result);
         return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
     }
+    if let Some(value) = try_get_indexed_element_without_lookup(base_value, property_key_value) {
+        values.dst = value;
+        return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
+    }
     let object = asm_try!(
         vm,
         pc,
@@ -1377,9 +1381,7 @@ fn get_object_property_iterator_impl(
         object_to_check = current.internal_get_prototype_of(vm)?;
     }
 
-    // A slow-path snapshot has no fast path to revalidate; enumeration filters deleted keys with
-    // has_property() at each step. It is not cached on the site, because the key set depends on the
-    // receiver rather than only its shape.
+    // These keys belong to this receiver. Each step checks the first descriptor along its prototype chain.
     Ok(ObjectPropertyIteratorCacheData::create(vm, &properties))
 }
 
@@ -1391,8 +1393,7 @@ pub fn get_object_property_iterator(
 ) -> SlowPathControl {
     let executable = vm.current_executable();
     let cache = executable.object_property_iterator_cache(instruction.cache);
-    // ToObject the enumeration source once here. The boxed receiver, not the raw source value, is
-    // what ObjectPropertyIteratorNext revalidates against and calls has_property() on.
+    // Box the source once for the lifetime of this enumeration.
     let receiver = asm_try!(vm, pc, values.object.to_object(vm));
     let keys = asm_try!(vm, pc, get_object_property_iterator_impl(vm, receiver, Some(cache)));
     values.dst_keys = Value::with_cell_tag(nan_box::IS_CELL_BIT, keys);
@@ -1400,11 +1401,7 @@ pub fn get_object_property_iterator(
     SlowPathControl::continue_at(pc + op::GetObjectPropertyIterator::LENGTH)
 }
 
-// Advance a for-in enumeration by one step. The receiver, its flattened key snapshot, and the cursor
-// are all passed in explicitly; there is no iterator object. This is the slow companion to the flap
-// fast path, reached once the snapshot's shape guards no longer hold (or never held, for a snapshot
-// with no fast path), so it filters every remaining key with has_property() the way the spec's
-// deleted-property invariant requires.
+// The interpreter uses this path for generic snapshots and when the snapshot's shape guards stop holding.
 fn object_property_iterator_next_step(
     vm: &Vm,
     receiver: Gc<Object>,
@@ -1428,7 +1425,24 @@ fn object_property_iterator_next_step(
         };
 
         // Invariant 2: a property deleted before the iterator reaches it is skipped.
-        if !receiver.has_property(vm, &entry)? {
+        let mut object = Some(receiver);
+        let mut visited: Option<SeenObjects> = None;
+        let enumerable = loop {
+            let Some(current) = object else { break false };
+            // A prototype cycle passes through an object with its own [[GetPrototypeOf]].
+            if !current.has_ordinary_get_prototype_of() {
+                let visited = visited.get_or_insert_with(|| SeenObjects::new(vm));
+                if visited.contains(current) {
+                    break false;
+                }
+                visited.set(current);
+            }
+            if let Some(descriptor) = current.internal_get_own_property(vm, &entry)? {
+                break descriptor.enumerable == Some(true);
+            }
+            object = current.internal_get_prototype_of(vm)?;
+        };
+        if !enumerable {
             continue;
         }
 
@@ -1475,6 +1489,29 @@ pub fn object_property_iterator_next(
     values.dst_value = value;
     values.cursor = Value::from_f64(cursor as f64);
     SlowPathControl::continue_at(pc + op::ObjectPropertyIteratorNext::LENGTH)
+}
+
+/// The value that reading the element at the index `property` of `base` gives, where the indexed storage of `base`
+/// alone decides it: an element that an ordinary object holds in packed or holey storage, or undefined for an element
+/// that an array lacks while nothing above it in its default prototype chain can hold one.
+fn try_get_indexed_element_without_lookup(base: Value, property: Value) -> Option<Value> {
+    if !base.is_object() || !is_non_negative_int32(property) {
+        return None;
+    }
+    let object = base.as_object();
+    if object.may_interfere_with_indexed_property_access()
+        || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
+    {
+        return None;
+    }
+    if let Some(element) = object.indexed_get(property.as_i32() as u32) {
+        return Some(element.value);
+    }
+    let array = object.downcast::<Array>()?;
+    if array.is_proxy_target() || !array.default_prototype_chain_intact() {
+        return None;
+    }
+    Some(Value::UNDEFINED)
 }
 
 pub fn try_put_by_value_holey_array(values: &op::PutByValueValues) -> bool {

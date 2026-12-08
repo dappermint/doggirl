@@ -4,8 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
+#include <LibGfx/Bitmap.h>
+#include <LibMedia/DecoderRegistrations.h>
 #include <LibMedia/DemuxerRegistry.h>
+#include <LibMediaCodecs/AlphaVideoDecoders.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoDecoder.h>
+#include <LibMediaCodecs/HardwareVideoDecoders.h>
+#include <LibMediaCodecs/VideoDecoderRegistry.h>
 
 #include "TestMediaCommon.h"
 
@@ -99,7 +105,7 @@ struct OutputDelay {
     bool every_later_frame_came_out_at_once { true };
 };
 
-static OutputDelay measure_output_delay(StringView path, Media::DecoderLatency latency)
+static OutputDelay measure_output_delay(StringView path)
 {
     auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
     auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(MUST(file->read_until_eof()));
@@ -117,7 +123,7 @@ static OutputDelay measure_output_delay(StringView path, Media::DecoderLatency l
         if (frame.is_error())
             break;
         if (!decoder)
-            decoder = MUST(Media::FFmpeg::FFmpegVideoDecoder::try_create(frame.value().codec_id(), *frame.value().new_codec_configuration(), latency));
+            decoder = MUST(Media::FFmpeg::FFmpegVideoDecoder::try_create(frame.value().codec_id(), *frame.value().new_codec_configuration()));
         MUST(decoder->receive_coded_data(frame.value(), Media::DecodeIntent::Output));
         frames_in++;
         size_t came_out = 0;
@@ -132,9 +138,53 @@ static OutputDelay measure_output_delay(StringView path, Media::DecoderLatency l
     return delay;
 }
 
-TEST_CASE(a_low_latency_decoder_gives_each_frame_before_it_takes_the_next)
+TEST_CASE(the_decoder_gives_each_frame_before_it_takes_the_next)
 {
-    auto delay = measure_output_delay("./vp9_in_webm.webm"sv, Media::DecoderLatency::Low);
+    auto delay = measure_output_delay("./vp9_in_webm.webm"sv);
     EXPECT_EQ(delay.frames_in_before_first_out, 1u);
     EXPECT(delay.every_later_frame_came_out_at_once);
+}
+
+static NonnullRefPtr<Media::VideoFrame> decode_first_frame_through_registry(StringView path, Optional<Media::VideoStreamTraits> traits_to_use = {})
+{
+    auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(MUST(file->read_until_eof()));
+    auto demuxer = MUST(Media::create_demuxer(stream));
+    auto track = MUST(demuxer->get_preferred_track_for_type(Media::TrackType::Video)).release_value();
+    MUST(demuxer->create_context_for_track(track));
+
+    auto first_sample = MUST(demuxer->get_next_sample_for_track(track));
+    auto codec = Media::parsed_codec_for_coded_frame(first_sample, track.parsed_codec());
+    Media::VideoStreamTraits traits { .has_alpha_coded_beside_pictures = has_flag(first_sample.flags(), Media::FrameFlags::AlphaIsCodedBesidePictures) };
+    auto created = MUST(Media::create_video_decoder(codec, first_sample.new_codec_configuration().value(), {}, traits_to_use.value_or(traits)));
+    MUST(created.decoder->receive_coded_data(first_sample, Media::DecodeIntent::Output));
+    created.decoder->signal_end_of_stream();
+    return MUST(created.decoder->take_next_output(track.video_data().color_metadata));
+}
+
+TEST_CASE(alpha_coded_beside_the_pictures_is_decoded_by_a_second_decoder)
+{
+    Media::install_video_decoders({ Media::alpha_video_decoders(), Media::ffmpeg_video_decoders() });
+    ScopeGuard restore_decoders = [] { Media::install_video_decoders({ Media::hardware_video_decoders(), Media::ffmpeg_video_decoders() }); };
+
+    auto frame = decode_first_frame_through_registry("./vp9_alpha_ramp.webm"sv);
+    EXPECT(frame->attached_alpha().has_value());
+    EXPECT(frame->alpha_type() == Gfx::AlphaType::Unpremultiplied);
+
+    // The clip is the colour (200, 100, 50) under alpha that rises with each column, which a bitmap holds multiplied.
+    auto bitmap = MUST(frame->to_bitmap());
+    auto const* pixel = bitmap->scanline_u8(32) + (128 * 4);
+    EXPECT(abs(pixel[0] - 100) <= 6);
+    EXPECT(abs(pixel[1] - 50) <= 6);
+    EXPECT(abs(pixel[2] - 25) <= 6);
+    EXPECT(abs(pixel[3] - 128) <= 6);
+}
+
+TEST_CASE(a_stream_not_said_to_have_alpha_beside_its_pictures_is_decoded_opaque)
+{
+    Media::install_video_decoders({ Media::alpha_video_decoders(), Media::ffmpeg_video_decoders() });
+    ScopeGuard restore_decoders = [] { Media::install_video_decoders({ Media::hardware_video_decoders(), Media::ffmpeg_video_decoders() }); };
+
+    auto frame = decode_first_frame_through_registry("./vp9_alpha_ramp.webm"sv, Media::VideoStreamTraits {});
+    EXPECT(!frame->alpha_type().has_value());
 }

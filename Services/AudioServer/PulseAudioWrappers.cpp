@@ -83,13 +83,15 @@ ErrorOr<NonnullRefPtr<PulseAudioContext>> PulseAudioContext::the()
             },
             strong_instance_pointer.ptr());
 
-        if (auto error = pa_context_connect(context, nullptr, PA_CONTEXT_NOFLAGS, nullptr); error < 0) {
-            warnln("Starting PulseAudio context connection failed with error: {}", pulse_audio_error_to_string(static_cast<PulseAudioErrorCode>(-error)));
+        // pa_context_connect() returns a negative value on failure, and leaves the error code in the context.
+        if (pa_context_connect(context, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+            warnln("Starting PulseAudio context connection failed with error: {}", pulse_audio_error_to_string(static_cast<PulseAudioErrorCode>(pa_context_errno(context))));
             return Error::from_string_literal("Error while starting PulseAudio daemon connection");
         }
 
-        if (auto error = pa_threaded_mainloop_start(main_loop); error < 0) {
-            warnln("Starting PulseAudio main loop failed with error: {}", pulse_audio_error_to_string(static_cast<PulseAudioErrorCode>(-error)));
+        // pa_threaded_mainloop_start() only reports that it failed, and why is not recorded anywhere.
+        if (pa_threaded_mainloop_start(main_loop) < 0) {
+            warnln("Starting PulseAudio main loop failed");
             return Error::from_string_literal("Failed to start PulseAudio main loop");
         }
 
@@ -486,8 +488,8 @@ ErrorOr<NonnullRefPtr<PulseAudioStream>> PulseAudioContext::create_stream(Output
         },
         stream_wrapper.ptr());
 
-    if (auto error = pa_stream_connect_playback(stream, nullptr, &buffer_attributes, flags, nullptr, nullptr); error != 0) {
-        warnln("Failed to start PulseAudio stream connection with error: {}", pulse_audio_error_to_string(static_cast<PulseAudioErrorCode>(error)));
+    if (pa_stream_connect_playback(stream, nullptr, &buffer_attributes, flags, nullptr, nullptr) != 0) {
+        warnln("Failed to start PulseAudio stream connection with error: {}", pulse_audio_error_to_string(get_last_error()));
         return Error::from_string_literal("Error while connecting the PulseAudio stream");
     }
 
@@ -584,8 +586,8 @@ ErrorOr<NonnullRefPtr<PulseAudioRecordStream>> PulseAudioContext::create_record_
     buffer_attributes.fragsize = fragment_size_bytes;
     auto flags = static_cast<pa_stream_flags>(PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_ADJUST_LATENCY);
 
-    if (auto error = pa_stream_connect_record(stream, device_name, &buffer_attributes, flags); error != 0) {
-        warnln("Failed to start PulseAudio record stream connection with error: {}", pulse_audio_error_to_string(static_cast<PulseAudioErrorCode>(error)));
+    if (pa_stream_connect_record(stream, device_name, &buffer_attributes, flags) != 0) {
+        warnln("Failed to start PulseAudio record stream connection with error: {}", pulse_audio_error_to_string(get_last_error()));
         return Error::from_string_literal("Error while connecting the PulseAudio record stream");
     }
 
@@ -644,10 +646,26 @@ bool PulseAudioRecordStream::connection_is_good()
 
 void PulseAudioRecordStream::on_data_available()
 {
+    auto now = MonotonicTime::now();
+    auto bytes_per_second = static_cast<u32>(m_sample_specification.sample_rate() * m_sample_specification.channel_count() * sizeof(float));
+    auto duration_of = [&](size_t byte_count) { return AK::Duration::from_time_units(static_cast<i64>(byte_count), 1, bytes_per_second); };
+
+    // A record stream's latency is how long ago the oldest audio still to be read was captured, which covers the
+    // source's and the transport's latency, such as a Bluetooth headset's, as well as what is waiting to be read.
+    // Until the server has reported its timing, only what is waiting is known.
+    auto readable_size = pa_stream_readable_size(m_stream);
+    AK::Duration latency_before_readable_audio;
+    pa_usec_t latency_usec = 0;
+    int latency_is_negative = 0;
+    if (readable_size != static_cast<size_t>(-1) && pa_stream_get_latency(m_stream, &latency_usec, &latency_is_negative) == 0 && !latency_is_negative)
+        latency_before_readable_audio = max(AK::Duration::zero(), AK::Duration::from_microseconds(static_cast<i64>(latency_usec)) - duration_of(readable_size));
+
     while (true) {
-        auto readable_size = pa_stream_readable_size(m_stream);
+        readable_size = pa_stream_readable_size(m_stream);
         if (readable_size == 0 || readable_size == static_cast<size_t>(-1))
             break;
+        // What is still to be read was captured just before now, the last of it most recently.
+        auto captured_at = now - latency_before_readable_audio - duration_of(readable_size);
 
         void const* data = nullptr;
         size_t length = 0;
@@ -660,7 +678,7 @@ void PulseAudioRecordStream::on_data_available()
         // A null data pointer with a nonzero length indicates a hole in the stream (e.g.
         // caused by an overrun); dropping the fragment skips past the missing data.
         if (data != nullptr && m_read_callback)
-            m_read_callback(ReadonlyBytes { static_cast<u8 const*>(data), length }, m_sample_specification);
+            m_read_callback(ReadonlyBytes { static_cast<u8 const*>(data), length }, m_sample_specification, captured_at);
         pa_stream_drop(m_stream);
     }
 }

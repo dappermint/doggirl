@@ -83,6 +83,16 @@ pub(crate) trait PathSink {
         let _ = (center, radii, x_axis_rotation, start_angle, counterclockwise);
         false
     }
+    /// An arc of the ellipse with the given center from the last point, which is on it, to the given point, turning by
+    /// the sweep angle on the unit circle that the ellipse is a mapping of.
+    fn elliptical_arc_around_center_to(
+        &mut self,
+        point: FloatPoint,
+        center: FloatPoint,
+        radii: FloatSize,
+        x_axis_rotation: f32,
+        sweep_angle: f64,
+    );
     fn close(&mut self);
 }
 
@@ -136,6 +146,17 @@ impl PathSink for libgfx_rust::path::Path {
     ) -> bool {
         self.append_full_ellipse(center, radii, x_axis_rotation, start_angle, counterclockwise);
         true
+    }
+
+    fn elliptical_arc_around_center_to(
+        &mut self,
+        point: FloatPoint,
+        center: FloatPoint,
+        radii: FloatSize,
+        x_axis_rotation: f32,
+        sweep_angle: f64,
+    ) {
+        self.elliptical_arc_around_center_to(point, center, radii, x_axis_rotation, sweep_angle);
     }
 
     fn close(&mut self) {
@@ -380,7 +401,10 @@ pub(crate) fn ellipse(
         height: radius_y,
     };
 
-    if is_whole_circumference && path.append_full_ellipse(point(x, y), radii, rotation, start_angle, counterclockwise) {
+    if is_whole_circumference
+        && rotation == 0.0
+        && path.append_full_ellipse(point(x, y), radii, rotation, start_angle, counterclockwise)
+    {
         return Ok(());
     }
 
@@ -390,16 +414,17 @@ pub(crate) fn ellipse(
     // positions is just whether our angle is on one of the left quadrants.
     // NB: The C++ took the sine and the cosine of the rotation with the x87 instruction, in extended precision. Taken
     //     in double precision, they round to the same floats but in rare cases.
-    let (sin_rotation, cos_rotation) = if rotation == 0.0 {
-        (0.0f32, 1.0f32)
+    // OPTIMIZATION: Most arcs are of an ellipse that is not rotated, and the sine and the cosine of zero are exact.
+    let (sin_rotation, cos_rotation) = if rotation.to_bits() == 0 {
+        (0.0, 1.0)
     } else {
-        let (sin_rotation, cos_rotation) = math::sincos(f64::from(rotation));
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "the C++ kept the sine and the cosine in floats"
-        )]
-        (sin_rotation as f32, cos_rotation as f32)
+        math::sincos(f64::from(rotation))
     };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the C++ kept the sine and the cosine in floats"
+    )]
+    let (sin_rotation, cos_rotation) = (sin_rotation as f32, cos_rotation as f32);
 
     let resolve_point_with_angle = |angle: f32| {
         let (relative_x_position, relative_y_position) = if angle == 0.0 {
@@ -447,16 +472,22 @@ pub(crate) fn ellipse(
     //    start point of the arc.
     add_line_to_start_point(path, start_point);
 
-    // NB: The whole circumference starts and ends at the start point, so it is added as two halves.
+    // NB: The whole circumference starts and ends at the start point, so it is added as two half turns, through the
+    //     point opposite the start point. That point comes from its angle, not from mirroring the start point through
+    //     the center: Skia draws the edges of a circle with exactly mirrored halves a little differently in a layer
+    //     than on the canvas, which would make the shadows of such circles differ from their fills.
+    // OPTIMIZATION: The center and the angles of the half turns are known, so the arcs do not find them from their end
+    //               points.
     if is_whole_circumference {
-        let half_turn = if counterclockwise {
-            -core::f32::consts::PI
+        let (half_turn_angle, half_turn) = if counterclockwise {
+            (-core::f32::consts::PI, -core::f64::consts::PI)
         } else {
-            core::f32::consts::PI
+            (core::f32::consts::PI, core::f64::consts::PI)
         };
-        let opposite_point = resolve_point_with_angle(start_angle + half_turn);
-        path.elliptical_arc_to(opposite_point, radii, rotation, false, !counterclockwise);
-        path.elliptical_arc_to(start_point, radii, rotation, false, !counterclockwise);
+        let opposite_point = resolve_point_with_angle(start_angle + half_turn_angle);
+        let center = point(x, y);
+        path.elliptical_arc_around_center_to(opposite_point, center, radii, rotation, half_turn);
+        path.elliptical_arc_around_center_to(start_point, center, radii, rotation, half_turn);
         return Ok(());
     }
 
@@ -467,15 +498,13 @@ pub(crate) fn ellipse(
     let end_angle = (end_angle as f32) % tau;
     let end_point = resolve_point_with_angle(end_angle);
 
-    let mut delta_theta = if counterclockwise {
+    // NB: Both angles are within a full turn of zero, on either side of it, so they can differ by almost two turns.
+    let delta_theta = if counterclockwise {
         start_angle - end_angle
     } else {
         end_angle - start_angle
-    };
-
-    if delta_theta < 0.0 {
-        delta_theta += core::f32::consts::PI * 2.0;
     }
+    .rem_euclid(tau);
 
     // 4. Add the start and end points of the arc to the subpath, and connect them with an arc.
     path.elliptical_arc_to(
@@ -812,6 +841,13 @@ mod tests {
             radius: f32,
             sweep: bool,
         },
+        EllipticalArcAroundCenterTo {
+            x: f32,
+            y: f32,
+            center: (f32, f32),
+            radii: (f32, f32),
+            sweep_angle: f64,
+        },
         Close,
     }
 
@@ -873,6 +909,24 @@ mod tests {
                 y: point.y,
                 radius,
                 sweep,
+            });
+            self.last_point = Some(point);
+        }
+
+        fn elliptical_arc_around_center_to(
+            &mut self,
+            point: FloatPoint,
+            center: FloatPoint,
+            radii: FloatSize,
+            _: f32,
+            sweep_angle: f64,
+        ) {
+            self.ops.push(Op::EllipticalArcAroundCenterTo {
+                x: point.x,
+                y: point.y,
+                center: (center.x, center.y),
+                radii: (radii.width, radii.height),
+                sweep_angle,
             });
             self.last_point = Some(point);
         }
@@ -962,29 +1016,67 @@ mod tests {
         );
         let [
             Op::MoveTo(start_x, start_y),
-            Op::EllipticalArcTo {
+            Op::EllipticalArcAroundCenterTo {
                 x: opposite_x,
-                large_arc: first_large_arc,
-                sweep: first_sweep,
+                y: opposite_y,
+                center,
                 radii,
-                ..
+                sweep_angle: first_sweep_angle,
             },
-            Op::EllipticalArcTo {
+            Op::EllipticalArcAroundCenterTo {
                 x: end_x,
                 y: end_y,
-                large_arc: second_large_arc,
-                sweep: second_sweep,
+                center: second_center,
+                sweep_angle: second_sweep_angle,
                 ..
             },
         ] = path.ops.as_slice()
         else {
-            panic!("the arc is two elliptical arcs from its start: {:?}", path.ops);
+            panic!("the arc is two half turns from its start: {:?}", path.ops);
         };
         assert_eq!((*start_x, *start_y), (10.0, 0.0));
-        assert_eq!(*opposite_x, -10.0);
+        assert!(*opposite_x == -10.0 && opposite_y.abs() < 1e-5);
         assert_eq!((*end_x, *end_y), (10.0, 0.0));
+        assert_eq!((*center, *second_center), ((0.0, 0.0), (0.0, 0.0)));
         assert_eq!(*radii, (10.0, 10.0));
-        assert!(!*first_large_arc && *first_sweep && !*second_large_arc && *second_sweep);
+        assert_eq!(
+            (*first_sweep_angle, *second_sweep_angle),
+            (core::f64::consts::PI, core::f64::consts::PI)
+        );
+    }
+
+    #[test]
+    fn a_whole_turn_of_a_rotated_ellipse_goes_through_the_point_opposite_its_start() {
+        let mut path = RecordingPath::default();
+        move_to(&mut path, 0.0, 0.0);
+        assert_eq!(ellipse(&mut path, 5.0, 6.0, 4.0, 2.0, 0.5, 1.0, -10.0, true), Ok(()));
+        let [
+            Op::MoveTo(..),
+            Op::LineTo(start_x, start_y),
+            Op::EllipticalArcAroundCenterTo {
+                x: opposite_x,
+                y: opposite_y,
+                center,
+                radii,
+                sweep_angle: first_sweep_angle,
+            },
+            Op::EllipticalArcAroundCenterTo {
+                x: end_x,
+                y: end_y,
+                sweep_angle: second_sweep_angle,
+                ..
+            },
+        ] = path.ops.as_slice()
+        else {
+            panic!("the ellipse is a line to its start and two half turns: {:?}", path.ops);
+        };
+        assert_eq!((*center, *radii), ((5.0, 6.0), (4.0, 2.0)));
+        assert!(((start_x + opposite_x) / 2.0 - 5.0).abs() < 1e-5 && ((start_y + opposite_y) / 2.0 - 6.0).abs() < 1e-5);
+        assert_eq!((*end_x, *end_y), (*start_x, *start_y));
+        assert_eq!(
+            (*first_sweep_angle, *second_sweep_angle),
+            (-core::f64::consts::PI, -core::f64::consts::PI)
+        );
     }
 
     #[test]

@@ -8,23 +8,30 @@
 //! hold, which every object of an interface in the realm of that global returns, and what the bindings ask LibWeb
 //! about the realm once.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, FunctionObject, Gc, GcRefCell, Object, Realm, Trace, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, GcRefCell, GcWeak, Object,
+    Promise, Realm, Trace, Vm, WeakMap,
 };
 
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::Ref;
+use crate::bindings::intrinsics::Intrinsics;
 
 use crate::bindings::services::web_bindings_wrapper_world;
+use crate::bindings::wrapper::WorldWrappers;
 use crate::event_timing::event_timing::WindowEventTimingStateRef;
 use crate::file_system::file_system_handle::HeldPaths;
 use crate::gamepad::navigator_gamepad::NavigatorGamepadRef;
 use crate::html::mime_type::MimeType;
 use crate::html::plugin::Plugin;
 use crate::performance_timeline::performance_timeline::PerformanceTimelineRef;
+use crate::service_worker::service_worker::ServiceWorker;
+use crate::service_worker::service_worker_container::{ClientMessageQueue, PendingRequestRef, ServiceWorkerContainer};
+use crate::service_worker::service_worker_registration::ServiceWorkerRegistration;
 use crate::web_assembly::tag::Tag;
 
 /// The wrapper world of a realm, Web::Bindings::WrapperWorld, which the realm keeps alive.
@@ -38,20 +45,32 @@ impl WrapperWorld {
     pub(crate) fn is_main_world(self) -> bool {
         self.is_main_world
     }
+
+    /// The Web::Bindings::WrapperWorld, as LibWeb's C++ exports take it.
+    pub(crate) fn as_ptr(self) -> *mut c_void {
+        self.world.as_ptr()
+    }
 }
 
 #[derive(Default, Trace)]
 pub(crate) struct RealmData {
     #[gc(untraced)]
     wrapper_world: Cell<Option<WrapperWorld>>,
+    /// The wrappers that the wrapper world of the realm remembers and preserves, if it is no main world, which has one
+    /// realm.
+    pub(crate) world_wrappers: WorldWrappers,
+    /// The objects that the bindings created in the realm on first use.
+    pub(crate) intrinsics: Intrinsics,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
+    settings_object: ForeignCellSlot,
     /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function
     pub(crate) count_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
     /// https://streams.spec.whatwg.org/#byte-length-queuing-strategy-size-function
     pub(crate) byte_length_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
-    /// The NativeError prototypes and constructors of WebAssembly.CompileError, LinkError and RuntimeError,
+    /// The NativeError prototypes and constructors of the WebAssembly error types,
     /// https://webassembly.github.io/spec/js-api/#error-objects
-    pub(crate) webassembly_error_prototypes: [Cell<Option<Gc<Object>>>; 3],
-    pub(crate) webassembly_error_constructors: [Cell<Option<Gc<Object>>>; 3],
+    pub(crate) webassembly_error_prototypes: [Cell<Option<Gc<Object>>>; 4],
+    pub(crate) webassembly_error_constructors: [Cell<Option<Gc<Object>>>; 4],
     /// The Tag object of the JavaScript exception tag, https://webassembly.github.io/spec/js-api/#javascript-exception-tag
     pub(crate) webassembly_js_tag: Cell<Option<Ref<Tag>>>,
     /// https://w3c.github.io/performance-timeline/#performance-timeline
@@ -66,9 +85,60 @@ pub(crate) struct RealmData {
     pub(crate) pdf_viewer_plugin_objects: GcRefCell<Vec<Ref<Plugin>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-mime-type-objects
     pub(crate) pdf_viewer_mime_type_objects: GcRefCell<Vec<Ref<MimeType>>>,
+    /// The about-to-be-notified rejected promises list of the global object of the realm's settings object, if this
+    /// is the realm of that settings object,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
+    pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<Gc<Promise>>>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
+    #[gc(untraced)]
+    pub(crate) outstanding_rejected_promises_weak_set: RefCell<Vec<GcWeak<Promise>>>,
+    /// Whether the settings object of the realm is known to have no responsible document that is a decoded SVG
+    /// document, which only the realm of a window of a decoded SVG image has.
+    #[gc(untraced)]
+    pub(crate) has_no_decoded_svg_documents: Cell<bool>,
+    /// The clones in the realm of the values that objects store once for every wrapper world, keyed by the value, if
+    /// the realm is of a world that read such a value of another world, see crate::bindings::world_value.
+    pub(crate) world_value_clones: Cell<Option<Gc<WeakMap>>>,
+    /// The arrays of the realm that view the adoptedStyleSheets of the main world, keyed by its array, if the realm is
+    /// of a world that read such an array, see crate::dom::adopted_style_sheets.
+    pub(crate) adopted_style_sheets_views: Cell<Option<Gc<WeakMap>>>,
+    /// The arrays of other worlds that view the observable arrays of adoptedStyleSheets of the realm, an internal Array
+    /// keyed by the array of the realm, if script of another world read one, see crate::dom::adopted_style_sheets.
+    pub(crate) adopted_style_sheets_world_views: Cell<Option<Gc<WeakMap>>>,
+    /// The promises of the realm that mirror the promises that objects store once for every wrapper world, keyed by the
+    /// stored promise, if the realm is of a world that read such a promise of another world, see
+    /// crate::bindings::world_value.
+    pub(crate) world_promise_mirrors: Cell<Option<Gc<WeakMap>>>,
     /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
     #[gc(untraced)]
     pub(crate) file_system_held_paths: HeldPaths,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map
+    pub(crate) service_worker_objects: GcRefCell<Vec<Ref<ServiceWorker>>>,
+    /// https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map
+    pub(crate) service_worker_registration_objects: GcRefCell<Vec<Ref<ServiceWorkerRegistration>>>,
+    /// The ServiceWorkerContainer whose service worker client is the realm's settings object.
+    pub(crate) service_worker_container: Cell<Option<Ref<ServiceWorkerContainer>>>,
+    /// https://w3c.github.io/ServiceWorker/#dfn-client-message-queue
+    #[gc(untraced)]
+    pub(crate) service_worker_client_message_queue: ClientMessageQueue,
+    /// The requests to the Hub whose promises are of this realm.
+    pub(crate) service_worker_pending_requests: GcRefCell<Vec<PendingRequestRef>>,
+}
+
+impl RealmData {
+    /// The settings object of the realm, once LibWeb was asked for it.
+    #[inline]
+    pub(crate) fn settings_object(&self) -> Option<CppEnvironmentSettingsObject> {
+        // SAFETY: The slot only ever holds the realm's live settings object, which it keeps alive.
+        self.settings_object
+            .get()
+            .map(|settings_object| unsafe { CppEnvironmentSettingsObject::from_raw(settings_object.as_ptr()) })
+    }
+
+    pub(crate) fn set_settings_object(&self, settings_object: &CppEnvironmentSettingsObject) {
+        // SAFETY: The settings object is a live cell of the heap the realm is in.
+        unsafe { self.settings_object.set(NonNull::new(settings_object.as_ptr())) };
+    }
 }
 
 static REALM_DATA_CLASS: EmbedderClass<RealmData> = EmbedderClass::new("RealmData");
@@ -89,17 +159,24 @@ pub(crate) fn realm_data(vm: &Vm, realm: Gc<Realm>) -> Gc<EmbedderCell<RealmData
 
 /// The wrapper world of the realm, which LibWeb is asked for once per realm.
 pub(crate) fn wrapper_world_of(vm: &Vm, realm: Gc<Realm>) -> WrapperWorld {
+    // NB: LibWeb sets the host defined data of a realm up before any binding runs in it.
+    wrapper_world_if_set_up(vm, realm).expect("a realm of LibWeb has a wrapper world")
+}
+
+/// The wrapper world of the realm, or none while LibWeb has yet to set the host defined data of the realm up.
+pub(crate) fn wrapper_world_if_set_up(vm: &Vm, realm: Gc<Realm>) -> Option<WrapperWorld> {
     let data = realm_data(vm, realm);
     if let Some(wrapper_world) = data.wrapper_world.get() {
-        return wrapper_world;
+        return Some(wrapper_world);
     }
+    let host_defined = realm.host_defined()?;
     let mut is_main_world = false;
-    // SAFETY: The realm is live, and LibWeb set its host defined data up before any binding runs in it.
-    let world = unsafe { web_bindings_wrapper_world(realm.as_ptr().cast(), &raw mut is_main_world) };
+    // SAFETY: The host defined data of a realm of LibWeb is a live Web::Bindings::HostDefined.
+    let world = unsafe { web_bindings_wrapper_world(host_defined.as_ptr(), &raw mut is_main_world) };
     let wrapper_world = WrapperWorld {
-        world: NonNull::new(world).expect("a realm of LibWeb has a wrapper world"),
+        world: NonNull::new(world).expect("host defined data has a wrapper world"),
         is_main_world,
     };
     data.wrapper_world.set(Some(wrapper_world));
-    wrapper_world
+    Some(wrapper_world)
 }

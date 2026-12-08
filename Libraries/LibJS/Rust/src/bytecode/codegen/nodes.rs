@@ -73,9 +73,17 @@ pub(super) struct Identifier {
     pub(super) local_index: u32,
     pub(super) is_global: bool,
     pub(super) declaration_kind: Option<DeclarationKind>,
+    /// Whether the binding has its value before any code can read it, like a `var`, without being one.
+    pub(super) has_value_from_start: bool,
 }
 
 impl Identifier {
+    /// Whether reads of the binding need no check that it has a value yet.
+    #[inline(always)]
+    pub(super) fn is_known_initialized(&self) -> bool {
+        self.has_value_from_start || self.declaration_kind == Some(DeclarationKind::Var)
+    }
+
     #[inline(always)]
     pub(super) fn is_local(&self) -> bool {
         self.local_type.is_some()
@@ -111,10 +119,10 @@ impl ClassData<'_> {
 /// The key of a class element.
 #[derive(Clone, Copy)]
 pub(super) enum ClassElementKey {
-    /// A name that stands for itself as a string.
     Name(Name),
-    /// Anything else: a literal, a private name or a computed key.
-    Expression(NodeId),
+    Literal(NodeId),
+    Private(Name),
+    Computed(NodeId),
 }
 
 /// A class element, with `static` taken off.
@@ -373,10 +381,13 @@ impl SyntaxTree<'_> {
 
     #[inline(always)]
     fn class_element_key(&self, key: NodeId, computed: bool) -> ClassElementKey {
-        if !computed && matches!(self.node_tag(key), tag::IDENT | tag::IDENT_KEY) {
-            ClassElementKey::Name(Name(self.node_a(key)))
-        } else {
-            ClassElementKey::Expression(self.skip_parens(key))
+        if computed {
+            return ClassElementKey::Computed(self.skip_parens(key));
+        }
+        match self.node_tag(key) {
+            tag::IDENT | tag::IDENT_KEY => ClassElementKey::Name(Name(self.node_a(key))),
+            tag::PRIVATE_NAME => ClassElementKey::Private(Name(self.node_a(key))),
+            _ => ClassElementKey::Literal(key),
         }
     }
 

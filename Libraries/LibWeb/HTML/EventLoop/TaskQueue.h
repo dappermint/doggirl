@@ -6,13 +6,13 @@
 
 #pragma once
 
-#include <LibJS/Heap/Cell.h>
+#include <LibGC/Cell.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 
 namespace Web::HTML {
 
-class TaskQueue : public JS::Cell {
-    GC_CELL(TaskQueue, JS::Cell);
+class TaskQueue : public GC::Cell {
+    GC_CELL(TaskQueue, GC::Cell);
     GC_DECLARE_ALLOCATOR(TaskQueue);
 
 public:
@@ -33,8 +33,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
     void discard_further_tasks() { m_discards_further_tasks = true; }
-
-    Task const* last_added_task() const;
 
 private:
     virtual void visit_edges(Visitor&) override;

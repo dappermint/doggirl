@@ -15,7 +15,8 @@ use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
 use ak::Utf16String;
-use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, Set, Trace, Value, Visitor, Vm};
+use libjs_rust::api::{Array, Gc, GcRefCell, MarkedVec, Object, Realm, Set, Trace, Value, Visitor, Vm, wrappable_of};
+use libweb_rust::dom::strings::equals_ignoring_ascii_case;
 use libweb_rust::typed_om::font_family_names;
 
 use super::css_rule::wrap_cpp_cell;
@@ -33,11 +34,12 @@ use crate::bindings::promise::{
 };
 use crate::bindings::setlike::context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries};
+use crate::bindings::world_value::promise_for_world_of_call;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::dom::event::EventInit;
 
 unsafe extern "C" {
-    fn web_css_font_face_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
+    fn web_css_font_face_state_of(font_face: *mut c_void) -> *mut c_void;
     fn web_css_font_face_ref(font_face: *mut c_void);
     fn web_css_font_face_unref(font_face: *mut c_void);
     fn web_css_font_face_visit_edges(font_face: *mut c_void, visitor: *mut c_void);
@@ -109,8 +111,9 @@ impl CppFontFaceState {
     }
 
     pub(crate) fn of_wrapper(wrapper: Gc<Object>) -> Self {
+        let font_face = wrappable_of(&wrapper).expect("a wrapper of a FontFace wraps one");
         // SAFETY: The caller passes a wrapper of a FontFace, whose state is live.
-        unsafe { Self::from_raw(web_css_font_face_of_wrapper(wrapper.as_ptr().cast())) }
+        unsafe { Self::from_raw(web_css_font_face_state_of(font_face.as_ptr())) }
     }
 
     fn as_ptr(&self) -> *mut c_void {
@@ -569,9 +572,12 @@ impl FontFaceSet {
         let font_faces = font_faces.values();
         let family_names: Vec<_> = font_faces.iter().map(CppFontFaceState::family_name).collect();
         for font_family_name in &font_family_list {
-            // FIXME: The matching below is super basic. We currently just match font family names by their string value.
+            // FIXME: The matching below is super basic. We currently just match font family names ASCII
+            //        case-insensitively.
             for (font_face, family_name) in font_faces.iter().zip(&family_names) {
-                if family_name == font_family_name && !contains(&matched_font_faces.values(), font_face) {
+                if equals_ignoring_ascii_case(family_name.as_units(), font_family_name.as_units())
+                    && !contains(&matched_font_faces.values(), font_face)
+                {
                     matched_font_faces.push(font_face.clone());
                 }
             }
@@ -600,7 +606,9 @@ impl FontFaceSet {
         text: Utf16String,
     ) -> WebIdlResult<WebIdlPromise> {
         let vm = cx.vm();
-        let realm = self.realm;
+        // NB: The promise and the list of font faces are of the realm of the call, which is that of the world of the
+        //     caller.
+        let realm = cx.realm();
 
         // 1. Let font face set be the FontFaceSet object this method was called on. Let promise be a newly-created
         //    promise object.
@@ -630,7 +638,7 @@ impl FontFaceSet {
                 wrappers.push(font_face.wrapper(&cx));
                 promises.push(font_face.load());
             }
-            let font_face_list = Array::create_from(vm, realm, &wrappers.to_vec());
+            let font_face_list = Array::create_from_list(vm, realm, &wrappers);
 
             // 2. Resolve promise with the result of waiting for all of the [[FontStatusPromise]]s of each font face in
             //    the font face list, in order.
@@ -669,7 +677,7 @@ impl FontFaceSet {
     }
 
     // https://drafts.csswg.org/css-font-loading/#font-face-set-ready
-    pub(crate) fn ready(&self, _: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn ready(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
         // Pending style or layout changes can start a deferred font load. Flush them before returning an already
         // fulfilled promise so switching the FontFaceSet to loading can replace it with a new pending promise.
         if self.ready_promise_is_resolved.get() {
@@ -677,7 +685,7 @@ impl FontFaceSet {
             unsafe { web_css_font_face_set_update_layout(self.as_abi(), false) };
         }
 
-        Ok(self.ready_promise())
+        Ok(promise_for_world_of_call(cx, self.ready_promise()))
     }
 
     pub(crate) fn status(&self, _: &mut CallContext) -> WebIdlResult<FontFaceSetLoadStatus> {

@@ -16,10 +16,10 @@ use libjs_rust::api::{PrimitiveString, Trace, Value, Vm};
 use super::data_transfer::DataTransfer;
 use super::drag_data_store::{DragDataStore, Mode};
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::{TaskSource, queue_a_task};
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::entries_api::file_system_entry::AnyFileSystemEntry;
 use crate::file_api::file::File;
 
 #[derive(Trace)]
@@ -107,7 +107,7 @@ impl DataTransferItem {
                 let data = Value::from_string(PrimitiveString::create(vm, data));
                 // AD-HOC: The spec gives no exception behavior, which WebIDL requires for this callback.
                 //         Report exceptions.
-                callback.invoke_and_report(&[data]);
+                callback.invoke_and_report(vm, &[data]);
             },
         );
         Ok(())
@@ -134,7 +134,7 @@ impl DataTransferItem {
     }
 
     // https://wicg.github.io/entries-api/#dom-datatransferitem-webkitgetasentry
-    pub(crate) fn webkit_get_as_entry(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn webkit_get_as_entry(&self, cx: &mut CallContext) -> WebIdlResult<Option<AnyFileSystemEntry>> {
         // 1. Let store be this's DataTransfer object’s drag data store.
 
         // 2. If store’s drag data store mode is not read/write mode or read-only mode, return null and abort these steps
@@ -154,6 +154,6 @@ impl DataTransferItem {
         }
 
         // 5. Return a new FileSystemEntry object representing the entry.
-        Ok(Some(store.create_file_entry(index, cx.realm())))
+        Ok(Some(store.create_file_entry(cx.vm(), index, cx.realm())))
     }
 }

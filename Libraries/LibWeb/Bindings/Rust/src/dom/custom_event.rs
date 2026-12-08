@@ -12,11 +12,15 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, GcRefCell, Object, Trace, Value, Vm};
 
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::world_value::value_for_world_of_call;
+use crate::bindings::wrapper::wrap_rust_interface_object;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::event::EventInit;
 
@@ -43,12 +47,12 @@ impl Wrappable for CustomEvent {
 impl CustomEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: CustomEventInit,
     ) -> Ref<CustomEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.parent.bubbles,
             event_init.parent.cancelable,
@@ -67,7 +71,12 @@ impl CustomEvent {
         r#type: Utf16String,
         event_init_dict: CustomEventInit,
     ) -> WebIdlResult<Ref<CustomEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(
+            cx.vm(),
+            current_high_resolution_time(cx.realm()),
+            &r#type,
+            event_init_dict,
+        ))
     }
 
     pub(crate) fn event(&self) -> &CppEvent {
@@ -75,8 +84,9 @@ impl CustomEvent {
     }
 
     // https://dom.spec.whatwg.org/#dom-customevent-detail
-    pub(crate) fn detail(&self, _: &mut CallContext) -> WebIdlResult<Value> {
-        Ok(*self.detail.borrow())
+    pub(crate) fn detail(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+        let detail = *self.detail.borrow();
+        Ok(value_for_world_of_call(cx, detail))
     }
 
     // https://dom.spec.whatwg.org/#dom-customevent-initcustomevent
@@ -102,12 +112,33 @@ impl CustomEvent {
     }
 }
 
-/// The Event of a new trusted CustomEvent in the realm, for the implementation to fire.
+/// The Event of a new trusted CustomEvent, for the implementation to fire, whose detail is the wrapper, in the realm of
+/// the settings object, of an object of an interface implemented in Rust, whose Web::Bindings::InterfaceName is
+/// `interface_name`.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_event_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+pub extern "C" fn web_rust_custom_event_create_with_interface_detail(
+    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
+    detail_settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    interface_name: u16,
+    detail: NonNull<c_void>,
+) -> *mut c_void {
+    let vm = detail_settings_object.vm();
+    let realm = CppEnvironmentSettingsObject::from_lent(detail_settings_object).realm();
+    // SAFETY: The realm of the settings object is live, and C++ lends the live cell of an object of the interface.
+    let wrapper = unsafe { wrap_rust_interface_object(realm.as_ptr().cast(), interface_name, detail.as_ptr()) };
+    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("the bindings return the wrapper of the object");
+    // SAFETY: The bindings return a live wrapper.
+    let detail = Value::from_object(unsafe { Gc::from_non_null(wrapper) });
+    create_trusted_custom_event(vm, time_stamp, &r#type.to_utf16_fly_string().into(), detail)
+}
+
+/// The Event of a new trusted CustomEvent of the type with the detail whose time stamp is the given one, for the
+/// implementation to fire.
+pub(crate) fn create_trusted_custom_event(
+    vm: &Vm,
+    time_stamp: f64,
+    r#type: &Utf16String,
     detail: Value,
 ) -> *mut c_void {
     let event_init = CustomEventInit {
@@ -118,14 +149,14 @@ pub extern "C" fn web_rust_custom_event_create(
         },
         detail,
     };
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = CustomEvent::create(vm, realm, &r#type, event_init);
+    let event = CustomEvent::create(vm, time_stamp, r#type, event_init);
     event.event().as_ptr()
 }
 
-/// The Event of a new CustomEvent in the realm whose type is the empty string, for createEvent().
+/// The Event of a new CustomEvent whose type is the empty string, for createEvent().
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_event_create_for_create_event(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub extern "C" fn web_rust_custom_event_create_for_create_event(time_stamp: f64) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let event_init = CustomEventInit {
         parent: EventInit {
             bubbles: false,
@@ -134,7 +165,7 @@ pub extern "C" fn web_rust_custom_event_create_for_create_event(vm: &Vm, realm: 
         },
         detail: Value::NULL,
     };
-    CustomEvent::create(vm, realm, &Utf16String::from_utf8(""), event_init)
+    CustomEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)
         .event()
         .as_ptr()
 }

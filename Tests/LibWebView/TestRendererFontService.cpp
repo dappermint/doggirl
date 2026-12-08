@@ -59,7 +59,7 @@ TEST_CASE(a_question_from_another_thread_is_answered_while_the_main_thread_is_bl
     Array<u64, code_points.size()> face_ids {};
     run_on_another_thread([&] {
         for (size_t index = 0; index < code_points.size(); ++index)
-            face_ids[index] = service.client->match_font_for_code_point(code_points[index], 400, Gfx::FontWidth::Normal, 0, false).face_id;
+            face_ids[index] = service.client->match_font_for_code_point(code_points[index], {}, 400, Gfx::FontWidth::Normal, 0, false).face_id;
     });
 
     // A machine with no font at all for basic Latin cannot run this suite.
@@ -68,7 +68,7 @@ TEST_CASE(a_question_from_another_thread_is_answered_while_the_main_thread_is_bl
     // The connection answered for the rest rather than handing back nothing: the service on the
     // other end agrees about which code points it can cover.
     for (size_t index = 0; index < code_points.size(); ++index) {
-        auto brokered = service.font_service->match_font_for_code_point(code_points[index], 400, Gfx::FontWidth::Normal, 0, false);
+        auto brokered = service.font_service->match_font_for_code_point(code_points[index], {}, 400, Gfx::FontWidth::Normal, 0, false);
         EXPECT_EQ(brokered.face_id, face_ids[index]);
     }
 }
@@ -84,7 +84,7 @@ TEST_CASE(questions_from_several_threads_at_once_are_answered_one_at_a_time)
     for (size_t thread_index = 0; thread_index < face_ids.size(); ++thread_index) {
         auto thread = Threading::Thread::construct("RenderSideFontQuestion"sv, [&, thread_index] {
             for (size_t index = 0; index < code_points.size(); ++index)
-                face_ids[thread_index][index] = service.client->match_font_for_code_point(code_points[index], 400, Gfx::FontWidth::Normal, 0, false).face_id;
+                face_ids[thread_index][index] = service.client->match_font_for_code_point(code_points[index], {}, 400, Gfx::FontWidth::Normal, 0, false).face_id;
             return 0;
         });
         thread->start();
@@ -104,13 +104,13 @@ TEST_CASE(the_host_keeps_the_font_service_alive)
     RefPtr<WebView::FontService> font_service = WebView::FontService::create({});
     auto host = WebView::FontServiceHost::create(*font_service);
     auto client = MUST(Compositing::FontServiceClient::create(MUST(host->connect())));
-    auto expected = font_service->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id;
+    auto expected = font_service->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id;
     font_service = nullptr;
 
     Core::EventLoop event_loop;
     u64 face_id = 0;
     run_on_another_thread([&] {
-        face_id = client->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id;
+        face_id = client->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id;
     });
     EXPECT_EQ(face_id, expected);
 }
@@ -123,17 +123,17 @@ TEST_CASE(one_host_answers_several_connections_and_outlives_a_closed_one)
     auto host = WebView::FontServiceHost::create(*font_service);
     RefPtr<Compositing::FontServiceClient> first = MUST(Compositing::FontServiceClient::create(MUST(host->connect())));
     auto second = MUST(Compositing::FontServiceClient::create(MUST(host->connect())));
-    auto expected = font_service->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id;
+    auto expected = font_service->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id;
     EXPECT_NE(expected, 0u);
 
-    EXPECT_EQ(first->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
-    EXPECT_EQ(second->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
+    EXPECT_EQ(first->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
+    EXPECT_EQ(second->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
 
     first = nullptr;
-    EXPECT_EQ(second->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
+    EXPECT_EQ(second->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
 
     auto third = MUST(Compositing::FontServiceClient::create(MUST(host->connect())));
-    EXPECT_EQ(third->match_font_for_code_point('A', 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
+    EXPECT_EQ(third->match_font_for_code_point('A', {}, 400, Gfx::FontWidth::Normal, 0, false).face_id, expected);
 }
 
 // A process's font provider asks every question on its one connection, so a code point miss from
@@ -147,19 +147,19 @@ TEST_CASE(a_code_point_miss_from_another_thread_is_answered_on_the_connection)
     Core::EventLoop event_loop;
     RefPtr<Gfx::Font> font;
     run_on_another_thread([&] {
-        font = provider->get_font_for_code_point('A', 16, 400, Gfx::FontWidth::Normal, 0, false);
+        font = provider->get_font_for_code_point('A', {}, 16, 400, Gfx::FontWidth::Normal, 0, false);
     });
     EXPECT(font);
 }
 
 // Any installed family will do; take the first one the catalog lists.
-static FlyString first_catalog_family(WebView::FontService& font_service)
+static Utf16FlyString first_catalog_family(WebView::FontService& font_service)
 {
     auto catalog = MUST(font_service.clone_catalog());
-    auto mapping = MUST(Core::MappedFile::map_from_fd_range_and_close(catalog.file.take_fd(), "font catalog"sv, 0, catalog.size));
+    auto mapping = MUST(Core::MappedFile::map_from_handle_range(catalog.file.take_handle(), "font catalog"sv, 0, catalog.size));
     auto parsed_catalog = MUST(Gfx::FontCatalog::parse(mapping->bytes(), catalog.generation));
     VERIFY(parsed_catalog->face_count() > 0);
-    return MUST(FlyString::from_utf8(parsed_catalog->face_at(0)->family));
+    return Utf16FlyString::from_utf8(parsed_catalog->face_at(0)->family);
 }
 
 // A catalog face carries a face id and no font data, so the first use of any system family has to

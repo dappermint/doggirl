@@ -15,6 +15,7 @@
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace TestWeb {
@@ -22,7 +23,7 @@ namespace TestWeb {
 NonnullOwnPtr<TestWebView> TestWebView::create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size)
 {
     auto view = adopt_own(*new TestWebView(move(theme), window_size));
-    view->initialize_tab(Web::HTML::VisibilityState::Visible);
+    MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
 
     return view;
 }
@@ -86,6 +87,13 @@ void TestWebView::reset_notifications()
         recording_backend->forget_page(page().id());
 }
 
+// Tests run concurrently, each with an origin of its own, so only the registrations of this test's top-level origin are
+// cleared.
+void TestWebView::reset_service_workers()
+{
+    session().service_worker_registry->clear_registrations_for_testing(url().origin());
+}
+
 NonnullRefPtr<Core::Promise<Empty>> TestWebView::reset_state_for_next_test()
 {
     return WebView::ViewImplementation::reset_state_for_testing();
@@ -96,7 +104,8 @@ NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> TestWebView::take_screen
     VERIFY(!m_pending_screenshot);
 
     m_pending_screenshot = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
-    page().async_take_document_screenshot();
+    // A scrolled test's screenshot starts at the viewport, as the screenshots its references were made from did.
+    page().async_take_document_screenshot(true);
 
     return *m_pending_screenshot;
 }

@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <LibCompositing/Scrolling/AsyncScrollingState.h>
 #include <LibCompositing/Types.h>
 #include <LibGC/Root.h>
@@ -19,7 +21,7 @@
 #include <LibWeb/Internals/InternalAnimationTimeline.h>
 #include <LibWeb/Internals/InternalsBase.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWeb/WebIDL/Buffers.h>
+#include <LibWeb/WebDriver/JSON.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -27,6 +29,7 @@
 
 namespace JS {
 
+struct ExecutionContext;
 class Object;
 class Realm;
 
@@ -76,9 +79,8 @@ public:
     u32 network_body_pump_count() const;
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
     WebIDL::UnsignedLongLong discard_decoded_image_frames();
-    WebIDL::ExceptionOr<void> mark_as_garbage(Utf16String const& variable_name);
-    bool wrapper_is_preserved(JS::Object&);
-    bool has_pending_activity(JS::Object&, GC::Ptr<DOM::Document>);
+    String decoded_image_frame_size(DOM::Element&);
+    void set_delay_before_decoding_images_smaller(WebIDL::UnsignedLong milliseconds);
     WebIDL::UnsignedLongLong message_port_pending_outgoing_message_count(HTML::MessagePort&);
     bool html_collection_has_valid_cache(DOM::HTMLCollection&);
     void fail_next_message_port_transfer(HTML::MessagePort&);
@@ -87,9 +89,12 @@ public:
     bool message_port_transport_is_closed(HTML::MessagePort&);
     GC::Ref<XHR::XMLHttpRequest> create_xml_http_request_for_document(DOM::Document&);
     Optional<Painting::HitTestResult> hit_test(double x, double y);
-    GC::Ptr<JS::Object> hit_test_result(double x, double y);
-    GC::Ptr<JS::Object> take_context_menu_request();
+    void hit_test(double x, double y, void* context, WebDriver::JSONNodeSteps);
+    void take_context_menu_request(void* context, WebDriver::JSONNodeSteps);
+    bool select_word_for_dictionary_lookup(double x, double y);
+    void copy_context_menu_image();
     void toggle_media_context_menu_picture_in_picture();
+    void set_media_context_menu_playback_rate(double);
 
     WebIDL::ExceptionOr<void> add_spelling_error_for_testing(GC::Ref<DOM::Node>, WebIDL::UnsignedLong start, WebIDL::UnsignedLong end);
     Utf16String spelling_error_ranges(GC::Ref<DOM::Node>);
@@ -112,8 +117,10 @@ public:
     void grant_transient_activation();
     void click_through_ui_process(double x, double y, GC::Ref<WebIDL::Promise>);
     void perform_actions(Utf16String const&, GC::Ref<WebIDL::Promise>);
+    String web_element_reference(DOM::Element&);
+    void release_actions(GC::Ref<WebIDL::Promise>);
     void mouse_event_through_ui_process(Bindings::MouseEventThroughUIProcessType, double x, double y, Bindings::MouseEventThroughUIProcessOptions const&, GC::Ref<WebIDL::Promise>);
-    void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, GC::Ref<WebIDL::Promise>);
+    void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise>);
     void send_key(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers, WebIDL::UnsignedLong repeat_count);
     void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers);
     WebIDL::ExceptionOr<void> send_text_editing_command(HTML::HTMLElement&, Utf16String const& command_name, bool extend_selection);
@@ -133,7 +140,7 @@ public:
     void click_and_hold(double x, double y, WebIDL::UnsignedShort click_count, WebIDL::UnsignedShort button, WebIDL::UnsignedShort modifiers);
     void wheel(GC::Ref<WebIDL::Promise>, double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&);
     void wheel(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, GC::Ref<WebIDL::Promise>);
-    GC::Ref<JS::Object> compositor_scroll_state(GC::Ptr<DOM::Element> scroller);
+    JsonObject compositor_scroll_state(GC::Ptr<DOM::Element> scroller);
     void pinch(double x, double y, double scale_delta, WebIDL::UnsignedShort modifiers);
     void pinch_through_ui_process(double x, double y, double scale_delta, bool continues_gesture);
     void reset_zoom();
@@ -147,12 +154,12 @@ public:
 
     Utf16String selected_text_for_clipboard();
     Optional<Utf16String> generate_text_fragment_url(DOM::Range&, Utf16String const& current_url);
-    Utf16String devtools_grip(JS::Value);
-    Utf16String devtools_properties(JS::Value);
-    Utf16String devtools_log(GC::RootVector<JS::Value> const& arguments);
+    // NB: The Rust bindings give the values as JS values of the embedding ABI.
+    Utf16String devtools_grip(JSValue);
+    Utf16String devtools_properties(JSValue);
+    Utf16String devtools_log(ReadonlySpan<JSValue> arguments);
     Utf16String devtools_logged_properties(u64 object_id);
-    Utf16String devtools_log_table(GC::Root<JS::Object> const& table_data);
-    void set_long_stack_traces_enabled(bool);
+    Utf16String devtools_log_table(JSValue table_data);
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
     void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page);
@@ -161,6 +168,7 @@ public:
     bool is_dimmed_for_find_in_page();
 
     WebIDL::ExceptionOr<void> set_clipboard_file(Utf16String const& name, Utf16String const& mime_type, Utf16String const& data);
+    void set_clipboard_text(Utf16String const& text);
 
     void set_marked_text_from_input_method(Utf16String const& text);
     void commit_text_from_input_method(Utf16String const& text, WebIDL::Long replacement_start, WebIDL::Long replacement_length);
@@ -187,11 +195,13 @@ public:
     WebIDL::ExceptionOr<bool> has_cookie_for_url(Utf16String const& url, String const& name, String const& value);
 
     bool set_http_memory_cache_enabled(bool enabled);
-    bool functions_share_code(JS::Value a, JS::Value b);
     bool compiled_script_cache_contains(Utf16String const& url);
     bool set_disk_cache_enabled_for_navigations(bool enabled);
     void simulate_request_server_connection_loss();
     void simulate_worker_request_server_connection_loss();
+    void terminate_service_worker(GC::Ref<ServiceWorker::ServiceWorker>);
+    void kill_service_worker_process(GC::Ref<ServiceWorker::ServiceWorker>);
+    void reload_stored_service_worker_registrations();
     WebIDL::ExceptionOr<void> send_bad_ipc_message_for_testing(Utf16String const& kind);
     WebIDL::ExceptionOr<void> set_content_blockers(Utf16String const& patterns);
     WebIDL::ExceptionOr<void> set_site_compatibility_data(Utf16String const& source);
@@ -206,11 +216,11 @@ public:
     u64 describe_owners_of_visual_context_nodes();
     Utf16String take_display_list_trace();
     void begin_input_trace();
-    GC::Ref<JS::Object> take_input_trace();
-    GC::Ref<JS::Object> compositor_wheel_target_at(double x, double y, double delta_x, double delta_y);
-    GC::Ref<JS::Object> recorded_display_list_wheel_target_at(double x, double y, double delta_x, double delta_y);
+    JsonArray take_input_trace();
+    JsonObject compositor_wheel_target_at(double x, double y, double delta_x, double delta_y);
+    JsonObject recorded_display_list_wheel_target_at(double x, double y, double delta_x, double delta_y);
     bool recorded_display_list_blocks_wheel_event_at(double x, double y);
-    GC::Ref<JS::Object> recorded_async_scrolling_state_object();
+    JsonObject recorded_async_scrolling_state();
     void record_display_list_for_testing(bool paint_overlay, bool cold, bool finest_runs);
     void set_autoplay_policy(Utf16String const& policy);
 
@@ -270,7 +280,6 @@ public:
     void crash_remote_frame_processes();
     i32 web_content_process_id();
     Vector<String> documents_in_this_process();
-    bool is_in_realm_of_destroyed_document(JS::Object&);
     void close_tab_through_ui_process();
     void stop_loading_through_ui_process();
     void reload_through_ui_process();
@@ -291,6 +300,9 @@ public:
 
     void perform_per_test_cleanup();
 
+    // The realm execution context of the realm that the window has in the world of the name, made on first use.
+    GC::Ref<GC::Cell> world_realm_execution_context(Utf16String const& world_name);
+
     void set_highlighted_node(GC::Ptr<DOM::Node> node);
 
     void clear_element(HTML::HTMLElement&);
@@ -301,11 +313,15 @@ public:
     WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> request_permission(Utf16String const& name);
     GC::Ref<WebIDL::Promise> set_permission(Utf16String const& name, Utf16String const& state);
     void set_next_permission_prompt_outcome(Utf16String const& name, Utf16String const& outcome, bool held);
+    void set_paste_popup_answer(Utf16String const& answer, u32 reads);
     void set_system_microphone_authorization(Utf16String const& authorization, Utf16String const& answer, bool held);
     void release_system_microphone_answer();
     Utf16String microphone_state();
+    void set_system_camera_authorization(Utf16String const& authorization, Utf16String const& answer, bool held);
+    void release_system_camera_answer();
+    Utf16String camera_state();
     bool audio_capture_is_pending();
-    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encoded_video_track(WebIDL::BufferSourceVariant const& media);
+    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encoded_video_track(ErrorOr<ByteBuffer> media);
     void release_held_permission_prompt(WebIDL::UnsignedLong waiters);
     GC::Ref<WebIDL::Promise> advance_permission_clock(WebIDL::UnsignedLongLong milliseconds);
     Vector<String> permission_cache_origins();
@@ -351,12 +367,13 @@ public:
     void fire_compositor_animation_wakeup_for_testing(double frame_time_ms);
     void force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing();
     void request_reentrant_animation_style_flush_for_testing(GC::Ref<DOM::Node>);
-    GC::Ref<JS::Object> compare_layout_tree_with_full_rebuild();
+    JsonObject compare_layout_tree_with_full_rebuild();
     void request_full_layout_tree_update();
     void force_parallel_layout();
-    GC::Ref<JS::Object> style_engine_counters();
-    GC::Ref<JS::Object> style_memory_report();
-    GC::Ref<JS::Object> layout_memory_report();
+    void verify_reused_layouts();
+    JsonObject style_engine_counters();
+    JsonObject style_memory_report();
+    JsonObject layout_memory_report();
     u64 style_memory_of_frames();
     void panic_render_state_for_testing();
     Vector<String> style_self_check();
@@ -373,19 +390,19 @@ public:
     void set_system_visibility_state(Utf16String const& state);
     void set_hidden_document_timer_wake_up_interval(double milliseconds);
     void set_hidden_document_intensive_timer_throttling(double wake_up_interval, double grace_period_once_loaded, double grace_period_while_loading);
-    WebIDL::UnsignedLongLong active_timer_count(JS::Object& window);
-    Vector<WebIDL::Long> active_timer_ids(JS::Object& window);
+    size_t active_timer_count(HTML::Window&);
+    Vector<i32> active_timer_ids(HTML::Window&);
     WebIDL::UnsignedLongLong task_queue_length();
     Utf16String canvas_color_scheme();
     Vector<String> image_request_urls(DOM::Document const&) const;
-    WebIDL::ExceptionOr<GC::Ref<JS::Object>> image_animation_state_for_url(Utf16String const& url);
+    WebIDL::ExceptionOr<JsonObject> image_animation_state_for_url(Utf16String const& url);
     bool media_element_is_fetching(HTML::HTMLMediaElement&);
     bool media_element_is_playing_audio(HTML::HTMLMediaElement&);
-    JS::Value active_media_session_state();
-    JS::Value now_playing_state_for_testing();
-    WebIDL::ExceptionOr<void> trigger_now_playing_action_for_testing(Bindings::MediaSessionAction, GC::Ptr<JS::Object> details);
+    JsonValue active_media_session_state();
+    JsonValue now_playing_state_for_testing();
+    void trigger_now_playing_action_for_testing(Bindings::MediaSessionAction, Bindings::InternalMediaSessionActionDetails const&);
     GC::Ref<WebIDL::Promise> wait_for_media_session_artwork();
-    WebIDL::ExceptionOr<void> trigger_media_session_action(Bindings::MediaSessionAction, GC::Ptr<JS::Object> details);
+    void trigger_media_session_action(Bindings::MediaSessionAction, Bindings::InternalMediaSessionActionDetails const&);
     bool document_is_playing_audio(DOM::Document&);
     bool tab_is_playing_audio();
     bool tab_is_heard_playing_audio();
@@ -410,7 +427,7 @@ public:
     GC::Ref<Streams::ReadableStream> create_stream_pulling_from_bytes(String const& bytes, WebIDL::UnsignedLong pull_size);
 
 private:
-    GC::Ref<JS::Object> first_wheel_step_route_to_object(Compositing::FirstWheelStepRouteForTesting const&);
+    JsonObject first_wheel_step_route_report(Compositing::FirstWheelStepRouteForTesting const&);
     Web::MouseEvent mouse_event_through_ui_process_at(Web::MouseEvent::Type, double x, double y);
     void send_mouse_events_through_ui_process(Vector<Web::MouseEvent>, GC::Ref<WebIDL::Promise>);
     explicit Internals(HTML::Window&);
@@ -419,7 +436,7 @@ private:
 
     UIEvents::MouseButton button_from_unsigned_short(WebIDL::UnsignedShort button);
 
-    GC::Root<JS::Cell> m_actions_executor;
+    GC::Root<GC::Cell> m_actions_executor;
     bool m_actions_running { false };
     Optional<Utf16String> m_pending_action_test_result;
 
@@ -435,6 +452,8 @@ private:
     DOM::AccessibilityChangeTracker m_accessibility_change_tracker;
     HashMap<i64, WebView::AccessibilityNodeData> m_accessibility_tracked_tree;
     String m_last_accessibility_change_size;
+    // The realms that the window has in worlds other than the main one, which evaluateInWorld() made, by world name.
+    HashMap<Utf16String, GC::Ref<GC::Cell>> m_world_realm_execution_contexts;
 };
 
 }

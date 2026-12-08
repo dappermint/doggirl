@@ -7,27 +7,30 @@
 #pragma once
 
 #include <AK/ByteBuffer.h>
+#include <AK/Optional.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Function.h>
-#include <LibJS/Heap/Cell.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibWeb/Bindings/ReadableStreamDefaultReader.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/Streams/ReadableStream.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Streams {
 
 // https://streams.spec.whatwg.org/#read-request
-class WEB_API ReadRequest : public JS::Cell {
-    GC_CELL(ReadRequest, JS::Cell);
+// NB: A read request of LibWeb's C++ code gets the bytes of a chunk that is a Uint8Array object, and none for any
+//     other chunk.
+class WEB_API ReadRequest : public GC::Cell {
+    GC_CELL(ReadRequest, GC::Cell);
 
 public:
     virtual ~ReadRequest() override = default;
 
-    virtual void on_chunk(JS::Value chunk) = 0;
+    virtual void on_chunk(Optional<ByteBuffer> bytes) = 0;
     virtual void on_close() = 0;
-    virtual void on_error(JS::Value error) = 0;
+    virtual void on_error(StreamError) = 0;
 };
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultreader
@@ -38,7 +41,7 @@ class WEB_API ReadableStreamDefaultReader : public Bindings::RustInterfaceCell {
 
 public:
     using SuccessSteps = GC::Function<void(ByteBuffer)>;
-    using FailureSteps = GC::Function<void(JS::Value error)>;
+    using FailureSteps = GC::Function<void(StreamError)>;
 
     // https://streams.spec.whatwg.org/#default-reader-read
     GC::Ref<WebIDL::Promise> read();
@@ -49,16 +52,11 @@ public:
     // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
     void read_all_bytes(GC::Ref<SuccessSteps>, GC::Ref<FailureSteps>);
 
-    // FIXME: This function is a promise-based wrapper around "read all bytes". The spec changed this function to not use promises
-    //        in https://github.com/whatwg/streams/commit/f894acdd417926a2121710803cef593e15127964 - however, it seems that the
-    //        FileAPI blob specification has not been updated to match, see: https://github.com/w3c/FileAPI/issues/187.
-    GC::Ref<WebIDL::Promise> read_all_bytes_deprecated();
+    // https://streams.spec.whatwg.org/#generic-reader-cancel, with undefined as the reason.
+    GC::Ref<WebIDL::Promise> cancel();
 
-    // https://streams.spec.whatwg.org/#generic-reader-cancel
-    GC::Ref<WebIDL::Promise> cancel(JS::Value reason);
-
-    // The realm of the reader's [[closedPromise]].
-    JS::Realm& closed_promise_realm() const;
+    // The settings object of the realm of the reader's [[closedPromise]].
+    HTML::EnvironmentSettingsObject& closed_promise_settings_object() const;
 };
 
 }

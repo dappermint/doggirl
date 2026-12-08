@@ -20,7 +20,6 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::hash_table::Utf16FlyStringHashTable;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::realm::Realm;
@@ -36,6 +35,7 @@ use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::source_code::SourceCode;
 use ak::Utf16String;
+use indexmap::IndexSet;
 
 /// Script::FunctionToInitialize.
 #[derive(Trace)]
@@ -68,7 +68,6 @@ pub struct Script {
     // Pre-computed global declaration instantiation data.
     // These are extracted from the AST at parse time so that GDI can run
     // without needing to walk the AST.
-    lexical_names: Vec<Utf16FlyString>,
     var_names: Vec<Utf16FlyString>,
     functions_to_initialize: Vec<FunctionToInitialize>,
     #[gc(untraced)]
@@ -228,7 +227,6 @@ impl Script {
             host_defined,
             executable: Cell::new(Some(executable)),
             source_code,
-            lexical_names: fly_strings_of(&declarations.lexical_names),
             var_names: fly_strings_of(&declarations.var_names),
             functions_to_initialize: rooted_shared_data
                 .values()
@@ -292,7 +290,7 @@ impl Script {
         // 1. Let lexNames be the LexicallyDeclaredNames of script.
         // 2. Let varNames be the VarDeclaredNames of script.
         // 3. For each element name of lexNames, do
-        for name in self.lexical_names.clone() {
+        for LexicalBinding { name, .. } in self.lexical_bindings.clone() {
             // a. If env.HasLexicalDeclaration(name) is true, throw a SyntaxError exception.
             if global_environment.has_lexical_declaration(&name) {
                 return vm.throw_completion(
@@ -348,7 +346,7 @@ impl Script {
         }
 
         // 9. Let declaredVarNames be a new empty List.
-        let mut declared_var_names = Utf16FlyStringHashTable::default();
+        let mut declared_var_names = IndexSet::new();
 
         // 10. For each element d of varDeclarations, do
         for name in self.var_scoped_names.clone() {
@@ -367,7 +365,7 @@ impl Script {
 
             // c. If vn is not an element of declaredVarNames, then
             // i. Append vn to declaredVarNames.
-            declared_var_names.set(name);
+            declared_var_names.insert(name);
         }
 
         // 12. NOTE: Annex B.3.2.2 adds additional steps at this point.
@@ -376,7 +374,7 @@ impl Script {
         if !self.is_strict_mode {
             // a. Let declaredFunctionOrVarNames be the list-concatenation of declaredFunctionNames and declaredVarNames.
             // b. For each FunctionDeclaration f that is directly contained in the StatementList of a Block, CaseClause, or DefaultClause Contained within script, do
-            for function_name in self.annex_b_candidate_names.clone() {
+            for (candidate, function_name) in self.annex_b_candidate_names.clone().into_iter().enumerate() {
                 // i. Let F be StringValue of the BindingIdentifier of f.
 
                 // 1. If env.HasLexicalDeclaration(F) is false, then
@@ -390,6 +388,10 @@ impl Script {
                 if !function_definable {
                     continue;
                 }
+
+                self.cached_executable()
+                    .expect("declaration instantiation precedes evaluation")
+                    .enable_block_function(candidate);
 
                 // ii. If declaredFunctionOrVarNames does not contain F, then
                 if !self.declared_function_names.contains(&function_name)
@@ -441,7 +443,7 @@ impl Script {
         }
 
         // 17. For each String vn of declaredVarNames, do
-        for var_name in declared_var_names.iter() {
+        for var_name in &declared_var_names {
             // a. Perform ? env.CreateGlobalVarBinding(vn, false).
             global_environment.create_global_var_binding(vm, var_name, false)?;
         }

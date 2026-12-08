@@ -142,6 +142,10 @@
     "inherited": false,
     "initial": "horizontal",
     "requires-computation": "never",
+    "valid-identifiers": [
+      "block-axis>vertical",
+      "inline-axis>horizontal"
+    ],
     "valid-types": [
       "webkit-box-orient"
     ]
@@ -5979,6 +5983,34 @@
     "requires-computation": "never",
     "valid-types": [
       "text-anchor"
+    ]
+  },
+  "text-box": {
+    "initial": "normal",
+    "longhands": [
+      "text-box-trim",
+      "text-box-edge"
+    ]
+  },
+  "text-box-edge": {
+    "style-group": "InheritedTextValues",
+    "animation-type": "discrete",
+    "inherited": true,
+    "initial": "auto",
+    "requires-computation": "never",
+    "valid-types": [
+      "text-box-edge-over",
+      "text-box-edge-under"
+    ]
+  },
+  "text-box-trim": {
+    "style-group": "BoxValues",
+    "animation-type": "discrete",
+    "inherited": false,
+    "initial": "none",
+    "requires-computation": "never",
+    "valid-types": [
+      "text-box-trim"
     ]
   },
   "text-decoration": {

@@ -84,7 +84,6 @@ pub(crate) struct ResolvedBackground<'a> {
     pub padding: FfiPixelBox,
     pub border: FfiPixelBox,
     pub layers: Vec<ResolvedBackgroundLayer<'a>>,
-    pub paintable_layer_count: usize,
     pub color_clips_to_text: bool,
     pub background_rect: CssPixelRect,
     pub color: libgfx_rust::Color,
@@ -110,6 +109,7 @@ impl ResolvedBackground<'_> {
 }
 
 pub(crate) struct BackgroundPaintInputs<'a> {
+    pub part: crate::painting::visual_context::BackgroundPart,
     pub resolved: ResolvedBackground<'a>,
     pub border_radii: crate::painting::border_radii::BorderRadii,
     pub image_rendering: u8,
@@ -149,7 +149,7 @@ pub(crate) fn body_background_is_propagated_to_root(
         && layout_arena.node_flags_if_live(slot) & NodeFlag::IsBody as u32 != 0
 }
 
-fn background_layers_style(
+pub(super) fn background_layers_style(
     layout_arena: &impl PaintRead,
     root_background_source: RootBackgroundSource,
     node: NodeSlotId,
@@ -167,7 +167,10 @@ fn background_layers_style(
     layout_arena.node_style_if_live(source)
 }
 
-fn any_background_layer_has_an_image_with_attachment(style: ComputedValuesView<'_>, wanted_attachment: u16) -> bool {
+fn any_background_layer_has_an_image_with_attachment(
+    style: ComputedValuesView<'_>,
+    wanted_attachments: &[u16],
+) -> bool {
     if !style_queries::background_layers_have_image(style) {
         return false;
     }
@@ -183,12 +186,28 @@ fn any_background_layer_has_an_image_with_attachment(style: ComputedValuesView<'
     image_items.iter().enumerate().any(|(index, image)| {
         let attachment = attachment_items[index % attachment_items.len()];
         style_queries::is_abstract_image(image)
-            && matches!(attachment, StyleValueData::Keyword { keyword } if *keyword == wanted_attachment)
+            && matches!(attachment, StyleValueData::Keyword { keyword } if wanted_attachments.contains(keyword))
     })
 }
 
+pub(crate) fn has_attached_background(style: ComputedValuesView<'_>) -> bool {
+    any_background_layer_has_an_image_with_attachment(style, &[css_enums::keyword::FIXED, css_enums::keyword::LOCAL])
+}
+
+/// Distinct attachment and clip boxes needed by the image layers that change spatial node.
+pub(super) fn attachment_boxes(style: ComputedValuesView<'_>, owner: NodeSlotId) -> Vec<(u8, u8)> {
+    let mut boxes: Vec<_> = computed_background_layers(style, owner)
+        .into_iter()
+        .filter(|layer| layer.image.is_some() && layer.attachment != css_enums::background_attachment::SCROLL)
+        .map(|layer| (layer.attachment, layer.clip))
+        .collect();
+    boxes.sort_unstable();
+    boxes.dedup();
+    boxes
+}
+
 fn any_background_layer_has_a_fixed_attachment_image(style: ComputedValuesView<'_>) -> bool {
-    any_background_layer_has_an_image_with_attachment(style, crate::css::css_enums::keyword::FIXED)
+    any_background_layer_has_an_image_with_attachment(style, &[css_enums::keyword::FIXED])
 }
 
 pub(crate) fn background_depends_on_live_scroll_offset(
@@ -199,7 +218,7 @@ pub(crate) fn background_depends_on_live_scroll_offset(
     let Some(background_style) = background_layers_style(layout_arena, root_background_source, node) else {
         return false;
     };
-    any_background_layer_has_an_image_with_attachment(background_style, crate::css::css_enums::keyword::LOCAL)
+    any_background_layer_has_an_image_with_attachment(background_style, &[css_enums::keyword::LOCAL])
 }
 
 pub(crate) fn background_has_fixed_attachment(
@@ -535,9 +554,6 @@ fn resolve_layers<'a, O: Observer>(
         )
     });
     let color_box = background_box_for(background_color_clip, border_box, padding, border);
-    let layer_may_be_painted =
-        |layer: &ComputedLayer<'_>| matches!(layer_type, LayerType::Mask) || layer.image.is_some();
-    let paintable_layer_count = layers.iter().filter(|layer| layer_may_be_painted(layer)).count();
 
     let mut resolved_layers: Vec<ResolvedBackgroundLayer<'a>> = Vec::new();
     // A value of none counts as a transparent black image layer.
@@ -775,7 +791,6 @@ fn resolve_layers<'a, O: Observer>(
         padding,
         border,
         layers: resolved_layers,
-        paintable_layer_count,
         color_clips_to_text: background_color_clip == css_enums::background_box::TEXT,
         background_rect: border_rect,
         color: background_color,
@@ -914,6 +929,17 @@ pub(crate) fn root_paint_covers_canvas(arena: &impl PaintRead, root: NodeSlotId)
     })
 }
 
+/// Whether the root element's clip path clips the root background, which it then paints alone, inside that clip.
+/// https://drafts.fxtf.org/compositing/#pagebackdrop
+/// The root element group includes the root background, so the clip of the root element applies to it, and the
+/// canvas outside shows only the root group's backdrop.
+pub(crate) fn root_clip_path_clips_root_background(arena: &impl PaintRead, root: NodeSlotId) -> bool {
+    root_paint_covers_canvas(arena, root)
+        && arena
+            .node_style_if_live(root)
+            .is_some_and(|style| style_queries::clip_path_has_value(style.mask()))
+}
+
 /// The root background covers the viewport and everything it can scroll to. Moving the viewport
 /// inside that area does not change the recorded background; growing it does.
 pub(crate) fn root_background_canvas_rect(
@@ -967,7 +993,6 @@ pub(crate) fn resolve_background_for_paint<'a, O: Observer>(
             padding: FfiPixelBox::default(),
             border: FfiPixelBox::default(),
             layers: Vec::new(),
-            paintable_layer_count: 0,
             color_clips_to_text: false,
             background_rect: CssPixelRect::default(),
             color: libgfx_rust::Color(0),
@@ -979,6 +1004,7 @@ pub(crate) fn resolve_background_for_paint<'a, O: Observer>(
         resolved.color_box.rect.unite(canvas_rect);
     }
     Some(BackgroundPaintInputs {
+        part: crate::painting::visual_context::BackgroundPart::Box,
         resolved,
         border_radii: source.border_radii,
         image_rendering: source.image_rendering,

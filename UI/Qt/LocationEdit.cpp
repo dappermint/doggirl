@@ -654,11 +654,6 @@ void LocationEdit::update_completion_title()
     update_trailing_item_positions();
 }
 
-QAction* LocationEdit::trailing_action() const
-{
-    return m_trailing_action_button->defaultAction();
-}
-
 void LocationEdit::set_translate_action(QAction* action)
 {
     if (m_translate_action == action)
@@ -1390,7 +1385,9 @@ void LocationEdit::update_location_icon()
     auto is_showing_insecure_url_for_display = !hasFocus()
         && m_url.has_value()
         && text() == display_url()
-        && m_url->scheme() == "http"sv;
+        && m_url->scheme() == "http"sv
+        // NB: Loopback hosts are potentially trustworthy even over plain HTTP, so local servers get no warning.
+        && !(m_url->host().has_value() && m_url->host()->is_loopback_or_localhost());
 
     // NB: Pages without a site of their own, such as about:blank, show the icon too, so there is always one in its
     //     place.

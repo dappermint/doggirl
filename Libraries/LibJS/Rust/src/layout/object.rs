@@ -27,7 +27,8 @@ pub mod object_flag {
     pub const IS_GLOBAL_OBJECT: u16 = 1 << 11;
     pub const HAS_UNIMPLEMENTED_PROPERTIES: u16 = 1 << 12;
     pub const IS_HTMLDDA: u16 = 1 << 13;
-    pub const HAS_LAZY_NATIVE_LENGTH_AND_NAME: u16 = 1 << 14;
+    pub const IS_GLOBAL_OBJECT_ACCESSOR: u16 = 1 << 14;
+    pub const HAS_LAZY_NATIVE_LENGTH_AND_NAME: u16 = 1 << 15;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

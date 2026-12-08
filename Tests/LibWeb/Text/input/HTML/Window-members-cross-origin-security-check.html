@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<iframe id="frame" sandbox srcdoc="<p>sandboxed</p>"></iframe>
+<script>
+    function attempt(description, steps) {
+        try {
+            const result = steps();
+            println(`${description}: ${result === undefined ? "undefined" : typeof result}`);
+        } catch (error) {
+            println(`${description}: ${error.name}`);
+        }
+    }
+
+    promiseTest(async () => {
+        // NB: The load event of the window waits for the iframe to load.
+        await new Promise(resolve => window.addEventListener("load", resolve));
+
+        const other = frame.contentWindow;
+        const getter = name => Object.getOwnPropertyDescriptor(window, name).get;
+        const setter = name => Object.getOwnPropertyDescriptor(window, name).set;
+
+        // The sandboxed document has an opaque origin, so its Window fails the security check.
+        for (const name of ["innerWidth", "scrollX", "pageXOffset", "name", "navigator", "localStorage", "origin", "onclick", "onmouseenter", "onmessage"])
+            attempt(`get ${name}`, () => getter(name).call(other));
+        for (const name of ["name", "status", "onclick", "onmouseenter", "onmouseleave", "screenX"])
+            attempt(`set ${name}`, () => setter(name).call(other, null));
+        for (const name of ["setTimeout", "btoa", "matchMedia", "requestAnimationFrame", "alert"])
+            attempt(`call ${name}`, () => window[name].call(other, "x"));
+
+        // The operations that return a promise reject it.
+        for (const name of ["fetch", "scrollTo"])
+            println(`call ${name}: ${await window[name].call(other, "x").then(() => "fulfilled", error => error.name)}`);
+
+        // Members that cross-origin access allows.
+        attempt("get closed", () => getter("closed").call(other));
+        attempt("get length", () => getter("length").call(other));
+
+        for (const name of ["window", "self", "location", "frames", "top", "opener", "parent"])
+            attempt(`get ${name}`, () => getter(name).call(other));
+        for (const name of ["close", "focus", "blur"])
+            attempt(`call ${name}`, () => window[name].call(other));
+        attempt("call postMessage", () => window.postMessage.call(other, "x", "*"));
+        attempt("call postMessage with options", () => window.postMessage.call(other, "x", { targetOrigin: "*" }));
+
+        // Members that cross-origin access does not allow.
+        attempt("get document", () => getter("document").call(other));
+        for (const name of ["self", "frames", "length", "opener", "parent"])
+            attempt(`set ${name}`, () => setter(name).call(other, null));
+        attempt("call getComputedStyle", () => window.getComputedStyle.call(other, document.body));
+
+        // The functions of the cross-origin properties of the WindowProxy.
+        for (const name of ["window", "self", "location", "closed", "frames", "length", "top", "opener", "parent"]) {
+            const get = Object.getOwnPropertyDescriptor(other, name).get;
+            attempt(`cross-origin get ${name} (${get.name}, ${get.length})`, () => get.call(other));
+        }
+        const locationSetter = Object.getOwnPropertyDescriptor(other, "location").set;
+        println(`cross-origin set location: ${locationSetter.name}, ${locationSetter.length}`);
+        for (const name of ["close", "focus", "blur", "postMessage"]) {
+            const method = other[name];
+            attempt(`cross-origin call ${name} (${method.name}, ${method.length})`, () => method.call(other, "x", "*"));
+        }
+
+        // The unforgeable attributes live on the global object, and are not configurable.
+        for (const name of ["window", "document", "location", "top"]) {
+            const descriptor = Object.getOwnPropertyDescriptor(window, name);
+            println(`${name}: ${descriptor.get.name}, ${descriptor.set ? descriptor.set.name : "no setter"}, enumerable ${descriptor.enumerable}, configurable ${descriptor.configurable}`);
+        }
+
+        // A this value that is no Window fails the check of the this value.
+        for (const name of ["window", "document", "location", "closed", "top", "opener"])
+            attempt(`get ${name} on a plain object`, () => getter(name).call({}));
+        for (const name of ["close", "postMessage", "getComputedStyle"])
+            attempt(`call ${name} on a plain object`, () => window[name].call({}, document.body));
+
+        // [LegacyLenientThis] lets a this value that is no Window through the setter, but not the security check.
+        attempt("set onmouseenter on a plain object", () => setter("onmouseenter").call({}, null));
+    });
+</script>

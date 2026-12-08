@@ -24,72 +24,63 @@ use super::constants::{
     GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE, GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, GL_FRAMEBUFFER_BINDING,
     GL_FRONT_FACE, GL_GENERATE_MIPMAP_HINT, GL_GREEN_BITS, GL_IMPLEMENTATION_COLOR_READ_FORMAT,
     GL_IMPLEMENTATION_COLOR_READ_TYPE, GL_INT, GL_INT_SAMPLER_2D, GL_INT_SAMPLER_2D_ARRAY, GL_INT_SAMPLER_3D,
-    GL_INT_SAMPLER_CUBE, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_LINE_WIDTH,
-    GL_LINK_STATUS, GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ARRAY_TEXTURE_LAYERS, GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL,
-    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
-    GL_MAX_COMBINED_UNIFORM_BLOCKS, GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS, GL_MAX_CUBE_MAP_TEXTURE_SIZE,
-    GL_MAX_DRAW_BUFFERS, GL_MAX_ELEMENT_INDEX, GL_MAX_ELEMENTS_INDICES, GL_MAX_ELEMENTS_VERTICES,
-    GL_MAX_FRAGMENT_INPUT_COMPONENTS, GL_MAX_FRAGMENT_UNIFORM_BLOCKS, GL_MAX_FRAGMENT_UNIFORM_COMPONENTS,
-    GL_MAX_FRAGMENT_UNIFORM_VECTORS, GL_MAX_PROGRAM_TEXEL_OFFSET, GL_MAX_RENDERBUFFER_SIZE, GL_MAX_SAMPLES,
-    GL_MAX_SERVER_WAIT_TIMEOUT, GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_TEXTURE_LOD_BIAS, GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,
-    GL_MAX_TEXTURE_SIZE, GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
+    GL_INT_SAMPLER_CUBE, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4, GL_INVALID_ENUM, GL_INVALID_OPERATION,
+    GL_INVALID_VALUE, GL_LINE_WIDTH, GL_LINK_STATUS, GL_MAX_3D_TEXTURE_SIZE, GL_MAX_ARRAY_TEXTURE_LAYERS,
+    GL_MAX_CLIENT_WAIT_TIMEOUT_WEBGL, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS,
+    GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, GL_MAX_COMBINED_UNIFORM_BLOCKS, GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS,
+    GL_MAX_CUBE_MAP_TEXTURE_SIZE, GL_MAX_DRAW_BUFFERS, GL_MAX_ELEMENT_INDEX, GL_MAX_ELEMENTS_INDICES,
+    GL_MAX_ELEMENTS_VERTICES, GL_MAX_FRAGMENT_INPUT_COMPONENTS, GL_MAX_FRAGMENT_UNIFORM_BLOCKS,
+    GL_MAX_FRAGMENT_UNIFORM_COMPONENTS, GL_MAX_FRAGMENT_UNIFORM_VECTORS, GL_MAX_PROGRAM_TEXEL_OFFSET,
+    GL_MAX_RENDERBUFFER_SIZE, GL_MAX_SAMPLES, GL_MAX_SERVER_WAIT_TIMEOUT, GL_MAX_TEXTURE_IMAGE_UNITS,
+    GL_MAX_TEXTURE_LOD_BIAS, GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, GL_MAX_TEXTURE_SIZE,
+    GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS, GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS,
     GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS, GL_MAX_UNIFORM_BLOCK_SIZE, GL_MAX_UNIFORM_BUFFER_BINDINGS,
     GL_MAX_VARYING_COMPONENTS, GL_MAX_VARYING_VECTORS, GL_MAX_VERTEX_ATTRIBS, GL_MAX_VERTEX_OUTPUT_COMPONENTS,
     GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, GL_MAX_VERTEX_UNIFORM_BLOCKS, GL_MAX_VERTEX_UNIFORM_COMPONENTS,
     GL_MAX_VERTEX_UNIFORM_VECTORS, GL_MAX_VIEWPORT_DIMS, GL_MIN_PROGRAM_TEXEL_OFFSET, GL_NONE, GL_PACK_ALIGNMENT,
     GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, GL_PIXEL_PACK_BUFFER_BINDING,
     GL_PIXEL_UNPACK_BUFFER_BINDING, GL_POLYGON_OFFSET_FACTOR, GL_POLYGON_OFFSET_FILL, GL_POLYGON_OFFSET_UNITS,
-    GL_RASTERIZER_DISCARD, GL_RED_BITS, GL_RENDERBUFFER, GL_RENDERBUFFER_ALPHA_SIZE, GL_RENDERBUFFER_BINDING,
-    GL_RENDERBUFFER_BLUE_SIZE, GL_RENDERBUFFER_DEPTH_SIZE, GL_RENDERBUFFER_GREEN_SIZE, GL_RENDERBUFFER_HEIGHT,
-    GL_RENDERBUFFER_INTERNAL_FORMAT, GL_RENDERBUFFER_RED_SIZE, GL_RENDERBUFFER_SAMPLES, GL_RENDERBUFFER_STENCIL_SIZE,
-    GL_RENDERBUFFER_WIDTH, GL_RENDERER, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_BUFFERS, GL_SAMPLE_COVERAGE,
-    GL_SAMPLE_COVERAGE_INVERT, GL_SAMPLE_COVERAGE_VALUE, GL_SAMPLER_2D, GL_SAMPLER_2D_ARRAY,
+    GL_RASTERIZER_DISCARD, GL_READ_FRAMEBUFFER_BINDING, GL_RED_BITS, GL_RENDERBUFFER, GL_RENDERBUFFER_ALPHA_SIZE,
+    GL_RENDERBUFFER_BINDING, GL_RENDERBUFFER_BLUE_SIZE, GL_RENDERBUFFER_DEPTH_SIZE, GL_RENDERBUFFER_GREEN_SIZE,
+    GL_RENDERBUFFER_HEIGHT, GL_RENDERBUFFER_INTERNAL_FORMAT, GL_RENDERBUFFER_RED_SIZE, GL_RENDERBUFFER_SAMPLES,
+    GL_RENDERBUFFER_STENCIL_SIZE, GL_RENDERBUFFER_WIDTH, GL_RENDERER, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_BUFFERS,
+    GL_SAMPLE_COVERAGE, GL_SAMPLE_COVERAGE_INVERT, GL_SAMPLE_COVERAGE_VALUE, GL_SAMPLER_2D, GL_SAMPLER_2D_ARRAY,
     GL_SAMPLER_2D_ARRAY_SHADOW, GL_SAMPLER_2D_SHADOW, GL_SAMPLER_3D, GL_SAMPLER_BINDING, GL_SAMPLER_CUBE,
     GL_SAMPLER_CUBE_SHADOW, GL_SAMPLES, GL_SCISSOR_BOX, GL_SCISSOR_TEST, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
     GL_STENCIL_BACK_FAIL, GL_STENCIL_BACK_FUNC, GL_STENCIL_BACK_PASS_DEPTH_FAIL, GL_STENCIL_BACK_PASS_DEPTH_PASS,
     GL_STENCIL_BACK_REF, GL_STENCIL_BACK_VALUE_MASK, GL_STENCIL_BACK_WRITEMASK, GL_STENCIL_BITS,
     GL_STENCIL_CLEAR_VALUE, GL_STENCIL_FAIL, GL_STENCIL_FUNC, GL_STENCIL_PASS_DEPTH_FAIL, GL_STENCIL_PASS_DEPTH_PASS,
     GL_STENCIL_REF, GL_STENCIL_TEST, GL_STENCIL_VALUE_MASK, GL_STENCIL_WRITEMASK, GL_SUBPIXEL_BITS, GL_TEXTURE,
-    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_BINDING_2D, GL_TEXTURE_BINDING_2D_ARRAY, GL_TEXTURE_BINDING_CUBE_MAP,
-    GL_TEXTURE_COMPARE_FUNC, GL_TEXTURE_COMPARE_MODE, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
-    GL_TEXTURE_IMMUTABLE_FORMAT, GL_TEXTURE_IMMUTABLE_LEVELS, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MAX_ANISOTROPY_EXT,
-    GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MAX_LOD, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MIN_LOD, GL_TEXTURE_WRAP_R,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TRANSFORM_FEEDBACK_ACTIVE, GL_TRANSFORM_FEEDBACK_BINDING,
-    GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, GL_TRANSFORM_FEEDBACK_PAUSED,
+    GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_BINDING_2D, GL_TEXTURE_BINDING_2D_ARRAY, GL_TEXTURE_BINDING_3D,
+    GL_TEXTURE_BINDING_CUBE_MAP, GL_TEXTURE_COMPARE_FUNC, GL_TEXTURE_COMPARE_MODE, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
+    GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_TEXTURE_IMMUTABLE_FORMAT, GL_TEXTURE_IMMUTABLE_LEVELS, GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MAX_ANISOTROPY_EXT, GL_TEXTURE_MAX_LEVEL, GL_TEXTURE_MAX_LOD, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MIN_LOD,
+    GL_TEXTURE_WRAP_R, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TRANSFORM_FEEDBACK_ACTIVE,
+    GL_TRANSFORM_FEEDBACK_BINDING, GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, GL_TRANSFORM_FEEDBACK_BUFFER_MODE,
+    GL_TRANSFORM_FEEDBACK_BUFFER_SIZE, GL_TRANSFORM_FEEDBACK_BUFFER_START, GL_TRANSFORM_FEEDBACK_PAUSED,
     GL_TRANSFORM_FEEDBACK_VARYINGS, GL_TRUE, GL_UNIFORM_BUFFER_BINDING, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
-    GL_UNMASKED_RENDERER_WEBGL, GL_UNMASKED_VENDOR_WEBGL, GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL,
-    GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH,
-    GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNSIGNED_INT, GL_UNSIGNED_INT_SAMPLER_2D,
-    GL_UNSIGNED_INT_SAMPLER_2D_ARRAY, GL_UNSIGNED_INT_SAMPLER_3D, GL_UNSIGNED_INT_SAMPLER_CUBE, GL_UNSIGNED_INT_VEC2,
-    GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
+    GL_UNIFORM_BUFFER_SIZE, GL_UNIFORM_BUFFER_START, GL_UNMASKED_RENDERER_WEBGL, GL_UNMASKED_VENDOR_WEBGL,
+    GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL, GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT,
+    GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS,
+    GL_UNPACK_SKIP_ROWS, GL_UNSIGNED_INT, GL_UNSIGNED_INT_SAMPLER_2D, GL_UNSIGNED_INT_SAMPLER_2D_ARRAY,
+    GL_UNSIGNED_INT_SAMPLER_3D, GL_UNSIGNED_INT_SAMPLER_CUBE, GL_UNSIGNED_INT_VEC2, GL_UNSIGNED_INT_VEC3,
+    GL_UNSIGNED_INT_VEC4, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
     GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, GL_VERTEX_ATTRIB_ARRAY_ENABLED,
     GL_VERTEX_ATTRIB_ARRAY_INTEGER, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, GL_VERTEX_ATTRIB_ARRAY_SIZE,
     GL_VERTEX_ATTRIB_ARRAY_STRIDE, GL_VERTEX_ATTRIB_ARRAY_TYPE, GL_VIEWPORT,
 };
 use super::gl_string::utf16_string_from_gl_string;
-use super::state::{ContextState, RenderingContext, Version, VertexArrayBinding, VertexAttribValueType};
+use super::state::{
+    ContextState, RenderingContext, TextureTargets, Version, VertexArrayBinding, VertexAttribValueType, WebGL2,
+};
 use super::values::{object_or_null, string_value};
-use super::web_gl_buffer::WebGLBuffer;
 use super::web_gl_program::WebGLProgram;
 use super::web_gl_rendering_context_base::{
     active_name_buffer, gl_size_of_buffer, is_valid_framebuffer_attachment, is_valid_framebuffer_binding_target,
 };
-use super::web_gl_sampler::WebGLSampler;
 use super::web_gl_shader::WebGLShader;
 use super::web_gl_uniform_location::WebGLUniformLocation;
-
-unsafe extern "C" {
-    safe fn web_navigator_compatibility_mode() -> u8;
-}
-
-/// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
-const MODE_CHROME: u8 = 0;
-const MODE_GECKO: u8 = 1;
-const MODE_WEBKIT: u8 = 2;
-
-fn navigator_compatibility_mode() -> u8 {
-    web_navigator_compatibility_mode()
-}
+use crate::bindings::interface::{NavigatorCompatibilityMode, navigator_compatibility_mode};
 
 /// VENDOR, RENDERER, VERSION, and SHADING_LANGUAGE_VERSION name the browser's WebGL implementation rather than the
 /// GPU, whose own strings are only behind WEBGL_debug_renderer_info. Each engine words them its own way, so the answer
@@ -98,18 +89,22 @@ fn masked_string_parameter(context: &ContextState, cx: &CallContext, pname: u32)
     let mode = navigator_compatibility_mode();
     let webgl2 = context.is_webgl2();
     let text: &str = match (pname, mode) {
-        (GL_VENDOR, MODE_GECKO) => "Mozilla",
+        (GL_VENDOR, NavigatorCompatibilityMode::Gecko) => "Mozilla",
         (GL_VENDOR, _) => "WebKit",
-        (GL_RENDERER, MODE_GECKO) => return string_value(cx, sanitized_renderer(context)),
+        (GL_RENDERER, NavigatorCompatibilityMode::Gecko) => return string_value(cx, sanitized_renderer(context)),
         (GL_RENDERER, _) => "WebKit WebGL",
-        (GL_VERSION, MODE_CHROME) if webgl2 => "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
-        (GL_VERSION, MODE_CHROME) => "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+        (GL_VERSION, NavigatorCompatibilityMode::Chrome) if webgl2 => "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+        (GL_VERSION, NavigatorCompatibilityMode::Chrome) => "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
         (GL_VERSION, _) if webgl2 => "WebGL 2.0",
         (GL_VERSION, _) => "WebGL 1.0",
-        (GL_SHADING_LANGUAGE_VERSION, MODE_CHROME) if webgl2 => "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
-        (GL_SHADING_LANGUAGE_VERSION, MODE_CHROME) => "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+        (GL_SHADING_LANGUAGE_VERSION, NavigatorCompatibilityMode::Chrome) if webgl2 => {
+            "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)"
+        }
+        (GL_SHADING_LANGUAGE_VERSION, NavigatorCompatibilityMode::Chrome) => {
+            "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)"
+        }
         (GL_SHADING_LANGUAGE_VERSION, _) if webgl2 => "WebGL GLSL ES 3.00",
-        (GL_SHADING_LANGUAGE_VERSION, MODE_WEBKIT) => "WebGL GLSL ES 1.0 (1.0)",
+        (GL_SHADING_LANGUAGE_VERSION, NavigatorCompatibilityMode::WebKit) => "WebGL GLSL ES 1.0 (1.0)",
         (GL_SHADING_LANGUAGE_VERSION, _) => "WebGL GLSL ES 1.0",
         _ => return string_parameter(context, cx, pname),
     };
@@ -121,8 +116,8 @@ fn masked_string_parameter(context: &ContextState, cx: &CallContext, pname: u32)
 fn unmasked_vendor(context: &ContextState, cx: &CallContext) -> Value {
     let vendor = context.proxy.get_string(GL_VENDOR);
     let text: Option<&str> = match navigator_compatibility_mode() {
-        MODE_WEBKIT if cfg!(target_os = "macos") => Some("Apple Inc."),
-        MODE_GECKO => gpu_vendor_name(&vendor, &context.proxy.get_string(GL_RENDERER)),
+        NavigatorCompatibilityMode::WebKit if cfg!(target_os = "macos") => Some("Apple Inc."),
+        NavigatorCompatibilityMode::Gecko => gpu_vendor_name(&vendor, &context.proxy.get_string(GL_RENDERER)),
         _ => None,
     };
     match text {
@@ -135,8 +130,10 @@ fn unmasked_vendor(context: &ContextState, cx: &CallContext) -> Value {
 /// there, and one claiming Gecko answers with a representative device of the GPU's family.
 fn unmasked_renderer(context: &ContextState, cx: &CallContext) -> Value {
     match navigator_compatibility_mode() {
-        MODE_WEBKIT if cfg!(target_os = "macos") => string_value(cx, Utf16String::from_ascii(b"Apple GPU")),
-        MODE_GECKO => string_value(cx, sanitized_renderer(context)),
+        NavigatorCompatibilityMode::WebKit if cfg!(target_os = "macos") => {
+            string_value(cx, Utf16String::from_ascii(b"Apple GPU"))
+        }
+        NavigatorCompatibilityMode::Gecko => string_value(cx, sanitized_renderer(context)),
         _ => string_parameter(context, cx, GL_RENDERER),
     }
 }
@@ -350,11 +347,11 @@ fn parameter_of_either_version(context: &ContextState, cx: &CallContext, pname: 
 
         GL_ARRAY_BUFFER_BINDING => object_or_null(cx, context.array_buffer_binding.get()),
         GL_CURRENT_PROGRAM => object_or_null(cx, context.current_program.get()),
-        GL_ELEMENT_ARRAY_BUFFER_BINDING => object_or_null(cx, context.element_array_buffer_binding.get()),
-        GL_FRAMEBUFFER_BINDING => object_or_null(cx, context.framebuffer_binding.get()),
+        GL_ELEMENT_ARRAY_BUFFER_BINDING => object_or_null(cx, context.element_array_buffer_binding()),
+        GL_FRAMEBUFFER_BINDING => object_or_null(cx, context.draw_framebuffer_binding.get()),
         GL_RENDERBUFFER_BINDING => object_or_null(cx, context.renderbuffer_binding.get()),
-        GL_TEXTURE_BINDING_2D => object_or_null(cx, context.texture_binding_2d.get()),
-        GL_TEXTURE_BINDING_CUBE_MAP => object_or_null(cx, context.texture_binding_cube_map.get()),
+        GL_TEXTURE_BINDING_2D => object_or_null(cx, context.bound_texture(&context.texture_2d_units)),
+        GL_TEXTURE_BINDING_CUBE_MAP => object_or_null(cx, context.bound_texture(&context.texture_cube_map_units)),
 
         GL_UNMASKED_VENDOR_WEBGL => {
             if context.extension_enabled("WEBGL_debug_renderer_info") {
@@ -470,20 +467,17 @@ fn parameter_of_webgl2(context: &ContextState, cx: &CallContext, pname: u32) -> 
             Value::from_bool(boolean_parameter(context, pname))
         }
 
+        GL_READ_FRAMEBUFFER_BINDING => object_or_null(cx, context.read_framebuffer_binding.get()),
         GL_COPY_READ_BUFFER_BINDING => object_or_null(cx, context.copy_read_buffer_binding.get()),
         GL_COPY_WRITE_BUFFER_BINDING => object_or_null(cx, context.copy_write_buffer_binding.get()),
         GL_PIXEL_PACK_BUFFER_BINDING => object_or_null(cx, context.pixel_pack_buffer_binding.get()),
         GL_PIXEL_UNPACK_BUFFER_BINDING => object_or_null(cx, context.pixel_unpack_buffer_binding.get()),
-        GL_TEXTURE_BINDING_2D_ARRAY => object_or_null(cx, context.texture_binding_2d_array.get()),
+        GL_TEXTURE_BINDING_2D_ARRAY => object_or_null(cx, context.bound_texture(&context.texture_2d_array_units)),
+        GL_TEXTURE_BINDING_3D => object_or_null(cx, context.bound_texture(&context.texture_3d_units)),
         GL_TRANSFORM_FEEDBACK_BINDING => object_or_null(cx, context.transform_feedback_binding.get()),
         GL_TRANSFORM_FEEDBACK_BUFFER_BINDING => object_or_null(cx, context.transform_feedback_buffer_binding.get()),
         GL_UNIFORM_BUFFER_BINDING => object_or_null(cx, context.uniform_buffer_binding.get()),
-        // FIXME: Return the sampler that was bound, or null without one, instead of a new object for the name that GL
-        //        has bound.
-        GL_SAMPLER_BINDING => {
-            let handle = integer_parameter(context, pname).cast_unsigned();
-            Value::from_object(wrap(cx, WebGLSampler::create(cx.vm(), context, handle)))
-        }
+        GL_SAMPLER_BINDING => object_or_null(cx, context.sampler_units.get(context.active_texture_unit.get())),
 
         // A page must never be able to block the compositor, so clientWaitSync never waits; the host clamps the
         // timeout to zero to match.
@@ -491,6 +485,43 @@ fn parameter_of_webgl2(context: &ContextState, cx: &CallContext, pname: u32) -> 
 
         _ => return None,
     })
+}
+
+impl RenderingContext<WebGL2> {
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.2
+    pub(crate) fn get_indexed_parameter(&self, cx: &mut CallContext, target: u32, index: u32) -> WebIdlResult<Value> {
+        let count_of_indices = match target {
+            GL_TRANSFORM_FEEDBACK_BUFFER_BINDING
+            | GL_TRANSFORM_FEEDBACK_BUFFER_SIZE
+            | GL_TRANSFORM_FEEDBACK_BUFFER_START => self.max_transform_feedback_separate_attribs(),
+            GL_UNIFORM_BUFFER_BINDING | GL_UNIFORM_BUFFER_SIZE | GL_UNIFORM_BUFFER_START => {
+                self.max_uniform_buffer_bindings()
+            }
+            // "If target is not in the table above, generates an INVALID_ENUM error."
+            _ => return Ok(null_with_invalid_enum_error(self)),
+        };
+
+        // "If index is outside of the valid range for the indexed state target, generates an INVALID_VALUE error."
+        // NB: Checking the index here leaves GL no error to generate, so there is no error to ask GL about for "If an
+        //     OpenGL error is generated, returns null."
+        if index >= count_of_indices {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(Value::NULL);
+        }
+
+        Ok(match target {
+            GL_TRANSFORM_FEEDBACK_BUFFER_BINDING => object_or_null(
+                cx,
+                self.transform_feedback_buffer_bindings(|bindings| bindings.get(index)),
+            ),
+            GL_UNIFORM_BUFFER_BINDING => object_or_null(cx, self.uniform_buffer_bindings.get(index)),
+            _ => {
+                let mut result = [0];
+                self.proxy.get_integer64iv_robust_angle(target, index, 1, &mut result);
+                Value::from_f64(result[0] as f64)
+            }
+        })
+    }
 }
 
 impl<V: Version> RenderingContext<V> {
@@ -529,7 +560,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(null_with_invalid_enum_error(self));
         }
 
-        let Some(framebuffer) = self.framebuffer_binding.get() else {
+        let Some(framebuffer) = self.framebuffer_binding_at(target) else {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(Value::NULL);
         };
@@ -658,6 +689,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     pub(crate) fn get_tex_parameter(&self, _: &mut CallContext, target: u32, pname: u32) -> WebIdlResult<Value> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture) {
+            return Ok(Value::NULL);
+        }
         match pname {
             GL_TEXTURE_MAG_FILTER | GL_TEXTURE_MIN_FILTER | GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T => {
                 return Ok(Value::from_i32(integer_tex_parameter(self, target, pname)));
@@ -799,11 +833,16 @@ impl<V: Version> RenderingContext<V> {
                     self.uint32_array(cx, &result)
                 }
             }),
-            // FIXME: Return the buffer that was bound, or null without one, instead of a new object for the name that
-            //        GL has bound.
             GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => {
-                let handle = integer_vertex_attrib(self, index, pname).cast_unsigned();
-                Ok(Value::from_object(wrap(cx, WebGLBuffer::create(cx.vm(), self, handle))))
+                // NB: GL generates INVALID_VALUE for an attribute that doesn't exist.
+                if index >= self.max_vertex_attribs() {
+                    self.set_error(GL_INVALID_VALUE);
+                    return Ok(Value::NULL);
+                }
+                Ok(object_or_null(
+                    cx,
+                    self.attribute_buffer_bindings(|bindings| bindings.get(index)),
+                ))
             }
             // NB: This has the same value as VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE.
             GL_VERTEX_ATTRIB_ARRAY_DIVISOR => {

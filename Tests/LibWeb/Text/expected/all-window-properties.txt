@@ -91,6 +91,7 @@ CSSScopeRule
 CSSSkew
 CSSSkewX
 CSSSkewY
+CSSStartingStyleRule
 CSSStyleDeclaration
 CSSStyleProperties
 CSSStyleRule
@@ -180,6 +181,7 @@ FileList
 FileReader
 FileSystemDirectoryHandle
 FileSystemEntry
+FileSystemFileEntry
 FileSystemFileHandle
 FileSystemHandle
 FileSystemWritableFileStream
@@ -357,6 +359,7 @@ NavigationCurrentEntryChangeEvent
 NavigationDestination
 NavigationHistoryEntry
 NavigationPrecommitController
+NavigationPreloadManager
 NavigationTransition
 Navigator
 Node

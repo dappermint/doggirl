@@ -525,6 +525,23 @@ fn entry_holds_accessor_with_proto_value(entry: &PropertyLookupCacheEntryData, p
     }
 }
 
+/// `target` if it is a native function that JIT code can call directly, and the entry it calls it at, if it can.
+/// Function.prototype.call and apply forward their calls, which the runtime does for JIT code.
+fn native_function_call_target(vm: &Vm, target: Gc<CellHeader>) -> Option<(Gc<NativeFunction>, Option<NonZeroU64>)> {
+    let function = target.downcast::<NativeFunction>()?;
+    let entry = if let Some(raw) = function.downcast::<RawNativeFunction>() {
+        if FunctionPrototype::is_call_function(vm, &raw) || FunctionPrototype::is_apply_function(vm, &raw) {
+            return None;
+        }
+        raw.native_function(vm)
+    } else {
+        function.capturing_call_entry()
+    };
+    let entry = entry
+        .filter(|_| RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS)
+        .and_then(|pointer| NonZeroU64::new(pointer as usize as u64));
+    Some((function, entry))
+}
 /// The words of an ECMAScript function its frames start with, which stay the same for its lifetime.
 fn function_frame_fields(function: Gc<EcmascriptFunctionObject>) -> FunctionFrameFields {
     let shared_data = function.shared_data();
@@ -1130,6 +1147,11 @@ impl SnapshotBuilder<'_> {
             return None;
         }
         let executable = builtin.shared_data().executable()?;
+        // NB: A callee still in WarmingUp has collected no feedback, so inlining it would only fill the caller with
+        //     NoFeedback exits. Its own calls warm it up.
+        if executable.interpreter_tier() == super::InterpreterTier::WarmingUp {
+            return None;
+        }
         let index = u32::try_from(self.entries.len()).expect("the executable count fits in u32");
         self.entries.push(Entry {
             executable,
@@ -1150,6 +1172,11 @@ impl SnapshotBuilder<'_> {
             return Some(index);
         }
         let executable = function.bytecode_executable()?;
+        // NB: A callee still in WarmingUp has collected no feedback, so inlining it would only fill the caller with
+        //     NoFeedback exits. Its own calls warm it up.
+        if executable.interpreter_tier() == super::InterpreterTier::WarmingUp {
+            return None;
+        }
         if caller.depth + 1 > self.vm.jit.options.inline_depth {
             return None;
         }
@@ -1195,7 +1222,18 @@ impl SnapshotBuilder<'_> {
             bound_this: 0,
             bound_arguments_start: 0,
             bound_argument_count: 0,
+            native_call: None,
         };
+        if forwarding == Forwarding::Call
+            && let Some((function, entry)) = native_function_call_target(self.vm, target)
+        {
+            snapshot.native_call = Some(NativeCallTarget {
+                function: self.cell(function),
+                realm: self.cell(function.realm()),
+                entry,
+                direct_getter: None,
+            });
+        }
         // NB: Only calls of inlining candidates use the bound values.
         if let Some(bound) = bound
             && snapshot.inline_executable.is_some()

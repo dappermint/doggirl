@@ -568,6 +568,11 @@ impl RowsVersion {
     pub(crate) fn has_population_of(&self, version: RowsVersion) -> bool {
         self.identity == version.identity && self.population == version.population
     }
+
+    /// Whether the arena was written past `earlier` at this version, which it never goes back from.
+    pub(crate) fn is_past(&self, earlier: RowsVersion) -> bool {
+        self.writes > earlier.writes || self.table_writes > earlier.table_writes
+    }
 }
 
 /// How many slots a chunk of [`LayoutNodeArena::replaced_content_facts`] holds: a write after a fork copies this many.
@@ -1156,6 +1161,9 @@ enum ArenaStylePin {
     /// A sample of the row's element's animations a clock tick installed, held until the style the
     /// host installed is restored.
     Sampled,
+    /// The record the row shows, which the host asked to pin while its pin named an earlier one,
+    /// held until the row takes another.
+    PinnedAfterHost,
 }
 
 /// What a sample a clock tick shows in a box samples: the animations the host runs on the box's element, or transitions
@@ -1267,6 +1275,8 @@ pub(crate) struct LayoutNodeArena {
     needs_full_layout_tree_update: bool,
     /// See [`Self::forces_parallel_layout`].
     forces_parallel_layout: bool,
+    /// See [`Self::verifies_reused_layouts`].
+    verifies_reused_layouts: bool,
     /// How many layouts were committed, full and partial.
     layout_commit_count: u64,
     /// Per slot, which fragment held the box's committed link when a commit last met it.
@@ -1278,8 +1288,25 @@ pub(crate) struct LayoutNodeArena {
     /// Whether a node left the document since a layout round last left layout up to date. Its boxes leave the rows at
     /// once, while the committed layout of the boxes around them names them until that round lays those out again.
     boxes_removed_ahead_of_layout: bool,
+    /// One bit for each row, by slot index: whether a change marked the box itself to be laid out or built again since
+    /// a layout round last left layout up to date. The ancestors that such a mark goes up through do not get the bit.
+    pub(crate) rows_marked_for_layout_themselves: Vec<u64>,
+    /// One bit for each row, by slot index: whether a change that layout is yet to take in is pending in the row or
+    /// in a row below it.
+    pub(crate) rows_with_rows_marked_for_layout_inside: Vec<u64>,
+    /// One bit for each row, by slot index: whether such a change is a change of the row itself or of its child
+    /// list.
+    pub(crate) rows_with_changes_of_their_own: Vec<u64>,
+    /// Whether a layout tree build changed the tree since a layout round last left layout up to date.
+    pub(crate) tree_was_built_ahead_of_layout: bool,
+    /// The size of the viewport the last layout round that left layout up to date laid the document out in, in raw CSS
+    /// pixels.
+    pub(crate) settled_viewport_size: Option<(i32, i32)>,
     pre_order_labels: ForkVec<u64>,
     free_list: ForkVec<u32>,
+    /// How many of the slots at the bottom of the free list a build hands out in index order already: those freed or
+    /// given back by a build since are put in order before the next build takes them (see [`Self::take_free_slots`]).
+    free_slots_in_order: usize,
     /// A row a tree build made already, which the next allocation hands out: see [`Self::allocate_preallocated_row`].
     preallocated_row: Option<NodeSlotId>,
     /// The chunks of rows freed whole since the last publication, whose published rows that publication stops
@@ -1481,13 +1508,20 @@ impl LayoutNodeArena {
             pending_rebuilt_subtree_roots: Vec::new(),
             needs_full_layout_tree_update: (false),
             forces_parallel_layout: false,
+            verifies_reused_layouts: false,
             layout_commit_count: 0,
             committed_link_holders: ForkVec::default(),
             pass_level_committed_links: Vec::new(),
             links_held_apart_from_their_containing_blocks: Default::default(),
             boxes_removed_ahead_of_layout: false,
+            rows_marked_for_layout_themselves: Vec::new(),
+            rows_with_rows_marked_for_layout_inside: Vec::new(),
+            rows_with_changes_of_their_own: Vec::new(),
+            tree_was_built_ahead_of_layout: false,
+            settled_viewport_size: None,
             pre_order_labels: ForkVec::default(),
             free_list: ForkVec::default(),
+            free_slots_in_order: 0,
             preallocated_row: None,
             chunks_freed_since_publication: Vec::new(),
             chunks_with_few_rows_freed: Vec::new(),
@@ -1656,11 +1690,13 @@ impl LayoutNodeArena {
         self.may_have_svg_resource_box |= super::node_facts::kind_is_svg_resource_box(construction_facts.kind);
         let mut data = self.write_shape(slot);
         data.set_kind(construction_facts.kind);
+        let construction_fact_word = super::node_facts::construction_fact_word(&construction_facts);
         data.set_flags(super::node_facts::construction_flags(
             construction_facts.kind,
             construction_facts.is_anonymous,
-            super::node_facts::construction_fact_word(&construction_facts),
+            construction_fact_word,
         ));
+        data.set_element_facts(super::node_facts::construction_element_facts(construction_fact_word));
         data.set_dom_paint_facts(construction_facts.dom_paint_facts);
         self.set_node_style_node(slot, StyleNodeID::from_raw(construction_facts.style_node));
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
@@ -1736,8 +1772,24 @@ impl LayoutNodeArena {
 
     /// Takes the slots the arena may reuse, as [`free_slot_entry`] spells each, for a tree build to fill before it
     /// asks for new chunks. The build gives back those it leaves with [`Self::give_back_free_slots`].
+    ///
+    /// The slots freed since the last build go first, lowest index first: a removed subtree frees its slots in the
+    /// order it is torn down, and a build that took them as they were freed would scatter the rows of its new subtree
+    /// over the slots of every subtree removed before, which each pass over the new rows would then pay for.
     pub(crate) fn take_free_slots(&mut self) -> ForkVec<u32> {
         self.free_rest_of_last_chunk();
+        let freed_since_last_build = self.free_list.len().saturating_sub(self.free_slots_in_order);
+        let first_freed = self.free_list.len() - freed_since_last_build;
+        if !(first_freed + 1..self.free_list.len())
+            .all(|index| free_slot_index(self.free_list[index - 1]) > free_slot_index(self.free_list[index]))
+        {
+            let mut freed: Vec<u32> = (0..freed_since_last_build)
+                .filter_map(|_| self.free_list.pop())
+                .collect();
+            freed.sort_unstable_by_key(|entry| std::cmp::Reverse(free_slot_index(*entry)));
+            self.free_list.extend_from_slice(&freed);
+        }
+        self.free_slots_in_order = 0;
         std::mem::take(&mut self.free_list)
     }
 
@@ -1765,11 +1817,14 @@ impl LayoutNodeArena {
         }
     }
 
-    pub(crate) fn give_back_free_slots(&mut self, free_slots: ForkVec<u32>) {
+    /// Takes back the free slots a build left, of which the `unclaimed` at the bottom are as the build took them: those
+    /// above, which the build claimed and gave back, are put in order with those freed later.
+    pub(crate) fn give_back_free_slots(&mut self, (free_slots, unclaimed): (ForkVec<u32>, usize)) {
         assert!(
             self.free_list.len() == 0,
             "no slot was freed while a build held the free ones"
         );
+        self.free_slots_in_order = unclaimed;
         self.free_list = free_slots;
     }
 
@@ -1778,6 +1833,7 @@ impl LayoutNodeArena {
             return slot;
         }
         let index = if let Some(entry) = self.free_list.pop() {
+            self.free_slots_in_order = self.free_slots_in_order.min(self.free_list.len());
             free_slot_index(entry)
         } else {
             let index = u32::try_from(self.slot_metadata.len()).expect("layout node arena exhausted its slot ID space");
@@ -1853,7 +1909,7 @@ impl LayoutNodeArena {
             overflow.recalculation_requests.clear();
             overflow.scroll_offset_clamp_candidates.clear();
             overflow.geometry_changed = false;
-            overflow.scrollability_changed = false;
+            overflow.needs_visual_context_update = false;
             self.links_held_apart_from_their_containing_blocks.clear();
         }
         let mut rows = Vec::new();
@@ -3470,15 +3526,25 @@ impl LayoutNodeArena {
     }
 
     /// Pins `record` for the host's readers of `id`. A row holds at most one such pin; asking again
-    /// while one is held keeps the one it has.
+    /// while one is held keeps the one it has. The arena then holds `record` itself if the row shows
+    /// it: The pin names a record the row showed earlier, and the node's style holds the one shown now
+    /// only while the row is bound to the node.
     pub(crate) fn pin_node_style_record_for_host(&mut self, id: NodeSlotId, record: u64) {
         assert!(record != 0, "a row pinned a null style record for its host");
-        let pinned = &mut self.style_records_pinned_by_host[id.slot_index() as usize];
-        if *pinned != 0 {
+        let index = id.slot_index() as usize;
+        let pinned = self.style_records_pinned_by_host[index];
+        if pinned == 0 {
+            self.style_records_pinned_by_host[index] = record;
+            self.with_style_engine(|engine| engine.pin_layout_style_record(record));
             return;
         }
-        *pinned = record;
-        self.with_style_engine(|engine| engine.pin_layout_style_record(record));
+        if pinned != record
+            && self.style_records[index] == record
+            && self.style_record_pins[index] == ArenaStylePin::None
+        {
+            self.style_record_pins[index] = ArenaStylePin::PinnedAfterHost;
+            self.with_style_engine(|engine| engine.pin_layout_style_record(record));
+        }
     }
 
     /// Releases the pin the host holds on `id`'s style record, if it holds one.
@@ -3644,9 +3710,11 @@ impl LayoutNodeArena {
 
     /// Notes that a layout round ended, which took the boxes of the nodes that left the document out of the committed
     /// layout where it left layout up to date.
-    pub(crate) fn note_layout_round_ended(&mut self) {
+    pub(crate) fn note_layout_round_ended(&mut self, viewport_size: (i32, i32)) {
         if self.layout_is_up_to_date(false) {
             self.boxes_removed_ahead_of_layout = false;
+            self.forget_rows_marked_for_layout_themselves();
+            self.settled_viewport_size = Some(viewport_size);
         }
     }
 
@@ -3655,20 +3723,12 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn set_pending_rebuilt_subtree_roots(&mut self, roots: Vec<NodeSlotId>) {
+        self.tree_was_built_ahead_of_layout = true;
         self.pending_rebuilt_subtree_roots = roots;
     }
 
     pub(crate) fn take_pending_rebuilt_subtree_roots(&mut self) -> Vec<NodeSlotId> {
         std::mem::take(&mut self.pending_rebuilt_subtree_roots)
-    }
-
-    /// The DOM nodes the subtrees the last build rebuilt and left live stand for. An anonymous root stands for none.
-    pub(crate) fn pending_rebuilt_dom_roots(&self) -> Vec<crate::painting::host::FfiNodeIdentity> {
-        self.pending_rebuilt_subtree_roots
-            .iter()
-            .filter(|&&root| self.node_is_dom_backed(root))
-            .map(|&root| crate::painting::hit_test::resolve::row_node_identity(self, root, false))
-            .collect()
     }
 
     pub(crate) fn clear_pending_rebuilt_subtree_roots(&mut self) {
@@ -3692,6 +3752,16 @@ impl LayoutNodeArena {
 
     pub(crate) fn force_parallel_layout(&mut self) {
         self.forces_parallel_layout = true;
+    }
+
+    /// Whether the layouts of the document check each clean box whose stored layout they would reuse against laying it
+    /// out and placing it again, as debug builds always do and `internals.verifyReusedLayouts()` asks.
+    pub(crate) fn verifies_reused_layouts(&self) -> bool {
+        self.verifies_reused_layouts
+    }
+
+    pub(crate) fn verify_reused_layouts(&mut self) {
+        self.verifies_reused_layouts = true;
     }
 
     fn style_engine(&self) -> crate::css::style::StyleEngineHandle {
@@ -4531,7 +4601,12 @@ impl LayoutNodeArena {
         changes_layout_affecting_style
     }
 
-    fn notify_shell_of_style_change(&self, host_calls: HostCalls<'_>, slot: NodeSlotId, attach_resources: bool) {
+    pub(crate) fn notify_shell_of_style_change(
+        &self,
+        host_calls: HostCalls<'_>,
+        slot: NodeSlotId,
+        attach_resources: bool,
+    ) {
         host_calls.shell_style_changed(slot, attach_resources);
     }
 
@@ -4794,6 +4869,7 @@ impl LayoutNodeArena {
         let mut data = self.write_shape(slot);
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, false, construction_facts));
+        data.set_element_facts(super::node_facts::construction_element_facts(construction_facts));
         let math_layout_kind =
             super::math_formatting_context::MathLayoutKind::from_construction_facts(construction_facts);
         if math_layout_kind != super::math_formatting_context::MathLayoutKind::NotMathML {
@@ -8003,7 +8079,9 @@ mod tests {
 
         engine.set_element_table_spans(element, TableSpans::default());
         arena.reset_layout_update_flags_in_subtree(cell);
-        crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }.apply(&mut arena);
+        crate::layout::layout_changes::LayoutChange::RestampTableSpans { node: cell }
+            .apply_owing(&mut arena)
+            .pay(&crate::stage::MainThread::for_test());
         assert_eq!(arena.data(cell).table_column_span, 1);
         assert_eq!(arena.data(cell).table_row_span, 1);
         assert!(arena.node_needs_layout_update(cell));
@@ -8546,6 +8624,8 @@ mod tests {
                 inline_alignment: AxisEdge::Center,
                 block_alignment: AxisEdge::End,
                 alignment_derives_from_own_computed_values: true,
+                inline_safe_fallback: None,
+                block_safe_fallback: None,
             },
             containing_block_info: AbsposContainingBlockInfo {
                 rect: Default::default(),

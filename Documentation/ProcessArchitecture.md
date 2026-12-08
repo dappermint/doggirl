@@ -51,7 +51,7 @@ With `--headless`, **UI** has nothing to do, and **Hub** takes over its process.
 
 ### Process: Hub
 
-This process launches and connects all the others, and it is not sandboxed yet. It owns the state that must outlive or be shared between renderers: cookies, web storage, blob URLs, permissions and the fonts of the system. Other processes ask **Hub** for these over IPC. Browsing history, bookmarks and favicons belong to **UI**.
+This process launches and connects all the others, and it is not sandboxed yet. It owns the state that must outlive or be shared between renderers: cookies, web storage, IndexedDB databases, blob URLs, permissions and the fonts of the system. Other processes ask **Hub** for these over IPC. Browsing history, bookmarks and favicons belong to **UI**.
 
 **Hub** also keeps its own record of every tab's navigables and documents, and decides which process hosts each document.
 
@@ -107,7 +107,7 @@ Documents that can script each other synchronously belong to one agent, and an a
 
 ## How processes are spawned
 
-`WebView::Process` spawns every helper. It creates the IPC transport first, gives the helper its end, and passes it only the environment variables that the helper needs. On Linux, the transport is a socket pair, and the helper finds its end through the `SOCKET_TAKEOVER` environment variable. On macOS, it is a pair of Mach ports, which the helper fetches from **Hub** by name. On Windows, it is a pipe, along with a connection to a handle broker in **Hub**, since a pipe cannot carry handles.
+`WebView::Process` spawns every helper. It creates the IPC transport first, gives the helper its end, and passes it only the environment variables that the helper needs. On Linux, the transport is a socket pair, and the helper takes its end by name from the table of inherited handles that `Core::Process::spawn()` writes into its environment. On macOS, it is a pair of Mach ports, which the helper fetches from **Hub** by name. On Windows, it is a pipe, along with a connection to a handle broker in **Hub**, since a pipe cannot carry handles.
 
 Once two processes need to talk, **Hub** creates a channel and hands an end to each of them as an `IPC::TransportHandle`. Helpers that serve several clients, such as **RequestServer** and **ImageDecoder**, have a separate control connection that only **Hub** speaks, which it uses to connect new clients.
 
@@ -132,6 +132,8 @@ On Windows, most of a sandbox is in how **Hub** creates the helper: on a token t
 - **AudioServer** keeps the identity of the user, because the audio service of the system only serves a client that it can take for the user. Its low integrity keeps it from writing to anything of the user, but its token does not keep it from reading.
 
 Such a token is too little for a process to start on, so the first thread of a helper starts on a second token, which is allowed what **Hub** is, and gives it up in `Sandbox::enter()`, before anything from the network has reached the helper. Every helper is closed to every other helper, and **Hub** is closed to all of them. The job ends a helper once **Hub** is gone, lets it start no process, and keeps a helper in lockdown from the clipboard and the windows of other programs, unless **Hub** is itself in a job, which the system does not allow such a job to be inside of.
+
+A helper whose policy names no system service other than fonts, shared surfaces and the JIT is also kept from the window system: every call into the part of the kernel that draws and manages windows is refused, on every thread, from the helper's first instruction. **WebContent**, **ImageDecoder**, **RequestServer** and **WebRTCClient** run this way. Windows only holds a process to that if the process has never attached to the window system, and a process attaches as soon as `user32.dll` or `gdi32.dll` loads. So nothing that these helpers load at startup may import either library, directly or through another one such as `ole32.dll`, or the helper ends with `0xC0000142` before it runs. A library that needs one of them for a call that such a helper never makes says so with `ladybird_delay_load()` in its `CMakeLists.txt`, and the library is then loaded when it is first called.
 
 A system call that a Linux sandbox kills the process for is always logged. Most refusals only make the call fail, though, and the process may never say so. To see those too, start Ladybird with `LADYBIRD_SANDBOX_DEBUG=1`. Every helper then logs each system call that its seccomp policy refuses without killing it, and confines its files with the broker even where Landlock exists, so that it can log each path that it refuses. The broker decides by path where Landlock decides by file, and it does not scope signals or abstract sockets, so a refusal that only Landlock causes does not happen in this mode.
 

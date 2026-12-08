@@ -374,7 +374,7 @@ enum CallKind {
 }
 
 /// The argument count, length and kind of the Call, CallConstruct or SuperCall* instruction at `pc`, or of the call of
-/// a getter a GetById instruction or of a setter a PutById instruction makes.
+/// a getter a GetById or GetLength instruction or of a setter a PutById instruction makes.
 fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKind) {
     let opcode = executable.bytecode()[pc as usize];
     if opcode == OpCode::GetById as u8 {
@@ -406,8 +406,8 @@ fn call_instruction_shape(executable: &Executable, pc: u32) -> (u32, u32, CallKi
 }
 
 /// The linkage of the frame of `executable` at the call of `frame_state`: its frame continues after the call (or
-/// CallConstruct, or the GetById of a getter or the PutById of a setter) instruction once the callee returns into its
-/// destination.
+/// CallConstruct, or the GetById or GetLength of a getter or the PutById of a setter) instruction once the callee
+/// returns into its destination.
 fn call_linkage(executable: &Executable, frame_state: FrameState<'_>) -> CallLinkage {
     let ResumeMode::ResumeAfter { dst } = frame_state.mode() else {
         unreachable!("frames at calls resume after them");
@@ -621,6 +621,15 @@ fn write_frame_state(
     }
 }
 
+/// Makes the `this` value of a frame of an inlined call the one its frame state wrote into its register, which its code
+/// reads, and which a construct call returns.
+fn sync_this_value(frame: &ExecutionContext) {
+    let this_value = frame.register(register::THIS_VALUE).get();
+    if this_value != Value::EMPTY {
+        frame.this_value.set(this_value);
+    }
+}
+
 /// Whether the slots, in slot order, contain `slot`, skipping those below it. Called with ascending slots.
 fn sorted_slots_contain(slots: &mut core::iter::Peekable<impl Iterator<Item = u32>>, slot: u32) -> bool {
     while slots.next_if(|listed| *listed < slot).is_some() {}
@@ -677,10 +686,7 @@ fn push_site_frames(
             frame_ref.program_counter.set(frame_state.pc());
         }
         if !is_root {
-            let this_value = frame_ref.register(register::THIS_VALUE).get();
-            if this_value != Value::EMPTY {
-                frame_ref.this_value.set(this_value);
-            }
+            sync_this_value(frame_ref);
         }
         if index != 0 {
             linkage = Some(call_linkage(&executable_of(frame_ref), frame_state));
@@ -862,6 +868,7 @@ pub(super) fn leave(vm: &Vm, root: NonNull<ExecutionContext>, code: &JitCode, in
         // NB: The slow path ran in the innermost frame, whose outputs its frame state lists as in the frame.
         let frame = frames[frames.len() - 1 - index];
         write(frame_of(frame), site.frame(frame_count - 2 - index));
+        sync_this_value(frame_of(frame));
     }
     code.forget_materialized_objects(root.as_ptr());
 

@@ -11,6 +11,8 @@
 
 use core::ptr::NonNull;
 
+use libwebcommon_rust::infra::strings::normalize_newlines;
+
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
@@ -28,11 +30,9 @@ use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
 use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
-use crate::html::constraint_validation::normalize_newlines;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::input_state::non_negative_attribute;
 use crate::html::presentational_hints::has_attribute;
-use crate::html::select::SELECT_AUTOCOMPLETE_ELEMENT_SIZE;
 use crate::html::text_control::SELECTION_DIRECTION_NONE;
 use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_AREA_API_VALUE_DIFFERS;
@@ -44,7 +44,6 @@ use crate::html::text_control::set_the_selection_range;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
-use crate::html::text_control::units_length;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -63,10 +62,9 @@ pub struct TextAreaCore {
 /// base.
 pub const FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE: usize = 40;
 
-/// Where the TextAreaCore of a textarea element starts: after its HTMLElement, FormAssociatedTextControlElement and
-/// AutocompleteElement bases.
-const TEXT_AREA_CORE_OFFSET: usize =
-    HTML_ELEMENT_PAYLOAD_OFFSET + FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE + SELECT_AUTOCOMPLETE_ELEMENT_SIZE;
+/// Where the TextAreaCore of a textarea element starts: right after its HTMLElement and FormAssociatedTextControlElement
+/// bases.
+const TEXT_AREA_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET + FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE;
 
 /// The TextAreaCore of `text_area`, a textarea element.
 #[inline(always)]
@@ -112,9 +110,9 @@ pub(crate) fn api_value(text_area: NodeRef) -> ak::Utf16String {
 pub(crate) fn api_value_length(text_area: NodeRef) -> usize {
     let core = text_control_core(&text_area);
     if core.has(TEXT_AREA_API_VALUE_DIFFERS) {
-        return units_length(&text_area_core(&text_area).api_value.units());
+        return text_area_core(&text_area).api_value.units().len();
     }
-    units_length(&core.value.units())
+    core.value.units().len()
 }
 
 /// Sets the raw value of `text_area` to `value`.
@@ -169,7 +167,7 @@ pub(crate) fn set_value(main_thread: &mut MainThread<'_>, text_area: NodeRef, va
     //    the text control, unselecting any selected text and resetting the selection direction to "none".
     // NB: A textarea without a text node still has a selection, so this also applies to it.
     let end_of_text_control = match text_node(&text_area) {
-        Some(text_node) => units_length(&text_node.read(main_thread).data().units()),
+        Some(text_node) => text_node.read(main_thread).data().units().len(),
         None => api_value_length(text_area),
     };
     // NB: The length truncates to the width of the offsets, as it did in C++.

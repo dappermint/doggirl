@@ -20,8 +20,35 @@
         ]
     },
     {
+        "origins": [
+            "https://meet.google.com"
+        ],
+        "max_chromium_major_version": 121,
+        "hide_selectors": [
+            "[role=banner]:has(a[href=\"https://support.google.com/a/answer/33864\"])"
+        ]
+    },
+    {
         "sites": [
             "https://kde.org"
+        ],
+        "user_agent": [
+            "hide_Chromium"
+        ]
+    },
+    {
+        "sites": [
+            "https://imusic.ch",
+            "https://imusic.co",
+            "https://imusic.com",
+            "https://imusic.de",
+            "https://imusic.dk",
+            "https://imusic.es",
+            "https://imusic.fi",
+            "https://imusic.fr",
+            "https://imusic.nl",
+            "https://imusic.no",
+            "https://imusic.se"
         ],
         "user_agent": [
             "hide_Chromium"

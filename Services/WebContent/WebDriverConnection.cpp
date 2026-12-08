@@ -29,7 +29,6 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibIPC/Transport.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -50,6 +49,7 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDataListElement.h>
 #include <LibWeb/HTML/HTMLFrameElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -63,6 +63,7 @@
 #include <LibWeb/HTML/NavigationObserver.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HTML/XMLSerializer.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
@@ -199,8 +200,12 @@ static Optional<Web::DOM::Element&> container_for_element(Web::DOM::Element& ele
     }
 }
 
-template<typename T>
-static bool fire_an_event(Utf16FlyString const& name, Optional<Web::DOM::Element&> target)
+enum class EventInterface : u8 {
+    Event,
+    MouseEvent,
+};
+
+static bool fire_an_event(EventInterface interface, Utf16FlyString const& name, Optional<Web::DOM::Element&> target)
 {
     // FIXME: This is supposed to call the https://dom.spec.whatwg.org/#concept-event-fire DOM algorithm,
     //        but that doesn't seem to be implemented elsewhere. So, we'll ad-hack it for now. :^)
@@ -208,12 +213,9 @@ static bool fire_an_event(Utf16FlyString const& name, Optional<Web::DOM::Element
     if (!target.has_value())
         return false;
 
-    GC::Ref<T> event = [&] {
-        if constexpr (IsSame<T, Web::UIEvents::MouseEvent>)
-            return T::create(name, {}, 0, 0, 0, 0, Web::HighResolutionTime::unsafe_shared_current_time());
-        else
-            return T::create(Web::HTML::relevant_global_object(*target), name);
-    }();
+    auto event = interface == EventInterface::MouseEvent
+        ? Web::UIEvents::create_mouse_event(name, {}, 0, 0, 0, 0, Web::HighResolutionTime::unsafe_shared_current_time())
+        : Web::DOM::Event::create(Web::HTML::relevant_settings_object(*target), name);
     return target->dispatch_event(event);
 }
 
@@ -418,7 +420,7 @@ void WebDriverConnection::set_session_config(Web::WebDriver::PageLoadStrategy pa
         MUST(Web::WebDriver::json_deserialize_as_a_timeouts_configuration_into(timeouts, m_timeouts_configuration));
 }
 
-void WebDriverConnection::visit_edges(JS::Cell::Visitor& visitor)
+void WebDriverConnection::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_page_client);
     visitor.visit(m_current_browsing_context);
@@ -614,21 +616,24 @@ Web::WebDriver::Response WebDriverConnection::switch_to_frame(JsonValue payload)
             Web::HTML::TemporaryExecutionContext execution_context { connection->current_browsing_context().active_document()->relevant_settings_object() };
 
             // 4. Let window be the associated window of session's current browsing context's active document.
-            auto window = connection->current_browsing_context().active_document()->window()->window();
+            auto window = connection->current_browsing_context().active_document()->window();
 
             // 5. If id is not a supported property index of window, return error with error code no such frame.
-            auto property = window->object().get(id);
-
-            if (property.is_error() || !property.value().is_object() || !Web::HTML::WindowProxy::from_object(property.value().as_object())) {
+            // NB: The supported property indices of a WindowProxy are those of the document-tree child navigables of
+            //     its Window's associated Document, whose [[GetOwnProperty]] gives their active WindowProxy.
+            auto children = window->associated_document().document_tree_child_navigables();
+            GC::Ptr<Web::HTML::WindowProxy> child_window;
+            if (id < children.size())
+                child_window = children[id]->active_window_proxy();
+            if (!child_window) {
                 connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
             }
 
             // 6. Let child window be the WindowProxy object obtained by calling window.[[GetOwnProperty]] (id).
-            auto const& child_window = *Web::HTML::WindowProxy::from_object(property.value().as_object());
 
             // 7. Set the current browsing context with session and child window's browsing context.
-            auto child_navigable = child_window.navigable();
+            auto child_navigable = child_window->navigable();
             if (!child_navigable) {
                 connection->driver_execution_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchFrame, MUST(String::formatted("Frame ID {} not found", id))));
                 return;
@@ -861,25 +866,15 @@ Web::WebDriver::Response WebDriverConnection::fullscreen_window()
             //    document element.
             // FIXME: Spec issue: invoking "fullscreen an element" would not actually fullscreen the document.
             //        https://github.com/w3c/webdriver/issues/1888
-            auto& realm = document->relevant_settings_object().realm();
-            auto promise = Web::WebIDL::create_promise(realm);
+            auto promise = Web::WebIDL::create_promise_for(document->relevant_settings_object());
             document->document_element()->request_fullscreen(promise, Web::DOM::Element::FullscreenRequester::WebDriver);
 
-            Web::WebIDL::upon_fulfillment(promise, GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document, JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
+            auto on_settled = GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document) {
                 if (!connection)
-                    return JS::js_undefined();
+                    return;
                 connection->driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
-
-            Web::WebIDL::upon_rejection(promise, GC::create_function(GC::Heap::the(), GC::captures(connection, document), [](auto& connection, auto& document, JS::Value) -> Web::WebIDL::ExceptionOr<JS::Value> {
-                if (!connection)
-                    return JS::js_undefined();
-                connection->driver_execution_complete(serialize_rect(compute_window_rect(document->page())));
-
-                return JS::js_undefined();
-            }));
+            });
+            Web::WebIDL::react_to_promise(promise, on_settled, on_settled);
         }));
     }));
 
@@ -1324,27 +1319,15 @@ Web::WebDriver::Response WebDriverConnection::get_element_property(String elemen
     handle_any_user_prompts(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), move(element_id), name), [](auto& connection, auto& element_id, auto& name) {
         if (!connection)
             return;
-        Web::WebDriver::Response result { JsonValue {} };
 
         // 3. Let element be the result of trying to get a known element with session and URL variables' element id.
         auto element = WEBDRIVER_TRY(Web::WebDriver::get_known_element(connection->current_browsing_context(), element_id));
 
         // 4. Let name URL variables["name"].
         // 5. Let property be the result of calling the Object.[[GetProperty]](name) on element.
-        Web::HTML::TemporaryExecutionContext execution_context { connection->current_browsing_context().active_document()->relevant_settings_object() };
-
-        auto& realm = Web::HTML::relevant_realm(*connection->current_browsing_context().active_document());
-        auto wrapped_element = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, element);
-        if (auto property_or_error = wrapped_element->get(Utf16FlyString::from_utf8(name)); !property_or_error.is_throw_completion()) {
-            auto property = property_or_error.release_value();
-
-            // 6. Let result be the value of property if not undefined, or null.
-            if (!property.is_undefined())
-                result = Web::WebDriver::json_clone(connection->current_browsing_context(), property);
-        }
-
+        // 6. Let result be the value of property if not undefined, or null.
         // 7. Return success with data result.
-        connection->driver_execution_complete(move(result));
+        connection->driver_execution_complete(Web::WebDriver::get_element_property(connection->current_browsing_context(), element, name));
     }));
 
     return JsonValue {};
@@ -1630,13 +1613,13 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
         auto parent_node = element_container;
 
         // 2. Fire a mouseOver event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mouseover, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mouseover, parent_node);
 
         // 3. Fire a mouseMove event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mousemove, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mousemove, parent_node);
 
         // 4. Fire a mouseDown event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mousedown, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mousedown, parent_node);
 
         // 5. Run the focusing steps on parent node.
         Web::HTML::run_focusing_steps(parent_node.has_value() ? &*parent_node : nullptr);
@@ -1644,7 +1627,7 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
         // 6. If element is not disabled:
         if (!option_element.is_actually_disabled()) {
             // 1. Fire an input event at parent node.
-            fire_an_event<Web::DOM::Event>(Web::HTML::EventNames::input, parent_node);
+            fire_an_event(EventInterface::Event, Web::HTML::EventNames::input, parent_node);
 
             // 2. Let previous selectedness be equal to element selectedness.
             auto previous_selectedness = Web::HTML::option_selectedness(option_element);
@@ -1661,15 +1644,15 @@ Web::WebDriver::Response WebDriverConnection::element_click_impl(StringView elem
 
             // 4. If previous selectedness is false, fire a change event at parent node.
             if (!previous_selectedness) {
-                fire_an_event<Web::DOM::Event>(Web::HTML::EventNames::change, parent_node);
+                fire_an_event(EventInterface::Event, Web::HTML::EventNames::change, parent_node);
             }
         }
 
         // 7. Fire a mouseUp event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::mouseup, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::mouseup, parent_node);
 
         // 8. Fire a click event at parent node.
-        fire_an_event<Web::UIEvents::MouseEvent>(Web::UIEvents::EventNames::click, parent_node);
+        fire_an_event(EventInterface::MouseEvent, Web::UIEvents::EventNames::click, parent_node);
 
         Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(on_complete), [](auto& on_complete) {
             on_complete->function()(JsonValue {});
@@ -1933,9 +1916,11 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
             if (index < paths.size()) {
                 auto path = paths[index].to_byte_string();
 
-                Web::FileRequest file_request(path, [connection, self, paths = move(paths), index, selected_files = move(selected_files), path](ErrorOr<i32> file_descriptor_or_error) mutable {
+                Web::FileRequest file_request(path, [connection, self, paths = move(paths), index, selected_files = move(selected_files), path](ErrorOr<Core::Handle> file_descriptor_or_error) mutable {
+                    Optional<i64> last_modified;
                     auto contents_or_error = [&]() -> ErrorOr<ByteBuffer> {
-                        auto opened_file = TRY(Core::File::adopt_fd(TRY(file_descriptor_or_error), Core::File::OpenMode::Read));
+                        auto opened_file = TRY(Core::File::adopt_handle(TRY(file_descriptor_or_error), Core::File::OpenMode::Read));
+                        last_modified = Web::HTML::SelectedFile::last_modified_time_of_file(opened_file->handle());
                         return opened_file->read_until_eof();
                     }();
 
@@ -1946,7 +1931,8 @@ Web::WebDriver::Response WebDriverConnection::element_send_keys_impl(StringView 
 
                     selected_files.append(Web::HTML::SelectedFile {
                         Utf16String::from_utf8(LexicalPath::basename(path)),
-                        contents_or_error.release_value() });
+                        contents_or_error.release_value(),
+                        last_modified });
                     self(move(paths), index + 1, move(selected_files));
                 });
 
@@ -2096,11 +2082,10 @@ Web::WebDriver::Response WebDriverConnection::execute_script(JsonValue payload)
         auto timeout_ms = connection->m_timeouts_configuration.script_timeout;
 
         // This handles steps 5 to 9 and produces the appropriate result type for the following steps.
-        connection->m_script_timer = Web::WebDriver::execute_script(connection->current_browsing_context(), move(body), move(arguments), timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Web::WebDriver::ExecutionResult result) {
+        connection->m_script_timer = Web::WebDriver::execute_script(connection->current_browsing_context(), move(body), *arguments, timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Function<Web::WebDriver::Response()> make_response) {
             if (!connection)
                 return;
-            dbgln_if(WEBDRIVER_DEBUG, "Executing script returned: {}", result.value);
-            connection->handle_script_response(result, script_execution_id);
+            connection->handle_script_response(move(make_response), script_execution_id);
         }));
     }));
 
@@ -2127,48 +2112,25 @@ Web::WebDriver::Response WebDriverConnection::execute_async_script(JsonValue pay
         auto timeout_ms = connection->m_timeouts_configuration.script_timeout;
 
         // This handles steps 5 to 9 and produces the appropriate result type for the following steps.
-        connection->m_script_timer = Web::WebDriver::execute_async_script(connection->current_browsing_context(), move(body), move(arguments), timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Web::WebDriver::ExecutionResult result) {
+        connection->m_script_timer = Web::WebDriver::execute_async_script(connection->current_browsing_context(), move(body), *arguments, timeout_ms, GC::create_function(GC::Heap::the(), GC::captures(connection, script_execution_id), [](auto& connection, auto& script_execution_id, Function<Web::WebDriver::Response()> make_response) {
             if (!connection)
                 return;
-            dbgln_if(WEBDRIVER_DEBUG, "Executing async script returned: {}", result.value);
-            connection->handle_script_response(result, script_execution_id);
+            connection->handle_script_response(move(make_response), script_execution_id);
         }));
     }));
 
     return JsonValue {};
 }
 
-void WebDriverConnection::handle_script_response(Web::WebDriver::ExecutionResult result, size_t script_execution_id)
+void WebDriverConnection::handle_script_response(Function<Web::WebDriver::Response()> make_response, size_t script_execution_id)
 {
     if (script_execution_id != m_current_script_execution_id)
         return;
     m_current_script_execution_id.clear();
     m_script_timer = nullptr;
 
-    auto response = [&]() -> Web::WebDriver::Response {
-        switch (result.state) {
-        // 10. If promise is still pending and timer's timeout fired flag is set, return error with error code script
-        //     timeout.
-        case JS::Promise::State::Pending:
-            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::ScriptTimeoutError, "Script timed out"sv);
-
-        // 11. If promise is fulfilled with value v, let result be JSON clone with session and v, and return success
-        //     with data result.
-        case JS::Promise::State::Fulfilled:
-            return Web::WebDriver::json_clone(current_browsing_context(), result.value);
-
-        // 12. If promise is rejected with reason r, let result be JSON clone with session and r, and return error
-        //     with error code javascript error and data result.
-        case JS::Promise::State::Rejected: {
-            auto reason = TRY(Web::WebDriver::json_clone(current_browsing_context(), result.value));
-            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::JavascriptError, "Script returned an error"sv, move(reason));
-        }
-        }
-
-        VERIFY_NOT_REACHED();
-    }();
-
-    driver_execution_complete(move(response));
+    // NB: Steps 10 to 12 make the response of the execution.
+    driver_execution_complete(make_response());
 }
 
 // 14.1 Get All Cookies, https://w3c.github.io/webdriver/#dfn-get-all-cookies
@@ -2935,8 +2897,8 @@ void WebDriverConnection::wait_for_visibility_state(GC::Ref<GC::Function<void()>
     }));
 }
 
-class ElementLocator final : public JS::Cell {
-    GC_CELL(ElementLocator, JS::Cell);
+class ElementLocator final : public GC::Cell {
+    GC_CELL(ElementLocator, GC::Cell);
     GC_DECLARE_ALLOCATOR(ElementLocator);
 
 public:
@@ -3074,9 +3036,6 @@ void WebDriverConnection::find(Web::WebDriver::LocationStrategy location_strateg
 // https://w3c.github.io/webdriver/#dfn-extract-the-script-arguments-from-a-request
 ErrorOr<WebDriverConnection::ScriptArguments, Web::WebDriver::Error> WebDriverConnection::extract_the_script_arguments_from_a_request(JsonValue const& payload)
 {
-    // Creating JSON objects below requires an execution context.
-    Web::HTML::TemporaryExecutionContext execution_context { current_browsing_context().active_document()->relevant_settings_object() };
-
     // 1. Let script be the result of getting a property named script from the parameters.
     // 2. If script is not a String, return error with error code invalid argument.
     auto script = TRY(Web::WebDriver::get_property(payload, "script"sv));
@@ -3086,18 +3045,10 @@ ErrorOr<WebDriverConnection::ScriptArguments, Web::WebDriver::Error> WebDriverCo
     auto const& args = *TRY(Web::WebDriver::get_property<JsonArray const*>(payload, "args"sv));
 
     // 5. Let arguments be the result of calling the JSON deserialize algorithm with arguments args.
-    GC::RootVector<JS::Value> arguments;
-    auto& browsing_context = current_browsing_context();
-
-    TRY(args.try_for_each([&](JsonValue const& arg) -> ErrorOr<void, Web::WebDriver::Error> {
-        auto deserialized = TRY(Web::WebDriver::json_deserialize(browsing_context, arg));
-        arguments.append(deserialized);
-
-        return {};
-    }));
+    auto arguments = TRY(Web::WebDriver::json_deserialize_script_arguments(current_browsing_context(), args));
 
     // 6. Return success with data script and arguments.
-    return ScriptArguments { move(script), move(arguments) };
+    return ScriptArguments { move(script), GC::make_root(*arguments) };
 }
 
 // https://w3c.github.io/webdriver/#dfn-delete-cookies

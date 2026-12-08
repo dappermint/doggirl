@@ -8,7 +8,6 @@
 
 use core::cell::Cell;
 use core::ops::Deref;
-use core::ptr::NonNull;
 
 use libjs_rust::api::{
     Array, Attribute, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, Gc, HostObject, JSHostClass,
@@ -21,7 +20,7 @@ use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{
     Interface, SecurityCheckType, define_operation, perform_a_security_check, this_object,
 };
-use crate::bindings::services::web_bindings_ensure_web_iterator_prototype;
+use crate::bindings::intrinsics::ensure_iterator_prototype_object;
 
 // https://webidl.spec.whatwg.org/#default-iterator-object-kind
 #[derive(Clone, Copy)]
@@ -113,16 +112,14 @@ pub(crate) fn create_default_iterator<T: DefaultIteratorClasses>(
         kind,
         index: Cell::new(0),
     });
-    // SAFETY: The realm is live, and the interface has a pair iterator.
-    let prototype = unsafe { web_bindings_ensure_web_iterator_prototype(realm.as_ptr().cast(), T::INTERFACE_NAME) };
-    let prototype = NonNull::new(prototype.cast::<Object>()).expect("LibWeb returns the iterator prototype object");
-    // SAFETY: LibWeb returns a live object, the iterator class has no hooks, and the host data is a live cell.
+    let prototype = ensure_iterator_prototype_object(vm, realm, T::INTERFACE_NAME);
+    // SAFETY: The iterator class has no hooks, and the host data is a live cell.
     let object = unsafe {
         HostObject::create(
             vm,
             realm,
             T::iterator_class(),
-            Some(Gc::from_non_null(prototype)),
+            Some(prototype),
             None,
             Some(iterator.as_non_null().cast()),
         )
@@ -318,9 +315,18 @@ pub(crate) fn for_each<T: DefaultIteratorClasses>(vm: &Vm) -> ThrowCompletionOr<
     let mut i = 0;
 
     // 8. While i < pairs's size:
-    while i < T::value_pairs_to_iterate_over(&idl_object).len() {
-        // 1. Let pair be pairs[i].
-        let (key, value) = T::value_pairs_to_iterate_over(&idl_object)[i].clone();
+    loop {
+        // NB: The pairs are read once per step, since some interfaces compute them on each read. The borrow ends
+        //     before the callback runs, as the callback may change them.
+        let (key, value) = {
+            let pairs = T::value_pairs_to_iterate_over(&idl_object);
+            if i >= pairs.len() {
+                break;
+            }
+
+            // 1. Let pair be pairs[i].
+            pairs[i].clone()
+        };
 
         // 2. Invoke idlCallback with « pair's value, pair's key, idlObject » and with thisArg as the callback this
         //    value.

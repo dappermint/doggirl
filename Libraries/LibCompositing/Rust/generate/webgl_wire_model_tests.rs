@@ -68,6 +68,18 @@ fn names_are_converted_as_the_cpp_generators_convert_them() {
 }
 
 #[test]
+fn the_names_of_a_function_in_rust_have_no_underscores() {
+    let functions = parse_functions(
+        r#"[{"name": "glGetInteger64i_vRobustANGLE", "category": "sync", "args": [
+            {"type": "GLenum", "name": "target"},
+            {"type": "GLuint", "name": "index"}]}]"#,
+    )
+    .unwrap();
+    assert_eq!(functions[0].command_name(), "GetInteger64ivRobustANGLE");
+    assert_eq!(functions[0].method_name(), "get_integer64iv_robust_angle");
+}
+
+#[test]
 fn the_structs_of_a_function_follow_from_its_signature() {
     let functions = parse_functions(
         r#"[
@@ -152,6 +164,22 @@ fn what_the_model_does_not_know_is_rejected() {
             .err()
             .unwrap()
             .contains("does not handle the pointer argument params")
+    );
+}
+
+#[test]
+fn only_a_built_in_command_carries_a_frame() {
+    let functions = parse_functions(
+        r#"[{"name": "TexImage2DFromBitmap", "category": "builtin-command", "carries_frame": true, "wire_command": [
+            {"type": "u32", "name": "bitmap_index"}]}]"#,
+    )
+    .unwrap();
+    assert!(functions[0].carries_frame);
+    let gl_function = r#"[{"name": "glFlush", "carries_frame": true}]"#;
+    assert!(
+        parse_functions(gl_function)
+            .unwrap_err()
+            .contains("glFlush carries a frame")
     );
 }
 

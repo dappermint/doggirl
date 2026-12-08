@@ -20,12 +20,12 @@ use libjs_rust::api::{Gc, Realm, Utf16View, Vm};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{Inherits, Ref, allocate};
 use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
+use crate::entries_api::file_system_entry::AnyFileSystemEntry;
+use crate::entries_api::file_system_file_entry::FileSystemFileEntry;
 use crate::file_api::blob::{BlobPropertyBag, EndingType};
 use crate::file_api::file::{File, FilePropertyBag};
 
 unsafe extern "C" {
-    #[allow(improper_ctypes, reason = "Gc passes a pointer to the realm cell")]
-    fn web_drag_data_store_create_file_entry(file_name: Utf16String, realm: Gc<Realm>) -> NonNull<c_void>;
     fn web_drag_data_store_delete_byte_buffer(owner: NonNull<NativeByteBuffer>);
     fn web_drag_data_store_encode_file_data(bytes: Span<'_, u8>, result: &mut Base64Result);
     fn web_drag_data_store_generate_drag_image(element: NonNull<c_void>) -> *mut NativeDragImage;
@@ -72,9 +72,8 @@ pub(super) struct DragImage(NonNull<NativeDragImage>);
 
 impl DragImage {
     pub(super) fn generate_from(element: CppInterface) -> Option<Self> {
-        // SAFETY: The wrapper is a live Element, and LibWeb hands over an image that it allocated with new, or null.
-        NonNull::new(unsafe { web_drag_data_store_generate_drag_image(element.wrapper().as_non_null().cast()) })
-            .map(Self)
+        // SAFETY: The element is live, and LibWeb hands over an image that it allocated with new, or null.
+        NonNull::new(unsafe { web_drag_data_store_generate_drag_image(element.cell_ptr()) }).map(Self)
     }
 }
 
@@ -240,19 +239,9 @@ impl DragDataStore {
         allocate(vm, |_| file)
     }
 
-    pub(super) fn create_file_entry(&self, index: usize, realm: Gc<Realm>) -> CppInterface {
-        let name = {
-            let items = self.item_list.borrow();
-            let DragDataStoreItemData::File { name, .. } = &items[index].data else {
-                unreachable!("the item is a file");
-            };
-            name.clone()
-        };
-        // SAFETY: The realm is live. LibWeb takes ownership of the name and returns a live FileSystemEntry wrapper.
-        unsafe {
-            let wrapper = web_drag_data_store_create_file_entry(name, realm);
-            CppInterface::from_wrapper(Gc::from_non_null(wrapper.cast()))
-        }
+    pub(super) fn create_file_entry(&self, vm: &Vm, index: usize, realm: Gc<Realm>) -> AnyFileSystemEntry {
+        let file = self.create_file(vm, index);
+        AnyFileSystemEntry::FileSystemFileEntry(FileSystemFileEntry::create(vm, realm, file))
     }
 
     fn has_text_item(&self) -> bool {

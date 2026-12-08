@@ -14,6 +14,9 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#if defined(USE_DIRECTX)
+#    include <UI/Qt/FloatingSurfaceLayer.h>
+#endif
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -54,13 +57,14 @@
 
 namespace Ladybird {
 
-// Bookmarks are 24 px buttons with 6 px corners, padded as much after their title as before their favicon.
+// Bookmarks are buttons at least 24 px tall with 6 px corners, padded as much after their title as before their
+// favicon.
 static constexpr int BOOKMARK_BUTTON_MAX_WIDTH = 168;
 static constexpr int BOOKMARK_BUTTON_ICON_SIZE = 16;
 static constexpr int BOOKMARK_BUTTON_HEIGHT = 24;
 static constexpr int BOOKMARK_BUTTON_CORNER_RADIUS = 6;
 static constexpr int BOOKMARK_BUTTON_HORIZONTAL_PADDING = 6;
-static constexpr int BOOKMARK_TITLE_PIXEL_SIZE = 12;
+static constexpr int BOOKMARK_BUTTON_VERTICAL_PADDING = 3;
 static constexpr int BOOKMARK_BUTTON_ICON_TEXT_SPACING = 6;
 
 static constexpr char const* BOOKMARK_ITEM_PROPERTY = "bookmark_item";
@@ -71,13 +75,6 @@ static constexpr char const* BOOKMARK_DROP_TARGET_PROPERTY = "bookmark_drop_targ
 static constexpr int BOOKMARK_DROP_INDICATOR_WIDTH = 2;
 static constexpr qreal BOOKMARK_DRAG_IMAGE_OPACITY = 0.7;
 static constexpr int BOOKMARK_DRAG_MENU_SCROLL_INTERVAL_MS = 50;
-
-static QFont bookmark_title_font(QToolButton const& button)
-{
-    auto font = ChromeStyle::chrome_title_font(button.font());
-    font.setPixelSize(BOOKMARK_TITLE_PIXEL_SIZE);
-    return font;
-}
 
 static QStyleOptionToolButton bookmark_button_style_option(QToolButton const& button)
 {
@@ -165,7 +162,7 @@ static BookmarkButtonLayout bookmark_button_layout(QToolButton const& button, QS
     auto preferred_width = BOOKMARK_BUTTON_HORIZONTAL_PADDING * 2
         + layout.icon_width
         + layout.icon_text_spacing
-        + qCeil(QFontMetricsF(bookmark_title_font(button)).horizontalAdvance(text))
+        + qCeil(QFontMetricsF(ChromeStyle::chrome_title_font()).horizontalAdvance(text))
         + layout.menu_indicator_width;
     layout.preferred_width = min(preferred_width, button_rect.width());
 
@@ -196,7 +193,7 @@ static void paint_bookmark_button(QToolButton& button)
         option.icon.paint(&painter, layout.icon_rect, Qt::AlignCenter, mode, button.isChecked() ? QIcon::On : QIcon::Off);
     }
 
-    auto title_font = bookmark_title_font(button);
+    auto title_font = ChromeStyle::chrome_title_font();
     auto elided_text = QFontMetrics(title_font).elidedText(option.text, Qt::ElideRight, layout.available_text_width);
 
     // NB: The style would draw the title in the button's own font, so draw it here.
@@ -428,7 +425,7 @@ void BookmarksBar::slide_out(int index, QPixmap const& image)
     placeholder->setPixmap(image);
     placeholder->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     auto width = qRound(image.width() / image.devicePixelRatio());
-    placeholder->setFixedSize(width, BOOKMARK_BUTTON_HEIGHT);
+    placeholder->setFixedSize(width, qRound(image.height() / image.devicePixelRatio()));
     auto* placeholder_action = index < items.size() ? insertWidget(items[index], placeholder) : addWidget(placeholder);
 
     auto* animation = new QVariantAnimation(placeholder);
@@ -498,50 +495,38 @@ void BookmarksBar::rebuild()
             slide_in(*button, width);
     };
 
-    for (auto const& item : Application::bookmarks().menu().items()) {
-        item.visit(
-            [&](NonnullRefPtr<Action> const& bookmark) {
-                if (bookmark->id() != ActionID::BookmarkItem)
+    auto& bookmarks = Application::bookmarks();
+    for (auto const& item : Application::bookmark_store().root_items()) {
+        if (item.is_bookmark()) {
+            auto& action = bookmarks.create_bookmark_action(*this, item);
+            addAction(&action);
+            if (auto* button = as_if<QToolButton>(widgetForAction(&action)))
+                set_button_properties(button, action.text());
+            continue;
+        }
+
+        auto& submenu = bookmarks.create_folder_menu(*this, item);
+        install_menu_event_filter(this, &submenu);
+
+        auto* action = submenu.menuAction();
+        action->setProperty("id", submenu.property("id"));
+        action->setProperty("type", submenu.property("type"));
+        action->setProperty("target_folder_id", submenu.property("target_folder_id"));
+        action->setProperty("parent_folder_id", submenu.property("parent_folder_id"));
+        addAction(action);
+
+        if (auto* button = as_if<QToolButton>(widgetForAction(action))) {
+            button->setPopupMode(QToolButton::InstantPopup);
+            set_button_properties(button, submenu.title());
+            auto set_menu_open = [button = QPointer { button }](bool open) {
+                if (!button)
                     return;
-
-                auto* action = create_application_action(*this, *bookmark);
-                addAction(action);
-
-                if (auto* button = as_if<QToolButton>(widgetForAction(action)))
-                    set_button_properties(button, qstring_from_ak_string(bookmark->text()));
-            },
-            [&](NonnullRefPtr<Menu> const& folder) {
-                if (folder->properties().get("type"sv) != "folder"sv)
-                    return;
-
-                auto title = qstring_from_ak_string(folder->title());
-
-                auto* submenu = create_application_menu(*this, *folder);
-                install_menu_event_filter(this, submenu);
-
-                auto* action = submenu->menuAction();
-                action->setIcon(create_chrome_icon(ChromeIcon::Folder, palette()));
-                action->setProperty("id", submenu->property("id"));
-                action->setProperty("type", submenu->property("type"));
-                action->setProperty("target_folder_id", submenu->property("target_folder_id"));
-                action->setProperty("parent_folder_id", submenu->property("parent_folder_id"));
-                addAction(action);
-
-                if (auto* button = as_if<QToolButton>(widgetForAction(action))) {
-                    button->setPopupMode(QToolButton::InstantPopup);
-                    set_button_properties(button, title);
-                    auto set_menu_open = [button = QPointer { button }](bool open) {
-                        if (!button)
-                            return;
-                        button->setProperty(BOOKMARK_FOLDER_MENU_OPEN_PROPERTY, open);
-                        button->update();
-                    };
-                    QObject::connect(submenu, &QMenu::aboutToShow, button, [set_menu_open] { set_menu_open(true); });
-                    QObject::connect(submenu, &QMenu::aboutToHide, button, [set_menu_open] { set_menu_open(false); });
-                }
-            },
-            [](Separator) {
-            });
+                button->setProperty(BOOKMARK_FOLDER_MENU_OPEN_PROPERTY, open);
+                button->update();
+            };
+            QObject::connect(&submenu, &QMenu::aboutToShow, button, [set_menu_open] { set_menu_open(true); });
+            QObject::connect(&submenu, &QMenu::aboutToHide, button, [set_menu_open] { set_menu_open(false); });
+        }
     }
 
     if (animates) {
@@ -560,8 +545,8 @@ int BookmarksBar::set_up_bookmark_button(QToolButton& button, QString const& tit
 
     auto option = bookmark_button_style_option(button);
 
-    QFontMetrics title_font_metrics(bookmark_title_font(button));
-    auto height = BOOKMARK_BUTTON_HEIGHT;
+    QFontMetrics title_font_metrics(ChromeStyle::chrome_title_font());
+    auto height = max(BOOKMARK_BUTTON_HEIGHT, title_font_metrics.height() + (2 * BOOKMARK_BUTTON_VERTICAL_PADDING));
     auto max_size_rect = QRect { 0, 0, BOOKMARK_BUTTON_MAX_WIDTH, height };
 
     auto layout = bookmark_button_layout(button, option, title, max_size_rect);
@@ -590,35 +575,14 @@ QPixmap BookmarksBar::bookmark_button_image(QIcon const& icon, QString const& ti
     return button.grab();
 }
 
-void BookmarksBar::report_context_menu_item() const
-{
-    Application::bookmarks().set_context_menu_item(m_selected_bookmark_menu_item_id, m_selected_bookmark_menu_target_folder_id, m_selected_bookmark_menu_parent_folder_id);
-}
-
 void BookmarksBar::show_context_menu(QPoint position, Optional<BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (!current_view())
         return;
 
-    if (item.has_value()) {
-        m_selected_bookmark_menu_item_id = item->id;
-        m_selected_bookmark_menu_target_folder_id = target_folder_id.copy();
-        m_selected_bookmark_menu_parent_folder_id = parent_folder_id.copy();
-        report_context_menu_item();
-
-        if (item->is_bookmark())
-            execute_context_menu_later(m_context_menu, *this, Application::bookmarks().bookmark_context_menu(), position);
-        else if (item->is_folder())
-            execute_context_menu_later(m_context_menu, *this, Application::bookmarks().bookmark_folder_context_menu(), position);
-    } else {
-        // NB: Empty space in a folder that about:bookmarks shows adds to that folder, and elsewhere to the bar.
-        m_selected_bookmark_menu_item_id = {};
-        m_selected_bookmark_menu_target_folder_id = target_folder_id.copy();
-        m_selected_bookmark_menu_parent_folder_id = {};
-        report_context_menu_item();
-
-        execute_context_menu_later(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu(), position);
-    }
+    auto type = !item.has_value() ? Bookmarks::ContextMenuType::Bar : (item->is_bookmark() ? Bookmarks::ContextMenuType::Bookmark : Bookmarks::ContextMenuType::Folder);
+    auto& menu = Application::bookmarks().create_context_menu(*this, type, item.has_value() ? item->id : String {}, target_folder_id.copy(), parent_folder_id.copy());
+    execute_context_menu_later(m_context_menu, menu, position);
 }
 
 bool BookmarksBar::eventFilter(QObject* object, QEvent* event)
@@ -1341,6 +1305,13 @@ void BookmarksBar::paintEvent(QPaintEvent* event)
     }
 }
 
+void BookmarksBar::changeEvent(QEvent* event)
+{
+    QToolBar::changeEvent(event);
+    if (event->type() == QEvent::FontChange && m_has_been_built)
+        rebuild();
+}
+
 bool BookmarksBar::handle_middle_mouse_click(QMouseEvent* event, QObject* item)
 {
     auto activate_tab = event->modifiers().testFlag(Qt::ShiftModifier) ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
@@ -1374,29 +1345,24 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         return true;
 
     auto position = event->globalPosition().toPoint();
-    auto context_menu_for_selected_item = [&]() -> Menu* {
-        if (m_selected_bookmark_menu_item_type == "bookmark")
-            return &Application::bookmarks().bookmark_context_menu();
-        if (m_selected_bookmark_menu_item_type == "folder")
-            return &Application::bookmarks().bookmark_folder_context_menu();
-        return nullptr;
+    auto& bookmarks = Application::bookmarks();
+
+    auto context_menu_for_selected_item = [&](QWidget& parent) -> QMenu* {
+        if (m_selected_bookmark_menu_item_type != "bookmark" && m_selected_bookmark_menu_item_type != "folder")
+            return nullptr;
+        auto type = m_selected_bookmark_menu_item_type == "bookmark" ? Bookmarks::ContextMenuType::Bookmark : Bookmarks::ContextMenuType::Folder;
+        return &bookmarks.create_context_menu(parent, type, m_selected_bookmark_menu_item_id, m_selected_bookmark_menu_target_folder_id, m_selected_bookmark_menu_parent_folder_id);
     };
 
     if (is<BookmarksBar>(item)) {
-        m_selected_bookmark_menu_item_id = {};
-        m_selected_bookmark_menu_target_folder_id = {};
-        m_selected_bookmark_menu_parent_folder_id = {};
-        report_context_menu_item();
-
-        replace_context_menu(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu()).popup(position);
+        replace_context_menu(m_context_menu, bookmarks.create_context_menu(*this, Bookmarks::ContextMenuType::Bar)).popup(position);
     } else if (auto* button = as_if<QToolButton>(item)) {
         extract_item_properties(button->defaultAction());
-        auto* menu = context_menu_for_selected_item();
+        auto* menu = context_menu_for_selected_item(*this);
         if (!menu)
             return true;
-        report_context_menu_item();
 
-        auto& context_menu = replace_context_menu(m_context_menu, *this, *menu);
+        auto& context_menu = replace_context_menu(m_context_menu, *menu);
         button->setProperty(BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY, true);
         button->update();
         QObject::connect(&context_menu, &QMenu::aboutToHide, button, [button] {
@@ -1416,14 +1382,13 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         }
         extract_item_properties(clicked_item);
 
-        auto* menu = context_menu_for_selected_item();
+        auto* menu = context_menu_for_selected_item(*dropdown);
         if (!menu)
             return true;
-        report_context_menu_item();
 
         // NB: The context menu is parented to the dropdown. Otherwise, Qt complains that the context menu's parent does
         //     not match the current topmost popup.
-        auto& context_menu = replace_context_menu(m_context_menu, *dropdown, *menu);
+        auto& context_menu = replace_context_menu(m_context_menu, *menu);
         QObject::connect(&context_menu, &QMenu::triggered, dropdown, [dropdown] {
             dropdown->close();
         });
@@ -1465,10 +1430,13 @@ BookmarksBarContainer::BookmarksBarContainer(WindowToolbar& toolbar, QWidget& pa
 {
     setObjectName("LadybirdBookmarksBarContainer");
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-#if defined(AK_OS_MACOS) || defined(LADYBIRD_QT_USE_RHI_WIDGET)
-    // The web view is native on these presentation paths, so the bar that can overlay it must also be native.
+#if defined(AK_OS_MACOS)
+    // The web view is native on macOS, so the bar that can overlay it must also be native.
     setAttribute(Qt::WA_DontCreateNativeAncestors);
     setAttribute(Qt::WA_NativeWindow);
+#elif defined(USE_DIRECTX)
+    // The bar can overlay the page, so it is shown in a layer above it.
+    new FloatingSurfaceLayer(*this, nullptr, 0);
 #endif
 
     m_bar = new BookmarksBar(this);
@@ -1669,6 +1637,8 @@ bool BookmarksBarContainer::event(QEvent* event)
 {
     if (event->type() == QEvent::PaletteChange)
         m_bar->update_chrome_style();
+    if (event->type() == QEvent::FontChange)
+        m_bar->rebuild();
     return QWidget::event(event);
 }
 

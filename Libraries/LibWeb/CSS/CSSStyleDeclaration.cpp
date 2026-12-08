@@ -7,7 +7,6 @@
 
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/CSS/CSSStyleDeclaration.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -42,13 +41,11 @@ Bindings::RustInterfaceCell& CSSStyleDeclaration::ensure_owner()
     return *m_rust_owner;
 }
 
-extern "C" JSObject* web_rust_bindings_wrap(JSVM*, void* realm, u16 interface_name, void* cell);
-
-GC::Ref<JS::HostObject> CSSStyleDeclaration::create_wrapper(JS::Realm& realm)
+Bindings::RustInterfaceCell* CSSStyleDeclaration::rust_interface_owner(Bindings::InterfaceName& interface_name)
 {
     auto& owner = ensure_owner();
-    auto* wrapper = web_rust_bindings_wrap(JS::HostABI::vm_to_abi(realm.vm()), &realm, to_underlying(m_rust_owner_interface_name), &owner);
-    return as<JS::HostObject>(*JS::HostABI::object_from_abi(wrapper));
+    interface_name = m_rust_owner_interface_name;
+    return &owner;
 }
 
 void CSSStyleDeclaration::prepare_to_update_style_attribute()

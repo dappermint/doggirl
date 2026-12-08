@@ -25,7 +25,6 @@
 #include <LibWeb/CSS/FontFaceSnapshot.h>
 #include <LibWeb/CSS/RustDescriptorBlock.h>
 #include <LibWeb/CSS/StyleValues/ComputationContext.h>
-#include <LibWeb/WebIDL/Buffers.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::CSS {
@@ -38,10 +37,12 @@ class FontFaceState final : public RefCounted<FontFaceState>
     , public Weakable<FontFaceState> {
 
 public:
-    using FontFaceSource = FlattenVariant<Variant<Utf16String>, WebIDL::BufferSourceVariant>;
+    // NB: A BinaryData source is the copy of the bytes it holds that the bindings get, which fails if there is not
+    //     enough memory for it.
+    using FontFaceSource = Variant<Utf16String, ErrorOr<ByteBuffer>>;
 
-    [[nodiscard]] static GC::Ref<FontFace> create_for_constructor(JS::Object&, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors);
-    [[nodiscard]] static NonnullRefPtr<FontFaceState> create_css_connected(JS::Realm&, u64 rule_identity, StyleSheetState&);
+    [[nodiscard]] static GC::Ref<FontFace> create_for_constructor(HTML::EnvironmentSettingsObject&, Utf16String family, FontFaceSource source, Bindings::FontFaceDescriptors const& descriptors);
+    [[nodiscard]] static NonnullRefPtr<FontFaceState> create_css_connected(HTML::EnvironmentSettingsObject&, u64 rule_identity, StyleSheetState&);
     ~FontFaceState();
     FontFace& cssom_font_face() const;
     void visit_edges(GC::Cell::Visitor&);
@@ -82,10 +83,14 @@ public:
     }
 
     [[nodiscard]] double size_adjust() const { return m_size_adjust; }
+    [[nodiscard]] Gfx::FontMetricsOverrides const& metrics_overrides() const { return m_metrics_overrides; }
+    [[nodiscard]] Gfx::ShapeFeatures const& feature_settings() const { return m_feature_settings; }
+    [[nodiscard]] Gfx::FontVariationSettings const& variation_settings() const { return m_variation_settings; }
 
     // Whether the font-weight descriptor is auto, which takes the weight range of the font file in place of the
     // range the matching key carries.
     [[nodiscard]] bool weight_descriptor_is_auto() const { return m_weight_descriptor_is_auto; }
+    [[nodiscard]] Optional<float> width_descriptor() const { return m_width_descriptor; }
 
     bool should_be_registered_with_font_computer() const;
 
@@ -124,7 +129,6 @@ public:
 private:
     explicit FontFaceState(GC::Ref<HTML::EnvironmentSettingsObject>);
 
-    JS::Object& task_global_object() const;
     void reject_status_promise(WebIDL::Exception);
     void did_load(RefPtr<Gfx::Typeface const>);
     void did_finish_loading_in_containing_sets(bool succeeded);
@@ -149,7 +153,11 @@ private:
 
     FontWeightRange m_cached_weight_range { 400, 400 };
     bool m_weight_descriptor_is_auto { true };
+    Optional<float> m_width_descriptor;
     double m_size_adjust { 1 };
+    Gfx::FontMetricsOverrides m_metrics_overrides;
+    Gfx::ShapeFeatures m_feature_settings;
+    Gfx::FontVariationSettings m_variation_settings;
     int m_cached_slope { 0 };
     int m_cached_width { 100 };
     GC::Ptr<FontLoader> m_font_loader;

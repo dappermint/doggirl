@@ -8,8 +8,11 @@
 #include <LibFetch/Fetch/Engine/EngineCommand.h>
 #include <LibFetch/Fetch/Engine/EngineEvent.h>
 #include <LibFetch/Fetch/Fetching/NetworkObserverHooks.h>
+#include <LibFetch/Fetch/Infrastructure/FetchControlBlock.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibIPC/Transport.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -42,7 +45,9 @@ TEST_CASE(commands_round_trip_their_payloads)
     modified_request.cookie = "a=b";
     modified_request.body = MUST(ByteBuffer::copy("modified"sv.bytes()));
     commands.append(Command::ResolveNetworkInterception { .fetch_id = FetchId(10), .continuation_id = ContinuationId(11), .decision = move(modified_request) });
-    commands.append(Command::TransportControl { .transport_id = TransportId(8), .operation = Command::TransportControl::ReleaseNavigationHoldUpTo { .byte_count = 4096 } });
+    commands.append(Command::TransportControl { .transport_id = TransportId(8), .operation = Command::TransportControl::ReleaseNavigationHold {} });
+    auto service_worker_response = Web::Fetch::Infrastructure::Response::create();
+    commands.append(Command::ResolveHandleFetch { .fetch_id = FetchId(12), .continuation_id = ContinuationId(13), .response = service_worker_response });
 
     Vector<u64> seen_ids;
     for (auto& command : commands) {
@@ -71,14 +76,19 @@ TEST_CASE(commands_round_trip_their_payloads)
                 EXPECT_EQ(modified.body->bytes(), "modified"sv.bytes());
                 seen_ids.append(resolve.fetch_id.value());
             },
+            [&](Command::ResolveHandleFetch const& resolve) {
+                EXPECT_EQ(resolve.continuation_id, ContinuationId(13));
+                EXPECT_EQ(resolve.response.ptr(), service_worker_response.ptr());
+                seen_ids.append(resolve.fetch_id.value());
+            },
             [&](Command::TransportControl const& control) {
-                EXPECT_EQ(control.operation.get<Command::TransportControl::ReleaseNavigationHoldUpTo>().byte_count, 4096u);
+                EXPECT(control.operation.has<Command::TransportControl::ReleaseNavigationHold>());
                 seen_ids.append(control.transport_id.value());
             },
             [&](Command::NavigationBodyAdopted const&) { FAIL("no navigation body was adopted"); },
             [&](Command::AdoptNetworkTransport const&) { FAIL("no transport was posted"); });
     }
-    EXPECT_EQ(seen_ids, (Vector<u64> { 2, 3, 4, 5, 7, 10, 8 }));
+    EXPECT_EQ(seen_ids, (Vector<u64> { 2, 3, 4, 5, 7, 10, 8, 12 }));
 }
 
 static bool peer_has_hung_up(IPC::Transport& transport)
@@ -233,6 +243,7 @@ TEST_CASE(events_round_trip_their_payloads)
                 .navigable_id = Web::HTML::CrossProcessId { .namespace_id = 5, .local_id = 6 },
                 .navigation_id = "navigation"_string,
                 .time_origin = 7.5,
+                .time_origin_timestamp = 7.25,
                 .timing_seed = { .start_time = 8, .redirect_start_time = 9, .redirect_end_time = 10, .post_redirect_start_time = 11, .final_service_worker_start_time = 0, .server_timing_headers = { "total;dur=1"_string }, .render_blocking = true },
                 .network_phases = FetchNetworkPhases {
                     .final_connection_timing_info = move(observed_connection_timing_info),
@@ -255,8 +266,12 @@ TEST_CASE(events_round_trip_their_payloads)
             },
         },
     });
+    auto request_for_service_worker = Web::Fetch::Infrastructure::Request::create();
+    auto fetch_params_of_handle_fetch = Web::Fetch::Infrastructure::FetchParams::create({}, Web::Fetch::Infrastructure::FetchControlBlock::create(), Web::Fetch::Infrastructure::Request::create(), Web::Fetch::Infrastructure::FetchTimingInfo::create(), make_ref_counted<Web::LoaderConfigSnapshot>(Web::LoaderConfig { .user_agent = {}, .site_compatibility = make_ref_counted<Web::SharedSiteCompatibilityData>(Web::SiteCompatibilityData {}), .preferred_languages = {} }));
+    events.append(Event::HandleFetch { .continuation_id = ContinuationId(22), .request = request_for_service_worker, .fetch_params = fetch_params_of_handle_fetch });
     events.append(Event::FetchEnded {});
 
+    Vector<u64> seen_handle_fetch_offers;
     Vector<u64> seen_ids;
     bool seen_network_phases = false;
     bool seen_violation_report = false;
@@ -367,6 +382,7 @@ TEST_CASE(events_round_trip_their_payloads)
                 EXPECT_EQ(request.navigable_id, (Web::HTML::CrossProcessId { .namespace_id = 5, .local_id = 6 }));
                 EXPECT_EQ(request.navigation_id, "navigation"sv);
                 EXPECT_EQ(request.time_origin, 7.5);
+                EXPECT_EQ(request.time_origin_timestamp, 7.25);
                 EXPECT_EQ(request.timing_seed.start_time, 8);
                 EXPECT_EQ(request.timing_seed.redirect_start_time, 9);
                 EXPECT_EQ(request.timing_seed.redirect_end_time, 10);
@@ -411,8 +427,14 @@ TEST_CASE(events_round_trip_their_payloads)
                 EXPECT_EQ(client.policy_index, 2u);
                 seen_violation_report = true;
             },
+            [&](Event::HandleFetch const& offer) {
+                EXPECT_EQ(offer.request.ptr(), request_for_service_worker.ptr());
+                EXPECT_EQ(offer.fetch_params.ptr(), fetch_params_of_handle_fetch.ptr());
+                seen_handle_fetch_offers.append(offer.continuation_id.value());
+            },
             [&](Event::FetchEnded const&) { seen_fetch_end = true; });
     }
+    EXPECT_EQ(seen_handle_fetch_offers, (Vector<u64> { 22 }));
     EXPECT_EQ(seen_ids, (Vector<u64> { 2, 3, 4, 5, 6 }));
     EXPECT(seen_network_phases);
     EXPECT(seen_violation_report);
@@ -421,6 +443,23 @@ TEST_CASE(events_round_trip_their_payloads)
     EXPECT_EQ(seen_network_request_ids, (Vector<u64> { 8, 9, 10, 11 }));
     EXPECT_EQ(seen_fetch_activities, (Vector<StringView> { "before request sent"sv, "response started"sv, "auth required"sv, "request updated"sv, "response completed"sv, "failed"sv }));
     EXPECT_EQ(seen_interceptions, (Vector<u64> { 20, 21 }));
+}
+
+TEST_CASE(the_fetch_timings_have_the_time_origin_timestamp_of_the_observed_request)
+{
+    auto timing_info = Web::Fetch::Infrastructure::FetchTimingInfo::create();
+    auto request = Web::Fetch::Infrastructure::Request::create();
+    request->set_url(URL::Parser::basic_parse("https://example.com/observed"sv).release_value());
+    auto observed = Web::Fetch::Fetching::observed_request(request, timing_info);
+    auto timings = Web::WebDriver::BiDi::get_the_fetch_timings(observed, timing_info, 0);
+    EXPECT_EQ(timings.get_double_with_precision_loss("timeOrigin"sv), 0);
+
+    observed.time_origin = 5;
+    observed.time_origin_timestamp = 1234.5;
+    timing_info->set_start_time(7);
+    timings = Web::WebDriver::BiDi::get_the_fetch_timings(observed, timing_info, 0);
+    EXPECT_EQ(timings.get_double_with_precision_loss("timeOrigin"sv), 1234.5);
+    EXPECT_EQ(timings.get_double_with_precision_loss("requestTime"sv), 2);
 }
 
 TEST_CASE(an_observed_request_keeps_the_headers_and_timing_it_was_made_with)

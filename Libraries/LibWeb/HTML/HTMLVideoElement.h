@@ -53,7 +53,7 @@ public:
     };
     Representation current_representation() const;
 
-    GC::Ref<WebIDL::Promise> request_picture_in_picture();
+    void request_picture_in_picture(GC::Ref<WebIDL::Promise>);
     // Whether requestPictureInPicture() would enter Picture-in-Picture if it were given a user activation.
     bool can_enter_picture_in_picture() const;
 
@@ -69,18 +69,13 @@ public:
     void for_each_visual_clone(Function<void(HTMLVideoElement&)> const&) const;
     void clear_visual_clones();
 
-    GC::Ref<VideoPlaybackQuality> get_video_playback_quality();
-
     WebIDL::UnsignedLong request_video_frame_callback(GC::Ref<WebIDL::CallbackType>);
     void cancel_video_frame_callback(WebIDL::UnsignedLong handle);
     bool has_video_frame_request_callbacks() const { return !m_list_of_video_frame_request_callbacks.is_empty(); }
     void run_the_video_frame_request_callbacks(HighResolutionTime::DOMHighResTimeStamp now);
+    // NB: Whether a callback being run is at the index, and its callback, which is null if it was canceled.
+    bool running_video_frame_request_callback(size_t index, GC::Ptr<WebIDL::CallbackType>& callback) const;
     virtual void request_rendering_update_for_video_frame_callbacks() override;
-
-    WebIDL::CallbackType* onenterpictureinpicture();
-    void set_onenterpictureinpicture(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onleavepictureinpicture();
-    void set_onleavepictureinpicture(WebIDL::CallbackType*);
 
 private:
     explicit HTMLVideoElement(DOM::RustMadePrefix);

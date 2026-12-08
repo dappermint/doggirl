@@ -47,8 +47,6 @@ public:
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
     bool currently_delays_the_load_event() const;
 
-    bool content_navigable_has_session_history_entry_and_ready_for_navigation() const;
-
     ReplicatedContainerState replicated_container_state();
     bool suppresses_viewport_scrolling() const { return m_suppresses_viewport_scrolling; }
 
@@ -83,9 +81,9 @@ protected:
 
     void set_potentially_delays_the_load_event(bool value);
 
-private:
     virtual void finalize() override;
 
+private:
     static void finish_destroying_the_child_navigable(Navigable&);
 
     void report_stats_displayed(bool);
@@ -93,6 +91,7 @@ private:
 
     bool m_suppresses_viewport_scrolling { false };
     bool m_potentially_delays_the_load_event { true };
+    bool m_content_navigable_may_be_restored { false };
 
     struct ReportedContentNavigableViewport {
         DevicePixelRect rect;

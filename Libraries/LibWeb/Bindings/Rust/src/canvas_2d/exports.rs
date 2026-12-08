@@ -12,11 +12,15 @@ use core::ptr::NonNull;
 
 use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpace};
 use libgfx_rust::{IntRect, IntSize};
+use libjs_rust::api::Vm;
 
 use super::canvas::Canvas;
 use super::context::{ContextParameters, ContextState, Offscreen, OnScreen, RenderingContext2D};
 use crate::bindings::conversions::CppInterface;
+use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, allocate, cell_into_abi};
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::canvas_draw_image::CanvasImageSource;
 use crate::html::canvas_pattern::read_back_current_video_frame;
 use crate::html::canvas_rendering_context2d_settings::{CanvasColorType, CanvasRenderingContext2DSettings};
@@ -51,10 +55,8 @@ fn with_context<R>(context: &InterfaceCell, function: impl FnOnce(&ContextState)
 ///
 /// The pointers of the arguments are what [`ContextCreationArguments`] describes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_canvas_2d_context_create(
-    vm: &libjs_rust::api::Vm,
-    arguments: &ContextCreationArguments,
-) -> *mut c_void {
+pub unsafe extern "C" fn web_canvas_2d_context_create(arguments: &ContextCreationArguments) -> *mut c_void {
+    let vm = libjs_rust::api::Vm::of_this_thread();
     let canvas = Canvas {
         cell: NonNull::new(arguments.canvas).expect("C++ passes the canvas"),
         host: NonNull::new(arguments.canvas_host).expect("C++ passes the canvas"),
@@ -208,12 +210,18 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// `video` must be a live wrapper of an HTMLVideoElement, and `out_frame` an Optional<Gfx::DecodedImageFrame>.
+/// `video` must be the start of the cell of a live HTMLVideoElement, and `out_frame` an Optional<Gfx::DecodedImageFrame>.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_canvas_2d_read_back_video_frame(video: *mut c_void, out_frame: *mut c_void) -> bool {
-    let video = NonNull::new(video.cast::<libjs_rust::api::Object>()).expect("C++ passes the video");
-    // SAFETY: The caller passes a live wrapper of an HTMLVideoElement.
-    let video = unsafe { CppInterface::from_wrapper(libjs_rust::api::Gc::from_non_null(video)) };
+pub unsafe extern "C" fn web_canvas_2d_read_back_video_frame(
+    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
+    video: NonNull<c_void>,
+    out_frame: *mut c_void,
+) -> bool {
+    let vm = Vm::of_this_thread();
+    // NB: The video is only read through its wrapper in the principal realm of the settings object.
+    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
+    // SAFETY: Guaranteed by the caller.
+    let video = unsafe { CppInterface::from_wrapper(wrap_wrappable_in_realm(vm, realm, video)) };
     // NB: The colors of a video can be outside the gamut of sRGB, so the frame is read back in the widest color space of
     //     a canvas.
     let Some(frame) = read_back_current_video_frame(video, ColorSpace::DisplayP3) else {

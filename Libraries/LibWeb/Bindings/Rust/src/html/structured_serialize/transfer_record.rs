@@ -8,15 +8,14 @@
 //! https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer
 
 use core::cell::RefCell;
-use core::ffi::{c_int, c_void};
-use core::ptr::NonNull;
+use core::ffi::c_void;
 
 use libjs_rust::api::{
-    ArrayBuffer, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, SharedStorePin, Trace, Vm,
-    into_raw_descriptor, lifeline_into_raw_descriptor,
+    DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, NO_DESCRIPTOR, RawDescriptor, SharedStorePin,
+    Trace, Vm, into_raw_descriptor, lifeline_into_raw_descriptor,
 };
 
-use super::cpp::{OwnedSerializedTransferRecord, SerializedTransferRecord, objects_into_abi};
+use super::cpp::{OwnedSerializedTransferRecord, SerializedTransferRecord, SharedArrayBufferSideTable};
 use super::message_record::{MessageRecord, SharedMemory};
 use super::transfer_data_holder::TransferPayload;
 use libipc_rust::wire::File;
@@ -24,15 +23,14 @@ use libipc_rust::{DecodeError, Decoder, EncodeError, Encoder};
 use libjs_rust::api::{AsSharedMemory, lifeline_from_raw_descriptor, owned_from_raw_descriptor, raw_descriptor};
 
 unsafe extern "C" {
-    fn web_structured_serialize_validate_shared_memory(descriptor: c_int, size: usize) -> bool;
+    fn web_structured_serialize_validate_shared_memory(descriptor: RawDescriptor, size: usize) -> bool;
     fn web_structured_serialize_transfer_record_create(
         bytes: ak::Span<'_, u8>,
-        array_buffers: *const *mut c_void,
-        array_buffer_count: usize,
-        descriptors: *const c_int,
+        side_table: *mut c_void,
+        descriptors: *const RawDescriptor,
         sizes: *const usize,
         shared_memory_count: usize,
-        shared_store_lifeline: c_int,
+        shared_store_lifeline: RawDescriptor,
         holders: *const *mut c_void,
         holder_count: usize,
     ) -> *mut c_void;
@@ -42,25 +40,26 @@ unsafe extern "C" {
         receive: unsafe extern "C" fn(
             *mut c_void,
             ak::Span<'_, u8>,
-            *const *mut c_void,
-            usize,
-            *const c_int,
+            *const c_void,
+            *const RawDescriptor,
             *const usize,
             usize,
-            c_int,
+            RawDescriptor,
         ),
         append_holder: unsafe extern "C" fn(*mut c_void, *mut c_void),
     );
 }
 
 /// The descriptor as what the record encodes, which takes it over.
-fn file_from_raw_descriptor(raw: c_int) -> File {
+fn file_from_raw_descriptor(raw: RawDescriptor) -> File {
     #[cfg(unix)]
     // SAFETY: The caller hands the descriptor over.
     let descriptor = unsafe { std::os::fd::FromRawFd::from_raw_fd(raw) };
     #[cfg(windows)]
     // SAFETY: The caller hands the descriptor over.
-    let descriptor = unsafe { libipc_rust::transport_windows::OwnedDescriptor::from_raw(raw) };
+    let descriptor = libipc_rust::transport_windows::OwnedDescriptor::from(unsafe {
+        <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(raw)
+    });
     File(descriptor)
 }
 
@@ -125,7 +124,7 @@ impl PortMessage {
             #[cfg(unix)]
             let raw = std::os::fd::IntoRawFd::into_raw_fd(descriptor);
             #[cfg(windows)]
-            let raw = descriptor.into_raw();
+            let raw = std::os::windows::io::IntoRawHandle::into_raw_handle(std::fs::File::from(descriptor));
             // SAFETY: File hands its descriptor over to the shared-memory owner.
             let memory = SharedMemory {
                 descriptor: unsafe { owned_from_raw_descriptor(raw) },
@@ -153,7 +152,7 @@ impl PortMessage {
                 #[cfg(unix)]
                 let raw = std::os::fd::IntoRawFd::into_raw_fd(descriptor);
                 #[cfg(windows)]
-                let raw = descriptor.into_raw();
+                let raw = std::os::windows::io::IntoRawHandle::into_raw_handle(std::fs::File::from(descriptor));
                 // SAFETY: File hands its descriptor over to the lifeline.
                 SharedStorePin::Lifeline(unsafe { lifeline_from_raw_descriptor(raw) })
             });
@@ -194,7 +193,7 @@ impl TransferRecord {
     pub(crate) fn into_cpp(record: TransferRecordRef, vm: &Vm) -> OwnedSerializedTransferRecord {
         DeferGc::scope(vm, |_defer_gc| {
             let mut message = record.serialized.replace(None).expect("a record is handed over once");
-            let buffers = objects_into_abi(&message.shared_array_buffers);
+            let side_table = SharedArrayBufferSideTable::into_raw(&message.shared_array_buffers);
             let (descriptors, sizes): (Vec<_>, Vec<_>) = core::mem::take(&mut message.shared_memory)
                 .into_iter()
                 .map(|memory| (into_raw_descriptor(memory.descriptor), memory.size))
@@ -203,20 +202,18 @@ impl TransferRecord {
                 .shared_store_pin
                 .take()
                 .and_then(SharedStorePin::into_lifeline)
-                .map_or(-1, lifeline_into_raw_descriptor);
+                .map_or(NO_DESCRIPTOR, lifeline_into_raw_descriptor);
             let holders: Vec<_> = record
                 .data_holders
                 .borrow_mut()
                 .drain(..)
                 .map(TransferPayload::into_cpp)
                 .collect();
-            // SAFETY: The call borrows bytes and live buffers, and takes every descriptor and holder. GC remains
-            //         deferred until the C++ carrier roots the buffer aliases.
+            // SAFETY: The call borrows the bytes, and takes the side table and every descriptor and holder.
             unsafe {
                 OwnedSerializedTransferRecord::from_raw(web_structured_serialize_transfer_record_create(
                     ak::Span::new(&message.bytes),
-                    buffers.as_ptr(),
-                    buffers.len(),
+                    side_table,
                     descriptors.as_ptr(),
                     sizes.as_ptr(),
                     descriptors.len(),
@@ -276,12 +273,11 @@ impl TransferRecord {
         unsafe extern "C" fn receive(
             context: *mut c_void,
             bytes: ak::Span<'_, u8>,
-            buffers: *const *mut c_void,
-            buffer_count: usize,
-            descriptors: *const c_int,
+            side_table: *const c_void,
+            descriptors: *const RawDescriptor,
             sizes: *const usize,
             shared_memory_count: usize,
-            shared_store_lifeline: c_int,
+            shared_store_lifeline: RawDescriptor,
         ) {
             // SAFETY: from_cpp() lends the state under its allocation's deferral, and C++ lends every input slice.
             let received = unsafe { &mut *context.cast::<Received<'_>>() };
@@ -298,15 +294,10 @@ impl TransferRecord {
                     shared_store_lifeline,
                 )
             };
-            message.shared_array_buffers = unsafe { ak::slice_from_raw_parts(buffers, buffer_count) }
-                .iter()
-                .map(|&buffer| {
-                    // SAFETY: C++ lends live ArrayBuffers while the collector is deferred.
-                    unsafe {
-                        Gc::from_non_null(NonNull::new(buffer.cast::<ArrayBuffer>()).expect("C++ lends a buffer"))
-                    }
-                })
-                .collect();
+            // SAFETY: C++ lends the side table of the record, which keeps its buffers alive.
+            if let Some(side_table) = unsafe { SharedArrayBufferSideTable::from_raw(side_table) } {
+                message.shared_array_buffers = side_table.buffers().collect();
+            }
             received.message = Some(message);
         }
 

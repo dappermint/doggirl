@@ -34,6 +34,8 @@ pub(crate) enum LayoutChange {
     SetNeedsFullLayoutTreeUpdate,
     /// See [`LayoutNodeArena::forces_parallel_layout`].
     ForceParallelLayout,
+    /// See [`LayoutNodeArena::verifies_reused_layouts`].
+    VerifyReusedLayouts,
     /// Loads filled faces into the font cascades of these addresses in place, so the styles naming them stay as they
     /// are: the boxes whose text renders in one of them lay out again.
     RelayoutUsersOfFontLists {
@@ -190,9 +192,10 @@ impl LayoutChange {
     pub(crate) fn row_write(&self) -> crate::render_state::RowWrite {
         use crate::render_state::RowWrite;
         match self {
-            Self::InvalidateSearchableText | Self::RecordLastSuccessfulPositionOptions | Self::ForceParallelLayout => {
-                RowWrite::None
-            }
+            Self::InvalidateSearchableText
+            | Self::RecordLastSuccessfulPositionOptions
+            | Self::ForceParallelLayout
+            | Self::VerifyReusedLayouts => RowWrite::None,
             Self::StyleNodeChanged { .. } => RowWrite::Identities,
             Self::SetNodeFlag { flag, .. } if *flag as u32 & NodeFlag::IDENTITY != 0 => RowWrite::Identities,
             Self::SetNodeStyle { .. } => RowWrite::NamedStyles,
@@ -253,13 +256,14 @@ impl LayoutChange {
     /// host's task, whose tables are not safe to read beside it.
     pub(crate) fn apply_owing(self, arena: &mut LayoutNodeArena) -> HostWorkDue {
         arena.queue_box_presence();
-        self.apply(arena);
-        OwedHostWork::default().resolve(arena)
+        let host_work = OwedHostWork::default();
+        self.apply(arena, HostCalls(&host_work));
+        host_work.resolve(arena)
     }
 
     /// Applies the change to `arena`, the arena of the document it was queued for. A node freed since then has nothing
     /// left to change.
-    pub(crate) fn apply(self, arena: &mut LayoutNodeArena) {
+    fn apply(self, arena: &mut LayoutNodeArena, host_calls: HostCalls<'_>) {
         match self {
             Self::SetNeedsLayoutUpdate { node } => {
                 if arena.slot_is_live(node) {
@@ -272,6 +276,7 @@ impl LayoutChange {
             } => arena.mark_element_for_relayout_after_style_change(element, rebuilds_layout_tree),
             Self::SetNeedsFullLayoutTreeUpdate => arena.set_needs_full_layout_tree_update(true),
             Self::ForceParallelLayout => arena.force_parallel_layout(),
+            Self::VerifyReusedLayouts => arena.verify_reused_layouts(),
             Self::RelayoutUsersOfFontLists { font_lists } => arena.relayout_users_of_font_lists(&font_lists),
             Self::MarkBox { target, marks } => marks.apply(arena, target),
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
@@ -351,11 +356,21 @@ impl LayoutChange {
                 arena.set_node_needs_compositor_animation_frame(node, kind, value);
             }
             Self::SetNodeStyle { node, record, payloads } => {
+                let previous_record = arena.slot_is_live(node).then(|| arena.node_style_record(node));
                 if arena.slot_is_live(node) && arena.node_style_record_is_derived(node) {
                     arena.install_style_record_in_place_of_derived_style(node, record, payloads);
                 } else {
                     let previous_payloads = arena.slot_is_live(node).then(|| arena.data(node).style.get());
                     arena.install_style_record(node, record, payloads, previous_payloads);
+                }
+                if let Some(previous_record) = previous_record {
+                    arena.install_host_style_in_rows_sharing_dom_node_with(
+                        host_calls,
+                        node,
+                        previous_record,
+                        record,
+                        payloads,
+                    );
                 }
             }
             Self::PinBoundBoxStyleRecordForDetachment {
@@ -567,6 +582,12 @@ pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &Document
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_force_parallel_layout(host: &DocumentHost) {
     queue(host, LayoutChange::ForceParallelLayout);
+}
+
+/// See [`LayoutNodeArena::verifies_reused_layouts`].
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_verify_reused_layouts(host: &DocumentHost) {
+    queue(host, LayoutChange::VerifyReusedLayouts);
 }
 
 #[unsafe(no_mangle)]
@@ -820,7 +841,9 @@ mod tests {
         arena
             .free_subtree(freed)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-        LayoutChange::SetNeedsLayoutUpdate { node: freed }.apply(&mut arena);
+        LayoutChange::SetNeedsLayoutUpdate { node: freed }
+            .apply_owing(&mut arena)
+            .pay(&crate::stage::MainThread::for_test());
         assert!(!arena.slot_is_live(freed));
     }
 
@@ -831,7 +854,9 @@ mod tests {
         arena.write_shape(node).set_kind(NodeKind::BlockContainer);
         arena.reset_layout_update_flags_in_subtree(node);
         assert!(!arena.node_needs_layout_update(node));
-        LayoutChange::SetNeedsLayoutUpdate { node }.apply(&mut arena);
+        LayoutChange::SetNeedsLayoutUpdate { node }
+            .apply_owing(&mut arena)
+            .pay(&crate::stage::MainThread::for_test());
         assert!(arena.node_needs_layout_update(node));
         arena
             .free_subtree(node)

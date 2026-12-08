@@ -66,7 +66,7 @@ pub fn raster_settings_hash_by_layer(stack: &LayerStack) -> Vec<ContentHash> {
         viewport_to_raster_transform: FloatMatrix4x4::identity(),
         allows_lcd_text: false,
     };
-    vec![raster_settings.content_hash(); stack.layers.len()]
+    vec![raster_settings.content_hash(); stack.layers().len()]
 }
 
 pub fn effects(opacity: f32, blend_mode: CompositingAndBlendingOperator) -> EffectNodeData {
@@ -243,7 +243,6 @@ pub fn box_sticking_to_top_of_document(document: SpatialNodeIndex, top: f32, hei
         height: 600.0,
     };
     sticky_data.containing_block_region = FloatRect::new(0.0, 0.0, 800.0, 2000.0);
-    sticky_data.needs_parent_offset_adjustment = true;
     sticky_data.inset_top = Some(0.0);
     sticky_data
 }

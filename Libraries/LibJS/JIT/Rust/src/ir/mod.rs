@@ -153,6 +153,9 @@ pub enum BranchCondition {
     /// object of a generator or of an async function (and no async
     /// generator)?
     GeneratorObject,
+    /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
+    /// object?
+    ProxyObject,
     /// The input is the `Repr::Pointer` of an object: is it an array whose
     /// prototype is the realm's `%Array.prototype%`, and do that and
     /// `%Object.prototype%` have no indexed properties and nothing that may
@@ -651,11 +654,20 @@ define_ops! {
         /// native functions. Other callees go through the `Generic` slow path.
         /// `inlined_frame_bytes`, `stores_operands` and the inputs are like
         /// `CallDirect`'s, but always with the `this` value.
+        ///
+        /// With `through_call`, the callee is the call feedback's
+        /// `Function.prototype.call`, which forwards the call to its `this`
+        /// value: the node calls the forwarded call's `NativeCallTarget`
+        /// instead, with argument 0 (or undefined) as the `this` value and
+        /// the other arguments. Checks before the node exit unless the callee
+        /// is `Function.prototype.call` and its `this` value the target. It
+        /// always has inputs, and never stores operands.
         CallNative {
             executable: u32,
             pc: u32,
             inlined_frame_bytes: u32,
             stores_operands: bool,
+            through_call: bool,
         },
         /// The `GetById` or `GetLength` (for the getter) or `PutById` (for the
         /// setter) at `pc` of `executable`, whose checks established that the
@@ -663,6 +675,10 @@ define_ops! {
         /// `target`: calls it like `CallNative` calls its target, with input 0
         /// as the `this` value and input 1 (for the setter) as the argument.
         /// The value is the getter's result (for the setter, its result too).
+        ///
+        /// In an inlined callee, the call runs without the frames of the
+        /// inlined calls it is in, with `inlined_frame_bytes` like
+        /// `CallDirect`'s.
         CallNativeAccessor {
             executable: u32,
             pc: u32,
@@ -670,7 +686,7 @@ define_ops! {
             part: AccessorPart,
             target: NativeCallTarget,
         },
-        /// The running frame's passed argument count, as an int32 value.
+        /// The running frame's passed argument count, as a `Repr::Int32`.
         ArgumentCount,
         /// The raw pointer in `field` of the running frame's execution context,
         /// as a `Repr::Pointer`. Nodes take the parts of the execution context
@@ -682,8 +698,8 @@ define_ops! {
             field: FrameField,
         },
         /// `arguments[i]` of the running frame's arguments object, which was
-        /// never created, for the index value in input 0: the argument slot
-        /// `arguments_base + i`. Exits unless the index is an int32 within the
+        /// never created, for the `Repr::Int32` index in input 0: the argument
+        /// slot `arguments_base + i`. Exits unless the index is within the
         /// passed arguments.
         LoadArgument {
             arguments_base: u32,
@@ -758,8 +774,9 @@ define_ops! {
         CheckUint32IsInt32,
         /// The length of the typed array at the `Repr::Pointer` input 0, as a
         /// `Repr::Int32`, or 0 if its data is not cached (because its buffer is
-        /// detached or resizable) or its length does not fit in 32 bits: how
-        /// many elements `LoadElementAt` and `StoreElementAt` may access.
+        /// detached or resizable), and at most 2^31, which no int32 index
+        /// reaches: how many elements `LoadElementAt` and `StoreElementAt`
+        /// may access, compared with the index as unsigned.
         LoadTypedArrayLength,
         /// The cached offset of the typed array at the `Repr::Pointer` input 0
         /// within the primitive storage cage, as a `Repr::Pointer`. It may be

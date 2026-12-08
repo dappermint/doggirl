@@ -14,10 +14,10 @@ ErrorOr<void> IPC::encode(Encoder& encoder, Web::FinalizeCrossDocumentNavigation
     TRY(encoder.encode(parameters.navigable_id));
     TRY(encoder.encode(parameters.history_entry));
     TRY(encoder.encode(parameters.navigation_id));
-    TRY(encoder.encode(parameters.history_handling));
     TRY(encoder.encode(parameters.user_involvement));
     TRY(encoder.encode(parameters.environment_id));
     TRY(encoder.encode(parameters.document_id));
+    TRY(encoder.encode(parameters.iframe_element_referrer_policy));
     return {};
 }
 
@@ -26,12 +26,12 @@ ErrorOr<Web::FinalizeCrossDocumentNavigationHistoryOperationParameters> IPC::dec
 {
     return Web::FinalizeCrossDocumentNavigationHistoryOperationParameters {
         .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
-        .history_entry = TRY(decoder.decode<Web::HTML::PendingSessionHistoryEntryDescriptor>()),
+        .history_entry = TRY(decoder.decode<Optional<Web::HTML::PendingSessionHistoryEntryDescriptor>>()),
         .navigation_id = TRY(decoder.decode<Utf16String>()),
-        .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
-        .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
+        .user_involvement = TRY(decoder.decode<Optional<Web::HTML::UserNavigationInvolvement>>()),
         .environment_id = TRY(decoder.decode<Optional<Web::HTML::EnvironmentId>>()),
         .document_id = TRY(decoder.decode<Optional<Web::HTML::CrossProcessId>>()),
+        .iframe_element_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
     };
 }
 
@@ -39,6 +39,8 @@ template<>
 ErrorOr<void> IPC::encode(Encoder& encoder, Web::ReloadHistoryOperationParameters const& parameters)
 {
     TRY(encoder.encode(parameters.navigable_id));
+    TRY(encoder.encode(parameters.entry));
+    TRY(encoder.encode(parameters.navigation_api_state));
     TRY(encoder.encode(parameters.user_involvement));
     return {};
 }
@@ -48,6 +50,8 @@ ErrorOr<Web::ReloadHistoryOperationParameters> IPC::decode(Decoder& decoder)
 {
     return Web::ReloadHistoryOperationParameters {
         .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
+        .entry = TRY(decoder.decode<Web::HTML::SessionHistoryEntryIdentity>()),
+        .navigation_api_state = TRY(decoder.decode<Optional<Web::HTML::StorageSerializationRecord>>()),
         .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
     };
 }
@@ -116,7 +120,6 @@ ErrorOr<Web::ResumeTraverseHistoryOperationParameters> IPC::decode(Decoder& deco
 template<>
 ErrorOr<void> IPC::encode(Encoder& encoder, Web::NavigableCreationHistoryOperationParameters const& parameters)
 {
-    TRY(encoder.encode(parameters.parent_navigable_id));
     TRY(encoder.encode(parameters.navigable_id));
     return {};
 }
@@ -125,7 +128,6 @@ template<>
 ErrorOr<Web::NavigableCreationHistoryOperationParameters> IPC::decode(Decoder& decoder)
 {
     return Web::NavigableCreationHistoryOperationParameters {
-        .parent_navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
         .navigable_id = TRY(decoder.decode<Web::HTML::CrossProcessId>()),
     };
 }
@@ -174,6 +176,18 @@ ErrorOr<Web::FinalizeSameDocumentNavigationHistoryOperationParameters> IPC::deco
         .history_handling = TRY(decoder.decode<Web::HTML::HistoryHandlingBehavior>()),
         .user_involvement = TRY(decoder.decode<Web::HTML::UserNavigationInvolvement>()),
     };
+}
+
+template<>
+ErrorOr<void> IPC::encode(Encoder&, Web::NavigationAPITraversalRejected const&)
+{
+    return {};
+}
+
+template<>
+ErrorOr<Web::NavigationAPITraversalRejected> IPC::decode(Decoder&)
+{
+    return Web::NavigationAPITraversalRejected {};
 }
 
 template<>

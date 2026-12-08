@@ -9,9 +9,9 @@
 #include <AK/Badge.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -25,8 +25,8 @@
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
-class WEB_API Navigable : public JS::Cell {
-    GC_CELL(Navigable, JS::Cell);
+class WEB_API Navigable : public GC::Cell {
+    GC_CELL(Navigable, GC::Cell);
 
 public:
     virtual ~Navigable() override;
@@ -100,7 +100,6 @@ public:
     Optional<Utf16FlyString> container_name() const;
     ReferrerPolicy::ReferrerPolicy container_iframe_referrer_policy() const { return container_state().iframe_referrer_policy; }
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const = 0;
     virtual bool delays_the_load_event_of_its_container() const = 0;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#currently-focused-area-of-a-top-level-traversable

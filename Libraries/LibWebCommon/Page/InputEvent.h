@@ -99,6 +99,13 @@ constexpr double wheel_tick_120ths_from_pixel_delta(double pixel_delta, WheelDel
     return pixel_delta * (tick_120ths_per_tick / pixels_per_notch);
 }
 
+// A step of a mouse wheel with the platform's control key held zooms the browser instead of scrolling, once the page
+// has not canceled its wheel event. A touchpad's precise scrolling scrolls, with that key held or not.
+constexpr bool wheel_step_zooms_the_browser(u32 modifiers, WheelDeltaPrecision precision)
+{
+    return (modifiers & Web::UIEvents::Mod_PlatformCtrl) != 0 && precision == WheelDeltaPrecision::Discrete;
+}
+
 // Input that scrolls with a gesture, such as a touchpad, reports whether the user is still making that gesture,
 // whether a flick has handed the scrolling over to momentum, and when it ends.
 enum class ScrollGesturePhase : u8 {
@@ -192,6 +199,10 @@ struct WEBCOMMON_API MouseEvent {
     Optional<Web::ScrollbarDraggedByCompositor> scrollbar_dragged_by_compositor {};
     PointerInputData pointer_data {};
     Optional<WheelGestureMark> wheel_gesture_mark {};
+    // How far a locked pointer moved, in device pixels, which the UI measures. Every event of a locked pointer has one,
+    // and goes to the pointer-lock target of the page that holds the lock, or nowhere once that lock ended, but for the
+    // release of a button, which the page still hears of.
+    Optional<Gfx::FloatPoint> locked_pointer_movement {};
 };
 
 struct WEBCOMMON_API PinchEvent {

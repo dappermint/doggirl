@@ -610,6 +610,8 @@ pub(crate) fn node_creates_block_formatting_context(
         // "If the list item is a block container: the marker box is a block container"
         || data.kind.get() == NodeKind::ListItemMarkerBox
         || has_flag(data, NodeFlag::UsesButtonLayout)
+        // NB: A select lays out its internal shadow tree on its own, so that it can center its label in its block size.
+        || has_element_fact(data, ElementFact::IsHtmlSelectElement)
         // https://www.w3.org/TR/CSS22/visuren.html#floats
         // "The border box of a table, a block-level replaced element, or an element in the normal flow that establishes
         // a new block formatting context [...] must not overlap the margin box of any floats in the same block
@@ -683,6 +685,20 @@ pub(crate) fn construction_facts_name_replaced_element(construction_facts: u32) 
     construction_facts & (fact::IS_HTML_INPUT_ELEMENT | fact::IS_HTML_PROGRESS_OR_METER_ELEMENT) != 0
 }
 
+/// The [`ElementFact`]s of the principal box of an element whose published construction facts are `construction_facts`.
+pub(crate) fn construction_element_facts(construction_facts: u32) -> u8 {
+    use crate::css::style::bridge::element_construction_fact as fact;
+    if construction_facts & fact::IS_HTML_SELECT_ELEMENT != 0 {
+        ElementFact::IsHtmlSelectElement as u8
+    } else {
+        0
+    }
+}
+
+pub(crate) fn has_element_fact(data: &NodeData, fact: ElementFact) -> bool {
+    data.element_facts.get() & fact as u8 != 0
+}
+
 /// The flags a row of `kind` is built with, from its node's published construction facts.
 pub(crate) fn construction_flags(kind: NodeKind, is_anonymous: bool, construction_facts: u32) -> u32 {
     use crate::css::style::bridge::element_construction_fact as fact;
@@ -708,6 +724,10 @@ pub(crate) fn construction_flags(kind: NodeKind, is_anonymous: bool, constructio
         (NodeFlag::UsesButtonLayout, has(fact::USES_BUTTON_LAYOUT)),
         (NodeFlag::IsEditingHost, has(fact::IS_EDITING_HOST)),
         (NodeFlag::IsBody, has(fact::IS_BODY)),
+        (
+            NodeFlag::ProducesLineBoxFragmentWhenEmpty,
+            has(fact::IS_TEXT_INPUT_INNER_EDITOR),
+        ),
     ]
     .into_iter()
     .filter(|(_, is_set)| *is_set)
@@ -1194,16 +1214,9 @@ impl<'pass> NodeFacts<'pass> {
         self.is_html_input_element() && self.replaced_content().applies_middle_ellipsis
     }
 
-    /// Whether the box is a select element's own box. Its kind is that of any box with its display type, so only the
-    /// element's construction facts tell it apart, and reading them takes a lookup in the style store.
+    /// Whether the box is a select element's own box.
     pub(crate) fn is_select_box(&self) -> bool {
-        use crate::css::style::bridge::element_construction_fact;
-        let arena = self.pass.arena();
-        arena.dom_node_style_node(self.node).is_some_and(|element| {
-            arena.with_style_store(|engine| engine.element_construction_facts(element))
-                & element_construction_fact::IS_HTML_SELECT_ELEMENT
-                != 0
-        })
+        has_element_fact(self.data(), ElementFact::IsHtmlSelectElement)
     }
 
     pub(crate) fn is_range_input_box(&self) -> bool {
@@ -1558,6 +1571,21 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn node_has_size_containment(&self) -> bool {
         node_style_view(self.data()).is_some_and(style_has_size_containment)
+    }
+
+    // https://drafts.csswg.org/css-contain-2/#containment-layout
+    // "Giving an element layout containment has no effect if [...] its inner display type is not flow or flow-root
+    //  [and] its principal box is an internal table box other than table-cell, or [...] an internal ruby box or a
+    //  non-atomic inline-level box."
+    // NB: Only boxes that run a formatting context ask, so non-atomic inline boxes never get here.
+    pub(crate) fn node_has_layout_containment(&self) -> bool {
+        let style = *self.style();
+        let display = style.display();
+        if display.is_internal_table() && !display.is_table_cell() {
+            return false;
+        }
+        style.box_values().layout_containment
+            || style.content_visibility() == crate::css::css_enums::content_visibility::AUTO
     }
 
     // https://drafts.csswg.org/css-contain-2/#containment-inline-size

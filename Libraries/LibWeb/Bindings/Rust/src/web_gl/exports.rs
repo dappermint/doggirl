@@ -10,7 +10,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Realm, Vm};
+use libjs_rust::api::Vm;
 
 use super::canvas::Canvas;
 use super::context_loss::{
@@ -27,7 +27,7 @@ use super::web_gl_rendering_context_base::WebGLContextAttributes;
 use crate::bindings::interface::{InterfaceCell, allocate, cell_into_abi};
 
 /// Mirrors `Web::WebGL::ContextAttributes`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct ContextAttributes {
     alpha: bool,
@@ -87,10 +87,8 @@ impl From<WebGLContextAttributes> for ContextAttributes {
 #[repr(C)]
 pub struct ContextCreationArguments {
     is_webgl2: bool,
-    realm: Gc<Realm>,
     canvas: *mut c_void,
     canvas_host: *mut c_void,
-    canvas_is_offscreen: bool,
     context_attributes: ContextAttributes,
 }
 
@@ -106,6 +104,7 @@ pub(super) fn create_remote_context(
             width: drawing_buffer_dimension(width),
             height: drawing_buffer_dimension(height),
         },
+        alpha: context_attributes.alpha,
         depth: context_attributes.depth,
         stencil: context_attributes.stencil,
         antialias: context_attributes.antialias,
@@ -126,14 +125,15 @@ fn with_context<R>(context: &InterfaceCell, function: impl FnOnce(&ContextState)
 ///
 /// The pointers are the live VM and what [`ContextCreationArguments`] describes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_webgl_context_create(vm: &Vm, arguments: &ContextCreationArguments) -> *mut c_void {
-    let realm = arguments.realm;
+pub unsafe extern "C" fn web_webgl_context_create(arguments: &ContextCreationArguments) -> *mut c_void {
+    let vm = Vm::of_this_thread();
 
     let canvas = Canvas {
         cell: NonNull::new(arguments.canvas).expect("C++ passes the canvas"),
         host: NonNull::new(arguments.canvas_host).expect("C++ passes the canvas"),
-        is_offscreen: arguments.canvas_is_offscreen,
     };
+    // NB: The context is of the relevant realm of its canvas, the realm of the canvas's relevant settings object.
+    let realm = canvas.relevant_realm().expect("the canvas has a relevant realm");
     let version = if arguments.is_webgl2 {
         WebGLVersion::WebGL2
     } else {
@@ -198,7 +198,7 @@ pub extern "C" fn web_webgl_context_set_size(context: &InterfaceCell, width: i32
     with_context(context, |context| {
         context
             .proxy
-            .set_size(drawing_buffer_dimension(width), drawing_buffer_dimension(height));
+            .set_drawing_buffer_size(drawing_buffer_dimension(width), drawing_buffer_dimension(height));
     });
 }
 
@@ -231,35 +231,13 @@ pub extern "C" fn web_webgl_context_read_back_drawing_buffer(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_lose_contexts_of_this_thread(vm: &Vm) {
+pub extern "C" fn web_webgl_lose_contexts_of_this_thread() {
+    let vm = Vm::of_this_thread();
     lose_contexts_of_this_thread(vm);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_restore_contexts_of_this_thread(vm: &Vm) {
+pub extern "C" fn web_webgl_restore_contexts_of_this_thread() {
+    let vm = Vm::of_this_thread();
     restore_contexts_of_this_thread(vm);
-}
-
-/// Converts the options of getContext() to the dictionary, and answers true with the exception that the conversion
-/// threw.
-#[cfg(web_idl_bindings)]
-#[unsafe(no_mangle)]
-pub extern "C" fn web_webgl_context_attributes_from_value(
-    vm: &Vm,
-    value: libjs_rust::api::Value,
-    out_context_attributes: &mut ContextAttributes,
-    out_exception: &mut u64,
-) -> bool {
-    use crate::bindings::conversions::FromJs;
-
-    match WebGLContextAttributes::from_js(vm, value) {
-        Ok(context_attributes) => {
-            *out_context_attributes = context_attributes.into();
-            false
-        }
-        Err(throw) => {
-            *out_exception = throw.value().to_raw();
-            true
-        }
-    }
 }

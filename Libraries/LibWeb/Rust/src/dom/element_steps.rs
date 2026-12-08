@@ -66,6 +66,7 @@ use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
 use crate::html::map;
+use crate::html::marquee;
 use crate::html::meta;
 use crate::html::option;
 use crate::html::output;
@@ -464,7 +465,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&form::PAYLOAD)
             .with_attribute_change_steps(form::attribute_change_steps)
-            .with_insertion_steps(form::insertion_steps),
+            .with_insertion_steps(form::insertion_steps)
+            .with_removing_steps(form::removing_steps),
     ),
     (
         NodeClassId::HTMLFrameSetElement,
@@ -504,7 +506,14 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_insertion_steps(map::insertion_steps)
             .with_removing_steps(map::removing_steps),
     ),
-    (NodeClassId::HTMLMarqueeElement, html::MARQUEE),
+    (
+        NodeClassId::HTMLMarqueeElement,
+        html::MARQUEE
+            .with_payload(&marquee::PAYLOAD)
+            .with_insertion_steps(marquee::insertion_steps)
+            .with_removing_steps(marquee::removing_steps)
+            .with_attribute_change_steps(marquee::attribute_change_steps),
+    ),
     (
         NodeClassId::HTMLAudioElement,
         ElementSteps::box_kind(ElementBoxKind::Audio),
@@ -583,7 +592,8 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(source::attribute_change_steps)
             .with_insertion_steps(source::insertion_steps)
             .with_removing_steps(source::removing_steps)
-            .with_moving_steps(source::moving_steps),
+            .with_moving_steps(source::moving_steps)
+            .with_adopting_steps(source::adopting_steps),
     ),
     (
         NodeClassId::HTMLSummaryElement,

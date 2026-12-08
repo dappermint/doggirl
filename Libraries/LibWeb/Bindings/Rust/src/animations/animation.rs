@@ -32,7 +32,8 @@ use super::animation_playback_event::{
 use super::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
 use super::document_timeline::document_of_realm;
 use crate::bindings::conversions::ToJs;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent, current_high_resolution_time};
 use crate::bindings::interface::{
     Inherits, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi, with_temporary_execution_context,
 };
@@ -40,6 +41,7 @@ use crate::bindings::promise::{
     TaskSource, WebIdlPromise, create_promise, mark_promise_as_handled, queue_a_global_task,
     reject_promise_with_exception, resolve_promise,
 };
+use crate::bindings::world_value::promise_for_world_of_call;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::css::css_animation::CSSAnimation;
 use crate::css::css_keyword_value::CSSKeywordValue;
@@ -56,10 +58,9 @@ unsafe extern "C" {
         pseudo_element: u8,
         scope: StyleUpdateScope,
     );
-    fn web_animation_realm_of_element(element: *mut c_void) -> *mut c_void;
+    fn web_animation_settings_object_of_element(element: *mut c_void) -> *mut c_void;
     fn web_animation_absolutize_style_value(document: *mut c_void, value: *const c_void) -> *const c_void;
-    fn web_animation_realm_of_document(document: *mut c_void) -> *mut c_void;
-    fn web_animation_current_high_resolution_time(realm: *mut c_void) -> f64;
+    fn web_animation_settings_object_of_document(document: *mut c_void) -> *mut c_void;
     fn web_animation_append_pending_playback_event(
         document: *mut c_void,
         animation: *const c_void,
@@ -166,30 +167,15 @@ pub(crate) fn effect_timing_changed(animation: &AnimationRecordRef) {
 
 /// The realm of the host's `DOM::Element`'s node document's relevant global object.
 pub(crate) fn realm_of_element(element: NonNull<c_void>) -> Gc<Realm> {
-    // SAFETY: The element is live, and the host returns the live realm of its document.
-    unsafe {
-        Gc::from_non_null(
-            NonNull::new(web_animation_realm_of_element(element.as_ptr()).cast::<Realm>())
-                .expect("an element's document has a relevant realm"),
-        )
-    }
+    // SAFETY: The element is live, and the host returns the live relevant settings object of its document.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_animation_settings_object_of_element(element.as_ptr())) }
+        .realm()
 }
 
 fn realm_of_document(document: NonNull<c_void>) -> Gc<Realm> {
-    // SAFETY: The document is live, and the host returns its live relevant realm.
-    unsafe {
-        Gc::from_non_null(
-            NonNull::new(web_animation_realm_of_document(document.as_ptr()).cast::<Realm>())
-                .expect("a document has a relevant realm"),
-        )
-    }
-}
-
-/// https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
-/// Of the global object of the realm.
-fn current_high_resolution_time(realm: Gc<Realm>) -> f64 {
-    // SAFETY: The realm is live.
-    unsafe { web_animation_current_high_resolution_time(realm.as_ptr().cast()) }
+    // SAFETY: The document is live, and the host returns its live relevant settings object.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_animation_settings_object_of_document(document.as_ptr())) }
+        .realm()
 }
 
 // NB: A remove event is created in the realm of the document whose replaced animations are removed, which is the
@@ -752,7 +738,7 @@ impl Animation {
     // https://www.w3.org/TR/web-animations-1/#dom-animation-ready
     pub(crate) fn ready(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
         update_style_if_needed(&self.record);
-        Ok(self.current_ready_promise(cx.vm()))
+        Ok(promise_for_world_of_call(cx, self.current_ready_promise(cx.vm())))
     }
 
     // https://www.w3.org/TR/web-animations-1/#dom-animation-finished
@@ -775,7 +761,7 @@ impl Animation {
                 timeline.set_style_sampling_override(previous_override);
             }
         }
-        Ok(self.current_finished_promise(cx.vm()))
+        Ok(promise_for_world_of_call(cx, self.current_finished_promise(cx.vm())))
     }
 
     /// Settles a promise of the animation, as a procedure asked.
@@ -1052,16 +1038,18 @@ pub(crate) fn parse_timeline_range_edge(
     }
 }
 
-/// The realm of the object of the animation, or null where it has none.
+/// The settings object of the realm of the object of the animation, or null where it has none.
 ///
 /// # Safety
 ///
 /// `animation` must be an animation the host holds a reference to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_animation_object_realm(animation: *const c_void) -> *mut c_void {
+pub unsafe extern "C" fn web_animation_object_settings_object(animation: *const c_void) -> *mut c_void {
     // SAFETY: Guaranteed by the caller.
     let animation = unsafe { AnimationRecordRef::retained_from_host(animation) };
-    existing_animation_object(&animation).map_or(core::ptr::null_mut(), |object| object.realm.as_ptr().cast())
+    existing_animation_object(&animation).map_or(core::ptr::null_mut(), |object| {
+        settings_object_of_realm(Vm::of_this_thread(), object.realm).as_ptr()
+    })
 }
 
 /// The bytes of the object of the animation and of the object of its associated effect, or zero where the animation has
@@ -1082,9 +1070,10 @@ pub unsafe extern "C" fn web_animation_object_memory_size(animation: *const c_vo
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, and `effect` an effect the host performs.
+/// and `effect` an effect the host performs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_animation_perform_object_effect(vm: &Vm, effect: &HostEffect) {
+pub unsafe extern "C" fn web_animation_perform_object_effect(effect: &HostEffect) {
+    let vm = Vm::of_this_thread();
     // SAFETY: The effect names an animation the host holds a reference to.
     let animation = unsafe { AnimationRecordRef::retained_from_host(effect.animation.as_ptr().cast()) };
     // NB: Only an animation with an object has promises script can observe, and hears its playback events.
@@ -1204,17 +1193,17 @@ pub struct PendingAnimationEventHost {
 ///
 /// # Safety
 ///
-/// `vm` must be the live VM, `document` a live document and `animations` what it knows of animations, which only
+/// `document` must be a live document and `animations` what it knows of animations, which only
 /// dispatching an event may reach again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_animation_dispatch_pending_animation_events(
-    vm: &Vm,
     document: NonNull<c_void>,
     animations: NonNull<c_void>,
     tree_order: unsafe extern "C" fn(first: *mut c_void, second: *mut c_void) -> i32,
     host: &PendingAnimationEventHost,
     dispatch_css_events: bool,
 ) {
+    let vm = Vm::of_this_thread();
     use libweb_rust::web_animations::{PendingAnimationEventKind, take_pending_animation_events_to_dispatch};
     // 4. Let events to dispatch be a copy of doc’s pending animation event queue.
     // 5. Clear doc’s pending animation event queue.

@@ -19,6 +19,7 @@
 #include <LibWeb/HTML/AnimatedBitmapDecodedImageData.h>
 #include <LibWeb/HTML/BitmapDecodedImageData.h>
 #include <LibWeb/HTML/DecodedImageData.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
@@ -77,15 +78,15 @@ GC::Ref<SharedResourceRequest> SharedResourceRequest::create_from_image_response
         if (on_body_read)
             on_body_read->function()();
     });
-    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, JS::Value) {
+    auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_request, on_body_read), [](auto& weak_request, auto& on_body_read, Streams::StreamError) {
         if (auto request = weak_request.ptr())
             request->handle_failed_fetch();
         if (on_body_read)
             on_body_read->function()();
     });
 
-    auto& realm = HTML::relevant_realm(document);
-    body.fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+    auto& settings_object = HTML::relevant_settings_object(document);
+    body.fully_read(settings_object, process_body, process_body_error, GC::Ref { settings_object });
     return request;
 }
 
@@ -117,7 +118,7 @@ void SharedResourceRequest::remove_from_document()
         shared_resource_requests.remove(it);
 }
 
-void SharedResourceRequest::visit_edges(JS::Cell::Visitor& visitor)
+void SharedResourceRequest::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_fetch_controller);
@@ -161,7 +162,7 @@ void SharedResourceRequest::set_fetch_controller(GC::Ptr<Fetch::Infrastructure::
 
 void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::Request> request)
 {
-    auto& realm = HTML::relevant_realm(*m_document);
+    auto& settings_object = HTML::relevant_settings_object(*m_document);
     VERIFY(needs_fetching());
 
     if (!ResourceLoader::is_initialized()) {
@@ -171,7 +172,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
 
     GC::Weak weak_this { *this };
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
-    fetch_algorithms_input.process_response = GC::create_function<void(GC::Ref<Fetch::Infrastructure::ResponseView>)>(GC::Heap::the(), GC::captures(weak_this, realm, request), [](auto& weak_this, auto& realm, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+    fetch_algorithms_input.process_response = GC::create_function<void(GC::Ref<Fetch::Infrastructure::ResponseView>)>(GC::Heap::the(), GC::captures(weak_this, settings_object, request), [](auto& weak_this, auto& settings_object, auto& request, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
         auto self = weak_this.ptr();
         if (!self)
             return;
@@ -195,7 +196,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
                 self->m_image_mime_type = extracted_mime_type->essence();
             self->handle_successful_fetch(response->url().value_or(request->url()), is_svg_image ? IsSVGImage::Yes : IsSVGImage::No, move(data), image_data_is_cors_cross_origin);
         });
-        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, JS::Value) {
+        auto process_body_error = GC::create_function(GC::Heap::the(), GC::captures(weak_this), [](auto& weak_this, Streams::StreamError) {
             auto self = weak_this.ptr();
             if (!self)
                 return;
@@ -214,13 +215,13 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
             //     holding back the failure.
             auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
             auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](JS::Value) { });
-            (void)response->body()->incrementally_read(realm, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { realm.global_object() });
+            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+            (void)response->body()->incrementally_read(settings_object, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { settings_object });
             self->handle_failed_fetch();
             return;
         }
 
-        response->body()->fully_read(realm, process_body, process_body_error, GC::Ref { realm.global_object() });
+        response->body()->fully_read(settings_object, process_body, process_body_error, GC::Ref { settings_object });
     });
 
     m_state = State::Fetching;
@@ -232,7 +233,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
         m_load_event_delayer.emplace(*m_document);
 
     auto fetch_controller = Fetch::Fetching::fetch(
-        realm,
+        settings_object,
         request,
         Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
@@ -314,6 +315,20 @@ void SharedResourceRequest::remove_callbacks(u64 id)
         m_load_event_delayer.clear();
 }
 
+// The size an image is decoded at first: that of the viewport, which a raster image is seldom drawn larger than. Its draws
+// have it decoded at a larger size where they need one.
+static Optional<Gfx::IntSize> ideal_size_for_first_decode_in(DOM::Document const& document)
+{
+    auto navigable = document.navigable();
+    auto const* local_navigable = navigable ? as_if<LocalNavigable>(*navigable) : nullptr;
+    if (!local_navigable)
+        return {};
+    auto viewport_size = local_navigable->viewport_size_in_device_pixels();
+    if (viewport_size.is_empty())
+        return {};
+    return viewport_size;
+}
+
 void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, IsSVGImage is_svg_image, ByteBuffer data, bool image_data_is_cors_cross_origin)
 {
     begin_rendering_pending_operation(this, *m_document, RenderingPendingReason::ImageDecodes);
@@ -346,11 +361,15 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
     if (auto sniffed_type = MimeSniff::Resource::sniff(data, { .sniffing_context = MimeSniff::SniffingContext::Image }); sniffed_type.is_image())
         m_image_mime_type = sniffed_type.essence();
 
+    // NB: Nothing tells the document of an SVG image how large it draws its images, so they are decoded at full size.
+    bool may_decode_at_reduced_sizes = !m_document->is_decoded_svg();
+    auto ideal_size = may_decode_at_reduced_sizes ? ideal_size_for_first_decode_in(*m_document) : Optional<Gfx::IntSize> {};
+
     // NB: Keeping the encoded data lets the decoded image data discard its frame while it is not in use. The decode
     //     request copies the bytes before it returns, so the handler can own the buffer they are read from.
     auto encoded_data = make<ByteBuffer>(move(data));
     auto encoded_bytes = encoded_data->bytes();
-    auto handle_successful_bitmap_decode = [strong_this = GC::Root(*this), image_data_is_cors_cross_origin, encoded_data = move(encoded_data)](Web::Platform::DecodedImage& result) mutable -> ErrorOr<void> {
+    auto handle_successful_bitmap_decode = [strong_this = GC::Root(*this), image_data_is_cors_cross_origin, may_decode_at_reduced_sizes, encoded_data = move(encoded_data)](Web::Platform::DecodedImage& result) mutable -> ErrorOr<void> {
         if (result.session_id != 0) {
             // Streaming animated decode: create AnimatedBitmapDecodedImageData.
             auto first_frame = Gfx::DecodedImageFrame::create(*result.frames.first().bitmap, result.color_space);
@@ -370,11 +389,11 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
             Vector<BitmapDecodedImageData::Frame> frames;
             for (auto& frame : result.frames) {
                 frames.append(BitmapDecodedImageData::Frame {
-                    .frame = TRY(Gfx::DecodedImageFrame::create(*frame.bitmap, result.color_space)),
+                    .frame = TRY(Gfx::DecodedImageFrame::create(*frame.bitmap, result.color_space, move(result.gain_map))),
                     .duration = static_cast<int>(frame.duration),
                 });
             }
-            strong_this->m_image_data = BitmapDecodedImageData::create(move(frames), result.loop_count, result.is_animated, move(*encoded_data)).release_value_but_fixme_should_propagate_errors();
+            strong_this->m_image_data = BitmapDecodedImageData::create(move(frames), result.loop_count, result.is_animated, move(*encoded_data), result.natural_size, may_decode_at_reduced_sizes && result.can_decode_at_reduced_sizes).release_value_but_fixme_should_propagate_errors();
         }
         strong_this->m_image_data->set_is_cors_cross_origin(image_data_is_cors_cross_origin);
         strong_this->handle_successful_resource_load();
@@ -385,7 +404,7 @@ void SharedResourceRequest::handle_successful_fetch(URL::URL const& url_string, 
         strong_this->handle_failed_fetch();
     };
 
-    (void)Web::Platform::ImageCodecPlugin::the().decode_image(encoded_bytes, move(handle_successful_bitmap_decode), move(handle_failed_decode));
+    (void)Web::Platform::ImageCodecPlugin::the().decode_image(encoded_bytes, ideal_size, move(handle_successful_bitmap_decode), move(handle_failed_decode));
 }
 
 void SharedResourceRequest::handle_failed_fetch()
@@ -447,6 +466,11 @@ bool SharedResourceRequest::needs_fetching() const
 bool SharedResourceRequest::is_fetching() const
 {
     return m_state == State::Fetching;
+}
+
+bool SharedResourceRequest::is_stopped() const
+{
+    return m_state == State::Stopped;
 }
 
 }

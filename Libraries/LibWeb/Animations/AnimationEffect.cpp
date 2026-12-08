@@ -5,8 +5,6 @@
  */
 
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -74,8 +72,6 @@ extern "C" {
 void web_animation_effect_visit_host_cells(RustFFI::AnimationEffectCell const*, void* visitor);
 void web_animation_effect_set_target(RustFFI::AnimationEffectCell const*, DOM::Element*, bool update);
 void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const*, RustFFI::KeyframeSet const*);
-DOM::Element* web_animation_element_of_wrapper(JSObject*);
-JSObject* web_animation_wrap_element(void* realm, DOM::Element*);
 }
 
 void EffectRef::visit_edges(GC::Cell::Visitor& visitor) const
@@ -125,23 +121,6 @@ void web_animation_effect_set_keyframe_set(RustFFI::AnimationEffectCell const* r
     if (auto* target = effect.target())
         CSS::record_attr_names_read_by_keyframes(*target, effect.keyframe_set());
     effect.invalidate();
-}
-
-DOM::Element* web_animation_element_of_wrapper(JSObject* wrapper)
-{
-    return Bindings::impl_from<DOM::Element>(JS::HostABI::object_from_abi(wrapper));
-}
-
-static JSObject* wrap_in_realm(void* realm, GC::Ref<Bindings::Wrappable> object)
-{
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
-    auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(js_realm), js_realm, object);
-    return JS::HostABI::object_to_abi(wrapper.ptr());
-}
-
-JSObject* web_animation_wrap_element(void* realm, DOM::Element* element)
-{
-    return wrap_in_realm(realm, *element);
 }
 
 AnimationUpdateContext::~AnimationUpdateContext()

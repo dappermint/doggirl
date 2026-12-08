@@ -11,6 +11,7 @@
 #include <LibCore/CrashHandler.h>
 #include <LibCore/Environment.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/InheritedHandles.h>
 #include <LibCore/LocalServer.h>
 #include <LibCore/Platform/TaskRole.h>
 #include <LibCore/Platform/ThreadQoS.h>
@@ -22,6 +23,7 @@
 #include <LibCrypto/OpenSSL.h>
 #include <LibCrypto/OpenSSLForward.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibGC/Heap.h>
 #include <LibGfx/Font/SystemFallbackFonts.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibIPC/TransportHandle.h>
@@ -236,10 +238,18 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-render"sv));
 
+#if defined(AK_OS_WINDOWS)
+    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+        (void)crash_report.release_value().release();
+    }
+#else
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
             warnln("Could not install crash report handler: {}", result.error());
     }
+#endif
 
     if (wait_for_debugger) {
         Core::Process::wait_for_debugger_and_break();
@@ -291,12 +301,12 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     auto& agent = Web::HTML::surrounding_agent();
     agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
     // See initialize_process() and ladybird_main() for what keeps this true.
-    Web::Bindings::main_thread_vm().heap().set_outermost_event_loop_turn_holds_no_cells(true);
+    GC::Heap::the().set_outermost_event_loop_turn_holds_no_cells(true);
     if (stats_log)
-        Web::Bindings::main_thread_vm().heap().enable_stats();
+        GC::Heap::the().enable_stats();
 
     if (log_all_js_exceptions) {
-        JS::set_log_all_js_exceptions(true);
+        Web::Bindings::set_log_all_javascript_exceptions(true);
     }
 
     // WebRTC and Web Audio encode and convert audio through FFmpeg, whose libraries load before the sandbox would keep
@@ -310,7 +320,7 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     auto webcontent_client = TRY(IPC::take_over_accepted_client_from_system_server<WebContent::ConnectionFromClient>(mach_server_name, enable_test_mode));
 
-    auto& heap = Web::Bindings::main_thread_vm().heap();
+    auto& heap = GC::Heap::the();
     webcontent_client->on_request_server_connection = [&heap](auto const& handle, auto client_id, auto const& top_level_site) {
         if (auto result = connect_to_resource_loader(heap, handle, client_id, top_level_site); result.is_error())
             dbgln("Failed to connect to resource loader: {}", result.error());

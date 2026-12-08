@@ -171,11 +171,26 @@ CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_
     m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
         DATABASE_SYNCHRONIZATION_TIMER,
         [this]() {
-            for (auto const& it : m_transient_storage.take_dirty_cookies())
-                m_persisted_storage->insert_cookie(it.value);
+            // A write that fails, e.g. while another process holds the database's lock, leaves its cookie and the ones
+            // not yet written dirty, and the expired cookies in the database, for the next synchronization to try
+            // again. Each write would wait out the busy timeout, so this one stops at the first failure.
+            bool write_failed = false;
+            for (auto& [key, cookie] : m_transient_storage.take_dirty_cookies()) {
+                if (!write_failed) {
+                    auto result = m_persisted_storage->insert_cookie(cookie);
+                    if (!result.is_error())
+                        continue;
+                    dbgln("Failed to save cookies: {}", result.error());
+                    write_failed = true;
+                }
+                m_transient_storage.restore_dirty_cookie(move(key), move(cookie));
+            }
 
             auto now = m_transient_storage.purge_expired_cookies();
-            m_persisted_storage->database->execute_statement(m_persisted_storage->statements.expire_cookie, {}, now);
+            if (write_failed)
+                return;
+            if (auto result = m_persisted_storage->database->try_execute_statement(m_persisted_storage->statements.expire_cookie, {}, now); result.is_error())
+                dbgln("Failed to delete expired cookies: {}", result.error());
         });
     m_persisted_storage->synchronization_timer->start();
 }
@@ -356,7 +371,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
 
     // 13. If the request-uri does not denote a "secure" connection (as defined by the user agent), and the cookie's
     //     secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-    if (cookie.secure && url.scheme() != "https"sv)
+    if (cookie.secure && !HTTP::Cookie::denotes_secure_connection(url))
         return;
 
     // 14. If the cookie-attribute-list contains an attribute with an attribute-name of "HttpOnly", set the cookie's
@@ -371,7 +386,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
     // 16. If the cookie's secure-only-flag is false, and the request-uri does not denote a "secure" connection, then
     //     abort this algorithm and ignore the cookie entirely if the cookie store contains one or more cookies that
     //     meet all of the following criteria:
-    if (!cookie.secure && url.scheme() != "https"sv) {
+    if (!cookie.secure && !HTTP::Cookie::denotes_secure_connection(url)) {
         auto ignore_cookie = false;
 
         m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie const& old_cookie) {
@@ -470,7 +485,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
             return;
 
         // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path", and the cookie's path is /.
-        if (parsed_cookie.path.has_value() && parsed_cookie.path != "/"sv)
+        if (parsed_cookie.path != "/"sv)
             return;
     }
 
@@ -758,6 +773,12 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
         send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie_for_notification) } } }, cookie_value_changed);
 }
 
+void CookieJar::TransientStorage::restore_dirty_cookie(CookieStorageKey key, HTTP::Cookie::Cookie cookie)
+{
+    // A cookie that changed again since it was taken is dirty already, and in its newer state.
+    m_dirty_cookies.ensure(move(key), [&] { return move(cookie); });
+}
+
 Optional<HTTP::Cookie::Cookie const&> CookieJar::TransientStorage::get_cookie(CookieStorageKey const& key)
 {
     return m_cookies.get(key);
@@ -846,9 +867,9 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
     });
 }
 
-void CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)
+ErrorOr<void> CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)
 {
-    database->execute_statement(
+    return database->try_execute_statement(
         statements.insert_cookie,
         {},
         cookie.name,

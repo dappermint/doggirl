@@ -17,17 +17,17 @@ use super::constants::{
     GL_DEPTH24_STENCIL8, GL_DRAW_FRAMEBUFFER, GL_ELEMENT_ARRAY_BUFFER, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER,
     GL_INFO_LOG_LENGTH, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH,
     GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS, GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER, GL_READ_FRAMEBUFFER,
-    GL_RENDERBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP,
-    GL_TEXTURE_CUBE_MAP_NEGATIVE_X, GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
-    GL_TEXTURE_CUBE_MAP_POSITIVE_X, GL_TEXTURE_CUBE_MAP_POSITIVE_Y, GL_TEXTURE_CUBE_MAP_POSITIVE_Z,
-    GL_TRANSFORM_FEEDBACK_BUFFER, GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL,
-    GL_UNPACK_FLIP_Y_WEBGL, GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH,
-    GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_VERTEX_ATTRIB_ARRAY_POINTER,
-    GL_VERTEX_SHADER,
+    GL_RENDERBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP_NEGATIVE_X,
+    GL_TEXTURE_CUBE_MAP_NEGATIVE_Y, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z, GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+    GL_TEXTURE_CUBE_MAP_POSITIVE_Y, GL_TEXTURE_CUBE_MAP_POSITIVE_Z, GL_TEXTURE0, GL_TRANSFORM_FEEDBACK_BUFFER,
+    GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT, GL_UNPACK_COLORSPACE_CONVERSION_WEBGL, GL_UNPACK_FLIP_Y_WEBGL,
+    GL_UNPACK_IMAGE_HEIGHT, GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_IMAGES,
+    GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_VERTEX_ATTRIB_ARRAY_POINTER, GL_VERTEX_SHADER,
 };
 use super::gl_string::{utf8_bytes, utf16_string_from_gl_string};
 use super::state::{
-    Binding, ContextState, RenderingContext, Version, VertexAttribValueType, WebGLVersion, drawing_buffer_dimension,
+    Binding, ContextState, RenderingContext, TextureTargets, Version, VertexAttribPointerKind, VertexAttribValueType,
+    WebGLVersion, drawing_buffer_dimension,
 };
 use super::types::Float32List;
 use super::web_gl_active_info::WebGLActiveInfo;
@@ -162,6 +162,11 @@ impl<V: Version> RenderingContext<V> {
     }
 
     pub(crate) fn active_texture(&self, _: &mut CallContext, texture: u32) -> WebIdlResult<()> {
+        // NB: GL rejects a texture unit that doesn't exist, and keeps the active one.
+        let unit = texture.wrapping_sub(GL_TEXTURE0);
+        if unit < self.max_combined_texture_image_units() {
+            self.active_texture_unit.set(unit);
+        }
         self.proxy.active_texture(texture);
         Ok(())
     }
@@ -241,17 +246,20 @@ impl<V: Version> RenderingContext<V> {
         }
 
         let (binding, kind_of_buffers_at_target) = match target {
-            GL_ARRAY_BUFFER => (&self.array_buffer_binding, BufferKind::OtherData),
-            GL_ELEMENT_ARRAY_BUFFER => (&self.element_array_buffer_binding, BufferKind::ElementArray),
-            // FIXME: A buffer of indices can be bound to COPY_READ_BUFFER and to COPY_WRITE_BUFFER as well.
-            GL_COPY_READ_BUFFER if self.is_webgl2() => (&self.copy_read_buffer_binding, BufferKind::OtherData),
-            GL_COPY_WRITE_BUFFER if self.is_webgl2() => (&self.copy_write_buffer_binding, BufferKind::OtherData),
-            GL_PIXEL_PACK_BUFFER if self.is_webgl2() => (&self.pixel_pack_buffer_binding, BufferKind::OtherData),
-            GL_PIXEL_UNPACK_BUFFER if self.is_webgl2() => (&self.pixel_unpack_buffer_binding, BufferKind::OtherData),
-            GL_TRANSFORM_FEEDBACK_BUFFER if self.is_webgl2() => {
-                (&self.transform_feedback_buffer_binding, BufferKind::OtherData)
+            GL_ARRAY_BUFFER => (Some(&self.array_buffer_binding), BufferKind::OtherData),
+            GL_ELEMENT_ARRAY_BUFFER => (None, BufferKind::ElementArray),
+            // NB: "Binding a buffer with type undefined to the COPY_READ_BUFFER or COPY_WRITE_BUFFER binding points
+            //     will set its type to other data." A buffer that has a type keeps it.
+            GL_COPY_READ_BUFFER if self.is_webgl2() => (Some(&self.copy_read_buffer_binding), BufferKind::OtherData),
+            GL_COPY_WRITE_BUFFER if self.is_webgl2() => (Some(&self.copy_write_buffer_binding), BufferKind::OtherData),
+            GL_PIXEL_PACK_BUFFER if self.is_webgl2() => (Some(&self.pixel_pack_buffer_binding), BufferKind::OtherData),
+            GL_PIXEL_UNPACK_BUFFER if self.is_webgl2() => {
+                (Some(&self.pixel_unpack_buffer_binding), BufferKind::OtherData)
             }
-            GL_UNIFORM_BUFFER if self.is_webgl2() => (&self.uniform_buffer_binding, BufferKind::OtherData),
+            GL_TRANSFORM_FEEDBACK_BUFFER if self.is_webgl2() => {
+                (Some(&self.transform_feedback_buffer_binding), BufferKind::OtherData)
+            }
+            GL_UNIFORM_BUFFER if self.is_webgl2() => (Some(&self.uniform_buffer_binding), BufferKind::OtherData),
             _ => {
                 self.set_error(GL_INVALID_ENUM);
                 return Ok(());
@@ -260,7 +268,10 @@ impl<V: Version> RenderingContext<V> {
         if let Some(buffer) = buffer {
             buffer.was_bound_as(kind_of_buffers_at_target);
         }
-        binding.set(buffer);
+        match binding {
+            Some(binding) => binding.set(buffer),
+            None => self.set_element_array_buffer_binding(buffer),
+        }
 
         self.proxy.bind_buffer(target, buffer_handle);
         Ok(())
@@ -272,6 +283,11 @@ impl<V: Version> RenderingContext<V> {
         target: u32,
         framebuffer: Option<Ref<WebGLFramebuffer>>,
     ) -> WebIdlResult<()> {
+        if !is_valid_framebuffer_binding_target(self.version(), target) {
+            self.set_error(GL_INVALID_ENUM);
+            return Ok(());
+        }
+
         let mut framebuffer_handle = 0;
         if let Some(framebuffer) = framebuffer {
             let Some(handle) = self.handle_of(framebuffer) else {
@@ -281,8 +297,21 @@ impl<V: Version> RenderingContext<V> {
         }
 
         self.proxy.bind_framebuffer(target, framebuffer_handle);
-        self.framebuffer_binding.set(framebuffer);
+        if target != GL_READ_FRAMEBUFFER {
+            self.draw_framebuffer_binding.set(framebuffer);
+        }
+        if target != GL_DRAW_FRAMEBUFFER && self.is_webgl2() {
+            self.read_framebuffer_binding.set(framebuffer);
+        }
         Ok(())
+    }
+
+    /// The framebuffer bound to a target that is valid for is_valid_framebuffer_binding_target().
+    pub(crate) fn framebuffer_binding_at(&self, target: u32) -> Option<Ref<WebGLFramebuffer>> {
+        if target == GL_READ_FRAMEBUFFER {
+            return self.read_framebuffer_binding.get();
+        }
+        self.draw_framebuffer_binding.get()
     }
 
     pub(crate) fn bind_renderbuffer(
@@ -306,7 +335,7 @@ impl<V: Version> RenderingContext<V> {
 
     pub(crate) fn bind_texture(
         &self,
-        _: &mut CallContext,
+        cx: &mut CallContext,
         target: u32,
         texture: Option<Ref<WebGLTexture>>,
     ) -> WebIdlResult<()> {
@@ -318,17 +347,22 @@ impl<V: Version> RenderingContext<V> {
             texture_handle = handle;
         }
 
-        let binding = match target {
-            GL_TEXTURE_2D => &self.texture_binding_2d,
-            GL_TEXTURE_CUBE_MAP => &self.texture_binding_cube_map,
-            GL_TEXTURE_2D_ARRAY if self.is_webgl2() => &self.texture_binding_2d_array,
-            GL_TEXTURE_3D if self.is_webgl2() => &self.texture_binding_3d,
-            _ => {
-                self.set_error(GL_INVALID_ENUM);
+        let Some(units) = self.texture_units(target) else {
+            self.set_error(GL_INVALID_ENUM);
+            return Ok(());
+        };
+
+        // https://registry.khronos.org/OpenGL-Refpages/es3.0/html/glBindTexture.xhtml
+        // "GL_INVALID_OPERATION is generated if texture was previously created with a target that doesn't match that of
+        // target."
+        if let Some(texture) = texture {
+            if texture.target().is_some_and(|first_target| first_target != target) {
+                self.set_error(GL_INVALID_OPERATION);
                 return Ok(());
             }
-        };
-        binding.set(texture);
+            texture.was_bound_to(target);
+        }
+        units.set(cx.vm(), self.active_texture_unit.get(), texture);
 
         self.proxy.bind_texture(target, texture_handle);
         Ok(())
@@ -442,6 +476,9 @@ impl<V: Version> RenderingContext<V> {
         height: i32,
         border: i32,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
         self.proxy
             .copy_tex_image2d(target, level, internalformat, x, y, width, height, border);
         Ok(())
@@ -459,6 +496,9 @@ impl<V: Version> RenderingContext<V> {
         width: i32,
         height: i32,
     ) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Image2D) {
+            return Ok(());
+        }
         self.proxy
             .copy_tex_sub_image2d(target, level, xoffset, yoffset, x, y, width, height);
         Ok(())
@@ -508,7 +548,7 @@ impl<V: Version> RenderingContext<V> {
         Ok(())
     }
 
-    pub(crate) fn delete_buffer(&self, _: &mut CallContext, buffer: Option<Ref<WebGLBuffer>>) -> WebIdlResult<()> {
+    pub(crate) fn delete_buffer(&self, cx: &mut CallContext, buffer: Option<Ref<WebGLBuffer>>) -> WebIdlResult<()> {
         let Some(buffer) = buffer else {
             return Ok(());
         };
@@ -516,6 +556,32 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
         self.proxy.delete_buffers(1, &[handle]);
+
+        // NB: GL unbinds a deleted buffer from the bindings of the context, and from those of the bound vertex array
+        //     object and transform feedback object. Other vertex array objects and transform feedback objects keep
+        //     using it.
+        for binding in [
+            &self.array_buffer_binding,
+            &self.uniform_buffer_binding,
+            &self.copy_read_buffer_binding,
+            &self.copy_write_buffer_binding,
+            &self.transform_feedback_buffer_binding,
+            &self.pixel_pack_buffer_binding,
+            &self.pixel_unpack_buffer_binding,
+        ] {
+            if holds_object(binding, buffer) {
+                binding.set(None);
+            }
+        }
+        if self
+            .element_array_buffer_binding()
+            .is_some_and(|bound| bound.as_ptr() == buffer.as_ptr())
+        {
+            self.set_element_array_buffer_binding(None);
+        }
+        self.attribute_buffer_bindings(|bindings| bindings.unbind(cx.vm(), buffer));
+        self.uniform_buffer_bindings.unbind(cx.vm(), buffer);
+        self.transform_feedback_buffer_bindings(|bindings| bindings.unbind(cx.vm(), buffer));
         Ok(())
     }
 
@@ -532,8 +598,11 @@ impl<V: Version> RenderingContext<V> {
         };
         self.proxy.delete_framebuffers(1, &[handle]);
 
-        if holds_object(&self.framebuffer_binding, framebuffer) {
-            self.framebuffer_binding.set(None);
+        if holds_object(&self.draw_framebuffer_binding, framebuffer) {
+            self.draw_framebuffer_binding.set(None);
+        }
+        if holds_object(&self.read_framebuffer_binding, framebuffer) {
+            self.read_framebuffer_binding.set(None);
         }
         Ok(())
     }
@@ -579,7 +648,7 @@ impl<V: Version> RenderingContext<V> {
         Ok(())
     }
 
-    pub(crate) fn delete_texture(&self, _: &mut CallContext, texture: Option<Ref<WebGLTexture>>) -> WebIdlResult<()> {
+    pub(crate) fn delete_texture(&self, cx: &mut CallContext, texture: Option<Ref<WebGLTexture>>) -> WebIdlResult<()> {
         let Some(texture) = texture else {
             return Ok(());
         };
@@ -588,15 +657,14 @@ impl<V: Version> RenderingContext<V> {
         };
         self.proxy.delete_textures(1, &[handle]);
 
-        for binding in [
-            &self.texture_binding_2d,
-            &self.texture_binding_cube_map,
-            &self.texture_binding_2d_array,
-            &self.texture_binding_3d,
+        // NB: GL unbinds a deleted texture from every texture unit.
+        for units in [
+            &self.texture_2d_units,
+            &self.texture_cube_map_units,
+            &self.texture_2d_array_units,
+            &self.texture_3d_units,
         ] {
-            if holds_object(binding, texture) {
-                binding.set(None);
-            }
+            units.unbind(cx.vm(), texture);
         }
         Ok(())
     }
@@ -711,7 +779,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         }
 
-        let Some(bound_framebuffer) = self.framebuffer_binding.get() else {
+        let Some(bound_framebuffer) = self.framebuffer_binding_at(target) else {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(());
         };
@@ -758,7 +826,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         }
 
-        let Some(bound_framebuffer) = self.framebuffer_binding.get() else {
+        let Some(bound_framebuffer) = self.framebuffer_binding_at(target) else {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(());
         };
@@ -782,6 +850,9 @@ impl<V: Version> RenderingContext<V> {
     }
 
     pub(crate) fn generate_mipmap(&self, _: &mut CallContext, target: u32) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture) {
+            return Ok(());
+        }
         self.proxy.generate_mipmap(target);
         Ok(())
     }
@@ -1226,11 +1297,17 @@ impl<V: Version> RenderingContext<V> {
     }
 
     pub(crate) fn tex_parameterf(&self, _: &mut CallContext, target: u32, pname: u32, param: f32) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture) {
+            return Ok(());
+        }
         self.proxy.tex_parameterf(target, pname, param);
         Ok(())
     }
 
     pub(crate) fn tex_parameteri(&self, _: &mut CallContext, target: u32, pname: u32, param: i32) -> WebIdlResult<()> {
+        if !self.has_texture_bound_to(target, TextureTargets::Texture) {
+            return Ok(());
+        }
         self.proxy.tex_parameteri(target, pname, param);
         Ok(())
     }
@@ -1384,8 +1461,11 @@ impl<V: Version> RenderingContext<V> {
             program_handle = handle;
         }
 
+        // NB: GL refuses to change the program while transform feedback is active and not paused.
+        if !self.transform_feedback_activity(|activity| activity.is_active_and_unpaused()) {
+            self.current_program.set(program);
+        }
         self.proxy.use_program(program_handle);
-        self.current_program.set(program);
         Ok(())
     }
 
@@ -1471,7 +1551,7 @@ impl<V: Version> RenderingContext<V> {
 
     pub(crate) fn vertex_attrib_pointer(
         &self,
-        _: &mut CallContext,
+        cx: &mut CallContext,
         index: u32,
         size: i32,
         r#type: u32,
@@ -1483,6 +1563,9 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         }
 
+        if self.gl_accepts_vertex_attrib_pointer(size, r#type, stride, offset, VertexAttribPointerKind::Float) {
+            self.note_attribute_buffer_binding(cx.vm(), index);
+        }
         self.proxy
             .vertex_attrib_pointer(index, size, r#type, normalized, stride, offset);
         Ok(())

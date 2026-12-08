@@ -11,7 +11,9 @@
 
 #![allow(unsafe_code)]
 
-use core::ffi::{c_int, c_void};
+#[cfg(not(windows))]
+use core::ffi::c_int;
+use core::ffi::c_void;
 #[cfg(not(windows))]
 use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -106,20 +108,24 @@ pub unsafe extern "C" fn ipc_transport_create_from_socket(
 
 /// # Safety
 ///
-/// The caller must hand over two descriptors, each open or -1.
+/// The caller must hand over a handle or socket of the kind it names, and the handle of a pipe, each open or zero.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ipc_transport_create_from_handle(
-    handle: c_int,
-    read_notification_pipe: c_int,
+    handle: usize,
+    handle_kind: u32,
+    read_notification_pipe: *mut c_void,
     unprocessed_bytes: ak::Span<'_, u8>,
 ) -> *mut RustTransport {
-    use crate::transport_windows::{OwnedDescriptor, PipeHandle};
+    use crate::transport_windows::{DescriptorKind, OwnedDescriptor, PipeHandle};
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
-    let descriptor = (handle != -1).then(|| unsafe { OwnedDescriptor::from_raw(handle) });
-    let read_notification_pipe = (read_notification_pipe != -1)
-        .then(|| unsafe { OwnedHandle::from_raw_handle(read_notification_pipe as isize as *mut c_void) });
+    let Some(kind) = DescriptorKind::from_raw(handle_kind) else {
+        return core::ptr::null_mut();
+    };
+    let descriptor = (handle != 0).then(|| unsafe { OwnedDescriptor::from_raw(handle, kind) });
+    let read_notification_pipe =
+        (!read_notification_pipe.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(read_notification_pipe) });
     let (Some(descriptor), Some(read_notification_pipe)) = (descriptor, read_notification_pipe) else {
         return core::ptr::null_mut();
     };
@@ -403,11 +409,13 @@ pub struct RustBlockingChannel(crate::transport_windows::BlockingChannel);
 
 /// # Safety
 ///
-/// The caller must hand over an open descriptor of a pipe.
+/// The caller must hand over an open handle of a pipe that is opened for overlapped I/O.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ipc_blocking_channel_create(descriptor: c_int) -> *mut RustBlockingChannel {
-    let descriptor = unsafe { crate::transport_windows::OwnedDescriptor::from_raw(descriptor) };
+pub unsafe extern "C" fn ipc_blocking_channel_create(handle: *mut c_void) -> *mut RustBlockingChannel {
+    use crate::transport_windows::OwnedDescriptor;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let descriptor = OwnedDescriptor::from_overlapped_handle(unsafe { OwnedHandle::from_raw_handle(handle) });
     match crate::transport_windows::BlockingChannel::new(descriptor) {
         Ok(channel) => Box::into_raw(Box::new(RustBlockingChannel(channel))),
         Err(error) => {
@@ -448,21 +456,23 @@ pub unsafe extern "C" fn ipc_blocking_channel_exchange(
 
 /// # Safety
 ///
-/// `on_released` must take over the descriptor.
+/// `on_released` must take over the handle or socket.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ipc_transport_release_handle_for_transfer(
     transport: &RustTransport,
     context: *mut c_void,
-    on_released: unsafe extern "C" fn(*mut c_void, c_int, ak::Span<'_, u8>),
+    on_released: unsafe extern "C" fn(*mut c_void, usize, u32, ak::Span<'_, u8>),
 ) -> bool {
     let Ok(handle) = transport.0.release_for_transfer() else {
         return false;
     };
+    let (descriptor, kind) = handle.descriptor.into_raw();
     unsafe {
         on_released(
             context,
-            handle.descriptor.into_raw(),
+            descriptor,
+            kind as u32,
             ak::Span::new(&handle.unprocessed_bytes),
         );
     }
@@ -477,6 +487,6 @@ pub extern "C" fn ipc_transport_set_disconnects_when_peer_stops_reading(transpor
 
 #[cfg(windows)]
 #[unsafe(no_mangle)]
-pub extern "C" fn ipc_drain_read_notification_pipe(read_end: c_int) {
-    crate::windows_io::drain_pipe(read_end as isize as *mut c_void);
+pub extern "C" fn ipc_drain_read_notification_pipe(read_end: *mut c_void) {
+    crate::windows_io::drain_pipe(read_end);
 }

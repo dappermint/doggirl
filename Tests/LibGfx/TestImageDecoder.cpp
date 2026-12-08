@@ -1704,3 +1704,79 @@ TEST_CASE(test_avif_missing_pixi_property)
     auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("avif/missing-pixi-property.avif"sv)));
     EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
 }
+
+TEST_CASE(test_avif_exif_without_tiff_header)
+{
+    // This is simple-lossy.avif with an added Exif item that holds only "Exif\0\0", without the TIFF header that
+    // should follow it.
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("avif/exif-without-tiff-header.avif"sv)));
+    EXPECT(Gfx::AVIFImageDecoderPlugin::sniff(file->bytes()));
+    auto plugin_decoder = TRY_OR_FAIL(Gfx::AVIFImageDecoderPlugin::create(file->bytes()));
+
+    auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*plugin_decoder, { 240, 240 }));
+    EXPECT_EQ(frame.image->get_pixel(120, 232), Gfx::Color(0xf1, 0xef, 0xf0, 255));
+    EXPECT_EQ(frame.image->get_pixel(198, 202), Gfx::Color(0x7b, 0xaa, 0xd6, 255));
+}
+
+TEST_CASE(test_jpeg_gain_map)
+{
+    auto base_file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-base.jpg"sv)));
+    auto base_decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(base_file->bytes()));
+    auto base_frame = TRY_OR_FAIL(expect_single_frame_of_size(*base_decoder, { 64, 36 }));
+    EXPECT(!TRY_OR_FAIL(base_decoder->gain_map()).has_value());
+
+    for (auto path : { "jpg/gain-map-ultra-hdr.jpg"sv, "jpg/gain-map-iso-21496-1.jpg"sv }) {
+        auto file = TRY_OR_FAIL(Core::MappedFile::map(ByteString::formatted(TEST_INPUT("{}"), path)));
+        auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+        auto frame = TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 64, 36 }));
+        for (int y = 0; y < 36; ++y)
+            EXPECT(memcmp(frame.image->scanline(y), base_frame.image->scanline(y), 64 * sizeof(Gfx::RawPixel)) == 0);
+
+        auto gain_map = TRY_OR_FAIL(decoder->gain_map());
+        EXPECT(gain_map.has_value());
+        if (!gain_map.has_value())
+            continue;
+        EXPECT_EQ(gain_map->image->size(), Gfx::IntSize(32, 18));
+        EXPECT_EQ(gain_map->image->get_pixel(2, 2), Gfx::Color(253, 253, 253));
+        EXPECT_EQ(gain_map->metadata.base_hdr_headroom, 0.f);
+        EXPECT_EQ(gain_map->metadata.alternate_hdr_headroom, 2.25f);
+        EXPECT_EQ(gain_map->metadata.gain_map_max[2], 2.25f);
+        EXPECT_EQ(gain_map->metadata.base_offset[0], 1.f / 64);
+        EXPECT(gain_map->metadata.use_base_color_space);
+        if (path == "jpg/gain-map-ultra-hdr.jpg"sv) {
+            EXPECT_EQ(gain_map->metadata.gain_map_min[0], 0.f);
+            EXPECT_EQ(gain_map->metadata.gamma[1], 1.5f);
+            EXPECT_EQ(gain_map->metadata.alternate_offset[0], 1.f / 64);
+        } else {
+            EXPECT_EQ(gain_map->metadata.gain_map_min[0], -0.25f);
+            EXPECT_EQ(gain_map->metadata.gamma[1], 2.f);
+            EXPECT_EQ(gain_map->metadata.alternate_offset[0], 2.f / 64);
+        }
+    }
+}
+
+TEST_CASE(test_jpeg_gain_map_invalid_mpf)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-ultra-hdr.jpg"sv)));
+    auto bytes = TRY_OR_FAIL(ByteBuffer::copy(file->bytes()));
+    // The second MP Entry's TIFF-relative offset points past the end of the file.
+    bytes.span().slice(84, 4).fill(0xff);
+    auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(bytes.bytes()));
+    TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 64, 36 }));
+    EXPECT(!TRY_OR_FAIL(decoder->gain_map()).has_value());
+}
+
+TEST_CASE(test_jpeg_gain_map_exif_orientation)
+{
+    auto file = TRY_OR_FAIL(Core::MappedFile::map(TEST_INPUT("jpg/gain-map-rotated.jpg"sv)));
+    auto decoder = TRY_OR_FAIL(Gfx::JPEGImageDecoderPlugin::create(file->bytes()));
+    TRY_OR_FAIL(expect_single_frame_of_size(*decoder, { 36, 64 }));
+
+    auto gain_map = TRY_OR_FAIL(decoder->gain_map());
+    EXPECT(gain_map.has_value());
+    if (!gain_map.has_value())
+        return;
+    EXPECT_EQ(gain_map->image->size(), Gfx::IntSize(18, 32));
+    EXPECT_EQ(gain_map->image->get_pixel(2, 2), Gfx::Color(253, 253, 253));
+    EXPECT_EQ(gain_map->image->get_pixel(2, 29), Gfx::Color(239, 239, 239));
+}

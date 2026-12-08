@@ -13,8 +13,6 @@
 #include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/CustomElements/CustomStateSet.h>
-#include <LibWeb/IntersectionObserver/IntersectionObserver.h>
-#include <LibWeb/ResizeObserver/ResizeObserver.h>
 
 namespace Web::DOM {
 
@@ -35,6 +33,10 @@ struct Element::RareData
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;
     Vector<Utf16FlyString> parts;
 
+    // The presentational hints the element last published to its style engine, which only elements whose attributes
+    // map to hints have.
+    Vector<CSS::PresentationalHint> published_presentational_hint_properties;
+
     // https://drafts.csswg.org/css-anchor-position-1/#implicit-anchor-element
     GC::Weak<Element> implicit_anchor_element;
     GC::WeakHashSet<Element> implicit_anchor_dependents;
@@ -52,11 +54,12 @@ struct Element::RareData
 
     // https://www.w3.org/TR/intersection-observer/#dom-element-registeredintersectionobservers-slot
     // Element objects have an internal [[RegisteredIntersectionObservers]] slot, which is initialized to an empty list.
-    OwnPtr<Vector<GC::Ref<IntersectionObserver::IntersectionObserver>>> registered_intersection_observers;
+    // NB: A cell of the Rust implementation of IntersectionObserver, which keeps the observers alive, or null.
+    GC::Ptr<GC::ForeignCell> registered_intersection_observers;
 
     // https://drafts.csswg.org/resize-observer-1/#lifetime
     // NB: An observer observing this element must stay alive, so the element holds it.
-    OwnPtr<Vector<GC::Ref<ResizeObserver::ResizeObserver>>> registered_resize_observers;
+    GC::Ptr<GC::ForeignCell> registered_resize_observers;
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemapcache-slot
     // Every Element has a [[computedStyleMapCache]] internal slot, initially set to null, which caches the result of
@@ -76,6 +79,9 @@ struct Element::RareData
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
     Utf16String cryptographic_nonce;
+
+    // The stamp Element::animation_style_generation() gives, or 0 while nothing has read one, see Element.cpp.
+    u64 animation_style_generation { 0 };
 
     Optional<Utf16FlyString> name;
     Optional<Dir> dir;

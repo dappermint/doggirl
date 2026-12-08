@@ -330,7 +330,6 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::GetLengthWithThis
         | O::GetMethod
         | O::GetObjectPropertyIterator
-        | O::IteratorNext
         | O::IteratorStep
         | O::SetVariableBindingOfBlockFunction
         | O::IteratorToArray
@@ -347,7 +346,6 @@ pub fn handling(opcode: OpCode) -> Handling {
         | O::DeleteById
         | O::DeleteByValue
         | O::DeleteVariable
-        | O::SetCompletionType
         | O::GetTemplateObject
         | O::GetPrivateById
         | O::PutPrivateById

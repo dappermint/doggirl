@@ -16,10 +16,10 @@
 #include <LibGfx/Forward.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/Size.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::WebGL {
 
@@ -43,8 +43,6 @@ struct ContextAttributes {
     bool desynchronized { false };
 };
 
-JS::ThrowCompletionOr<ContextAttributes> convert_to_context_attributes(JS::VM&, JS::Value);
-
 // The C++ side of a WebGLRenderingContext or a WebGL2RenderingContext, which are implemented in Rust
 // (Libraries/LibWeb/Bindings/Rust/src/web_gl): what the rest of LibWeb calls, and what the Rust code calls back.
 class WEB_API WebGLRenderingContextBase : public Bindings::RustInterfaceCell {
@@ -59,7 +57,7 @@ public:
     Optional<Gfx::DecodedImageFrame> read_back_drawing_buffer(Gfx::IntRect const&);
 
 protected:
-    static WebGLRenderingContextBase* create(JS::Realm&, CanvasOwner, ContextAttributes const&, WebGLVersion);
+    static WebGLRenderingContextBase* create(CanvasOwner, ContextAttributes const&, WebGLVersion);
 };
 
 }

@@ -22,22 +22,9 @@
 
 namespace Core {
 
-Process::Process(Process&& other)
-    : m_handle(exchange(other.m_handle, nullptr))
-{
-}
-
-Process& Process::operator=(Process&& other)
-{
-    m_handle = exchange(other.m_handle, nullptr);
-    return *this;
-}
-
-Process::~Process()
-{
-    if (m_handle)
-        CloseHandle(m_handle);
-}
+Process::Process(Process&& other) = default;
+Process& Process::operator=(Process&& other) = default;
+Process::~Process() = default;
 
 static ErrorOr<HANDLE> duplicate_inheritable_handle(HANDLE handle)
 {
@@ -88,13 +75,44 @@ static ErrorOr<Vector<wchar_t>> command_line_for(ProcessSpawnOptions const& opti
     return to_wide_string(builder.string_view());
 }
 
+static ErrorOr<Vector<Vector<wchar_t>>> environment_of_this_process()
+{
+    auto* block = GetEnvironmentStringsW();
+    if (!block)
+        return Error::from_windows_error();
+    ScopeGuard free_block = [&] { FreeEnvironmentStringsW(block); };
+
+    Vector<Vector<wchar_t>> entries;
+    for (auto const* variable = block; *variable; variable += wcslen(variable) + 1) {
+        Vector<wchar_t> entry;
+        TRY(entry.try_append(variable, wcslen(variable) + 1));
+        TRY(entries.try_append(move(entry)));
+    }
+    return entries;
+}
+
+static bool is_inherited_handles_environment_entry(Vector<wchar_t> const& entry)
+{
+    auto utf8_entry = Utf16View { reinterpret_cast<char16_t const*>(entry.data()), entry.size() - 1 }.to_utf8();
+    return !utf8_entry.is_error() && is_inherited_handles_environment_entry(utf8_entry.value().bytes_as_string_view());
+}
+
 // The environment of a process is a run of NAME=value strings, each ended by a null, with another null after the last.
-static ErrorOr<Vector<wchar_t>> environment_block_for(Vector<ByteString> const& environment)
+static ErrorOr<Vector<wchar_t>> environment_block_for(ProcessSpawnOptions const& options)
 {
     Vector<Vector<wchar_t>> entries;
-    TRY(entries.try_ensure_capacity(environment.size()));
-    for (auto const& entry : environment)
-        entries.unchecked_append(TRY(to_wide_string(entry)));
+    if (options.environment.has_value()) {
+        TRY(entries.try_ensure_capacity(options.environment->size() + 1));
+        for (auto const& entry : *options.environment) {
+            if (!is_inherited_handles_environment_entry(entry))
+                entries.unchecked_append(TRY(to_wide_string(entry)));
+        }
+    } else {
+        entries = TRY(environment_of_this_process());
+        entries.remove_all_matching([](auto const& entry) { return is_inherited_handles_environment_entry(entry); });
+    }
+    if (!options.inherited_handles.is_empty())
+        TRY(entries.try_append(TRY(to_wide_string(TRY(inherited_handles_environment_entry(options.inherited_handles))))));
 
     // NB: A name may begin with an equals sign, as the names do that the command interpreter keeps the current directory
     //     of each drive under.
@@ -119,6 +137,14 @@ static ErrorOr<Vector<wchar_t>> environment_block_for(Vector<ByteString> const& 
     return block;
 }
 
+static ErrorOr<Handle> open_null_device(DWORD access)
+{
+    auto* handle = CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return Error::from_windows_error();
+    return Handle::adopt(handle);
+}
+
 // A job that this process holds for as long as it lives. The system ends the processes of a job once nothing holds the
 // job anymore, so a child in this one does not outlive this process, however this process ends.
 static HANDLE job_that_ends_with_this_process()
@@ -140,8 +166,8 @@ static HANDLE job_that_ends_with_this_process()
 
 ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
 {
-    // The child inherits only the handles listed for it, as posix_spawn's file actions give a child only the
-    // descriptors they name, so a handle passed to one child never reaches another spawned meanwhile.
+    // The child inherits only the handles listed for it, so a handle passed to one child never reaches another spawned
+    // meanwhile.
     Vector<HANDLE> inherited_handles;
     Vector<HANDLE> handles_to_make_uninheritable;
     Vector<HANDLE> duplicates_to_close;
@@ -151,58 +177,43 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
         for (auto* handle : duplicates_to_close)
             CloseHandle(handle);
     };
-
-    Array<HANDLE, 3> standard_handles { GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE) };
-    // The standard descriptor numbers are this process's own standard handles, which all share one value where it has
-    // none, so an action takes the first matching stream that no earlier action took.
-    Array<int, 3> standard_fds { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO };
-    Array<bool, 3> standard_handle_is_redirected {};
-    auto redirect_standard_stream = [&](int fd, HANDLE handle) {
-        for (size_t index : { 1uz, 2uz, 0uz }) {
-            if (fd != standard_fds[index] || standard_handle_is_redirected[index])
-                continue;
-            standard_handles[index] = handle;
-            standard_handle_is_redirected[index] = true;
-            return true;
+    auto let_child_inherit = [&](HANDLE handle) -> ErrorOr<void> {
+        if (inherited_handles.contains_slow(handle))
+            return {};
+        DWORD flags = 0;
+        if (!GetHandleInformation(handle, &flags))
+            return Error::from_windows_error();
+        if (!(flags & HANDLE_FLAG_INHERIT)) {
+            if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                return Error::from_windows_error();
+            handles_to_make_uninheritable.append(handle);
         }
-        return false;
+        TRY(inherited_handles.try_append(handle));
+        return {};
     };
-    // The files that are opened for the child, which stay open here until the child has its copies of them.
-    Vector<NonnullOwnPtr<File>> files_opened_for_child;
-    for (auto const& file_action : options.file_actions) {
-        TRY(file_action.visit(
-            [&](FileAction::DupFd const& action) -> ErrorOr<void> {
-                auto handle = to_handle(action.write_fd);
-                if (redirect_standard_stream(action.fd, handle))
-                    return {};
-                // A handle cannot be renumbered, but an inherited handle keeps its value in the child.
-                if (action.fd != action.write_fd)
-                    return Error::from_string_literal("A handle can only reach a child process under its own value");
-                if (inherited_handles.contains_slow(handle))
-                    return {};
-                DWORD flags = 0;
-                if (!GetHandleInformation(handle, &flags))
-                    return Error::from_windows_error();
-                if (!(flags & HANDLE_FLAG_INHERIT)) {
-                    if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
-                        return Error::from_windows_error();
-                    handles_to_make_uninheritable.append(handle);
-                }
-                TRY(inherited_handles.try_append(handle));
-                return {};
-            },
-            [&](FileAction::OpenFile const& action) -> ErrorOr<void> {
-                // A handle gets whatever value the system gives it, so only a standard stream, which the child finds by
-                // what it is for, can be opened for the child.
-                auto file = TRY(File::open(action.path, action.mode));
-                if (!redirect_standard_stream(action.fd, to_handle(file->fd())))
-                    return Error::from_string_literal("Only a standard stream can be opened for a child process on Windows");
-                TRY(files_opened_for_child.try_append(move(file)));
-                return {};
-            },
-            [](FileAction::CloseFile const&) -> ErrorOr<void> {
-                return Error::from_string_literal("This file action is not supported on Windows");
-            }));
+
+    Array<Handle, 3> null_devices_for_child;
+    auto standard_handle_for = [&](StandardStream const& stream, DWORD own_stream, DWORD null_device_access, Handle& null_device) -> ErrorOr<HANDLE> {
+        switch (stream.kind()) {
+        case StandardStream::Kind::Inherited:
+            return GetStdHandle(own_stream);
+        case StandardStream::Kind::NullDevice:
+            null_device = TRY(open_null_device(null_device_access));
+            return null_device.native();
+        case StandardStream::Kind::Handle:
+            return stream.given_handle().native();
+        }
+        VERIFY_NOT_REACHED();
+    };
+    Array<HANDLE, 3> standard_handles {
+        TRY(standard_handle_for(options.standard_input, STD_INPUT_HANDLE, GENERIC_READ, null_devices_for_child[0])),
+        TRY(standard_handle_for(options.standard_output, STD_OUTPUT_HANDLE, GENERIC_WRITE, null_devices_for_child[1])),
+        TRY(standard_handle_for(options.standard_error, STD_ERROR_HANDLE, GENERIC_WRITE, null_devices_for_child[2])),
+    };
+    for (auto const& inherited_handle : options.inherited_handles) {
+        TRY(let_child_inherit(inherited_handle.handle().visit(
+            [](NonnullRawPtr<Handle const> handle) { return handle->native(); },
+            [](NonnullRawPtr<SocketHandle const> socket) { return reinterpret_cast<HANDLE>(socket->native()); })));
     }
 
     // The child finds its standard handles in its startup info, so each is passed as a duplicate that is inheritable
@@ -219,10 +230,12 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
 
     auto command_line = TRY(command_line_for(options));
 
-    // Without an environment of its own, the child inherits the one of this process.
+    // Without an environment of its own, the child inherits the one of this process, which then has the table of its
+    // inherited handles added.
+    auto has_environment_block = options.environment.has_value() || !options.inherited_handles.is_empty();
     Vector<wchar_t> environment;
-    if (options.environment.has_value())
-        environment = TRY(environment_block_for(*options.environment));
+    if (has_environment_block)
+        environment = TRY(environment_block_for(options));
 
     STARTUPINFOEXW startup_info = {};
     startup_info.StartupInfo.cb = sizeof(startup_info);
@@ -299,7 +312,7 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
     if (options.sandbox)
         creation_flags |= CREATE_SUSPENDED;
 
-    auto* environment_block = options.environment.has_value() ? environment.data() : nullptr;
+    auto* environment_block = has_environment_block ? environment.data() : nullptr;
     BOOL result = FALSE;
     if (sandbox_attributes.primary_token) {
         result = CreateProcessAsUserW(
@@ -345,7 +358,7 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
         end_child.disarm();
     }
 
-    return Process(process_info.hProcess);
+    return Process(Handle::adopt(process_info.hProcess));
 }
 
 ErrorOr<Process> Process::spawn(StringView path, ReadonlySpan<ByteString> arguments)
@@ -377,29 +390,19 @@ void Process::terminate_immediately(int status)
     VERIFY_NOT_REACHED();
 }
 
-ErrorOr<void> Process::terminate_process(pid_t pid, TerminationMode mode)
+static ErrorOr<void> ask_windows_of_process_to_close(pid_t pid)
 {
-    if (mode == TerminationMode::Graceful) {
-        // There is no SIGTERM equivalent on Windows; the closest honest approximation is
-        // asking every top-level window of the process to close. Console or windowless
-        // processes will not observe this.
-        if (!EnumWindows([](HWND hwnd, LPARAM l_param) -> BOOL {
-                DWORD window_pid = 0;
-                GetWindowThreadProcessId(hwnd, &window_pid);
-                if (window_pid == static_cast<DWORD>(l_param))
-                    PostMessage(hwnd, WM_CLOSE, 0, 0);
-                return TRUE;
-            },
-                pid))
-            return Error::from_windows_error();
-        return {};
-    }
-
-    HANDLE handle = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
-    if (!handle)
-        return Error::from_windows_error();
-    ScopeGuard close_handle = [&] { CloseHandle(handle); };
-    if (!TerminateProcess(handle, 1))
+    // There is no SIGTERM equivalent on Windows; the closest honest approximation is
+    // asking every top-level window of the process to close. Console or windowless
+    // processes will not observe this.
+    if (!EnumWindows([](HWND hwnd, LPARAM l_param) -> BOOL {
+            DWORD window_pid = 0;
+            GetWindowThreadProcessId(hwnd, &window_pid);
+            if (window_pid == static_cast<DWORD>(l_param))
+                PostMessage(hwnd, WM_CLOSE, 0, 0);
+            return TRUE;
+        },
+            pid))
         return Error::from_windows_error();
     return {};
 }
@@ -447,17 +450,30 @@ void Process::wait_for_debugger_and_break()
 
 pid_t Process::pid() const
 {
-    return GetProcessId(m_handle);
+    return GetProcessId(m_handle.native());
+}
+
+ErrorOr<void> Process::terminate(TerminationMode mode) const
+{
+    if (mode == TerminationMode::Graceful)
+        return ask_windows_of_process_to_close(pid());
+
+    if (TerminateProcess(m_handle.native(), 1))
+        return {};
+    auto error = Error::from_windows_error();
+    if (WaitForSingleObject(m_handle.native(), 0) == WAIT_OBJECT_0)
+        return {};
+    return error;
 }
 
 ErrorOr<int> Process::wait_for_termination() const
 {
-    auto result = WaitForSingleObject(m_handle, INFINITE);
+    auto result = WaitForSingleObject(m_handle.native(), INFINITE);
     if (result == WAIT_FAILED)
         return Error::from_windows_error();
 
     DWORD exit_code = 0;
-    if (!GetExitCodeProcess(m_handle, &exit_code))
+    if (!GetExitCodeProcess(m_handle.native(), &exit_code))
         return Error::from_windows_error();
 
     return exit_code;

@@ -10,6 +10,8 @@
 //! What an element's computed role, its accessible name and the role of a custom element's internal content attribute
 //! map are, C++ answers through [`hooks::aria_step`].
 
+use ak::Utf16StringUnits;
+
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -36,6 +38,7 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
+use libwebcommon_rust::infra::strings::split_on_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -316,7 +319,7 @@ fn role_or_default(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option
     role_from_raw(hooks::aria_step(main_thread, element, AriaStep::RoleOrDefault))
 }
 
-fn role_from_raw(role: u8) -> Option<AriaRole> {
+pub(crate) fn role_from_raw(role: u8) -> Option<AriaRole> {
     // SAFETY: C++ hands over an ARIA::Role, whose values AriaRole has, or ARIA_ROLE_NONE.
     (role != ARIA_ROLE_NONE).then(|| unsafe { core::mem::transmute::<u8, AriaRole>(role) })
 }
@@ -498,7 +501,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         // https://w3c.github.io/html-aam/#el-td-gridcell
         // https://w3c.github.io/html-aam/#el-th-gridcell
         // (ancestor table element has grid or treegrid role)
-        if matches!(role_or_default(main_thread, table), Some(Role::grid | Role::gridcell)) {
+        if matches!(role_or_default(main_thread, table), Some(Role::grid | Role::treegrid)) {
             return Some(Role::gridcell);
         }
         return None;
@@ -592,4 +595,274 @@ pub unsafe extern "C" fn rust_html_element_default_role(element: &NodeCell, role
     default_role(&mut main_thread, element)
         .inspect(|default_role| *role = *default_role)
         .is_some()
+}
+
+/// The names of the roles, by AriaRole.
+/// https://w3c.github.io/aria/#role_definitions
+const ROLE_NAMES: [&str; 102] = [
+    "alert",
+    "alertdialog",
+    "application",
+    "article",
+    "banner",
+    "blockquote",
+    "button",
+    "caption",
+    "cell",
+    "checkbox",
+    "code",
+    "columnheader",
+    "combobox",
+    "command",
+    "complementary",
+    "composite",
+    "contentinfo",
+    "definition",
+    "deletion",
+    "dialog",
+    "directory",
+    "document",
+    "emphasis",
+    "feed",
+    "figure",
+    "form",
+    "generic",
+    "graphics-document",
+    "graphics-object",
+    "graphics-symbol",
+    "grid",
+    "gridcell",
+    "group",
+    "heading",
+    "image",
+    "img",
+    "input",
+    "insertion",
+    "landmark",
+    "link",
+    "list",
+    "listbox",
+    "listitem",
+    "log",
+    "main",
+    "mark",
+    "marquee",
+    "math",
+    "meter",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "navigation",
+    "none",
+    "note",
+    "option",
+    "paragraph",
+    "presentation",
+    "progressbar",
+    "radio",
+    "radiogroup",
+    "range",
+    "region",
+    "roletype",
+    "row",
+    "rowgroup",
+    "rowheader",
+    "scrollbar",
+    "search",
+    "searchbox",
+    "section",
+    "sectionfooter",
+    "sectionhead",
+    "sectionheader",
+    "select",
+    "separator",
+    "slider",
+    "spinbutton",
+    "status",
+    "strong",
+    "structure",
+    "subscript",
+    "suggestion",
+    "superscript",
+    "switch",
+    "tab",
+    "table",
+    "tablist",
+    "tabpanel",
+    "term",
+    "textbox",
+    "time",
+    "timer",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "treegrid",
+    "treeitem",
+    "widget",
+    "window",
+];
+
+/// The role whose name `role_name` is, matched ASCII case-insensitively, as C++'s ARIA::role_from_string() matches.
+fn role_from_string(role_name: Utf16StringUnits<'_>) -> Option<AriaRole> {
+    let index = ROLE_NAMES
+        .iter()
+        .position(|name| equals_ignoring_case(role_name, name))?;
+    // SAFETY: The names are in the order of the roles, which AriaRole numbers from zero.
+    Some(unsafe { core::mem::transmute::<u8, AriaRole>(index as u8) })
+}
+
+/// https://www.w3.org/TR/wai-aria-1.2/#abstract_roles
+fn is_abstract_role(role: AriaRole) -> bool {
+    use AriaRole as Role;
+    matches!(
+        role,
+        Role::command
+            | Role::composite
+            | Role::input
+            | Role::landmark
+            | Role::range
+            | Role::roletype
+            | Role::section
+            | Role::sectionhead
+            | Role::select
+            | Role::structure
+            | Role::widget
+            | Role::window
+    )
+}
+
+/// The roles one of which an ancestor of an element must have for the element to take `role`, or none where `role`
+/// has no such required context.
+/// https://w3c.github.io/core-aam/#roleMappingComputedRole
+fn required_context_roles(role: AriaRole) -> Option<&'static [AriaRole]> {
+    use AriaRole as Role;
+    Some(match role {
+        Role::columnheader | Role::gridcell | Role::rowheader => &[Role::row],
+        Role::listitem => &[Role::directory, Role::list],
+        Role::menuitem | Role::menuitemcheckbox | Role::menuitemradio => &[Role::menu, Role::menubar],
+        Role::option => &[Role::listbox],
+        Role::row | Role::rowgroup => &[Role::table, Role::grid, Role::treegrid],
+        Role::tab => &[Role::tablist],
+        Role::treeitem => &[Role::tree],
+        _ => return None,
+    })
+}
+
+/// Where a role value comes from, as C++'s ARIA::ARIAMixin::RoleSource has it.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleSource {
+    RoleAttribute,
+    #[allow(dead_code, reason = "C++ passes it")]
+    DefaultSemantics,
+}
+
+/// https://www.w3.org/TR/wai-aria-1.2/#introroles
+fn role_from_role_value(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    role_string: Utf16StringUnits<'_>,
+    source: RoleSource,
+) -> Option<AriaRole> {
+    use AriaRole as Role;
+
+    // 2. Separate the attribute value string for that attribute into a sequence of whitespace-free substrings by separating on whitespace.
+    // 3. Compare the substrings to all the names of the non-abstract WAI-ARIA roles. Case-sensitivity of the comparison inherits from the case-sensitivity of the host language.
+    for role_name in split_on_ascii_whitespace(role_string) {
+        let Some(role) = role_from_string(role_name) else {
+            continue;
+        };
+        // NOTE: Per https://w3c.github.io/aria/#directory, "Authors are advised to treat directory as deprecated and to
+        // use 'list'." Further, the "directory role == computedrole list" and "div w/directory role == computedrole
+        // list" tests in https://wpt.fyi/results/wai-aria/role/synonym-roles.html expect "list", not "directory".
+        if role == Role::directory {
+            return Some(Role::list);
+        }
+        // NOTE: The "image" role value is a synonym for the older "img" role value; however, the "synonym img role ==
+        // computedrole image" test in https://wpt.fyi/results/wai-aria/role/synonym-roles.html expects "image", not "img".
+        if role == Role::img {
+            return Some(Role::image);
+        }
+        // https://w3c.github.io/core-aam/#roleMappingComputedRole
+        // When an element has a role but is not contained in the required context (for example, an orphaned listitem
+        // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
+        // computedrole as if the ignored role token had not been included.
+        if let Some(context_roles) = required_context_roles(role) {
+            let mut ancestor = parent_element(element);
+            while let Some(current) = ancestor {
+                if role_or_default(main_thread, current)
+                    .is_some_and(|ancestor_role| context_roles.contains(&ancestor_role))
+                {
+                    return Some(role);
+                }
+                ancestor = parent_element(current);
+            }
+            continue;
+        }
+        // https://w3c.github.io/aria/#document-handling_author-errors_roles
+        // Certain landmark roles require names from authors. In situations where an author has not specified names for
+        // these landmarks, it is considered an authoring error. The user agent MUST treat such elements as if no role
+        // had been provided. If a valid fallback role had been specified, or if the element had an implicit ARIA role,
+        // then user agents would continue to expose that role, instead.
+        // NB: A role from the default ARIA role semantics is an implicit role, so this only applies to the role
+        //     attribute. Computing the accessible name here would also loop, as that computes the default role.
+        if source == RoleSource::RoleAttribute
+            && (role == Role::form || role == Role::region)
+            && hooks::aria_step(main_thread, element, AriaStep::AccessibleNameWithoutRoleIsEmpty) != 0
+        {
+            continue;
+        }
+        if role == Role::none || role == Role::presentation {
+            // https://w3c.github.io/aria/#conflict_resolution_presentation_none
+            // If an element is focusable, user agents MUST ignore the none/presentation
+            // role and expose the element with its implicit role.
+            if hooks::aria_step(main_thread, element, AriaStep::IsFocusable) != 0 {
+                continue;
+            }
+            // If an element has global WAI-ARIA states or properties, user agents MUST
+            // ignore the none/presentation role and instead expose the element's implicit role.
+            if hooks::aria_step(main_thread, element, AriaStep::HasGlobalAriaAttribute) != 0 {
+                continue;
+            }
+            // NOTE: Per https://w3c.github.io/aria/#presentation, "the working group introduced 'none' as the preferred
+            // synonym to the presentation role"; further, https://wpt.fyi/results/wai-aria/role/synonym-roles.html has
+            // a "synonym presentation role == computedrole none" test that expects "none", not "presentation".
+            if role == Role::presentation {
+                return Some(Role::none);
+            }
+        }
+        // 4. Use the first such substring in textual order that matches the name of a non-abstract WAI-ARIA role.
+        if !is_abstract_role(role) {
+            return Some(role);
+        }
+    }
+
+    // https://www.w3.org/TR/wai-aria-1.2/#document-handling_author-errors_roles
+    // If the role attribute contains no tokens matching the name of a non-abstract WAI-ARIA role, the user agent MUST treat the element as if no role had been provided.
+    // https://www.w3.org/TR/wai-aria-1.2/#implicit_semantics
+    None
+}
+
+/// The role that the role value whose raw word `role_string` is gives `element`, from `source`, as an ARIA::Role, or
+/// ARIA_ROLE_NONE where it gives none.
+///
+/// # Safety
+///
+/// The element must be live, the string must be alive for the call, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_aria_role_from_role_value(
+    element: &NodeCell,
+    role_string: usize,
+    source: RoleSource,
+) -> u8 {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // SAFETY: C++ lends the string for the call.
+    let role_string = unsafe { ak::Utf16String::from_raw_borrowed(role_string) };
+    role_from_role_value(&mut main_thread, element, role_string.as_units(), source)
+        .map_or(ARIA_ROLE_NONE, |role| role as u8)
 }

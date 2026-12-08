@@ -6,8 +6,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/DOM/CustomEvent.h>
 #include <LibWeb/DOM/Event.h>
 
@@ -15,18 +13,18 @@ namespace Web::DOM {
 
 extern "C" {
 // Defined in Bindings/Rust/src/dom/custom_event.rs.
-Event* web_rust_custom_event_create(JSVM*, void* realm, FlatPtr type, JSValue detail);
-Event* web_rust_custom_event_create_for_create_event(JSVM*, void* realm);
+Event* web_rust_custom_event_create_with_interface_detail(HighResolutionTime::DOMHighResTimeStamp time_stamp, FlatPtr type, HTML::EnvironmentSettingsObject&, Bindings::InterfaceName, Bindings::RustInterfaceCell* detail);
+Event* web_rust_custom_event_create_for_create_event(HighResolutionTime::DOMHighResTimeStamp time_stamp);
 }
 
-GC::Ref<Event> create_custom_event(JS::Realm& realm, Utf16FlyString const& type, JS::Value detail)
+GC::Ref<Event> create_custom_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, Utf16FlyString const& type, HTML::EnvironmentSettingsObject& detail_settings_object, Bindings::InterfaceName interface_name, Bindings::RustInterfaceCell& detail)
 {
-    return *web_rust_custom_event_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, type.raw_identity(), JS::HostABI::value_to_abi(detail));
+    return *web_rust_custom_event_create_with_interface_detail(time_stamp, type.raw_identity(), detail_settings_object, interface_name, &detail);
 }
 
-GC::Ref<Event> create_custom_event(JS::Realm& realm)
+GC::Ref<Event> create_custom_event(HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
-    return *web_rust_custom_event_create_for_create_event(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    return *web_rust_custom_event_create_for_create_event(time_stamp);
 }
 
 }

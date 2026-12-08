@@ -10,6 +10,7 @@
 #include <AK/Error.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Platform.h>
+#include <LibGfx/Color.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/Forward.h>
@@ -22,6 +23,9 @@
 #endif
 #ifdef AK_OS_LINUX
 #    include <LibGfx/LinuxDmaBufHandle.h>
+#endif
+#ifdef AK_OS_WINDOWS
+#    include <LibCore/Handle.h>
 #endif
 
 namespace Media {
@@ -43,9 +47,15 @@ public:
     u64 id() const { return m_id; }
     Gfx::IntSize size() const;
     Subsampling subsampling() const;
+    bool has_alpha() const;
+
+    // Names the kind of surface and how its pixels lay out, for people diagnosing playback.
+    String describe_format() const;
 
     // Reads the pixels back into memory, which works only where the platform lets this process map the surface.
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> read_back_bitmap(CodingIndependentCodePoints const&) const;
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> read_back_bitmap(CodingIndependentCodePoints const&, Optional<Gfx::AlphaType>) const;
+    // Gives the pixels of an opaque bitmap the surface's luma as their alpha, under the same limit.
+    ErrorOr<void> apply_luma_as_alpha(Gfx::Bitmap&, Gfx::AlphaType) const;
 
 #ifdef AK_OS_MACOS
     static ErrorOr<NonnullRefPtr<VideoSurface>> create(Core::IOSurfaceHandle);
@@ -60,6 +70,16 @@ public:
     static ErrorOr<NonnullRefPtr<VideoSurface>> create_from_dma_buf(u64 id, Gfx::LinuxDmaBufHandle);
 
     Gfx::LinuxDmaBufHandle const& dma_buf() const { return m_dma_buf; }
+#endif
+
+#ifdef AK_OS_WINDOWS
+    // An NV12 or P010 Direct3D 12 texture, shared through an NT handle. The decoder assigns the ID, since one texture
+    // can be shared through any number of handles. The size is the texture's, which can exceed the frames decoded into
+    // it.
+    static ErrorOr<NonnullRefPtr<VideoSurface>> create_from_shared_texture(u64 id, Core::Handle shared_handle, Gfx::IntSize, u8 bit_depth);
+
+    Core::Handle const& shared_texture_handle() const { return m_shared_texture_handle; }
+    u8 bit_depth() const { return m_bit_depth; }
 #endif
 
 private:
@@ -81,6 +101,20 @@ private:
     }
 
     Gfx::LinuxDmaBufHandle m_dma_buf;
+#endif
+
+#ifdef AK_OS_WINDOWS
+    VideoSurface(u64 id, Core::Handle shared_texture_handle, Gfx::IntSize size, u8 bit_depth)
+        : m_shared_texture_handle(move(shared_texture_handle))
+        , m_size(size)
+        , m_bit_depth(bit_depth)
+        , m_id(id)
+    {
+    }
+
+    Core::Handle m_shared_texture_handle;
+    Gfx::IntSize m_size;
+    u8 m_bit_depth { 8 };
 #endif
 
     u64 m_id { 0 };

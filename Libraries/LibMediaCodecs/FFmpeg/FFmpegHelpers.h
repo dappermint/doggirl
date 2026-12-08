@@ -57,6 +57,8 @@ constexpr AVCodecID ffmpeg_codec_id_from_media_codec_id(CodecID codec)
         return AV_CODEC_ID_PCM_ALAW;
     case CodecID::MuLaw:
         return AV_CODEC_ID_PCM_MULAW;
+    // Raw YUV is laid out as a frame's buffer is, which FFmpeg has no decoder for.
+    case CodecID::RawYUV:
     case CodecID::Unknown:
         return AV_CODEC_ID_NONE;
     }
@@ -153,6 +155,8 @@ MEDIACODECS_API DecoderErrorOr<void> set_codec_initialization_data(FFmpegFunctio
 MEDIACODECS_API DecoderErrorOr<void> add_new_extradata_to_packet(FFmpegFunctions const&, AVPacket&, ReadonlyBytes);
 
 MEDIACODECS_API DecoderErrorOr<void> send_coded_frame(FFmpegFunctions const&, AVCodecContext&, AVPacket&, CodedFrame const&, u64 key);
+// Names a decoder that decodes through FFmpeg, as the kind of decoding it does along with its codec and FFmpeg's library.
+MEDIACODECS_API String ffmpeg_decoder_name(FFmpegFunctions const&, StringView kind, CodecID);
 MEDIACODECS_API CodingIndependentCodePoints coding_independent_code_points_of(FFmpegFunctions const&, AVCodecContext&, CodingIndependentCodePoints const& container_cicp);
 
 constexpr StringView av_error_code_to_string(int error)

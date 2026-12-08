@@ -46,11 +46,11 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal;
 use crate::html::data_list;
 use crate::html::form_owner::form_owner;
-use crate::html::microsyntaxes::is_ascii_whitespace;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
 use crate::stage::MainThread;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -473,7 +473,7 @@ pub(crate) fn index(option: NodeRef) -> i32 {
 pub(crate) fn form(option: NodeRef) -> Option<NodeRef> {
     // The form getter steps are:
 
-    // 1. Let select be this's option element nearest ancestor select.
+    // 1. Let select be this's nearest ancestor select.
     // 2. If select is null, then return null.
     let select = cached_nearest_ancestor_select(option)?;
 
@@ -677,7 +677,7 @@ fn update_an_options_nearest_ancestor_select(main_thread: &mut MainThread<'_>, o
     // 1. Let oldSelect be option's cached nearest ancestor select element.
     let old_select = cached_nearest_ancestor_select(option);
 
-    // 2. Let newSelect be option's option element nearest ancestor select.
+    // 2. Let newSelect be option's nearest ancestor select.
     let new_select = nearest_ancestor_select(option);
 
     // 3. If oldSelect is not newSelect:
@@ -761,21 +761,6 @@ fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
         previous = last_child;
     }
     Some(previous)
-}
-
-/// The legacy factory function's step that sets the selectedness of `option`, a new option element, to `selected`.
-/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option
-///
-/// # Safety
-///
-/// The element must be a live option element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_option_set_selectedness(option: &NodeCell, selected: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let option = unsafe { NodeRef::from_cell(option, &main_thread) };
-    set_selectedness(&mut main_thread, option, selected);
 }
 
 /// The setter steps of the selected IDL attribute of `option`, for C++, which runs them as the user picks an option.

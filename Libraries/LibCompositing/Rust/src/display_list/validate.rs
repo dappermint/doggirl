@@ -404,6 +404,11 @@ fn validate_command_fields(
                 DrawRepeatedTile,
                 compositing_and_blending_operator
             ))?;
+            validate_optional_at(
+                p,
+                offset_of!(DrawRepeatedTile, isolated_backdrop_color),
+                offset_of!(OptionalColor, has_value),
+            )?;
             let repeat = offset_of!(DrawRepeatedTile, repeat);
             p.bool_at(repeat + offset_of!(Repeat, x))?;
             p.bool_at(repeat + offset_of!(Repeat, y))?;
@@ -435,6 +440,11 @@ fn validate_command_fields(
                 PaintLinearGradient,
                 compositing_and_blending_operator
             ))?;
+            validate_optional_at(
+                p,
+                offset_of!(PaintLinearGradient, isolated_backdrop_color),
+                offset_of!(OptionalColor, has_value),
+            )?;
         }
         T::PaintRadialGradient => {
             validate_color_stops(p, offset_of!(PaintRadialGradient, color_stops), true)?;
@@ -443,6 +453,11 @@ fn validate_command_fields(
                 PaintRadialGradient,
                 compositing_and_blending_operator
             ))?;
+            validate_optional_at(
+                p,
+                offset_of!(PaintRadialGradient, isolated_backdrop_color),
+                offset_of!(OptionalColor, has_value),
+            )?;
         }
         T::PaintConicGradient => {
             validate_color_stops(p, offset_of!(PaintConicGradient, color_stops), true)?;
@@ -451,6 +466,11 @@ fn validate_command_fields(
                 PaintConicGradient,
                 compositing_and_blending_operator
             ))?;
+            validate_optional_at(
+                p,
+                offset_of!(PaintConicGradient, isolated_backdrop_color),
+                offset_of!(OptionalColor, has_value),
+            )?;
         }
         T::PaintTextShadow => {
             p.array_span_at::<DisplayListGlyph>(offset_of!(PaintTextShadow, glyphs))?;
@@ -472,7 +492,6 @@ fn validate_command_fields(
             )?;
             p.enum_at::<WindingRule>(offset_of!(FillPath, winding_rule))?;
             p.enum_at::<ShouldAntiAlias>(offset_of!(FillPath, should_anti_alias))?;
-            p.enum_at::<CompositingAndBlendingOperator>(offset_of!(FillPath, compositing_and_blending_operator))?;
         }
         T::StrokePath => {
             p.enum_at::<CapStyle>(offset_of!(StrokePath, cap_style))?;
@@ -506,8 +525,12 @@ fn validate_command_fields(
         T::PaintVectorImage => {
             nested.add(offset_of!(PaintVectorImage, records))?;
             p.bool_at(offset_of!(PaintVectorImage, requires_direct_replay))?;
+            p.bool_at(offset_of!(PaintVectorImage, apply_force_dark))?;
         }
-        T::CompositorScrollbar => p.bool_at(offset_of!(CompositorScrollbar, vertical))?,
+        T::CompositorScrollbar => {
+            p.bool_at(offset_of!(CompositorScrollbar, vertical))?;
+            p.bool_at(offset_of!(CompositorScrollbar, ignores_pointer_input))?;
+        }
         T::PaintScrollBar => p.bool_at(offset_of!(PaintScrollBar, vertical))?,
         T::Canvas2DFillPath => {
             p.span_at(offset_of!(Canvas2DFillPath, path_data))?;
@@ -582,7 +605,6 @@ fn validate_inline_clip(payload: Payload, offset: usize) -> Result<(), Validatio
     payload.enum_at::<ClipMode>(offset + offset_of!(DisplayListInlineClip, mode))?;
     payload.enum_at::<WindingRule>(offset + offset_of!(DisplayListInlineClip, path_winding_rule))?;
     payload.span_at(offset + offset_of!(DisplayListInlineClip, path_data))?;
-    payload.bool_at(offset + offset_of!(DisplayListInlineClip, has_own_space))?;
     Ok(())
 }
 
@@ -911,6 +933,42 @@ mod tests {
             validate(&blur[..blur.len() - 1]),
             Err("Display list command has a malformed filter")
         );
+    }
+
+    #[test]
+    fn each_bool_of_a_compositor_scrollbar_is_checked() {
+        let mut builder = DisplayListBuilder::new();
+        builder.append(
+            &CompositorScrollbar {
+                scroll_node_index: SpatialNodeIndex(1),
+                thumb_rect: IntRect::new(90, 0, 10, 25),
+                track_rect: IntRect::new(90, 0, 10, 100),
+                expanded_gutter_rect: IntRect::new(86, 0, 14, 100),
+                expanded_thumb_rect: IntRect::new(88, 0, 12, 25),
+                scroll_size: 0.25,
+                expanded_scroll_size: 0.25,
+                min_scroll_offset: 0.0,
+                max_scroll_offset: 300.0,
+                vertical: true,
+                ignores_pointer_input: false,
+            },
+            &[],
+            ContextRef::default(),
+        );
+        let recorded = builder.finish();
+        let run_bytes = run_table_bytes(&recorded.command_runs);
+        assert!(validate_tape(&recorded.bytes, &run_bytes).is_ok());
+        for offset in [
+            offset_of!(CompositorScrollbar, vertical),
+            offset_of!(CompositorScrollbar, ignores_pointer_input),
+        ] {
+            let mut tape = recorded.bytes.clone();
+            tape[HEADER_SIZE + offset] = 2;
+            assert_eq!(
+                validate_tape(&tape, &run_bytes),
+                Err("Display list command has an invalid bool")
+            );
+        }
     }
 
     #[test]

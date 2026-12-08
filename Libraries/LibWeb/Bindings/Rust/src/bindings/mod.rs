@@ -22,19 +22,28 @@ pub(crate) mod async_iterable;
 pub(crate) mod callback;
 pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
+pub(crate) mod cpp_steps;
+pub(crate) mod custom_element_prototype;
+pub(crate) mod dom_event;
 pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
 pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
+#[cfg(web_idl_bindings)]
+pub(crate) mod event_handlers;
 pub(crate) mod event_target;
 #[cfg(web_idl_bindings)]
 pub(crate) mod generated;
 pub(crate) mod global_object;
 pub(crate) mod interface;
+pub(crate) mod intrinsics;
 pub(crate) mod iterable;
 pub(crate) mod lent_string;
+pub(crate) mod location;
 pub(crate) mod maplike;
 pub(crate) mod new_global_object;
+pub(crate) mod pending_exception;
+pub(crate) mod platform_object;
 pub(crate) mod promise;
 pub(crate) mod realm_data;
 #[cfg(web_idl_bindings)]
@@ -42,16 +51,15 @@ pub(crate) mod reflection;
 pub(crate) mod services;
 pub(crate) mod setlike;
 pub(crate) mod structured_data;
-
-use core::ptr::NonNull;
+pub(crate) mod testing;
+pub(crate) mod world_value;
+pub(crate) mod wrapper;
 
 use ak::Utf16String;
-use libjs_rust::api::{ErrorKind, Gc, Object, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
 
-use crate::bindings::services::{
-    web_bindings_create_dom_exception, web_bindings_pop_element_queue_and_invoke_reactions,
-    web_bindings_push_element_queue,
-};
+use crate::bindings::services::{web_bindings_pop_element_queue_and_invoke_reactions, web_bindings_push_element_queue};
+use crate::webidl::dom_exception::{self, DOMExceptionFields};
 
 /// Runs the steps of a [CEReactions] construct, https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
 /// An exception of the steps is in the result, which the caller rethrows after the reactions ran.
@@ -147,17 +155,11 @@ impl Exception {
             Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
             Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
             Self::Dom(name, message) => {
-                // SAFETY: The realm is live, and the name and the message are lent for the call.
-                let exception = unsafe {
-                    web_bindings_create_dom_exception(
-                        cx.realm().as_ptr().cast(),
-                        ak::Span::new(name.as_bytes()),
-                        message.raw_identity(),
-                    )
+                let fields = DOMExceptionFields {
+                    name: Utf16String::from_utf8(name),
+                    message,
                 };
-                let exception = NonNull::new(exception.cast::<Object>()).expect("LibWeb returns the DOMException");
-                // SAFETY: LibWeb returns a live wrapper.
-                Throw::new(Value::from_object(unsafe { Gc::from_non_null(exception) }))
+                Throw::new(Value::from_object(dom_exception::create(cx.realm(), &fields)))
             }
         }
     }

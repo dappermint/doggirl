@@ -10,7 +10,6 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
@@ -156,24 +155,22 @@ void IncrementalDocumentParser::start_incremental_read()
 {
     auto parser = GC::Ref { *this };
     m_body->incrementally_read(
-        m_document->relevant_settings_object().realm(),
+        m_document->relevant_settings_object(),
         GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, ByteBuffer bytes) {
             parser->process_body_chunk(move(bytes));
         }),
         GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser) {
             parser->process_end_of_body();
         }),
-        GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, JS::Value error) {
-            parser->process_body_error(error);
+        GC::create_function(GC::Heap::the(), GC::captures(parser), [](auto& parser, Streams::StreamError) {
+            parser->process_body_error();
         }),
-        GC::Ref { m_document->relevant_settings_object().realm().global_object() });
+        GC::Ref { m_document->relevant_settings_object() });
 }
 
 bool IncrementalDocumentParser::should_continue() const
 {
-    // NOTE: document.open() replaces m_document->parser() without aborting the old parser, so we have to stop feeding
-    //       bytes once we're no longer the document's active parser.
-    return m_parser && !m_parser->aborted() && m_document->parser() == m_parser;
+    return m_parser && !m_parser->aborted();
 }
 
 ReadonlyBytes IncrementalDocumentParser::decoded_input_bytes() const
@@ -258,7 +255,7 @@ void IncrementalDocumentParser::queue_task_to_feed_parser()
         return;
     ++m_times_yielded_to_event_loop;
     m_has_queued_task_to_feed_parser = true;
-    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object().realm().global_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
+    queue_global_task(Task::Source::Networking, m_document->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& parser) {
         parser->m_has_queued_task_to_feed_parser = false;
         parser->feed_parser();
     }));
@@ -444,22 +441,14 @@ void IncrementalDocumentParser::discard_input_bytes()
     m_decoded_byte_count = 0;
 }
 
-void IncrementalDocumentParser::process_body_error(JS::Value)
+void IncrementalDocumentParser::process_body_error()
 {
-    m_body = nullptr;
+    // An errored stream drops the bytes nobody has read, so a parser that got none has only the resource header.
+    if (should_continue() && m_input_bytes.is_empty() && m_source.is_empty())
+        m_input_bytes = MUST(ByteBuffer::copy(m_body->sniff_bytes_if_available()->bytes));
 
-    // The bytes received are all the prescan gets.
-    if (m_prescan && should_continue())
-        continue_prescan(true);
-
-    // Bytes withheld while the tokenizer was behind are still part of the document. This ends the parse, so no
-    // declaration can still change how they decode: feed them to the tokenizer with the encoding as it stands.
-    if (should_continue() && !undecoded_input_bytes().is_empty())
-        decode_and_process(undecoded_input_bytes().size());
-
-    discard_input_bytes();
     dbgln("FIXME: Load html page with an error if incremental read of body failed.");
-    HTMLParser::the_end(m_document, m_parser);
+    process_end_of_body();
 }
 
 void IncrementalDocumentParser::register_deferred_start()

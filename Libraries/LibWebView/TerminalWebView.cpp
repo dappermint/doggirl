@@ -114,7 +114,7 @@ ErrorOr<NonnullOwnPtr<TerminalWebView>> TerminalWebView::create(Core::AnonymousB
     auto view = adopt_own(*new TerminalWebView(move(theme), page_pixel_size.to_type<Web::DevicePixels>(), device_pixel_ratio));
     view->m_pane_geometry = geometry;
     view->enter_terminal_modes();
-    view->initialize_tab(Web::HTML::VisibilityState::Visible);
+    TRY(view->initialize_tab(Web::HTML::VisibilityState::Visible));
     view->set_presents_from_cpu_memory(true);
     view->show_notice(ByteString::formatted("logging to {}", *s_log_path));
     return view;
@@ -436,9 +436,12 @@ void TerminalWebView::handle_mouse_report(TerminalMouseReport const& report)
     case TerminalMouseReport::Kind::Wheel: {
         if (is_in_status_line)
             return;
+        auto wheel_steps = report.wheel_steps;
+        if (has_flag(report.modifiers, KeyModifier::Mod_Shift) && wheel_steps.x() == 0)
+            wheel_steps = { wheel_steps.y(), wheel_steps.x() };
         auto event = mouse_event(Web::MouseEvent::Type::MouseWheel, position_in_page, MouseButton::None, m_held_mouse_buttons, report.modifiers);
-        event.wheel_delta_x = report.wheel_steps.x() * wheel_pixels_per_terminal_wheel_report;
-        event.wheel_delta_y = report.wheel_steps.y() * wheel_pixels_per_terminal_wheel_report;
+        event.wheel_delta_x = wheel_steps.x() * wheel_pixels_per_terminal_wheel_report;
+        event.wheel_delta_y = wheel_steps.y() * wheel_pixels_per_terminal_wheel_report;
         event.wheel_tick_120ths_x = Web::wheel_tick_120ths_from_pixel_delta(event.wheel_delta_x, Web::WheelDeltaPrecision::Discrete);
         event.wheel_tick_120ths_y = Web::wheel_tick_120ths_from_pixel_delta(event.wheel_delta_y, Web::WheelDeltaPrecision::Discrete);
         event.wheel_delta_precision = Web::WheelDeltaPrecision::Discrete;

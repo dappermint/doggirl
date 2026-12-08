@@ -48,7 +48,7 @@ pub(super) struct SharingKey {
     adjustment_facts: u32,
     scope_key: ScopeKey,
     counter_style_environment: u64,
-    host_shadow_scope: Option<Option<ScopeKey>>,
+    host_shadow_scope: Option<ScopeKey>,
     assigned_slot: Option<StyleNodeID>,
     /// The records of the highlight pseudo-elements of the inheritance parent, which those of the
     /// element inherit from.
@@ -127,12 +127,11 @@ pub(super) fn key_of(
         adjustment_facts: state.projection.adjustment_facts(node),
         scope_key: ScopeKey::of(state, index, scope),
         counter_style_environment: state.counter_style_environment_identity_of(node),
-        host_shadow_scope: state.projection.shadow_root_of(node).map(|shadow_root| {
-            state
-                .scope_by_root
-                .get(shadow_root)
-                .map(|inner| ScopeKey::of(state, index, inner))
-        }),
+        host_shadow_scope: state
+            .projection
+            .shadow_root_of(node)
+            .and_then(|shadow_root| state.scope_by_root.get(shadow_root))
+            .map(|inner| ScopeKey::of(state, index, inner)),
         assigned_slot: state.projection.assigned_slot_of(node),
         highlight_parents: {
             let parent_records = inheritance_parent.map_or(&[][..], |parent| records.pseudo_element_records(parent));

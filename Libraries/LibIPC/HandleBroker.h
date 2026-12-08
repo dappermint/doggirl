@@ -63,7 +63,7 @@ public:
     };
     // A pipe has a name while it is made, and a helper in a sandbox may not make anything that has a name. So the
     // Browser makes the pipes that a helper connects its transports with, and the helper gets the two ends.
-    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) = 0;
+    virtual ErrorOr<Array<Core::Handle, 2>> make_pipe(Pipe) = 0;
 };
 
 class LocalHandleBroker final : public HandleBroker {
@@ -76,7 +76,7 @@ public:
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
     virtual void discard(HandleBrokerToken) override;
-    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) override;
+    virtual ErrorOr<Array<Core::Handle, 2>> make_pipe(Pipe) override;
 
     ErrorOr<HandleBrokerToken> park_on_behalf_of(pid_t owner, HandleBrokerChannel, Vector<Attachment>);
     void forget_channel_of(pid_t owner, HandleBrokerChannel);
@@ -102,23 +102,23 @@ class HandleBrokerClient final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static ErrorOr<NonnullOwnPtr<HandleBrokerClient>> create(int channel_handle);
+    static ErrorOr<NonnullOwnPtr<HandleBrokerClient>> create(Core::Handle channel);
     virtual ~HandleBrokerClient() override;
 
     virtual ErrorOr<HandleBrokerToken> park(HandleBrokerChannel, Vector<Attachment>) override;
     virtual ErrorOr<Vector<Attachment>> redeem(HandleBrokerToken) override;
     virtual void forget_channel(HandleBrokerChannel) override;
     virtual void discard(HandleBrokerToken) override;
-    virtual ErrorOr<Array<int, 2>> make_pipe(Pipe) override;
+    virtual ErrorOr<Array<Core::Handle, 2>> make_pipe(Pipe) override;
 
-    virtual ErrorOr<int> open_file(StringView path, Core::AccessBroker::File) override;
-    virtual ErrorOr<int> open_socket_poller() override;
+    virtual ErrorOr<Core::Handle> open_file(StringView path, Core::AccessBroker::File) override;
+    virtual ErrorOr<Core::Handle> open_socket_poller() override;
 
 private:
     explicit HandleBrokerClient(FFI::RustBlockingChannel*);
 
     ErrorOr<HandleBrokerResponse> exchange(HandleBrokerRequest const&);
-    static ErrorOr<int> take_the_one_handle(HandleBrokerResponse const&);
+    static ErrorOr<Core::Handle> take_the_one_handle(HandleBrokerResponse const&, Core::Handle::IO);
 
     FFI::RustBlockingChannel* m_channel { nullptr };
 };

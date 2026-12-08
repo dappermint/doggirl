@@ -94,3 +94,72 @@ pub fn collect_an_http_quoted_string_extracting_the_value<T: Copy + PartialEq + 
     // 6. If the extract-value flag is set, then return value.
     HttpQuotedString { value, closed }
 }
+
+// https://fetch.spec.whatwg.org/#http-newline-byte
+// An HTTP newline byte is 0x0A (LF) or 0x0D (CR).
+fn is_http_newline_byte(byte: u8) -> bool {
+    matches!(byte, 0x0A | 0x0D)
+}
+
+// https://fetch.spec.whatwg.org/#header-name
+pub fn is_header_name(header_name: &[u8]) -> bool {
+    // A header name is a byte sequence that matches the field-name token production.
+    !header_name.is_empty() && header_name.iter().all(|&byte| is_http_token_code_point(byte))
+}
+
+// https://fetch.spec.whatwg.org/#header-value
+pub fn is_header_value(header_value: &[u8]) -> bool {
+    // A header value is a byte sequence that matches the following conditions:
+    // - Has no leading or trailing HTTP tab or space bytes.
+    // - Contains no 0x00 (NUL) or HTTP newline bytes.
+    let (Some(&first_byte), Some(&last_byte)) = (header_value.first(), header_value.last()) else {
+        return true;
+    };
+
+    if is_http_tab_or_space(first_byte) || is_http_tab_or_space(last_byte) {
+        return false;
+    }
+
+    !header_value
+        .iter()
+        .any(|&byte| byte == 0x00 || is_http_newline_byte(byte))
+}
+
+// https://fetch.spec.whatwg.org/#concept-header-value-normalize
+pub fn normalize_header_value(potential_value: &[u8]) -> &[u8] {
+    // To normalize a byte sequence potentialValue, remove any leading and trailing HTTP whitespace bytes from
+    // potentialValue.
+    let start = potential_value
+        .iter()
+        .position(|&byte| !is_http_whitespace(byte))
+        .unwrap_or(potential_value.len());
+    let end = potential_value
+        .iter()
+        .rposition(|&byte| !is_http_whitespace(byte))
+        .map_or(start, |position| position + 1);
+    potential_value.get(start..end).unwrap_or_default()
+}
+
+// https://fetch.spec.whatwg.org/#concept-method
+pub fn is_method(method: &[u8]) -> bool {
+    // A method is a byte sequence that matches the method token production.
+    !method.is_empty() && method.iter().all(|&byte| is_http_token_code_point(byte))
+}
+
+// https://fetch.spec.whatwg.org/#forbidden-method
+pub fn is_forbidden_method(method: &[u8]) -> bool {
+    // A forbidden method is a method that is a byte-case-insensitive match for `CONNECT`, `TRACE`, or `TRACK`.
+    [b"CONNECT".as_slice(), b"TRACE", b"TRACK"]
+        .iter()
+        .any(|forbidden_method| method.eq_ignore_ascii_case(forbidden_method))
+}
+
+// https://fetch.spec.whatwg.org/#concept-method-normalize
+pub fn normalize_method(method: &[u8]) -> &[u8] {
+    // To normalize a method, if it is a byte-case-insensitive match for `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST`,
+    // or `PUT`, byte-uppercase it.
+    [b"DELETE".as_slice(), b"GET", b"HEAD", b"OPTIONS", b"POST", b"PUT"]
+        .into_iter()
+        .find(|normalized_method| method.eq_ignore_ascii_case(normalized_method))
+        .unwrap_or(method)
+}

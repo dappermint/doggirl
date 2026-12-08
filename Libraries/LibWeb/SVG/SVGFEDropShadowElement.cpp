@@ -45,7 +45,7 @@ GC::Ref<SVGAnimatedString> SVGFEDropShadowElement::in1()
 {
     // Corresponds to attribute in on the given feDropShadow element.
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, {}, {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
     return *m_in1;
 }
 
@@ -56,7 +56,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDropShadowElement::dx()
     // Corresponds to attribute dx on the given feDropShadow element.
     // The initial value for dx is 2.
     if (!m_dx)
-        m_dx = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::dx, {}, {} }, 2);
+        m_dx = SVGAnimatedNumber::create(*this, AttributeNames::dx, 2);
     return *m_dx;
 }
 
@@ -67,7 +67,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDropShadowElement::dy()
     // Corresponds to attribute dy on the given feDropShadow element.
     // The initial value for dy is 2.
     if (!m_dy)
-        m_dy = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::dy, {}, {} }, 2);
+        m_dy = SVGAnimatedNumber::create(*this, AttributeNames::dy, 2);
     return *m_dy;
 }
 
@@ -78,7 +78,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEDropShadowElement::std_deviation_x()
     // Corresponds to attribute stdDeviation on the given feDropShadow element. Contains the X component of attribute stdDeviation.
     // The initial value for stdDeviation is 2.
     if (!m_std_deviation_x)
-        m_std_deviation_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::stdDeviation, {}, {} }, 2,
+        m_std_deviation_x = SVGAnimatedNumber::create(*this, AttributeNames::stdDeviation, 2,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::First);
 
     return *m_std_deviation_x;
@@ -91,22 +91,9 @@ GC::Ref<SVGAnimatedNumber> SVGFEDropShadowElement::std_deviation_y()
     // Corresponds to attribute stdDeviation on the given feDropShadow element. Contains the Y component of attribute stdDeviation.
     // The initial value for stdDeviation is 2.
     if (!m_std_deviation_y)
-        m_std_deviation_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::stdDeviation, {}, {} }, 2,
+        m_std_deviation_y = SVGAnimatedNumber::create(*this, AttributeNames::stdDeviation, 2,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::Second);
     return *m_std_deviation_y;
-}
-
-// https://drafts.csswg.org/filter-effects-1/#dom-svgfedropshadowelement-setstddeviation
-void SVGFEDropShadowElement::set_std_deviation(float std_deviation_x, float std_deviation_y)
-{
-    // Sets the values for attribute stdDeviation.
-    //
-    // stdDeviationX
-    //     The X component of attribute stdDeviation.
-    //
-    // stdDeviationY
-    //     The Y component of attribute stdDeviation.
-    set_attribute_value(AttributeNames::stdDeviation, Utf16String::formatted("{} {}", std_deviation_x, std_deviation_y));
 }
 
 }

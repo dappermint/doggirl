@@ -9,6 +9,7 @@
 #include <AK/Vector.h>
 #include <LibWeb/CSS/Invalidation/AncestorTraversal.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
+#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -36,6 +37,21 @@ void invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass pseudo_cl
 {
     if (!old_state && !new_state)
         return;
+
+    // NB: The shadow hosts whose shadow trees contain the focused area have the focus too.
+    if (pseudo_class == CSS::PseudoClass::Focus) {
+        auto old_elements = SelectorMatching::elements_that_have_the_focus(old_state);
+        auto new_elements = SelectorMatching::elements_that_have_the_focus(new_state);
+        for (auto const& element : old_elements) {
+            if (!new_elements.contains_slow(element))
+                record_element_state_changed(*element, pseudo_class, false);
+        }
+        for (auto const& element : new_elements) {
+            if (!old_elements.contains_slow(element))
+                record_element_state_changed(*element, pseudo_class, true);
+        }
+        return;
+    }
 
     bool const propagates = pseudo_class_propagates_to_ancestors(pseudo_class);
     auto traversal = ancestor_traversal_for_pseudo_class(pseudo_class);
@@ -169,6 +185,25 @@ void invalidate_style_after_subtree_place_changed(DOM::Node& subtree, GC::Ptr<DO
             continue;
         republish_propagating_state(pseudo_class, source);
         republish_propagating_state(pseudo_class, old_parent);
+    }
+}
+
+// The same for a subtree that has just joined a connected parent from a tree of its own, before any of its nodes is
+// connected.
+void invalidate_style_after_subtree_connecting(DOM::Node& subtree)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(subtree.document())) {
+        if (!source)
+            continue;
+        // OPTIMIZATION: A connected source is none of the subtree's nodes, which are not connected yet. Nor can a slot
+        //               of the subtree take it, unless the subtree is in a shadow tree whose host is outside of it, as
+        //               a slot only takes children of its shadow root's host. So no chain of the source passes through
+        //               the subtree, which spares the walk up from the source for each subtree.
+        if (source->is_connected() && !subtree.is_connected() && !subtree.root().is_shadow_root())
+            continue;
+        if (!subtree_holds_propagating_state_source(subtree, pseudo_class, *source))
+            continue;
+        republish_propagating_state(pseudo_class, source);
     }
 }
 

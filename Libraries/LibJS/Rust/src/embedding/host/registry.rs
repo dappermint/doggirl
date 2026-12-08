@@ -103,7 +103,10 @@ impl HostClassFastCache {
 }
 
 /// The classes of a VM, by the address of their JSHostClass.
-pub type HostClassRegistry = HashMap<usize, RegisteredHostClass, foldhash::fast::RandomState>;
+#[derive(Default)]
+pub struct HostClassRegistry {
+    classes: HashMap<usize, RegisteredHostClass, foldhash::fast::RandomState>,
+}
 
 /// The classes derived for host class tables so far, by the address of their JSHostClass. A class lives as long as the
 /// process, and a cell may outlive the VM that allocated it in a block that another VM reuses, so each table must have
@@ -137,7 +140,7 @@ pub fn runtime_class_of_host_class(vm: &Vm, table: &'static JSHostClass) -> &'st
     if let Some(class) = vm.host_class_fast_cache().get_class(identity) {
         return class;
     }
-    let registered = vm.host_classes().borrow().get(&identity).copied();
+    let registered = vm.host_classes().borrow().classes.get(&identity).copied();
     if let Some(registered) = registered {
         vm.host_class_fast_cache()
             .set(identity, registered.class, registered.allocator);
@@ -156,6 +159,7 @@ pub fn runtime_class_of_host_class(vm: &Vm, table: &'static JSHostClass) -> &'st
         .or_insert_with(|| derive_class_of_kind(table, parent));
     vm.host_classes()
         .borrow_mut()
+        .classes
         .insert(identity, RegisteredHostClass { class, allocator: None });
     vm.host_class_fast_cache().set(identity, class, None);
     class
@@ -163,7 +167,9 @@ pub fn runtime_class_of_host_class(vm: &Vm, table: &'static JSHostClass) -> &'st
 
 /// The runtime class of `table`, which must be of `kind`, and the allocator its cells come from: the one that all
 /// the host classes of the kind share. Their cells have one layout, that of the root class of the kind, and each cell
-/// keeps its class, so no cell can be taken for one with another layout.
+/// keeps its class, so no cell can be taken for one with another layout. The class extends the root class of the kind
+/// and has cells of its size, which Heap::shared_runtime_class_allocator() asserts once, when it creates the allocator,
+/// so that allocations from the allocator do not need to check it again.
 pub fn runtime_class_and_allocator_of_host_class(
     vm: &Vm,
     table: &'static JSHostClass,
@@ -179,7 +185,7 @@ pub fn runtime_class_and_allocator_of_host_class(
     if let Some(hit) = vm.host_class_fast_cache().get(identity) {
         return hit;
     }
-    let registered = vm.host_classes().borrow().get(&identity).copied();
+    let registered = vm.host_classes().borrow().classes.get(&identity).copied();
     if let Some(RegisteredHostClass {
         class,
         allocator: Some(allocator),
@@ -195,6 +201,7 @@ pub fn runtime_class_and_allocator_of_host_class(
         .shared_runtime_class_allocator(root_class_of_kind(kind), class);
     vm.host_classes()
         .borrow_mut()
+        .classes
         .get_mut(&identity)
         .expect("the class was registered above")
         .allocator = Some(allocator);

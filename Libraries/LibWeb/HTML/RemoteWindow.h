@@ -9,10 +9,10 @@
 #include <AK/HashMap.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -21,8 +21,8 @@
 
 namespace Web::HTML {
 
-class WEB_API RemoteWindow final : public JS::Cell {
-    GC_CELL(RemoteWindow, JS::Cell);
+class WEB_API RemoteWindow final : public GC::Cell {
+    GC_CELL(RemoteWindow, GC::Cell);
     GC_DECLARE_ALLOCATOR(RemoteWindow);
 
 public:
@@ -30,6 +30,10 @@ public:
     virtual ~RemoteWindow() override;
 
     GC::Ptr<RemoteNavigable> navigable() const;
+
+    // The navigable whose Window this stands for, even once it has been destroyed, which the window post message steps
+    // send a message to.
+    GC::Ref<RemoteNavigable> post_message_target() const { return m_navigable; }
     URL::Origin const& origin() const;
 
     GC::Ref<WindowProxy> window() const;
@@ -39,13 +43,11 @@ public:
     GC::Ref<WindowProxy> frames() const;
     u32 length();
     GC::Ptr<WindowProxy const> top() const;
-    JS::Value opener() const;
+    GC::Ptr<WindowProxy> opener() const;
     GC::Ptr<WindowProxy const> parent() const;
     void close();
     void focus();
     void blur();
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, Utf16String const& target_origin, GC::RootVector<GC::Ref<JS::Object>> const& transfer);
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, Window::PostMessageOptions const&);
 
     Vector<GC::Root<Navigable>> document_tree_child_navigables();
     GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> document_tree_child_navigable_target_name_property_set();

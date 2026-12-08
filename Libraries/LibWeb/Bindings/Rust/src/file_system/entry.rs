@@ -154,14 +154,23 @@ enum Operation {
     MoveEntry = 9,
 }
 
+#[cfg(unix)]
+type RawDescriptor = std::os::fd::RawFd;
+#[cfg(unix)]
+const NO_DESCRIPTOR: RawDescriptor = -1;
+#[cfg(windows)]
+type RawDescriptor = std::os::windows::io::RawHandle;
+#[cfg(windows)]
+const NO_DESCRIPTOR: RawDescriptor = core::ptr::null_mut();
+
 /// What the bucket file system of an environment answered, as LibWeb/Bindings/RustBindingsServices.cpp declares it.
 #[repr(C)]
 struct FfiFileSystemResponse {
     error: u8,
     has_child: bool,
     child_kind: u8,
-    fd: i32,
-    lock_fd: i32,
+    fd: RawDescriptor,
+    lock_fd: RawDescriptor,
     handle: u64,
     capacity: u64,
 }
@@ -228,16 +237,16 @@ struct Response {
 }
 
 /// The descriptor as a file, which takes it over.
-fn file_from_raw_descriptor(raw: i32) -> Option<File> {
-    if raw < 0 {
+fn file_from_raw_descriptor(raw: RawDescriptor) -> Option<File> {
+    if raw == NO_DESCRIPTOR {
         return None;
     }
     #[cfg(unix)]
     // SAFETY: LibWeb hands the descriptor over.
     return Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(raw) });
-    // FIXME: Take over what stands for an open file where descriptors are not what processes pass one another.
-    #[cfg(not(unix))]
-    return None;
+    #[cfg(windows)]
+    // SAFETY: LibWeb hands the handle over.
+    return Some(unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(raw) });
 }
 
 /// Asks the bucket file system of the environment, on the thread of the environment.
@@ -256,8 +265,8 @@ fn request(
         error: 6,
         has_child: false,
         child_kind: 0,
-        fd: -1,
-        lock_fd: -1,
+        fd: NO_DESCRIPTOR,
+        lock_fd: NO_DESCRIPTOR,
         handle: 0,
         capacity: 0,
     };

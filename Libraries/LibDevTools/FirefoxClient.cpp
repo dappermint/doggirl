@@ -125,7 +125,7 @@ static ErrorOr<void> prepare_firefox_profile(LexicalPath const& profile)
     auto chrome_file = TRY(profile_directory.open("chrome"sv, Core::File::OpenMode::Read | Core::File::OpenMode::NoFollow));
     if (!S_ISDIR(TRY(chrome_file->stat()).st_mode))
         return Error::from_errno(ENOTDIR);
-    auto chrome_directory = TRY(Core::Directory::adopt_fd(chrome_file->leak_fd(), move(chrome)));
+    auto chrome_directory = TRY(Core::Directory::adopt_handle(chrome_file->leak_handle(), move(chrome)));
 
     return write_profile_file(chrome_directory, "userChrome.css"sv, USER_CHROME_CSS);
 }
@@ -147,10 +147,8 @@ static bool flatpak_firefox_is_installed(LexicalPath const& flatpak)
             "info"sv,
             "org.mozilla.firefox"sv,
         },
-        .file_actions = {
-            Core::FileAction::OpenFile { "/dev/null", Core::File::OpenMode::Write, STDOUT_FILENO },
-            Core::FileAction::OpenFile { "/dev/null", Core::File::OpenMode::Write, STDERR_FILENO },
-        },
+        .standard_output = Core::StandardStream::null_device(),
+        .standard_error = Core::StandardStream::null_device(),
     });
     if (process.is_error())
         return false;
@@ -350,8 +348,15 @@ NonnullOwnPtr<FirefoxClient> FirefoxClient::create()
 
 FirefoxClient::~FirefoxClient()
 {
-    if (is_running())
-        (void)Core::Process::terminate_process(*m_process_id, Core::Process::TerminationMode::Graceful);
+    if (!is_running())
+        return;
+    if (m_process.has_value()) {
+        (void)m_process->terminate(Core::Process::TerminationMode::Graceful);
+        return;
+    }
+#if defined(AK_OS_MACOS)
+    (void)Core::Process::terminate_process(*m_process_id, Core::Process::TerminationMode::Graceful);
+#endif
 }
 
 bool FirefoxClient::is_running() const
@@ -422,6 +427,7 @@ ErrorOr<void> FirefoxClient::ensure_running(u16 port, u64 tab_id)
     // binary, its helper processes fail their startup handshakes — and it gives up before it opens a profile at all.
     if (auto bundle = installation->executable.parent().parent().parent(); bundle.basename().ends_with(".app"sv)) {
         m_process_id = TRY(launch_macos_application(bundle.string(), arguments));
+        m_process.clear();
         return {};
     }
 #endif
@@ -434,6 +440,7 @@ ErrorOr<void> FirefoxClient::ensure_running(u16 port, u64 tab_id)
         .arguments = arguments,
     }));
     m_process_id = process.pid();
+    m_process = move(process);
 
     return {};
 }

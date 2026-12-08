@@ -11,10 +11,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{Gc, Object, Realm};
+use libjs_rust::api::{Gc, Realm};
 
 use crate::bindings::conversions::CppInterface;
+use crate::bindings::cpp_cell::vm_of_cell;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::canvas_2d::host::TransportAbi;
 use crate::compositor_connection::CompositorConnection;
 
@@ -32,10 +35,9 @@ unsafe extern "C" {
     fn web_webgl_canvas_did_create_backing_storage(canvas_host: *mut c_void);
     fn web_webgl_canvas_event_target(canvas_host: *mut c_void) -> *mut c_void;
     fn web_webgl_canvas_bitmap_size(canvas_host: *mut c_void, out_width: *mut i32, out_height: *mut i32);
-    fn web_webgl_canvas_wrapper(canvas: *mut c_void, canvas_is_offscreen: bool, realm: *mut c_void) -> *mut c_void;
-    fn web_webgl_canvas_relevant_realm(canvas_host: *mut c_void) -> *mut c_void;
+    fn web_canvas_2d_canvas_relevant_settings_object(canvas_host: *mut c_void) -> *mut c_void;
     safe fn web_webgl_expose_experimental_interfaces() -> bool;
-    fn web_webgl_texture_image_frame(source_wrapper: *mut c_void, source_kind: TexImageSourceKind) -> *mut c_void;
+    fn web_webgl_texture_image_frame(source: *mut c_void, source_kind: TexImageSourceKind) -> *mut c_void;
     fn web_canvas_2d_canvas_create_transport(canvas_host: *mut c_void, out_transport: *mut TransportAbi) -> bool;
 }
 
@@ -44,7 +46,6 @@ pub(crate) struct Canvas {
     /// The cell of the canvas, which the context keeps alive through a slot of its own.
     pub(crate) cell: NonNull<c_void>,
     pub(crate) host: NonNull<c_void>,
-    pub(crate) is_offscreen: bool,
 }
 
 // SAFETY (of every call below): The context that holds the canvas keeps its cell alive, and the host is the same
@@ -80,17 +81,21 @@ impl Canvas {
     }
 
     pub(crate) fn wrapper(self, realm: Gc<Realm>) -> CppInterface {
-        let wrapper = unsafe { web_webgl_canvas_wrapper(self.cell.as_ptr(), self.is_offscreen, realm.as_ptr().cast()) };
-        let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the canvas");
-        // SAFETY: LibWeb returns a live wrapper of an HTMLCanvasElement or an OffscreenCanvas.
-        unsafe { CppInterface::from_wrapper(Gc::from_non_null(wrapper)) }
+        // SAFETY: The realm is live.
+        let vm = unsafe { vm_of_cell(realm.as_ptr().cast()) };
+        // SAFETY: The canvas, an HTMLCanvasElement or an OffscreenCanvas, is a live Bindings::Wrappable.
+        let wrapper = unsafe { wrap_wrappable_in_realm(vm, realm, self.cell) };
+        // SAFETY: The wrapper is a live wrapper of an HTMLCanvasElement or an OffscreenCanvas.
+        unsafe { CppInterface::from_wrapper(wrapper) }
     }
 
-    /// The realm of the relevant global object of the canvas, once that global object has a wrapper.
+    /// The realm of the relevant settings object of the canvas.
     pub(crate) fn relevant_realm(self) -> Option<Gc<Realm>> {
-        let realm = unsafe { web_webgl_canvas_relevant_realm(self.host.as_ptr()) };
-        // SAFETY: LibWeb returns a live realm, or null.
-        NonNull::new(realm.cast::<Realm>()).map(|realm| unsafe { Gc::from_non_null(realm) })
+        // SAFETY: LibWeb returns the live relevant settings object of the canvas.
+        let settings_object = unsafe {
+            CppEnvironmentSettingsObject::from_raw(web_canvas_2d_canvas_relevant_settings_object(self.host.as_ptr()))
+        };
+        Some(settings_object.realm())
     }
 }
 
@@ -99,8 +104,8 @@ pub(crate) fn expose_experimental_interfaces() -> bool {
 }
 
 pub(crate) fn texture_image_frame(source: CppInterface, source_kind: TexImageSourceKind) -> Option<ImageFrameHandle> {
-    // SAFETY: The wrapper is live and of the interface that the kind names, and LibWeb hands over a frame that it
+    // SAFETY: The source is live and of the interface that the kind names, and LibWeb hands over a frame that it
     //         allocated with new, or null.
-    let frame = unsafe { web_webgl_texture_image_frame(source.wrapper().as_ptr().cast(), source_kind) };
+    let frame = unsafe { web_webgl_texture_image_frame(source.cell_ptr().as_ptr(), source_kind) };
     (!frame.is_null()).then(|| unsafe { ImageFrameHandle::adopt(frame) })
 }

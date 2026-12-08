@@ -24,6 +24,20 @@ SourceBufferDemuxer::SourceBufferDemuxer(Vector<Media::Track> const& tracks)
 
 SourceBufferDemuxer::~SourceBufferDemuxer() = default;
 
+void SourceBufferDemuxer::set_container_id(Media::ContainerID container_id)
+{
+    MutexLocker locker { m_mutex };
+    m_container_id = container_id;
+}
+
+String SourceBufferDemuxer::name() const
+{
+    MutexLocker locker { m_mutex };
+    if (!m_container_id.has_value())
+        return "Source Buffer"_string;
+    return MUST(String::formatted("{} Source Buffer", *m_container_id));
+}
+
 SourceBufferDemuxer::ChangeBatch::ChangeBatch(RefPtr<SourceBufferDemuxer> demuxer)
     : m_demuxer(move(demuxer))
 {
@@ -210,7 +224,7 @@ void SourceBufferDemuxer::recalculate_run_bounds(FrameRun& run)
 
 static size_t buffered_byte_count(Media::CodedFrame const& frame)
 {
-    auto byte_count = SourceBufferDemuxer::buffered_bytes_per_frame + frame.data().size();
+    auto byte_count = SourceBufferDemuxer::buffered_bytes_per_frame + frame.data().size() + frame.alpha_data().map([](auto alpha_data) { return alpha_data.size(); }).value_or(0);
     if (auto configuration = frame.new_codec_configuration(); configuration.has_value())
         byte_count += configuration.value().size();
     return byte_count;

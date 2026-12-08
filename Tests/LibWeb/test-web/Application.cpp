@@ -13,11 +13,15 @@
 #include <LibCore/File.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#include <LibDatabase/Database.h>
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/NotificationManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/TestSpellChecker.h>
 #include <LibWebView/TestTranslator.h>
 #include <LibWebView/WebContentPage.h>
@@ -155,6 +159,17 @@ void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Web
 {
     if (auto* recording_backend = WebView::NotificationManager::the().backend().as_recording_backend())
         recording_backend->record_open(url, originating_page);
+}
+
+ErrorOr<void> Application::create_service_worker_store()
+{
+    auto database = TRY(Database::Database::create_memory_backed());
+    if (TRY(WebView::ServiceWorkerStore::migrate_schema(*database)) != Database::MigrationOutcome::Success)
+        return Error::from_string_literal("Unable to create the tables of the service worker store");
+    default_session().service_worker_store = TRY(WebView::ServiceWorkerStore::create(*database));
+    default_session().service_worker_cache_store = TRY(WebView::ServiceWorkerCacheStore::create(*database));
+    default_session().service_worker_registry->load_stored_caches();
+    return {};
 }
 
 ErrorOr<void> Application::launch_test_fixtures()

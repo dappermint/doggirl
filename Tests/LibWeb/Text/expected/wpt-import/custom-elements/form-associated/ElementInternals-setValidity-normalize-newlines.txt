@@ -1,0 +1,7 @@
+Harness status: OK
+
+Found 2 tests
+
+2 Pass
+Pass	setValidity() should normalize newlines with the customError flag set
+Pass	setValidity() should normalize newlines with another validity flag set

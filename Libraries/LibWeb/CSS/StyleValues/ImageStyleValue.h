@@ -12,9 +12,9 @@
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Forward.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/ImageStyleValueResourceKey.h>
 #include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
@@ -33,11 +33,12 @@ public:
     ImageStyleValueResource(ImageStyleValueResourceKey, GC::Ref<HTML::SharedResourceRequest>, GC::Ref<DOM::Document> const&);
     ~ImageStyleValueResource();
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
     void register_image_style_value(ImageStyleValue const&);
     void unregister_image_style_value(ImageStyleValue const&);
     bool can_be_removed() const { return m_registration_counts_by_image_style_value.is_empty(); }
+    bool fetch_was_stopped() const;
 
     ImageStyleValueResourceKey const& key() const { return m_key; }
 

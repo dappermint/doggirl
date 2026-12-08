@@ -25,6 +25,8 @@
 #include <LibMedia/MediaSourceExtensions/SourceBufferProcessor.h>
 #include <LibMedia/MediaTime.h>
 #include <LibMedia/MediaTimeline.h>
+#include <LibMedia/PlaybackDebugInfo.h>
+#include <LibMedia/PlaybackMode.h>
 #include <LibMedia/PlaybackStates/AvailableData.h>
 #include <LibMedia/PlaybackStates/PlaybackState.h>
 #include <LibMedia/SeekMode.h>
@@ -47,7 +49,7 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     // The audio plays as part of the group.
-    static NonnullOwnPtr<RemotePlaybackManager> create(Audio::PlaybackGroupId audio_group);
+    static NonnullOwnPtr<RemotePlaybackManager> create(Audio::PlaybackGroupId audio_group, Media::PlaybackMode = Media::PlaybackMode::Default);
     static NonnullOwnPtr<RemotePlaybackManager> create_without_media_server();
     ~RemotePlaybackManager();
 
@@ -81,26 +83,7 @@ public:
     using AddMediaSourcePromise = Core::Promise<AddedTracks, Media::DecoderError>;
     NonnullRefPtr<AddMediaSourcePromise> add_media_source(RemoteMediaStream&);
     void remove_media_source(RemoteSourceBuffer const&);
-
-    // Live playback stays open for new sources, even when it has none.
-    void set_is_live();
-
-    // A live source is one track of media that is handed over as it is produced, such as a MediaStreamTrack. What
-    // arrives plays at the position playback has reached, rather than at a time of its own.
-    using AddLiveSourcePromise = Core::Promise<Media::Track, Media::DecoderError>;
-    struct LiveSource {
-        u64 id { 0 };
-        NonnullRefPtr<AddLiveSourcePromise> track;
-    };
-    LiveSource add_live_audio_source(u32 sample_rate, u8 channel_count, Utf16String const& label);
-    LiveSource add_live_video_source(Utf16String const& label);
-    // Whole frames of interleaved 32-bit float samples, in the format the source was added with.
-    void add_to_live_audio_source(u64 source_id, ReadonlyBytes interleaved_samples);
-    // The source timestamp only needs to advance at the rate the frames were captured at.
-    void add_to_live_video_source(u64 source_id, Media::CodecID, bool is_key_frame, AK::Duration source_timestamp, ReadonlyBytes);
-    void end_live_source(u64 source_id);
-    // The video that the source is given can't be decoded until it includes a key frame.
-    Function<void(u64 source_id)> on_live_source_key_frame_needed;
+    void remove_media_source(RemoteLiveSource const&);
 
     void start();
     void play();
@@ -123,6 +106,9 @@ public:
 
     void set_volume(double);
     void set_playback_rate(float);
+
+    // While a reporter is set, the server describes the playback to it at an interval.
+    void set_debug_info_reporter(Function<void(Media::PlaybackDebugInfo)>);
     void set_audio_group(Audio::PlaybackGroupId);
 
     Function<void()> on_playback_state_change;
@@ -139,13 +125,15 @@ public:
     void register_source_buffer(Badge<RemoteSourceBuffer>, RemoteSourceBuffer&);
     void unregister_source_buffer(Badge<RemoteSourceBuffer>, RemoteSourceBuffer&);
     void source_buffer_state_changed(Badge<RemoteSourceBuffer>) { dispatch_buffered_ranges_change(); }
+    void add_live_source(Badge<RemoteLiveSource>, NonnullRefPtr<RemoteLiveSource>);
 
     void connection_lost(Badge<Client>) { handle_connection_lost(); }
     void clock_changed(Badge<Client>, Media::MediaTimeReader);
-    void media_source_added(Badge<Client>, Optional<u64> stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<AK::UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState);
+    void media_source_added(Badge<Client>, u64 stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<AK::UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState);
     void source_buffer_media_source_added(Badge<Client>, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<AK::UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position);
     void media_stream_source_failed(Badge<Client>, u64 stream_id, Media::DecoderError);
     void duration_changed(Badge<Client>, AK::Duration);
+    void debug_info_reported(Badge<Client>, Media::PlaybackDebugInfo);
     void seek_decided(Badge<Client>, u64 seek_request_id, Media::SeekDecision);
     void state_changed(Badge<Client>, u64 applied_seek_request_id, Media::PlaybackState, bool is_playing, Media::AvailableData, bool server_playback_state_is_settled, AK::Duration current_time);
     void media_stream_scan_state_changed(Badge<Client>, u64 stream_id, Media::DemuxerScanState);
@@ -153,7 +141,7 @@ public:
     void video_resized(Badge<Client>, Media::VideoSinkHandle, Gfx::Size<u32>);
     void live_source_added(Badge<Client>, u64 source_id, Media::Track);
     void live_source_failed(Badge<Client>, u64 source_id, Media::DecoderError);
-    void live_source_key_frame_needed(Badge<Client>, u64 source_id);
+    void live_source_keyframe_needed(Badge<Client>, u64 source_id);
     void source_buffer_duration_received(Badge<Client>, u64 source_buffer_id, double duration);
     void source_buffer_first_initialization_segment_received(Badge<Client>, u64 source_buffer_id, Vector<Media::Track> const& audio_tracks, Vector<Media::Track> const& video_tracks, Vector<Media::Track> const& text_tracks);
     void source_buffer_coded_frames_processed(Badge<Client>, u64 source_buffer_id, AK::Duration group_end_timestamp);
@@ -178,6 +166,12 @@ private:
         Media::DemuxerScanState scan_state;
     };
 
+    struct LiveSource {
+        NonnullRefPtr<RemoteLiveSource> source;
+        Vector<Media::Track> audio_tracks {};
+        Vector<Media::Track> video_tracks {};
+    };
+
     struct SourceBufferSource {
         RemoteSourceBuffer* source_buffer { nullptr };
         Vector<Media::Track> audio_tracks {};
@@ -189,9 +183,9 @@ private:
     RemotePlaybackManager(RefPtr<Client>, u64 session_id);
 
     bool can_send() const;
-    bool has_reached_the_end() const;
     void handle_connection_lost();
     void dispatch_error(Media::DecoderError&&);
+    void remove_tracks_from_playback(ReadonlySpan<Media::Track> audio_tracks, ReadonlySpan<Media::Track> video_tracks);
     void add_tracks_of_media_source(Vector<Media::Track> const& audio_tracks, Vector<Media::Track> const& video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<AK::UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position);
     RemoteSourceBuffer* find_source_buffer(u64 source_buffer_id);
     void dispatch_state_change() const;
@@ -204,12 +198,12 @@ private:
     Vector<Media::CombinedScanState> enabled_source_scan_states() const;
 
     RefPtr<Client> m_client;
+    Function<void(Media::PlaybackDebugInfo)> m_debug_info_reporter;
     u64 m_session_id { 0 };
 
     Optional<Media::MediaTimeReader> m_time_reader;
     Media::MediaTimeline m_timeline;
     bool m_duration_is_set_by_owner { false };
-    bool m_is_live { false };
     Optional<AK::UnixDateTime> m_start_time_realtime;
     bool m_is_in_error_state { false };
     Vector<Media::Track> m_audio_tracks;
@@ -228,6 +222,10 @@ private:
     u64 m_request_id_of_latest_seek { 0 };
     // Set from a seek until the server reports its state after applying the seek, unless the seek is skipped.
     bool m_seek_is_beginning { false };
+    Media::PlaybackMode m_mode { Media::PlaybackMode::Default };
+    // Set once an ended live playback is played, which the server goes on with from what is being captured, until the
+    // server reports that it has.
+    bool m_live_playback_is_resuming { false };
     u64 m_latest_reported_seek_request_id { 0 };
     bool m_server_playback_state_is_settled { true };
     AK::Duration m_seek_timestamp;
@@ -237,8 +235,7 @@ private:
     HashMap<u64, MediaStreamSource> m_media_stream_sources;
     HashMap<u64, SourceBufferSource> m_source_buffers;
     HashMap<u64, NonnullRefPtr<AddMediaSourcePromise>> m_pending_media_stream_sources;
-    u64 m_next_live_source_id { 1 };
-    HashMap<u64, NonnullRefPtr<AddLiveSourcePromise>> m_pending_live_sources;
+    HashMap<u64, LiveSource> m_live_sources;
 };
 
 }

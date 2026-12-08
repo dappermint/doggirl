@@ -8,17 +8,14 @@
 
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/Sizing.h>
-#include <LibWeb/Geometry/DOMMatrix.h>
 #include <LibWeb/Geometry/DOMPoint.h>
 #include <LibWeb/Geometry/DOMPointReadOnly.h>
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/Geometry/DOMRectReadOnly.h>
 #include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGAngle.h>
 #include <LibWeb/SVG/SVGFitToViewBox.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGLength.h>
-#include <LibWeb/SVG/SVGTransform.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::SVG {
@@ -54,35 +51,12 @@ public:
 
     GC::Ref<Geometry::DOMPointReadOnly> current_translate() const;
 
-    GC::Ref<DOM::NodeList> get_intersection_list(GC::Ref<Geometry::DOMRectReadOnly> rect, GC::Ptr<SVGElement> reference_element) const;
-    GC::Ref<DOM::NodeList> get_enclosure_list(GC::Ref<Geometry::DOMRectReadOnly> rect, GC::Ptr<SVGElement> reference_element) const;
-    bool check_intersection(GC::Ref<SVGElement> element, GC::Ref<Geometry::DOMRectReadOnly> rect) const;
-    bool check_enclosure(GC::Ref<SVGElement> element, GC::Ref<Geometry::DOMRectReadOnly> rect) const;
+    GC::Ref<DOM::NodeList> get_intersection_list() const;
+    GC::Ref<DOM::NodeList> get_enclosure_list() const;
+    bool check_intersection() const;
+    bool check_enclosure() const;
 
     void deselect_all() const;
-
-    GC::Ref<SVGNumber> create_svg_number() const;
-    GC::Ref<SVGLength> create_svg_length() const;
-    GC::Ref<SVGAngle> create_svg_angle() const;
-    GC::Ref<Geometry::DOMPoint> create_svg_point() const;
-    GC::Ref<Geometry::DOMMatrix> create_svg_matrix() const;
-    GC::Ref<Geometry::DOMRect> create_svg_rect() const;
-    GC::Ref<SVGTransform> create_svg_transform() const;
-    WebIDL::ExceptionOr<GC::Ref<SVGTransform>> create_svg_transform_from_matrix(Bindings::DOMMatrix2DInit const&) const;
-
-    // Deprecated methods that have no effect when called, but which are kept for compatibility reasons.
-    WebIDL::UnsignedLong suspend_redraw(WebIDL::UnsignedLong max_wait_milliseconds) const
-    {
-        (void)max_wait_milliseconds;
-        // When the suspendRedraw method is called, it must return 1.
-        return 1;
-    }
-    void unsuspend_redraw(WebIDL::UnsignedLong suspend_handle_id) const
-    {
-        (void)suspend_handle_id;
-    }
-    void unsuspend_redraw_all() const { }
-    void force_redraw() const { }
 
     void pause_animations();
     void unpause_animations();
@@ -109,8 +83,6 @@ private:
     virtual void inserted() override;
     virtual void adopted_from(DOM::Document&) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
-
-    GC::Ptr<SVGViewElement> active_view_element() const { return m_active_view_element; }
 
     // The view box of the active SVG view, given by a view element or a view specification.
     Optional<ViewBox> active_view_box_of_svg_view() const;

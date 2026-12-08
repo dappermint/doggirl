@@ -20,21 +20,26 @@
 #include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
 #include <LibWebCommon/HTML/SessionHistoryEntryIdentity.h>
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web {
 
 struct FinalizeCrossDocumentNavigationHistoryOperationParameters {
     HTML::CrossProcessId navigable_id;
-    HTML::PendingSessionHistoryEntryDescriptor history_entry;
+    // A javascript: URL prepares its history entry in the active document's agent, which knows its user involvement.
+    Optional<HTML::PendingSessionHistoryEntryDescriptor> history_entry;
     Utf16String navigation_id;
-    HTML::HistoryHandlingBehavior history_handling;
-    HTML::UserNavigationInvolvement user_involvement;
+    Optional<HTML::UserNavigationInvolvement> user_involvement;
     Optional<Web::HTML::EnvironmentId> environment_id;
     Optional<HTML::CrossProcessId> document_id;
+    // The iframe element referrer policy of the navigation params that the document is created from.
+    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
 };
 
 struct ReloadHistoryOperationParameters {
     HTML::CrossProcessId navigable_id;
+    HTML::SessionHistoryEntryIdentity entry;
+    Optional<HTML::StorageSerializationRecord> navigation_api_state;
     HTML::UserNavigationInvolvement user_involvement;
 };
 
@@ -64,7 +69,6 @@ struct ResumeTraverseHistoryOperationParameters {
 };
 
 struct NavigableCreationHistoryOperationParameters {
-    HTML::CrossProcessId parent_navigable_id;
     HTML::CrossProcessId navigable_id;
 };
 
@@ -102,9 +106,20 @@ using HistoryOperationParameters = Variant<
     CloseTopLevelTraversableHistoryOperationParameters,
     FlushSessionHistoryTraversalQueueOperationParameters>;
 
+struct NavigationAPITraversalRejected {
+};
+
+// What the requesting page learns as its history operation completes.
+using HistoryOperationOutcome = Variant<Empty, HTML::HistoryStepResult, NavigationAPITraversalRejected>;
+
 }
 
 namespace IPC {
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::NavigationAPITraversalRejected const&);
+template<>
+WEBCOMMON_API ErrorOr<Web::NavigationAPITraversalRejected> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);

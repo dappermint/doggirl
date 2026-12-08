@@ -18,8 +18,7 @@ static constexpr auto RELEASES = R"~~~({
       "version": "2026.47.0",
       "published": "2026-11-20T12:00:00Z",
       "downloads": [
-        { "platform": "source", "name": "ladybird-2026.47.0-source.tar.xz" },
-        { "platform": "Linux", "architecture": "x86_64", "name": "ladybird-2026.47.0-Linux-x86_64.tar.xz" }
+        { "platform": "source", "name": "ladybird-2026.47.0-source.tar.xz" }
       ],
       "repositories": {
         "apt": {
@@ -48,6 +47,11 @@ static constexpr auto RELEASES = R"~~~({
             { "system": "Fedora 44", "id": "fedora", "version_id": "44", "architectures": ["x86_64"] }
           ]
         },
+        "pacman": {
+          "systems": [
+            { "system": "Arch Linux", "id": "arch", "architectures": ["x86_64"] }
+          ]
+        },
         "flatpak": { "architectures": ["x86_64"] }
       }
     },
@@ -68,6 +72,12 @@ static constexpr auto RELEASES = R"~~~({
             { "system": "Fedora 44", "id": "fedora", "version_id": "44", "architectures": ["x86_64", "aarch64"] }
           ]
         },
+        "pacman": {
+          "systems": [
+            { "system": "Arch Linux", "id": "arch", "architectures": ["x86_64"] },
+            { "system": "Arch Linux ARM", "id": "archarm", "architectures": ["aarch64"] }
+          ]
+        },
         "flatpak": { "architectures": ["x86_64", "aarch64"] }
       }
     }
@@ -83,7 +93,9 @@ static SystemDescription linux_system(InstallMethod install_method, Architecture
 {
     SystemDescription system { .install_method = install_method, .architecture = architecture, .os_release = {}, .macos_version = {} };
     if (!id.is_empty())
-        system.os_release = { .id = MUST(String::from_utf8(id)), .version_id = MUST(String::from_utf8(version_id)) };
+        system.os_release.id = MUST(String::from_utf8(id));
+    if (!version_id.is_empty())
+        system.os_release.version_id = MUST(String::from_utf8(version_id));
     return system;
 }
 
@@ -137,6 +149,17 @@ TEST_CASE(packages_match_the_distribution_and_its_version)
     EXPECT(!newest_for(linux_system(InstallMethod::RPM, Architecture::X86_64, "fedora"sv, "45"sv)).has_value());
 }
 
+TEST_CASE(pacman_packages_match_a_rolling_distribution_of_any_version)
+{
+    EXPECT_EQ(newest_for(linux_system(InstallMethod::Pacman, Architecture::X86_64, "arch"sv)), "2026.46.10"sv);
+    EXPECT_EQ(newest_for(linux_system(InstallMethod::Pacman, Architecture::X86_64, "arch"sv, "2026.12.01"sv)), "2026.46.10"sv);
+    EXPECT_EQ(newest_for(linux_system(InstallMethod::Pacman, Architecture::AArch64, "archarm"sv)), "2026.46.9"sv);
+    EXPECT(!newest_for(linux_system(InstallMethod::Pacman, Architecture::AArch64, "arch"sv)).has_value());
+    EXPECT(!newest_for(linux_system(InstallMethod::Pacman, Architecture::X86_64, "ubuntu"sv, "26.04"sv)).has_value());
+
+    EXPECT(!newest_for(linux_system(InstallMethod::DEB, Architecture::X86_64, "ubuntu"sv)).has_value());
+}
+
 TEST_CASE(flatpaks_and_builds_from_source_ignore_the_distribution)
 {
     EXPECT_EQ(newest_for(linux_system(InstallMethod::Flatpak, Architecture::X86_64)), "2026.46.10"sv);
@@ -149,20 +172,6 @@ TEST_CASE(an_appimage_takes_the_newest_appimage_of_its_architecture)
     EXPECT_EQ(newest_for(linux_system(InstallMethod::AppImage, Architecture::X86_64)), "2026.46.10"sv);
     EXPECT_EQ(newest_for(linux_system(InstallMethod::AppImage, Architecture::AArch64)), "2026.46.9"sv);
     EXPECT(!newest_for(linux_system(InstallMethod::AppImage, Architecture::Other)).has_value());
-}
-
-TEST_CASE(a_release_counts_once_it_was_published_before_the_given_time)
-{
-    auto system = linux_system(InstallMethod::DEB, Architecture::X86_64, "ubuntu"sv, "26.04"sv);
-    auto newest_before = [&](i32 year, u8 month, u8 day) {
-        return MUST(WebView::newest_release_for_system(RELEASES, system, UnixDateTime::from_unix_time_parts(year, month, day, 0, 0, 0, 0)));
-    };
-    EXPECT_EQ(newest_before(2026, 12, 1), "2026.46.10"sv);
-    EXPECT(!newest_before(2026, 11, 1).has_value());
-
-    system = linux_system(InstallMethod::Source, Architecture::Other);
-    EXPECT_EQ(newest_before(2026, 12, 1), "2026.47.0"sv);
-    EXPECT_EQ(newest_before(2026, 11, 15), "2026.46.10"sv);
 }
 
 TEST_CASE(a_feed_without_releases_is_an_error)

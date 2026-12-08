@@ -168,7 +168,7 @@ pub struct Val {
     pub cache: u32,
     pub is_global: bool,
     pub is_const: bool,
-    /// A `var` binding, which is known to be initialized.
+    /// A binding that is known to be initialized, like a `var`.
     pub is_var: bool,
     /// The binding of a declaration, which this write gives its first value. An assignment to a binding doesn't.
     pub initializes: bool,
@@ -553,6 +553,7 @@ pub struct Finally {
     pub(super) completion_type: Operand,
     pub(super) completion_value: Operand,
     pub(super) body: Label,
+    has_normal_completion: bool,
     /// The exits that went through the clause, which go on from there. Their completion types follow the fixed ones.
     pub(super) exits: Vec<Exit>,
 }
@@ -1149,7 +1150,9 @@ impl Generator<'_> {
                 }
                 Control::Iterator(iterator) => {
                     self.set_handler(iterator.outer_handler);
-                    self.put_iterator_close(iterator);
+                    let after_close = self.new_label();
+                    self.put_iterator_close(iterator, after_close);
+                    self.bind_label(after_close);
                 }
                 Control::PrivateEnvironment(private_environment) => {
                     if self.handler() != private_environment.outer_handler {
@@ -1176,6 +1179,10 @@ impl Generator<'_> {
             }
         }
         match exit {
+            // A continue to an already bound loop header is also a tier-up point.
+            Exit::Jump { target, .. } if self.context.stream.labels[target.0 as usize] != UNBOUND => {
+                self.jump_back(target);
+            }
             Exit::Jump { target, .. } => self.jump(target),
             Exit::Return => self.put_return(value),
         }
@@ -1216,6 +1223,7 @@ impl Generator<'_> {
             completion_type,
             completion_value,
             body,
+            has_normal_completion: false,
             exits: Vec::new(),
         });
         index
@@ -1226,7 +1234,8 @@ impl Generator<'_> {
         if self.is_stream_dead() {
             return;
         }
-        let finally = &self.context.stream.finallies[finally as usize];
+        let finally = &mut self.context.stream.finallies[finally as usize];
+        finally.has_normal_completion = true;
         let (completion_type, body) = (finally.completion_type, finally.body);
         let normal = self.add_constant_i32(Finally::NORMAL);
         self.emit_mov(completion_type, normal);
@@ -1278,9 +1287,11 @@ impl Generator<'_> {
             });
         };
 
-        let next = self.new_label();
-        compare_and_branch(self, Finally::NORMAL, end_label, next);
-        self.bind_label(next);
+        if finally.has_normal_completion {
+            let next = self.new_label();
+            compare_and_branch(self, Finally::NORMAL, end_label, next);
+            self.bind_label(next);
+        }
         for (position, &exit) in exits.iter().enumerate() {
             let this_exit = self.new_label();
             let next = self.new_label();
@@ -1412,32 +1423,29 @@ impl Generator<'_> {
         });
         // NB: The method is dead after the call, and the result once the await takes it.
         let received = CompletionRegisters {
-            completion: method,
-            completion_type: result,
-            value: self.held_register(),
+            completion_type: method,
+            value: result,
         };
         generate_await_with_completions(self, result, received)
     }
 
-    fn put_iterator_close(&mut self, iterator: OpenIterator) {
+    /// Closes `iterator` for a normal completion, and goes on at `after`.
+    pub(super) fn put_iterator_close(&mut self, iterator: OpenIterator, after: Label) {
         if iterator.is_async {
             let held = self.hold_registers();
-            let end = self.new_label();
-            let result = self.put_async_iterator_return(iterator, end);
+            let result = self.put_async_iterator_return(iterator, after);
             self.put(op::ThrowIfNotObject { src: result });
-            self.bind_label(end);
             self.release_held_registers(held);
+            self.jump(after);
             return;
         }
-        let done = iterator.may_be_done.then(|| {
-            let label = self.new_label();
-            self.reference_label(label);
+        if iterator.may_be_done {
+            self.reference_label(after);
             self.put_conditional(op::JumpTrue {
                 condition: iterator.done,
-                target: label,
+                target: after,
             });
-            label
-        });
+        }
         let undefined = self.context.constants.add_undefined();
         let cache = self.next_property_lookup_cache();
         self.put(op::IteratorClose {
@@ -1448,9 +1456,7 @@ impl Generator<'_> {
             completion_value: undefined,
             cache,
         });
-        if let Some(done) = done {
-            self.bind_label(done);
-        }
+        self.jump(after);
     }
 
     /// What it takes for the function to return `value`, wherever it is.
@@ -1962,12 +1968,7 @@ impl Generator<'_> {
                 dst,
             );
         } else {
-            emit_get_binding(
-                self,
-                dst,
-                identifier,
-                ident.declaration_kind == Some(DeclarationKind::Var),
-            );
+            emit_get_binding(self, dst, identifier, ident.is_known_initialized());
         }
         self.push_value(dst, first_temporary);
     }
@@ -2020,6 +2021,10 @@ impl Generator<'_> {
     #[inline(always)]
     pub(super) fn put_get_by_id(&mut self, dst: Operand, base: Operand, name: Name) {
         let key = self.intern_property_key(name);
+        self.put_get_by_key(dst, base, key);
+    }
+
+    pub(super) fn put_get_by_key(&mut self, dst: Operand, base: Operand, key: PropertyKeyTableIndex) {
         if self.context.names.is_length_property_key(key) {
             self.length_identifier = Some(key);
             let cache = self.next_property_lookup_cache();
@@ -2075,7 +2080,22 @@ impl Generator<'_> {
     }
 
     pub(super) fn put_get_by_value(&mut self, dst: Operand, base: Operand, key: Operand) {
-        emit_get_by_value(self, dst, base, key);
+        if let Some(key) = self.try_constant_string_to_property_key(key) {
+            self.put_get_by_key(dst, base, key);
+            return;
+        }
+        let keyed_feedback = self.next_keyed_feedback();
+        let cache = self.next_property_lookup_cache();
+        self.put_with_destination(
+            op::GetByValue {
+                keyed_feedback,
+                dst,
+                base,
+                property: key,
+                cache,
+            },
+            dst,
+        );
     }
 
     // --- Properties of `super` and private names ---
@@ -2366,6 +2386,13 @@ impl Generator<'_> {
         self.push_value(dst, first_temporary);
     }
 
+    fn callee_and_this_value(&mut self, callee: Val) -> (Operand, Operand) {
+        if callee.kind == ValKind::Callee {
+            return (callee.a, callee.b);
+        }
+        (callee.a, self.context.constants.add_undefined())
+    }
+
     #[inline(always)]
     pub(super) fn call(&mut self, argument_count: usize) {
         let values = &self.context.stream.values;
@@ -2386,11 +2413,7 @@ impl Generator<'_> {
             self.push_value(dst, callee.first_temporary);
             return;
         }
-        let (callee_operand, this_value) = if callee.kind == ValKind::Callee {
-            (callee.a, callee.b)
-        } else {
-            (callee.a, self.context.constants.add_undefined())
-        };
+        let (callee_operand, this_value) = self.callee_and_this_value(callee);
         self.release_temporaries_from(callee.first_temporary);
         let dst = self.temporary();
         let call_feedback = self.next_call_feedback();
@@ -2444,11 +2467,7 @@ impl Generator<'_> {
         }
         let arguments = self.take_operands(argument_count);
         let callee = self.pop_value();
-        let (callee_operand, this_value) = if callee.kind == ValKind::Callee {
-            (callee.a, callee.b)
-        } else {
-            (callee.a, self.context.constants.add_undefined())
-        };
+        let (callee_operand, this_value) = self.callee_and_this_value(callee);
         self.release_temporaries_from(callee.first_temporary);
         let dst = self.temporary();
         let call_feedback = self.next_call_feedback();
@@ -2470,11 +2489,7 @@ impl Generator<'_> {
     pub(super) fn direct_eval_with_array(&mut self) {
         let (arguments, _) = self.pop_operand();
         let callee = self.pop_value();
-        let (callee_operand, this_value) = if callee.kind == ValKind::Callee {
-            (callee.a, callee.b)
-        } else {
-            (callee.a, self.context.constants.add_undefined())
-        };
+        let (callee_operand, this_value) = self.callee_and_this_value(callee);
         self.release_temporaries_from(callee.first_temporary);
         let dst = self.temporary();
         let call_feedback = self.next_call_feedback();
@@ -2494,11 +2509,7 @@ impl Generator<'_> {
     pub(super) fn call_with_array(&mut self) {
         let (arguments, _) = self.pop_operand();
         let callee = self.pop_value();
-        let (callee_operand, this_value) = if callee.kind == ValKind::Callee {
-            (callee.a, callee.b)
-        } else {
-            (callee.a, self.context.constants.add_undefined())
-        };
+        let (callee_operand, this_value) = self.callee_and_this_value(callee);
         self.release_temporaries_from(callee.first_temporary);
         let dst = self.temporary();
         let call_feedback = self.next_call_feedback();
@@ -3133,7 +3144,7 @@ impl Generator<'_> {
             cache,
             is_global: ident.is_global,
             is_const,
-            is_var: ident.declaration_kind == Some(DeclarationKind::Var),
+            is_var: ident.is_known_initialized(),
             initializes: false,
         });
     }

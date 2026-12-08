@@ -352,6 +352,15 @@ fn megamorphic_slot_for_shape(data: &MegamorphicData, shape: Gc<Shape>, key: u64
         .or_else(|| Some(&data.secondary_entries[megamorphic_secondary_index(shape, key)]).filter(is_for_shape))
 }
 
+/// Notes for the JIT hints that `cache` learned a shape or moved to another tier (see `jit::hints`).
+#[inline(always)]
+fn note_feedback_change(cache: &PropertyLookupCache) {
+    #[cfg(feature = "jit")]
+    crate::jit::hints::note_cache_change_of_running_executable(cache);
+    #[cfg(not(feature = "jit"))]
+    let _ = cache;
+}
+
 fn insert_megamorphic_entry(data: &MegamorphicData, entry: &PropertyLookupCacheEntryData) {
     let lookup_shape = entry.shape.expect("a megamorphic entry has a shape").shape;
 
@@ -548,6 +557,7 @@ impl PropertyLookupCache {
                 if data.keyed_misses.get() > MAX_KEYED_MEGAMORPHIC_MISSES {
                     self.clear();
                     self.data.set(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA);
+                    note_feedback_change(self);
                     return;
                 }
             }
@@ -563,14 +573,18 @@ impl PropertyLookupCache {
                 }),
                 0,
             );
+            note_feedback_change(self);
             return;
         }
 
         if let Some(data) = self.monomorphic_data() {
             let old_entry = data.entry.get();
-            if old_entry.entry_type == PropertyLookupCacheEntryType::Empty
-                || old_entry.has_same_cache_key_as(&new_entry)
-            {
+            if old_entry.entry_type == PropertyLookupCacheEntryType::Empty {
+                data.entry.set(new_entry);
+                note_feedback_change(self);
+                return;
+            }
+            if old_entry.has_same_cache_key_as(&new_entry) {
                 data.entry.set(new_entry);
                 return;
             }
@@ -582,6 +596,7 @@ impl PropertyLookupCache {
             new_data.entries[1].set(old_entry);
             self.clear();
             self.set_data(new_data, POLYMORPHIC_DATA_TAG);
+            note_feedback_change(self);
             return;
         }
 
@@ -598,11 +613,13 @@ impl PropertyLookupCache {
             && entries[entries.len() - 1].entry_type.get() != PropertyLookupCacheEntryType::Empty
         {
             self.move_full_polymorphic_entries_to_megamorphic_tier(&new_entry);
+            note_feedback_change(self);
             return;
         }
 
         if insertion_index == entries.len() {
             insertion_index = entries.len() - 1;
+            note_feedback_change(self);
         }
 
         for index in (1..=insertion_index).rev() {
@@ -641,6 +658,37 @@ impl PropertyLookupCache {
         new_data.entry.set(*new_entry);
         self.clear();
         self.set_data(new_data, MEGAMORPHIC_DATA_TAG);
+    }
+
+    /// Moves the cache to the megamorphic tier with the entries it has, as if it had seen more shapes than a
+    /// polymorphic cache holds, for a cache that went megamorphic in the last run of its script (see `jit::hints`).
+    /// Returns whether it did.
+    #[cfg(feature = "jit")]
+    #[cold]
+    #[inline(never)]
+    pub fn start_megamorphic(&self) -> bool {
+        if self.is_uncacheable() || self.is_keyed_generic() || self.is_megamorphic() {
+            return false;
+        }
+        let new_data = Box::new(MegamorphicData {
+            entry: PropertyLookupCacheEntry::new(),
+            primary_entries: core::array::from_fn(|_| PropertyLookupCacheEntry::new()),
+            secondary_entries: core::array::from_fn(|_| PropertyLookupCacheEntry::new()),
+            keyed_misses: Cell::new(0),
+            vm_cache_lessons: Cell::new(0),
+        });
+        for entry in self.entries().iter().rev() {
+            let entry = entry.get();
+            if entry.shape.is_some() {
+                insert_megamorphic_entry(&new_data, &entry);
+            }
+        }
+        if let Some(first) = self.first_entry() {
+            new_data.entry.set(first);
+        }
+        self.clear();
+        self.set_data(new_data, MEGAMORPHIC_DATA_TAG);
+        true
     }
 
     /// Forgets the entries, but keeps the storage of a monomorphic cache, whose next entry then takes the place of the
@@ -817,7 +865,6 @@ define_static_property_lookup_cache_sites! {
     SetIterationIsUnobservableNextMethod,
     RegExpIncrementLastIndexGetLastIndex,
     RegExpIncrementLastIndexSetLastIndex,
-    RegExpLastIndexUnobservableLastIndex,
     RegExpBuiltinExecGetLastIndex,
     RegExpBuiltinExecResetLastIndexPastEnd,
     RegExpBuiltinExecResetLastIndexNoMatch,
@@ -1370,6 +1417,8 @@ impl ObjectPropertyIteratorCacheData {
 /// The parts of an executable that few executables need.
 #[derive(Default)]
 struct ExecutableRareData {
+    /// Annex B assignments enabled when this script or eval was instantiated. Each evaluation links its own executable.
+    enabled_block_functions: RefCell<Vec<bool>>,
     /// The global variable caches of the dynamic binding accesses that found their binding in the global environment,
     /// indexed like the environment coordinate caches. Made when the first such access needs one.
     dynamic_global_variable_caches: OnceCell<Box<[GlobalVariableCache]>>,
@@ -2049,6 +2098,20 @@ impl Executable {
         self.code.number_of_arguments
     }
 
+    pub fn enable_block_function(&self, candidate: usize) {
+        let mut enabled = self.rare_data().enabled_block_functions.borrow_mut();
+        if candidate >= enabled.len() {
+            enabled.resize(candidate + 1, false);
+        }
+        enabled[candidate] = true;
+    }
+
+    pub fn block_function_is_enabled(&self, candidate: usize) -> bool {
+        self.rare_data
+            .get()
+            .is_some_and(|data| data.enabled_block_functions.borrow().get(candidate) == Some(&true))
+    }
+
     fn rare_data_mut(&mut self) -> &mut ExecutableRareData {
         self.rare_data.get_or_init(Box::default);
         self.rare_data.get_mut().expect("the rare data was just made")
@@ -2163,6 +2226,7 @@ impl Executable {
         self.feedback().map_or(&[], ExecutableFeedback::call_caches)
     }
 
+    #[cfg(feature = "jit")]
     fn clear_call_caches(&self) {
         for cache in self.call_caches() {
             cache.clear();

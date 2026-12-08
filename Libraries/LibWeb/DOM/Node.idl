@@ -1,5 +1,5 @@
 // https://dom.spec.whatwg.org/#node
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface Node : EventTarget {
     const unsigned short ELEMENT_NODE = 1;
     const unsigned short ATTRIBUTE_NODE = 2;
@@ -16,7 +16,7 @@ interface Node : EventTarget {
     [ImplementedIn=Rust] readonly attribute unsigned short nodeType;
     [ImplementedIn=Rust] readonly attribute DOMString nodeName;
 
-    readonly attribute USVString baseURI;
+    [ImplementedIn=Rust] readonly attribute USVString baseURI;
 
     [ImplementedIn=Rust] readonly attribute boolean isConnected;
     [ImplementedIn=Rust] readonly attribute Document? ownerDocument;
@@ -24,7 +24,7 @@ interface Node : EventTarget {
     [ImplementedIn=Rust, DirectGetter] readonly attribute Node? parentNode;
     [ImplementedIn=Rust] readonly attribute Element? parentElement;
     [ImplementedIn=Rust] boolean hasChildNodes();
-    [SameObject] readonly attribute NodeList childNodes;
+    [SameObject, ImplementedIn=Rust] readonly attribute NodeList childNodes;
     [ImplementedIn=Rust, DirectGetter] readonly attribute Node? firstChild;
     [ImplementedIn=Rust, DirectGetter] readonly attribute Node? lastChild;
     [ImplementedIn=Rust, DirectGetter] readonly attribute Node? previousSibling;

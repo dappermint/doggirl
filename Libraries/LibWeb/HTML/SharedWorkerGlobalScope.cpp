@@ -14,6 +14,7 @@ GC_DEFINE_ALLOCATOR(SharedWorkerGlobalScope);
 SharedWorkerGlobalScope::SharedWorkerGlobalScope(GC::Ref<Web::Page> page)
     : WorkerGlobalScope(page)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE);
 }
 
 SharedWorkerGlobalScope::~SharedWorkerGlobalScope() = default;
@@ -34,18 +35,5 @@ void SharedWorkerGlobalScope::close()
     //     constructor that runs after that may not pick a global whose closing flag is true.
     page()->client().page_did_close_shared_worker();
 }
-
-#define __ENUMERATE(attribute_name, event_name)                                     \
-    void SharedWorkerGlobalScope::set_##attribute_name(WebIDL::CallbackType* value) \
-    {                                                                               \
-        set_event_handler_attribute(event_name, move(value));                       \
-    }                                                                               \
-                                                                                    \
-    WebIDL::CallbackType* SharedWorkerGlobalScope::attribute_name()                 \
-    {                                                                               \
-        return event_handler_attribute(event_name);                                 \
-    }
-ENUMERATE_SHARED_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
 
 }

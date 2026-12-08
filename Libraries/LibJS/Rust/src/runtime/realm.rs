@@ -28,7 +28,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::global_object::{GlobalObject, set_default_global_bindings};
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::object::allocate_object;
-use crate::runtime::realm_watchpoints::WatchedCondition;
+use crate::runtime::realm_watchpoints::{DefaultArrayPrototypeChain, WatchedCondition};
 use crate::runtime::shape::Shape;
 
 /// The parts of a realm the interpreter does not read.
@@ -47,6 +47,8 @@ pub struct RealmStorage {
     /// Whether %Array.prototype% and %Object.prototype% have no @@isConcatSpreadable (see
     /// `runtime::realm_watchpoints`).
     pub(crate) array_prototypes_without_is_concat_spreadable: WatchedCondition,
+    /// Whether %Array.prototype% and %Object.prototype% have no indexed properties (see `runtime::realm_watchpoints`).
+    pub(crate) default_array_prototype_chain: DefaultArrayPrototypeChain,
     /// Whether ToPrimitive of a String object that inherits from %String.prototype% gives its [[StringData]] (see
     /// `runtime::realm_watchpoints`).
     pub(crate) string_objects_convert_to_their_string_data: WatchedCondition,
@@ -78,6 +80,7 @@ unsafe impl Trace for Realm {
         self.storage.string_objects_convert_to_their_string_data.trace(visitor);
         self.storage.jit_object_template.trace(visitor);
         self.storage.jit_array_template.trace(visitor);
+        self.storage.default_array_prototype_chain.trace(visitor);
         // NB: JIT code reads the sets through these fields, so they are visited in place, where a collection that
         //     moves the sets rewrites them.
         self.array_iterator_next_watchpoint_set.trace(visitor);
@@ -313,11 +316,6 @@ impl Realm {
         self.global_object.get().expect("the realm has a global object")
     }
 
-    pub fn set_global_object(&self, global: Gc<Object>) {
-        self.assert_not_empty();
-        self.global_object.set(Some(global));
-    }
-
     pub fn global_environment(&self) -> Gc<GlobalEnvironment> {
         self.global_environment
             .get()
@@ -334,6 +332,17 @@ impl Realm {
     /// [[HostDefined]]
     pub fn host_defined(&self) -> Option<NonNull<c_void>> {
         self.host_defined.get()
+    }
+
+    /// Sets [[HostDefined]] to null or a cell, which the realm keeps alive from then on.
+    ///
+    /// # Safety
+    ///
+    /// `host_defined` must be null or a live cell of the heap the realm is in.
+    pub unsafe fn set_host_defined(&self, host_defined: Option<NonNull<c_void>>) {
+        self.assert_not_empty();
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.host_defined.set(host_defined) };
     }
 
     /// The data of the realm that an embedder written in Rust set, if it is a cell of the embedder's type.

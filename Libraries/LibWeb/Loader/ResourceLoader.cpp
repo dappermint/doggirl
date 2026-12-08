@@ -55,6 +55,11 @@ GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::LocalLoadCallbacks);
 
 namespace Web {
 
+extern "C" {
+// Defined in Bindings/Rust/src/html/navigator.rs.
+void web_html_set_source_text_syntaxes(bool indented_stack_frames_and_single_line_native_functions);
+}
+
 static RefPtr<ResourceLoader>& resource_loader()
 {
     static thread_local NeverDestroyed<RefPtr<ResourceLoader>> resource_loader;
@@ -123,10 +128,7 @@ void ResourceLoader::set_navigator_compatibility_mode(NavigatorCompatibilityMode
 
     // A script reads two strings to tell engines apart that no navigator attribute covers: the frames of an error's
     // stack, and the source text of a built-in function. Both follow the engine the navigator claims.
-    if (mode == NavigatorCompatibilityMode::Chrome)
-        JS::VM::set_source_text_syntaxes(JS::VM::StackFrameSyntax::Indented, JS::VM::NativeFunctionSourceSyntax::SingleLine);
-    else
-        JS::VM::set_source_text_syntaxes(JS::VM::StackFrameSyntax::AtSign, JS::VM::NativeFunctionSourceSyntax::MultiLine);
+    web_html_set_source_text_syntaxes(mode == NavigatorCompatibilityMode::Chrome);
 }
 
 void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
@@ -358,16 +360,16 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
     auto const& url = request.url().value();
 
-    FileRequest file_request(url.file_path(), [request, on_file, on_error, url](ErrorOr<i32> file_or_error) mutable {
+    FileRequest file_request(url.file_path(), [request, on_file, on_error, url](ErrorOr<Core::Handle> file_or_error) mutable {
         if (file_or_error.is_error()) {
             auto const message = ByteString::formatted("{}", file_or_error.error());
             on_error(message);
             return;
         }
 
-        auto const fd = file_or_error.value();
+        auto handle = file_or_error.release_value();
 
-        auto maybe_is_valid_directory = Core::Directory::is_valid_directory(fd);
+        auto maybe_is_valid_directory = Core::Directory::is_valid_directory(handle);
         if (!maybe_is_valid_directory.is_error() && maybe_is_valid_directory.value()) {
             auto maybe_response = load_file_directory_page(url);
             if (maybe_response.is_error()) {
@@ -384,7 +386,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
             return;
         }
 
-        auto maybe_file = Core::File::adopt_fd(fd, Core::File::OpenMode::Read);
+        auto maybe_file = Core::File::adopt_handle(move(handle), Core::File::OpenMode::Read);
         if (maybe_file.is_error()) {
             on_error(ByteString::formatted("{}", maybe_file.error()));
             return;

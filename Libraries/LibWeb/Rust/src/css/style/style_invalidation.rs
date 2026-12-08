@@ -588,10 +588,16 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     ) {
         return StyleInvalidation::full();
     }
+    // NB: Style containment scopes the counters that the descendants increment and set, which the build resolves.
+    let style_containment_changed = || {
+        crate::painting::style_queries::has_style_containment(old)
+            != crate::painting::style_queries::has_style_containment(new)
+    };
     if matches!(
         property,
         property_id::COUNTER_RESET | property_id::COUNTER_SET | property_id::COUNTER_INCREMENT
-    ) {
+    ) || (matches!(property, property_id::CONTAIN | property_id::CONTAINER_TYPE) && style_containment_changed())
+    {
         let mut result = StyleInvalidation::default();
         result.ensure_level(INVALIDATION_REBUILD_LAYOUT_TREE);
         return result;
@@ -604,6 +610,22 @@ fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: Comput
     };
     if matches!(property, property_id::CONTAINER_NAME | property_id::CONTAINER_TYPE) {
         result.recompute_descendants = true;
+    }
+    if matches!(
+        property,
+        property_id::BACKGROUND_ATTACHMENT
+            | property_id::BACKGROUND_CLIP
+            | property_id::BACKGROUND_IMAGE
+            | property_id::BORDER_TOP_COLOR
+            | property_id::BORDER_RIGHT_COLOR
+            | property_id::BORDER_BOTTOM_COLOR
+            | property_id::BORDER_LEFT_COLOR
+            | property_id::COLOR
+    ) && [old, new]
+        .into_iter()
+        .any(crate::painting::record::paint::background_resolution::has_attached_background)
+    {
+        result.ensure_visual_context(VISUAL_CONTEXT_REBUILD);
     }
     // The clip that `overflow: clip` gives a box's visual context reaches out by the box's overflow-clip-margin.
     if matches!(

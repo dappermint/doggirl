@@ -38,6 +38,14 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ContainerGateID(std::num::NonZeroU32);
 
+/// What a gated rule applies under: the container conditions it is inside, innermost first, and whether it is inside
+/// `@starting-style`, which only a starting style computation applies.
+#[derive(Clone)]
+pub(super) struct RuleGate {
+    pub(super) containers: Box<[Arc<ContainerConditionsData>]>,
+    pub(super) in_starting_style: bool,
+}
+
 /// The number of a document's first entry of its own. The numbers below it are those of the user
 /// agent index the document shares, so a document's own entries keep their numbers whichever user
 /// agent index it shares.
@@ -553,29 +561,26 @@ impl BucketEntry {
 /// A slot is one word for an entry its key proves, its number and flags, which no element reaching
 /// it is rejected from. Any other is [`BUCKET_SLOT_WORDS`] words at fixed places, so a scan rejecting
 #[derive(Clone)]
-enum BucketsMap {
+enum BucketsStorage {
     Growing(ExtentMap<DispatchKey, u32>),
     Frozen(FrozenExtentMap<DispatchKey, u32>),
+}
+
+impl Default for BucketsStorage {
+    fn default() -> Self {
+        Self::Growing(ExtentMap::default())
+    }
 }
 
 /// candidates reads what it rejects on with nothing to decode.
 ///
 /// NB: The buckets of a sheet segment never change once it is built, and take the smaller shape.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Buckets {
-    map: BucketsMap,
+    storage: BucketsStorage,
     present_kinds: u16,
     key_bloom: u64,
-}
-
-impl Default for Buckets {
-    fn default() -> Self {
-        Self {
-            map: BucketsMap::Growing(ExtentMap::default()),
-            present_kinds: 0,
-            key_bloom: 0,
-        }
-    }
+    key_bits: u64,
 }
 
 impl Buckets {
@@ -596,12 +601,18 @@ impl Buckets {
         self.key_bloom & bits == bits
     }
 
+    /// The dispatch bloom bits of the keys held in these buckets.
+    #[inline(always)]
+    pub(super) fn key_bits(&self) -> u64 {
+        self.key_bits
+    }
+
     /// The slots of `key`, where it has any.
     #[inline]
     pub(super) fn get(&self, key: &DispatchKey) -> Option<BucketSlots<'_>> {
-        let words = match &self.map {
-            BucketsMap::Growing(map) => map.get(key),
-            BucketsMap::Frozen(map) => map.get(key),
+        let words = match &self.storage {
+            BucketsStorage::Growing(map) => map.get(key),
+            BucketsStorage::Frozen(map) => map.get(key),
         };
         words.map(|words| BucketSlots { words })
     }
@@ -618,69 +629,74 @@ impl Buckets {
         if !self.may_contain_hash(hash) {
             return None;
         }
-        let words = match &self.map {
-            BucketsMap::Growing(map) => map.get(key),
-            BucketsMap::Frozen(map) => map.get_hashed(key, hash),
+        let words = match &self.storage {
+            BucketsStorage::Growing(map) => map.get(key),
+            BucketsStorage::Frozen(map) => map.get_hashed(key, hash),
         };
         words.map(|words| BucketSlots { words })
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        match &self.map {
-            BucketsMap::Growing(map) => map.is_empty(),
-            BucketsMap::Frozen(map) => map.is_empty(),
+        match &self.storage {
+            BucketsStorage::Growing(map) => map.is_empty(),
+            BucketsStorage::Frozen(map) => map.is_empty(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn keys(&self) -> Box<dyn Iterator<Item = &DispatchKey> + '_> {
-        match &self.map {
-            BucketsMap::Growing(map) => Box::new(map.keys()),
-            BucketsMap::Frozen(map) => Box::new(map.keys()),
+        match &self.storage {
+            BucketsStorage::Growing(map) => Box::new(map.keys()),
+            BucketsStorage::Frozen(map) => Box::new(map.keys()),
         }
     }
 
     fn heap_size(&self) -> usize {
-        match &self.map {
-            BucketsMap::Growing(map) => map.heap_size(),
-            BucketsMap::Frozen(map) => map.heap_size(),
+        match &self.storage {
+            BucketsStorage::Growing(map) => map.heap_size(),
+            BucketsStorage::Frozen(map) => map.heap_size(),
         }
     }
 
     fn shrink_to_fit(&mut self) {
-        if let BucketsMap::Growing(map) = &mut self.map {
+        if let BucketsStorage::Growing(map) = &mut self.storage {
             map.shrink_to_fit();
         }
     }
 
     fn freeze(&mut self) {
-        if let BucketsMap::Growing(map) = &mut self.map {
+        if let BucketsStorage::Growing(map) = &mut self.storage {
             let frozen = FrozenExtentMap::of(std::mem::take(map));
             let mut present_kinds = 0_u16;
             let mut key_bloom = 0_u64;
+            let mut key_bits = 0_u64;
             for key in frozen.keys() {
                 present_kinds |= dispatch_key_kind_bit(key);
                 key_bloom |= Self::bloom_bits(Self::hash_of(key));
+                key_bits |= dispatch_bloom_bit(*key);
             }
             self.present_kinds = present_kinds;
             self.key_bloom = key_bloom;
-            self.map = BucketsMap::Frozen(frozen);
+            self.key_bits = key_bits;
+            self.storage = BucketsStorage::Frozen(frozen);
         }
     }
 
     fn has_slack(&self) -> bool {
-        matches!(&self.map, BucketsMap::Growing(map) if map.has_slack())
+        matches!(&self.storage, BucketsStorage::Growing(map) if map.has_slack())
     }
 
     fn growing(&mut self) -> &mut ExtentMap<DispatchKey, u32> {
-        match &mut self.map {
-            BucketsMap::Growing(map) => map,
-            BucketsMap::Frozen(_) => unreachable!("the buckets of a segment do not change"),
+        match &mut self.storage {
+            BucketsStorage::Growing(map) => map,
+            BucketsStorage::Frozen(_) => unreachable!("the buckets of a segment do not change"),
         }
     }
 
     fn push(&mut self, key: DispatchKey, slot: &BucketEntry) {
         self.present_kinds |= dispatch_key_kind_bit(&key);
         self.key_bloom |= Self::bloom_bits(Self::hash_of(&key));
+        self.key_bits |= dispatch_bloom_bit(key);
         let words = self.growing();
         if slot.entry & BucketEntry::COVERED != 0 {
             words.push(key, slot.entry);
@@ -723,6 +739,7 @@ impl Buckets {
         if self.is_empty() {
             self.present_kinds = 0;
             self.key_bloom = 0;
+            self.key_bits = 0;
         }
     }
 
@@ -1088,8 +1105,8 @@ pub(super) struct RuleIndex {
     /// Whether this build or update built the user agent index it shares, which no document of the
     /// process had built before.
     pub(super) built_user_agent_index: bool,
-    /// The container conditions of the gated rules, each rule's once, innermost first.
-    gates: Vec<Box<[Arc<ContainerConditionsData>]>>,
+    /// What the gated rules apply under, each rule's once.
+    gates: Vec<RuleGate>,
     /// Whether one of the gates asks a `style()` question, which reads the custom properties of
     /// any element above its subject.
     pub(super) gates_ask_container_style: bool,
@@ -1136,6 +1153,7 @@ impl IndexEntries {
     }
 
     /// Where the entry `view` decides.
+    #[inline]
     pub(super) fn placement_of(&self, view: EntryView<'_>) -> &EntryPlacement {
         match view {
             EntryView::Held {
@@ -1161,16 +1179,19 @@ impl IndexEntries {
     }
 
     /// The entry numbered `id`.
+    #[inline]
     pub(super) fn entry(&self, id: usize) -> IndexedEntry {
         self.get(id).expect("an entry has its number")
     }
 
     /// The entry numbered `id`, read in place.
+    #[inline]
     pub(super) fn view(&self, id: usize) -> EntryView<'_> {
         self.try_view(id).expect("an entry has its number")
     }
 
     /// The segment holding the entry `entry`, by its place among the index's.
+    #[inline]
     fn segment_holding(&self, entry: u32) -> Option<usize> {
         let own = entry.checked_sub(self.first)? as usize;
         let place = *self.segment_of_page.get(own / super::shared_pages::VALUES_PER_PAGE)?;
@@ -1243,27 +1264,31 @@ impl IndexEntries {
     }
 
     /// The entry numbered `id`, read in place where it is held, if any has the number.
+    #[inline]
     pub(super) fn try_view(&self, id: usize) -> Option<EntryView<'_>> {
         match id.checked_sub(self.first as usize) {
             Some(own) => {
+                if !self.segments.is_empty() {
+                    let page = own / super::shared_pages::VALUES_PER_PAGE;
+                    if let Some(&place) = self.segment_of_page.get(page)
+                        && place != NO_SEGMENT
+                    {
+                        let id = u32::try_from(id).expect("rule entry space exhausted");
+                        let bound = &self.segments[place as usize];
+                        if bound.holds(id) {
+                            return Some(EntryView::Bound {
+                                bound,
+                                entry: &bound.segment.entries[(id - bound.first) as usize],
+                                dead: bound.is_dead(id),
+                            });
+                        }
+                    }
+                }
                 let entry = self.own.get(own)?;
-                let held = EntryView::Held {
+                Some(EntryView::Held {
                     entry,
                     user_agent: false,
-                };
-                if !entry.flags().has(EntryFlags::BOUND) {
-                    return Some(held);
-                }
-                // NB: The padding after a segment's entries is of its last page, and is no entry.
-                let id = u32::try_from(id).expect("rule entry space exhausted");
-                Some(self.segment_holding(id).map_or(held, |place| {
-                    let bound = &self.segments[place];
-                    EntryView::Bound {
-                        bound,
-                        entry: &bound.segment.entries[(id - bound.first) as usize],
-                        dead: bound.is_dead(id),
-                    }
-                }))
+                })
             }
             None => self
                 .user_agent
@@ -1894,9 +1919,10 @@ struct Indexed {
     rule_order_relabels: HashMap<SheetID, u64>,
     /// The gate of each rule under container conditions.
     gate_of_rule: HashMap<RuleID, ContainerGateID>,
-    /// The gate of each list of container conditions, by the addresses of the conditions: the
-    /// rules of one container rule share its gate.
-    gate_of_conditions: HashMap<Box<[usize]>, ContainerGateID>,
+    /// The gate of each list of container conditions, by the addresses of the conditions and
+    /// whether the rules are inside `@starting-style`: the rules of one container rule share its
+    /// gate.
+    gate_of_conditions: HashMap<(Box<[usize]>, bool), ContainerGateID>,
 }
 
 /// What a change to the rules names: the rules and sheets that moved, and the scopes whose sheet
@@ -1989,7 +2015,7 @@ impl RuleIndex {
             + indexed
                 .gate_of_conditions
                 .keys()
-                .map(|key| size_of_val::<[usize]>(key))
+                .map(|(key, _)| size_of_val::<[usize]>(key))
                 .sum::<usize>();
         entries
             + self.selectors.heap_size()
@@ -2027,7 +2053,7 @@ impl RuleIndex {
             + self
                 .gates
                 .iter()
-                .map(|gate| size_of_val::<[Arc<ContainerConditionsData>]>(gate))
+                .map(|gate| size_of_val::<[Arc<ContainerConditionsData>]>(&gate.containers))
                 .sum::<usize>()
             + indexed_bytes
     }
@@ -2373,10 +2399,7 @@ impl RuleIndex {
     /// is matched by among them: its own, and those of the other trees reaching it.
     pub(super) fn bucket_key_bits(&self) -> u64 {
         let of_scope = |scope: &ScopeIndex| {
-            [&scope.own, &scope.host, &scope.slotted, &scope.part]
-                .into_iter()
-                .flat_map(|buckets| buckets.keys())
-                .fold(0, |bits, key| bits | dispatch_bloom_bit(*key))
+            scope.own.key_bits() | scope.host.key_bits() | scope.slotted.key_bits() | scope.part.key_bits()
         };
         self.groups
             .values()
@@ -2397,16 +2420,34 @@ impl RuleIndex {
 
     /// The selector entry `entry` matches by, inside the `@scope` levels of its rule.
     pub(super) fn entry_selector(&self, entry: u32) -> super::super::component_matching::EntrySelector<'_> {
-        let indexed = self.entries.view(entry as usize);
+        self.entry_selector_of_view(entry, self.entries.view(entry as usize))
+    }
+
+    /// The selector of `indexed` (entry `entry`), avoiding a repeated [`IndexEntries::view`] lookup.
+    pub(super) fn entry_selector_of_view<'a>(
+        &'a self,
+        entry: u32,
+        indexed: EntryView<'a>,
+    ) -> super::super::component_matching::EntrySelector<'a> {
         // NB: Only the entries of rules inside `@scope` have levels to look up.
         let scope = match indexed.scoped() {
             true => self.entry_scopes.get(&entry).map(|scope| &**scope),
             false => None,
         };
-        super::super::component_matching::EntrySelector::new(
-            self.space_of_entry(entry).resolve(indexed.selector()),
-            scope,
-        )
+        let space = match indexed {
+            EntryView::Bound { bound, .. } => &bound.segment.selector_space,
+            EntryView::Held { user_agent: true, .. } => {
+                &self
+                    .entries
+                    .user_agent
+                    .as_ref()
+                    .expect("a user agent entry lives in a user agent index")
+                    .index
+                    .selectors
+            }
+            EntryView::Held { user_agent: false, .. } => &self.selectors,
+        };
+        super::super::component_matching::EntrySelector::new(space.resolve(indexed.selector()), scope)
     }
 
     /// The space the selector of entry `entry`, which no segment the index binds holds, is in: the user agent
@@ -2501,12 +2542,12 @@ impl RuleIndex {
         self.dead_entries > 256 && self.dead_entries * 2 > self.entries.own.len()
     }
 
-    /// The container conditions of `gate`.
-    pub(super) fn gate(&self, gate: ContainerGateID) -> &[Arc<ContainerConditionsData>] {
+    /// What the rules of `gate` apply under.
+    pub(super) fn gate(&self, gate: ContainerGateID) -> &RuleGate {
         &self.gates[gate.0.get() as usize - 1]
     }
 
-    /// Whether a rule indexed applies under container conditions.
+    /// Whether a rule indexed applies under container conditions or inside `@starting-style`.
     pub(super) fn has_gates(&self) -> bool {
         !self.gates.is_empty()
     }
@@ -2833,22 +2874,26 @@ impl RuleIndex {
             return;
         };
         let version = program.rule_version(rule);
-        // The conditions of the container rules around the rule are what it applies under,
-        // whatever else says it is gated. A rule attached to several scopes, or with several
-        // entries, has its gate once.
+
+        // The conditions of the container rules around the rule, and whether it is inside
+        // `@starting-style`, are what it applies under, whatever else says it is gated. A rule
+        // attached to several scopes, or with several entries, has its gate once.
         let gate = match self.indexed.gate_of_rule.get(&rule) {
             Some(&gate) => Some(gate),
             None => program
                 .native
                 .targets
                 .get(&rule)
-                .map(|target| target.containers())
-                .filter(|containers| !containers.is_empty())
-                .map(|containers| {
-                    let key: Box<[usize]> = containers
-                        .iter()
-                        .map(|container| Arc::as_ptr(container).addr())
-                        .collect();
+                .map(|target| (target.containers(), target.in_starting_style()))
+                .filter(|(containers, in_starting_style)| !containers.is_empty() || *in_starting_style)
+                .map(|(containers, in_starting_style)| {
+                    let key: (Box<[usize]>, bool) = (
+                        containers
+                            .iter()
+                            .map(|container| Arc::as_ptr(container).addr())
+                            .collect(),
+                        in_starting_style,
+                    );
                     let id = match self.indexed.gate_of_conditions.get(&key) {
                         Some(&id) => id,
                         None => {
@@ -2860,12 +2905,16 @@ impl RuleIndex {
                                     .and_then(std::num::NonZeroU32::new)
                                     .expect("container gate space exhausted"),
                             );
-                            self.gates.push(containers.into());
+                            self.gates.push(RuleGate {
+                                containers: containers.into(),
+                                in_starting_style,
+                            });
                             self.indexed.gate_of_conditions.insert(key, id);
                             id
                         }
                     };
-                    // NB: Only the rules under container conditions are noted, which most rules are
+
+                    // NB: Only the gated rules are noted, which most rules are
                     //     not: one with none finds that again as cheaply as it would be looked up.
                     self.indexed.gate_of_rule.insert(rule, id);
                     id

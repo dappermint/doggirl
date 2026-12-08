@@ -241,10 +241,20 @@ impl RegExpLegacyStaticProperties {
         if result != MatchResult::Match {
             return;
         }
-        let start = regex.capture_slot(0) as usize;
-        let end = regex.capture_slot(1) as usize;
+        let whole = regex.whole_match();
+        let start = whole.start as usize;
+        let end = whole.end as usize;
         let length = input.length_in_utf16_code_units();
-        let captures = LegacyCaptureSlots::new(regex.capture_count() as usize, |slot| regex.capture_slot(slot as u32));
+        let captures = LegacyCaptureSlots::new(regex.capture_count() as usize, |slot| {
+            let Some(capture) = regex.capture((slot / 2) as u32) else {
+                return -1;
+            };
+            if slot & 1 == 0 {
+                capture.start as i32
+            } else {
+                capture.end as i32
+            }
+        });
         // Populate match slots without overwriting `self.input`, which may have been modified by `RegExp.input = ...`.
         self.set_match_source(input);
         self.set_last_match(start, end - start);

@@ -200,13 +200,13 @@ pub enum OptionalChainMode {
     NotOptional,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleRequest {
     pub module_specifier: Utf16String,
     pub attributes: Vec<ImportAttribute>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportAttribute {
     pub key: Utf16String,
     pub value: Utf16String,
@@ -567,7 +567,7 @@ impl SyntaxTree<'_> {
         }
     }
 
-    fn function_kind(&self, function: u32) -> FunctionKind {
+    pub(crate) fn function_kind(&self, function: u32) -> FunctionKind {
         let flags = self.script.index.flags[self.b(function) as usize];
         FunctionKind::from_async_generator(flags & function_flag::ASYNC != 0, flags & function_flag::GENERATOR != 0)
     }

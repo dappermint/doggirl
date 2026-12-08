@@ -5,6 +5,8 @@
  */
 
 #include <AK/Platform.h>
+#include <AK/TypeCasts.h>
+#include <AK/kmalloc.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/StringUtils.h>
@@ -12,11 +14,12 @@
 #include <UI/Qt/Theme.h>
 
 #include <QAbstractButton>
+#include <QAction>
 #include <QApplication>
 #include <QCursor>
 #include <QElapsedTimer>
 #include <QFont>
-#include <QGuiApplication>
+#include <QFontMetrics>
 #include <QImage>
 #include <QMenu>
 #include <QPainter>
@@ -187,16 +190,15 @@ QColor chrome_muted_text(QPalette const& palette)
     return Theme::chrome(palette).muted;
 }
 
-// The titles of tabs and bookmarks share one size, a point smaller than the application's font, which follows the
-// system's interface font.
-QFont chrome_title_font(QFont font)
+// The titles of tabs and bookmarks share one size, which follows the system's interface font.
+QFont chrome_title_font()
 {
-#if !defined(AK_OS_WINDOWS)
-    // NB: The macOS style gives tab bars and tool buttons small fonts of different sizes when it polishes them, so the
-    //     titles are sized from the application's font rather than from the font of their widget.
-    if (auto application_point_size = QGuiApplication::font().pointSizeF(); application_point_size > 0)
-        font.setPointSizeF(application_point_size - 1);
+    auto font = QApplication::font();
+#if defined(AK_OS_MACOS)
+    if (auto point_size = font.pointSizeF(); point_size > 0)
+        font.setPointSizeF(point_size - 1);
 #endif
+    font.setResolveMask(QFont::AllPropertiesResolved);
     return font;
 }
 
@@ -2096,13 +2098,77 @@ static constexpr int MENU_ICON_SIZE = 16;
 static constexpr int MENU_ICON_GAP = 6;
 static constexpr int MENU_SHORTCUT_GAP = 24;
 static constexpr int MENU_CHEVRON_SIZE = 12;
+static constexpr int MENU_MAXIMUM_WIDTH = 400;
+
+class WidthLimitedMenu final : public QMenu {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    WidthLimitedMenu(QString const& title, QWidget& parent)
+        : QMenu(title, &parent)
+    {
+        setMaximumWidth(MENU_MAXIMUM_WIDTH);
+        // Refresh the scrollable style hint that QMenu cached during construction.
+        setStyle(nullptr);
+    }
+
+    int maximum_row_width() const
+    {
+        auto metrics = fontMetrics();
+
+        if (!m_shortcut_font_metrics.has_value() || *m_shortcut_font_metrics != metrics) {
+            m_shortcut_width = 0;
+
+            for (auto const* action : actions()) {
+                if (!action->isVisible())
+                    continue;
+
+                auto text = action->text();
+                auto tab = text.indexOf(u'\t');
+                auto shortcut = tab >= 0 ? text.mid(tab + 1) : action->shortcut().toString(QKeySequence::NativeText);
+                m_shortcut_width = qMax(m_shortcut_width, metrics.horizontalAdvance(shortcut));
+            }
+
+            m_shortcut_font_metrics = metrics;
+        }
+
+        // Qt adds its shortcut column after measuring the individual rows.
+        return qMax(1, maximumWidth() - 2 * MENU_PADDING - m_shortcut_width);
+    }
+
+protected:
+    void actionEvent(QActionEvent* event) override
+    {
+        m_shortcut_font_metrics.clear();
+        QMenu::actionEvent(event);
+    }
+
+private:
+    mutable Optional<QFontMetrics> m_shortcut_font_metrics;
+    mutable int m_shortcut_width { 0 };
+};
+
+QMenu* create_width_limited_menu(QString const& title, QWidget& parent)
+{
+    return new WidthLimitedMenu(title, parent);
+}
 
 static bool menu_item_has_leading_column(QStyleOptionMenuItem const& item)
 {
     return item.maxIconWidth > 0 || item.menuHasCheckableItems;
 }
 
-static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter, bool underlines_mnemonics)
+QRect menu_item_text_rect(QStyleOptionMenuItem const& item)
+{
+    auto content = item.rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
+    if (menu_item_has_leading_column(item))
+        content.setLeft(content.left() + MENU_ICON_SIZE + MENU_ICON_GAP);
+    if (item.menuItemType == QStyleOptionMenuItem::SubMenu)
+        content.setRight(content.right() + 1 - MENU_CHEVRON_SIZE - MENU_SHORTCUT_GAP);
+    return content;
+}
+
+static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter, bool underlines_mnemonics, bool elide_label)
 {
     auto const& panel = Theme::panel();
     auto rect = item.rect;
@@ -2127,11 +2193,11 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     auto text_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.text);
     auto secondary_color = !enabled ? Theme::chrome().disabled : (selected ? QColor(Qt::white) : panel.shortcut);
 
-    auto content = rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
+    auto row_content = rect.adjusted(MENU_ROW_INSET, 0, -MENU_ROW_INSET, 0);
 
     // A check mark or an icon leads the row, in a column the rows of the menu share.
     if (menu_item_has_leading_column(item)) {
-        QRect leading { content.left(), content.top() + ((content.height() - MENU_ICON_SIZE) / 2), MENU_ICON_SIZE, MENU_ICON_SIZE };
+        QRect leading { row_content.left(), row_content.top() + ((row_content.height() - MENU_ICON_SIZE) / 2), MENU_ICON_SIZE, MENU_ICON_SIZE };
         if (item.checkType != QStyleOptionMenuItem::NotCheckable && item.checked) {
             QPainterPath check;
             check.moveTo(3.5, 8.5);
@@ -2146,11 +2212,10 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
         } else if (!item.icon.isNull()) {
             item.icon.paint(&painter, leading, Qt::AlignCenter, enabled ? (selected ? QIcon::Selected : QIcon::Normal) : QIcon::Disabled);
         }
-        content.setLeft(leading.right() + 1 + MENU_ICON_GAP);
     }
 
     if (item.menuItemType == QStyleOptionMenuItem::SubMenu) {
-        QRect chevron { content.right() + 1 - MENU_CHEVRON_SIZE, content.top() + ((content.height() - MENU_CHEVRON_SIZE) / 2), MENU_CHEVRON_SIZE, MENU_CHEVRON_SIZE };
+        QRect chevron { row_content.right() + 1 - MENU_CHEVRON_SIZE, row_content.top() + ((row_content.height() - MENU_CHEVRON_SIZE) / 2), MENU_CHEVRON_SIZE, MENU_CHEVRON_SIZE };
         QPainterPath path;
         path.moveTo(6, 3.5);
         path.lineTo(10.5, 8);
@@ -2162,19 +2227,24 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
         painter.setBrush(Qt::NoBrush);
         painter.drawPath(path);
         painter.restore();
-        content.setRight(chevron.left() - MENU_SHORTCUT_GAP);
     }
 
+    auto content = menu_item_text_rect(item);
+
     auto text_flags = Qt::AlignVCenter | Qt::TextSingleLine | (underlines_mnemonics ? Qt::TextShowMnemonic : Qt::TextHideMnemonic);
+    painter.setFont(item.font);
     auto label = item.text;
     if (auto tab = label.indexOf(u'\t'); tab >= 0) {
+        auto shortcut = label.mid(tab + 1);
         painter.setPen(secondary_color);
-        painter.setFont(item.font);
-        painter.drawText(content, text_flags | Qt::AlignRight, label.mid(tab + 1));
+        painter.drawText(content, text_flags | Qt::AlignRight, shortcut);
+        if (elide_label)
+            content.setRight(content.right() - painter.fontMetrics().horizontalAdvance(shortcut) - MENU_SHORTCUT_GAP);
         label = label.left(tab);
     }
+    if (elide_label)
+        label = painter.fontMetrics().elidedText(label, Qt::ElideRight, content.width(), Qt::TextShowMnemonic);
     painter.setPen(text_color);
-    painter.setFont(item.font);
     painter.drawText(content, text_flags | Qt::AlignLeft, label);
     painter.restore();
 }
@@ -2221,7 +2291,7 @@ public:
     {
         if (element == CE_MenuItem) {
             if (auto const* item = qstyleoption_cast<QStyleOptionMenuItem const*>(option)) {
-                paint_menu_item(*item, *painter, styleHint(SH_UnderlineShortcut, option, widget, nullptr) != 0);
+                paint_menu_item(*item, *painter, styleHint(SH_UnderlineShortcut, option, widget, nullptr) != 0, is<WidthLimitedMenu>(widget));
                 return;
             }
         }
@@ -2238,12 +2308,13 @@ public:
                     return { contents_size.width(), MENU_SEPARATOR_HEIGHT };
                 // A select's options have no shortcuts, and sit in compact rows like the options of a list box.
                 bool const is_select_dropdown = widget && widget->objectName() == QLatin1StringView("LadybirdSelectDropdown");
-                // NB: Qt measures the label and the shortcut column into the contents' width.
                 auto width = contents_size.width() + (2 * MENU_ROW_INSET) + (is_select_dropdown ? 0 : MENU_SHORTCUT_GAP);
                 if (menu_item_has_leading_column(*item))
                     width += MENU_ICON_SIZE + MENU_ICON_GAP;
                 if (item->menuItemType == QStyleOptionMenuItem::SubMenu)
                     width += MENU_CHEVRON_SIZE + MENU_SHORTCUT_GAP;
+                if (auto const* menu = as_if<WidthLimitedMenu>(widget))
+                    width = qMin(width, menu->maximum_row_width());
                 return { width, is_select_dropdown ? SELECT_DROPDOWN_ROW_HEIGHT : MENU_ROW_HEIGHT };
             }
         }
@@ -2257,6 +2328,8 @@ public:
         if (hint == SH_ToolTip_FallAsleepDelay)
             return TOOLTIP_GRACE_PERIOD_MS;
         if (hint == SH_MenuBar_AltKeyNavigation && show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
+            return true;
+        if (hint == SH_Menu_Scrollable && is<WidthLimitedMenu>(widget))
             return true;
         if (hint == SH_Menu_SubMenuPopupDelay || hint == SH_Menu_SubMenuSloppyCloseTimeout)
             return SUBMENU_DELAY_MS;

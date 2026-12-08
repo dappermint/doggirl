@@ -148,19 +148,18 @@ pub fn parse(source: &ak::Utf16String, program_type: ProgramType, initial_line_n
     options.initial_line_number = crate::u32_from_usize(initial_line_number);
     let parsed = with_parsed_tree(source, &options, |tree, top_level_rows| {
         let has_top_level_await = tree.has_top_level_await();
-        let declarations = match program_type {
-            ProgramType::Script => CompiledProgramDeclarations::Script(Arc::new(collect_script_declarations(tree))),
-            ProgramType::Module => CompiledProgramDeclarations::Module(Arc::new(collect_module_declarations(tree))),
+        let (declarations, module_scope) = match program_type {
+            ProgramType::Script => (
+                CompiledProgramDeclarations::Script(Arc::new(collect_script_declarations(tree))),
+                None,
+            ),
+            ProgramType::Module => {
+                let (declarations, scope) = collect_module_declarations(tree);
+                (CompiledProgramDeclarations::Module(Arc::new(declarations)), Some(scope))
+            }
         };
         let code = TopLevelCode {
-            executable: compile_program(
-                tree,
-                top_level_rows,
-                ProgramOptions {
-                    strict: has_top_level_await || tree.is_strict_mode(),
-                    is_async_module: has_top_level_await,
-                },
-            ),
+            executable: compile_program(tree, top_level_rows, module_scope),
             declarations,
             script: tree.script.clone(),
         };
@@ -271,28 +270,17 @@ fn finish_top_level_code(executable: &mut ExecutableData, compile_direct_iifes: 
     }
 }
 
-/// What the kinds of programs differ in, as far as generating their code goes.
-#[derive(Clone, Copy)]
-struct ProgramOptions {
-    strict: bool,
-    /// Whether the program is a module with top-level await, which runs like an async function.
-    is_async_module: bool,
-}
-
 /// Generates the code of the program of `tree` from the rows of its top level. The functions that it calls right away
 /// are marked for an eager compile, which is up to the caller.
 fn compile_program<'z>(
     tree: &SyntaxTree<'z>,
     top_level_rows: TopLevelRows<'z>,
-    options: ProgramOptions,
+    module_scope: Option<Arc<bytecode::codegen::EnclosingEnvironmentScope>>,
 ) -> ExecutableData {
-    let is_module = options.is_async_module || tree.program_type() == ProgramType::Module;
     let input = bytecode::codegen::ProgramInput {
         tree,
         top_level_rows,
-        strict: options.strict,
-        is_async_module: options.is_async_module,
-        enclosing_environment_scope: is_module.then(|| module_environment_scope(&program_scope(tree))),
+        enclosing_environment_scope: module_scope,
         stack_limit: stack_limit_of_this_thread(),
     };
     bytecode::codegen::compile_program(&input)
@@ -338,6 +326,14 @@ impl CompiledProgram {
     /// next record of it finds them compiled. It is memory that nothing but such a record has a use for.
     pub fn set_retains_compiled_functions(&self, retains_compiled_functions: bool) {
         self.script.set_retains_compiled_functions(retains_compiled_functions);
+    }
+
+    /// Keys the JIT hints of the functions of this program by the partition of the embedder's HTTP cache that its
+    /// source was fetched in and a fingerprint of the source's content (see `jit_hints::script_key()`), so that a
+    /// program compiled later from the same content in the same partition finds them.
+    pub fn set_jit_hint_source(&self, partition: &[u8], content_fingerprint: &[u8]) {
+        self.script
+            .set_jit_hint_key(crate::jit_hints::script_key(partition, content_fingerprint));
     }
 
     /// The bytes that the program holds on to right now: its source and the tables of its functions, its top-level
@@ -416,83 +412,6 @@ pub(crate) fn module_default_export_binding_name(scope: &ast::Scope) -> Option<U
         }
     }
     None
-}
-
-/// Returns the names of a module's own bindings, in the order that `SourceTextModule::initialize_environment()`
-/// creates them in the module environment.
-fn module_environment_binding_names(scope: &ast::Scope) -> Vec<ak::Utf16FlyString> {
-    let mut names = Vec::new();
-    let mut var_names = HashSet::new();
-    for child in &scope.children {
-        collect_module_var_names(&child, &mut |name| {
-            if var_names.insert(Utf16String::from(name)) {
-                names.push(name.to_utf16_fly_string());
-            }
-        });
-    }
-
-    for child in &scope.children {
-        let declaration = match child.kind() {
-            StatementKind::Export(export_data) => match export_data.statement {
-                Some(statement) => statement.kind(),
-                None => continue,
-            },
-            other => other,
-        };
-
-        match declaration {
-            StatementKind::FunctionDeclaration(function) => {
-                if let Some(name) = function.name {
-                    names.push(name.text().to_utf16_fly_string());
-                }
-            }
-            StatementKind::ClassDeclaration(class_data) => {
-                if let Some(name) = class_data.name {
-                    names.push(name.text().to_utf16_fly_string());
-                }
-            }
-            StatementKind::VariableDeclaration(declaration) if declaration.kind != ast::DeclarationKind::Var => {
-                for declarator in &declaration.declarations {
-                    for_each_bound_name(&declarator.target, &mut |name| {
-                        names.push(name.to_utf16_fly_string());
-                    });
-                }
-            }
-            StatementKind::UsingDeclaration(declaration) => {
-                for declarator in &declaration.declarations {
-                    for_each_bound_name(&declarator.target, &mut |name| {
-                        names.push(name.to_utf16_fly_string());
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(name) = module_default_export_binding_name(scope) {
-        names.push(Utf16View::of_string(&name).to_utf16_fly_string());
-    }
-    names
-}
-
-/// Returns the local names of a module's import entries, in the order of `SourceTextModule`'s import entries.
-fn module_import_names(scope: &ast::Scope) -> Vec<ak::Utf16FlyString> {
-    let mut names = Vec::new();
-    for child in &scope.children {
-        if let StatementKind::Import(import_data) = child.kind() {
-            for entry in import_data.entries() {
-                names.push(Utf16View::of_string(&entry.local_name).to_utf16_fly_string());
-            }
-        }
-    }
-    names
-}
-
-pub(crate) fn module_environment_scope(scope: &ast::Scope) -> Arc<bytecode::codegen::EnclosingEnvironmentScope> {
-    bytecode::codegen::EnclosingEnvironmentScope::for_module_environment(
-        module_environment_binding_names(scope),
-        module_import_names(scope),
-    )
 }
 
 // 8.2.8 Static Semantics: VarDeclaredNames, https://tc39.es/ecma262/#sec-static-semantics-vardeclarednames
@@ -667,14 +586,7 @@ pub fn parse_eval(source: &ak::Utf16String, context: EvalContext) -> Result<Pars
     options.allow_super_constructor_call = context.allow_super_constructor_call;
     options.in_class_field_initializer = context.in_class_field_initializer;
     with_parsed_tree(source, &options, |tree, top_level_rows| {
-        let mut executable = compile_program(
-            tree,
-            top_level_rows,
-            ProgramOptions {
-                strict: tree.is_strict_mode(),
-                is_async_module: false,
-            },
-        );
+        let mut executable = compile_program(tree, top_level_rows, None);
         finish_top_level_code(&mut executable, false);
         ParsedEval {
             compiled: CompiledEval {
@@ -782,8 +694,10 @@ impl ModuleDeclarations {
     }
 }
 
-/// Collects what ParseModule records from a module's top-level scope.
-pub fn collect_module_declarations(tree: &SyntaxTree<'_>) -> ModuleDeclarations {
+/// Collects the module declarations and the environment layout shared by the module body and its function declarations.
+fn collect_module_declarations(
+    tree: &SyntaxTree<'_>,
+) -> (ModuleDeclarations, Arc<bytecode::codegen::EnclosingEnvironmentScope>) {
     use ast::ExportEntryKind;
 
     let scope = &program_scope(tree);
@@ -876,8 +790,7 @@ pub fn collect_module_declarations(tree: &SyntaxTree<'_>) -> ModuleDeclarations 
         });
     }
 
-    let module_environment_scope = module_environment_scope(scope);
-    let enclosing_code = EnclosingCode::of_program(tree);
+    let mut functions = Vec::new();
     for child in &scope.children {
         let (declaration, is_exported) = match child.kind() {
             StatementKind::Export(export_data) => match export_data.statement {
@@ -890,14 +803,6 @@ pub fn collect_module_declarations(tree: &SyntaxTree<'_>) -> ModuleDeclarations 
             StatementKind::FunctionDeclaration(function_declaration) => {
                 let is_anonymous_default_export =
                     is_exported && function_declaration.name.is_some_and(|name| name.text() == "*default*");
-                let mut description = describe_shared_function(
-                    tree,
-                    function_declaration.function_id,
-                    true,
-                    None,
-                    Some(module_environment_scope.clone()),
-                    &enclosing_code,
-                );
                 // The binding name from the AST, e.g. "*default*" for an anonymous default export.
                 let Some(binding_name) = function_declaration.name.map(|name| Utf16String::from(name.text())) else {
                     continue;
@@ -907,19 +812,12 @@ pub fn collect_module_declarations(tree: &SyntaxTree<'_>) -> ModuleDeclarations 
                 } else {
                     binding_name.clone()
                 };
-                // NB: The shared data of an anonymous default export takes the name the module binds it under, from
-                //     which the function's name is all that follows.
-                if is_anonymous_default_export {
-                    description.name = Utf16View::of_string(&name).to_utf16_fly_string();
-                }
                 declarations.lexical_bindings.push(ModuleLexicalBinding {
                     name: binding_name,
                     is_constant: false,
-                    function_index: Some(declarations.functions_to_initialize.len()),
+                    function_index: Some(functions.len()),
                 });
-                declarations
-                    .functions_to_initialize
-                    .push(ModuleFunctionToInitialize { description, name });
+                functions.push((function_declaration.function_id, name, is_anonymous_default_export));
             }
             StatementKind::ClassDeclaration(class_data) => {
                 if let Some(name) = class_data.name {
@@ -959,27 +857,64 @@ pub fn collect_module_declarations(tree: &SyntaxTree<'_>) -> ModuleDeclarations 
         }
     }
 
-    let mut requested_modules: Vec<(u32, ast::ModuleRequest)> = Vec::new();
-    for child in &scope.children {
-        match child.kind() {
-            StatementKind::Import(import_data) => {
-                requested_modules.push((child.range().start.offset, import_data.module_request()));
-            }
-            StatementKind::Export(export_data) => {
-                if let Some(module_request) = export_data.module_request() {
-                    requested_modules.push((child.range().start.offset, module_request));
-                }
-            }
-            _ => {}
-        }
-    }
-    requested_modules.sort_by_key(|(source_offset, _)| *source_offset);
-    declarations.requested_modules = requested_modules
-        .into_iter()
-        .map(|(_, module_request)| module_request)
+    // InitializeEnvironment creates the var bindings first, followed by lexical declarations and the default export.
+    let fly_string = |name: &Utf16String| Utf16View::of_string(name).to_utf16_fly_string();
+    let mut seen_vars = HashSet::new();
+    let binding_names = declarations
+        .var_names
+        .iter()
+        .filter(|name| seen_vars.insert(*name))
+        .chain(declarations.lexical_bindings.iter().map(|binding| &binding.name))
+        .chain(declarations.default_export_binding_name.iter())
+        .map(fly_string)
         .collect();
+    let import_names = declarations
+        .import_entries
+        .iter()
+        .map(|entry| fly_string(&entry.local_name))
+        .collect();
+    let module_environment_scope =
+        bytecode::codegen::EnclosingEnvironmentScope::for_module_environment(binding_names, import_names);
+    let enclosing_code = EnclosingCode::of_program(tree);
+    for (function_id, name, is_anonymous_default_export) in functions {
+        let mut description = describe_shared_function(
+            tree,
+            function_id,
+            true,
+            None,
+            Some(module_environment_scope.clone()),
+            &enclosing_code,
+        );
+        if is_anonymous_default_export {
+            description.name = fly_string(&name);
+        }
+        declarations
+            .functions_to_initialize
+            .push(ModuleFunctionToInitialize { description, name });
+    }
 
-    declarations
+    // Static Semantics: ModuleRequests. Keep the first occurrence of each request in source order.
+    let mut requested_modules = indexmap::IndexSet::new();
+    for child in &scope.children {
+        let mut request = match child.kind() {
+            StatementKind::Import(import) => import.module_request(),
+            StatementKind::Export(export) => match export.module_request() {
+                Some(request) => request,
+                None => continue,
+            },
+            _ => continue,
+        };
+        // WithClauseToAttributes sorts by key, so ModuleRequestsEqual reduces to structural equality.
+        request.attributes.sort_unstable_by(|left, right| {
+            Utf16View::of_string(&left.key)
+                .code_units()
+                .cmp(Utf16View::of_string(&right.key).code_units())
+        });
+        requested_modules.insert(request);
+    }
+    declarations.requested_modules = requested_modules.into_iter().collect();
+
+    (declarations, module_environment_scope)
 }
 
 /// A module compiled to bytecode, with what its Source Text Module Record needs.
@@ -1415,7 +1350,6 @@ pub struct LexicalBinding {
 /// The names and functions that GlobalDeclarationInstantiation needs from a script.
 /// https://tc39.es/ecma262/#sec-globaldeclarationinstantiation
 pub struct ScriptDeclarations {
-    pub lexical_names: Vec<Utf16String>,
     pub var_names: Vec<Utf16String>,
     /// The last declaration of each function name, in source order.
     pub functions_to_initialize: Vec<FunctionToInitialize>,
@@ -1449,7 +1383,6 @@ impl ScriptDeclarations {
             .iter()
             .map(|binding| size_of::<LexicalBinding>() + utf16_string_memory_size(&binding.name));
         size_of::<Self>()
-            + utf16_strings_memory_size(&self.lexical_names)
             + utf16_strings_memory_size(&self.var_names)
             + utf16_strings_memory_size(&self.var_scoped_names)
             + utf16_strings_memory_size(&self.annex_b_candidate_names)
@@ -1460,36 +1393,8 @@ impl ScriptDeclarations {
 
 /// Collect what GlobalDeclarationInstantiation needs from a script's top-level scope.
 pub fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
-    use ast::DeclarationKind;
-
-    let scope = program_scope(tree);
-
-    // Lexical names (let/const/using/class at top level) — script-only step.
-    let mut lexical_names = Vec::new();
-    for child in &scope.children {
-        match child.kind() {
-            StatementKind::VariableDeclaration(declaration) if declaration.kind != DeclarationKind::Var => {
-                for declarator in &declaration.declarations {
-                    for_each_bound_name(&declarator.target, &mut |name| lexical_names.push(name.into()));
-                }
-            }
-            StatementKind::UsingDeclaration(declaration) => {
-                for declarator in &declaration.declarations {
-                    for_each_bound_name(&declarator.target, &mut |name| lexical_names.push(name.into()));
-                }
-            }
-            StatementKind::ClassDeclaration(class_data) => {
-                if let Some(name) = class_data.name {
-                    lexical_names.push(name.text().into());
-                }
-            }
-            _ => {}
-        }
-    }
-
     let declarations = collect_var_scoped_declarations(tree);
     ScriptDeclarations {
-        lexical_names,
         var_names: declarations.var_names,
         functions_to_initialize: declarations.functions_to_initialize,
         var_scoped_names: declarations.var_scoped_names,
@@ -1529,10 +1434,14 @@ fn collect_var_scoped_declarations(tree: &SyntaxTree<'_>) -> VarScopedDeclaratio
 
     let scope = program_scope(tree);
 
-    // Var names (var declarations at any nesting level + top-level function declarations)
+    // Var names include the top-level function declarations, which var-scoped names leave out.
     let mut var_names = Vec::new();
+    let mut var_scoped_names = Vec::new();
     for child in &scope.children {
-        collect_var_declared_names(child, &mut |name| var_names.push(name.into()));
+        collect_var_declared_names(child, &mut |name| {
+            var_names.push(name.into());
+            var_scoped_names.push(name.into());
+        });
         if let Some(function) = child.function_declaration_for_labelled_item()
             && let Some(name) = function.name
         {
@@ -1569,12 +1478,6 @@ fn collect_var_scoped_declarations(tree: &SyntaxTree<'_>) -> VarScopedDeclaratio
                 ),
             });
         }
-    }
-
-    // Var-scoped names (var VariableDeclaration names, excluding function declarations)
-    let mut var_scoped_names = Vec::new();
-    for child in &scope.children {
-        collect_var_declared_names(child, &mut |name| var_scoped_names.push(name.into()));
     }
 
     let mut lexical_bindings = Vec::new();
@@ -1639,6 +1542,42 @@ mod tests {
 
     fn compile(source: &str) -> CompiledProgram {
         compile_parsed_program_off_thread(parse(&Utf16String::from_utf8(source), ProgramType::Script, 1))
+    }
+
+    #[test]
+    fn discarded_instructions_reserve_no_inline_caches_or_feedback() {
+        let live = compile("var hoisted; liveGlobal + 1;");
+        let with_dead_code = compile("if (false) { var hoisted; deadGlobal + 1; } liveGlobal + 1;");
+        let expected = live.executable.cache_counts();
+        let actual = with_dead_code.executable.cache_counts();
+        assert_eq!(actual.global_variable, 1);
+        assert_eq!(actual.global_variable, expected.global_variable);
+        assert_eq!(actual.value_feedback, expected.value_feedback);
+        assert_eq!(actual.arith_feedback, expected.arith_feedback);
+        assert_eq!(
+            with_dead_code.into_script().declarations.var_names,
+            live.into_script().declarations.var_names
+        );
+    }
+
+    #[test]
+    fn requested_modules_keep_the_first_occurrence_of_each_request() {
+        let source = Utf16String::from_utf8(
+            r#"
+            import "a" with { x: "1", y: "2" };
+            export * from "b";
+            export { default as first } from "a" with { y: "2", x: "1" };
+            import "a" with { x: "2", y: "2" };
+            import "b";
+        "#,
+        );
+        let module = compile_module(parse(&source, ProgramType::Module, 1));
+        let requests = &module.declarations.requested_modules;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].module_specifier, Utf16String::from_utf8("a"));
+        assert_eq!(requests[1].module_specifier, Utf16String::from_utf8("b"));
+        assert_eq!(requests[2].attributes[0].value, Utf16String::from_utf8("2"));
+        assert_eq!(module.declarations.indirect_export_entries.len(), 1);
     }
 
     fn first_payload(program: &CompiledProgram) -> Arc<FunctionPayload> {
@@ -1807,5 +1746,50 @@ mod tests {
         let payload = first_payload(&program);
         let compiled = compile_with_enough_stack(&payload, false);
         assert_eq!(program.memory_size(), size + compiled.memory_size());
+    }
+
+    #[test]
+    fn the_same_content_compiled_again_in_the_same_partition_finds_its_jit_hints() {
+        use crate::jit_hints::{JitHintTable, function_key};
+        assert_eq!(
+            first_payload(&compile(SOURCE)).script.jit_hint_key(),
+            0,
+            "a program has no hints of its own accord"
+        );
+        let key_in = |partition: &[u8]| {
+            let program = compile(SOURCE);
+            program.set_jit_hint_source(partition, &[7; 32]);
+            let payload = first_payload(&program);
+            let compiled = compile_with_enough_stack(&payload, false);
+            let bytecode_length = u32::try_from(compiled.executable.bytecode.len()).expect("the bytecode is small");
+            function_key(payload.script.jit_hint_key(), payload.row, bytecode_length)
+        };
+        let mut table = JitHintTable::new();
+        table.update(key_in(b"partition"), 400, |hint| hint.note_compiled(5));
+
+        // NB: The cache of compiled scripts let go of the program, and the same content is parsed and compiled again.
+        assert_eq!(
+            table.find(key_in(b"partition")).map(|hint| hint.stable_count()),
+            Some(5)
+        );
+        assert_eq!(table.find(key_in(b"other partition")), None);
+    }
+
+    #[test]
+    fn jit_hints_check_exit_sites_against_the_bytecode() {
+        use crate::jit_hints::is_instruction_start;
+        let compiled = compile_with_enough_stack(&first_payload(&compile(SOURCE)), false);
+        let bytecode: &[u8] = &compiled.executable.bytecode;
+        let length = u32::try_from(bytecode.len()).expect("the bytecode is small");
+        assert!(is_instruction_start(bytecode, 0));
+        assert!(!is_instruction_start(bytecode, length));
+        assert!(!is_instruction_start(bytecode, u32::MAX));
+        let first_length = crate::bytecode::instruction::instruction_length_from_bytes(bytecode[0], bytecode, 0)
+            .expect("the first instruction has a length");
+        let second_pc = u32::try_from(first_length).expect("an instruction is small");
+        assert_eq!(is_instruction_start(bytecode, second_pc), second_pc < length);
+        if first_length > 1 {
+            assert!(!is_instruction_start(bytecode, 1), "an offset inside an instruction");
+        }
     }
 }

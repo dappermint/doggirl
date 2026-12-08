@@ -108,10 +108,6 @@
     "libyuv",
     "llvm-libc",
     {
-      "name": "mman",
-      "platform": "windows"
-    },
-    {
       "name": "mimalloc",
       "features": [
         "secure"
@@ -119,10 +115,6 @@
     },
     "openssl",
     "pdfjs",
-    {
-      "name": "pthread",
-      "platform": "windows"
-    },
     {
       "name": "qtbase",
       "platform": "freebsd",
@@ -427,11 +419,7 @@
     },
     {
       "name": "mimalloc",
-      "version": "2.2.7#1"
-    },
-    {
-      "name": "mman",
-      "version": "git-f5ff813#5"
+      "version": "2.2.7#2"
     },
     {
       "name": "nghttp2",
@@ -444,10 +432,6 @@
     {
       "name": "pdfjs",
       "version": "6.5.438#0"
-    },
-    {
-      "name": "pthread",
-      "version": "3.0.0#2"
     },
     {
       "name": "qtbase",
@@ -479,7 +463,7 @@
     },
     {
       "name": "skia",
-      "version": "148#2"
+      "version": "148#3"
     },
     {
       "name": "sparkle",

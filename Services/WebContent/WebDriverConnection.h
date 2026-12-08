@@ -36,7 +36,7 @@ public:
     static NonnullRefPtr<WebDriverConnection> create(PageClient&);
     ~WebDriverConnection() = default;
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
     void page_did_open_dialog(Badge<PageClient>);
 
@@ -133,10 +133,10 @@ private:
 
     struct ScriptArguments {
         String script;
-        GC::RootVector<JS::Value> arguments;
+        GC::Root<GC::Cell> arguments;
     };
     ErrorOr<ScriptArguments, Web::WebDriver::Error> extract_the_script_arguments_from_a_request(JsonValue const& payload);
-    void handle_script_response(Web::WebDriver::ExecutionResult, size_t script_execution_id);
+    void handle_script_response(Function<Web::WebDriver::Response()> make_response, size_t script_execution_id);
 
     void delete_cookies(Optional<StringView> const& name = {});
 
@@ -167,7 +167,7 @@ private:
     friend class ElementLocator;
     GC::Ptr<ElementLocator> m_element_locator;
 
-    GC::Ptr<JS::Cell> m_action_executor;
+    GC::Ptr<GC::Cell> m_action_executor;
 
     GC::Ptr<Web::DOM::DocumentObserver> m_document_observer;
     GC::Ptr<Web::HTML::NavigationObserver> m_navigation_observer;

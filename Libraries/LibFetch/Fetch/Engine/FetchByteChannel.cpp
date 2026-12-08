@@ -124,7 +124,13 @@ FetchByteChannel::WriteResult FetchByteChannel::write_bytes(Variant<Core::Immuta
                         seal_copied_tail_locked();
                         m_chunks.append(move(chunk));
                     },
-                    [&](ReadonlyBytes copied) { m_copied_tail.append(copied); });
+                    [&](ReadonlyBytes copied) {
+                        // Growing a large tail would copy all of it again, so it becomes a chunk of its own first.
+                        static constexpr size_t largest_tail_to_grow = 64 * KiB;
+                        if (m_copied_tail.size() > largest_tail_to_grow && m_copied_tail.size() + copied.size() > m_copied_tail.capacity())
+                            seal_copied_tail_locked();
+                        m_copied_tail.append(copied);
+                    });
 
                 // 13. If the size of buffer is larger than an upper limit chosen by the user agent, ask the user agent
                 //     to suspend the ongoing fetch.
@@ -152,9 +158,8 @@ FetchByteChannel::TerminateResult FetchByteChannel::terminate_locked(State termi
     if (!m_state.has<Open>())
         return TerminateResult::AlreadyTerminated;
 
+    // An errored channel keeps its bytes for PrefixOf waiters only.
     if (terminal_state.has<Errored>()) {
-        m_chunks.clear();
-        m_copied_tail.clear();
         m_buffered_byte_count = 0;
         m_whole_body.clear();
     }
@@ -273,6 +278,9 @@ Vector<Core::ImmutableBytes> FetchByteChannel::transfer_out()
 // https://fetch.spec.whatwg.org/#concept-http-network-fetch
 FetchByteChannel::TakeResult FetchByteChannel::take_locked(u64 limit, PendingNotifications& notifications)
 {
+    if (m_state.has<Errored>())
+        return { .taken = {}, .state = m_state, .buffered_byte_count = 0 };
+
     seal_copied_tail_locked();
 
     TakeResult result;
@@ -335,6 +343,9 @@ FetchByteChannel::TakeResult FetchByteChannel::take_all()
 FetchByteChannel::TakeResult FetchByteChannel::peek_up_to(u64 limit)
 {
     MutexLocker locker { m_mutex };
+    if (m_state.has<Errored>())
+        return { .taken = {}, .state = m_state, .buffered_byte_count = 0 };
+
     seal_copied_tail_locked();
 
     TakeResult result;

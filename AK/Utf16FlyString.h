@@ -26,8 +26,6 @@ public:
 
     static Utf16FlyString from_utf8(StringView);
     static Utf16FlyString from_utf8(String const& string) { return from_utf8_without_validation(string); }
-    static Utf16FlyString from_utf8(FlyString const& string) { return from_utf8_without_validation(string); }
-    static Utf16FlyString from_fly_string(FlyString const& string) { return from_utf8_without_validation(string); }
     static Utf16FlyString from_ascii_without_validation(StringView);
     static Utf16FlyString from_utf8_without_validation(StringView);
     static Utf16FlyString from_utf8_but_should_be_ported_to_utf16(StringView string) { return from_utf8_without_validation(string); }
@@ -259,6 +257,11 @@ template<>
 struct Traits<Utf16FlyString> : public DefaultTraits<Utf16FlyString> {
     static unsigned hash(Utf16FlyString const& string) { return string.hash(); }
     static constexpr bool may_have_slow_equality_check() { return false; }
+};
+
+struct ASCIICaseInsensitiveUtf16FlyStringTraits : public Traits<Utf16FlyString> {
+    static unsigned hash(Utf16FlyString const& string) { return string.ascii_case_insensitive_hash(); }
+    static bool equals(Utf16FlyString const& a, Utf16FlyString const& b) { return a.equals_ignoring_ascii_case(b); }
 };
 
 template<>

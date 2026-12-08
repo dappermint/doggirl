@@ -27,14 +27,14 @@ RequestClient::~RequestClient() = default;
 
 void RequestClient::die()
 {
-    for (auto& [id, request] : m_requests) {
+    auto requests = move(m_requests);
+    for (auto& [id, request] : requests) {
         if (request)
             request->did_finish({}, {}, {}, NetworkError::RequestServerDied);
     }
 
     auto websockets = move(m_websockets);
 
-    m_requests.clear();
     m_websockets.clear();
 
     auto host_lookups = move(m_host_lookups);
@@ -181,54 +181,59 @@ void RequestClient::looked_up_known_hsts_host(u64 lookup_id, bool is_known)
 
 void RequestClient::request_requires_network(u64 request_id)
 {
-    if (auto request = m_requests.get(request_id); request.has_value()) {
-        if ((*request)->on_requires_network)
-            (*request)->on_requires_network();
-    }
+    RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
+    if (request && request->on_requires_network)
+        request->on_requires_network();
 }
 
 void RequestClient::request_upload_progress(u64 request_id, u64 bytes_sent)
 {
-    if (auto request = m_requests.get(request_id); request.has_value()) {
-        if ((*request)->on_upload_progress)
-            (*request)->on_upload_progress(bytes_sent);
-    }
+    RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
+    if (request && request->on_upload_progress)
+        request->on_upload_progress(bytes_sent);
+}
+
+// NB: RequestServer may send a message for a request that this client already let go of, as when it stops a request
+//     while the message is on its way. Only an ID that this client never gave out is worth a warning.
+static bool is_unknown_request_id(u64 request_id, u64 next_request_id)
+{
+    return request_id >= next_request_id;
 }
 
 void RequestClient::request_started(u64 request_id, IPC::File response_file)
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received response for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received response for non-existent request {}", request_id);
         return;
     }
 
-    auto response_fd = response_file.take_fd();
-    request.value()->set_request_fd({}, response_fd);
+    request.value()->set_response_pipe({}, move(response_file));
 }
 
 void RequestClient::request_body_file_available(u64 request_id, IPC::File response_file, u64 offset, u64 size)
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received response body file for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received response body file for non-existent request {}", request_id);
         return;
     }
 
-    auto response_fd = response_file.take_fd();
-    request.value()->set_request_body_file({}, response_fd, offset, size);
+    request.value()->set_request_body_file({}, response_file.take_handle(), offset, size);
 }
 
 void RequestClient::request_cached_body_file_available(u64 request_id, IPC::File response_file, u64 offset, u64 size)
 {
     auto request = m_requests.get(request_id);
     if (!request.has_value()) {
-        warnln("Received cached response body file for non-existent request {}", request_id);
+        if (is_unknown_request_id(request_id, m_next_request_id))
+            warnln("Received cached response body file for non-existent request {}", request_id);
         return;
     }
 
-    auto response_fd = response_file.take_fd();
-    request.value()->set_request_cached_body_file({}, response_fd, offset, size);
+    request.value()->set_request_cached_body_file({}, response_file.take_handle(), offset, size);
 }
 
 void RequestClient::request_finished(u64 request_id, u64 total_size, RequestTimingInfo timing_info, Optional<NetworkError> network_error)
@@ -253,7 +258,7 @@ void RequestClient::headers_became_available(u64 request_id, URL::URL url, Vecto
     RefPtr<Request> request = m_requests.get(request_id).value_or(nullptr);
     if (request)
         request->did_receive_headers({}, move(url), HTTP::HeaderList::create(move(response_headers)), status_code, reason_phrase, cache_state, move(http_version));
-    else
+    else if (is_unknown_request_id(request_id, m_next_request_id))
         warnln("Received headers for non-existent request {}", request_id);
 }
 

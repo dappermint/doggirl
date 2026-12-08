@@ -1701,7 +1701,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 // NB: An inlined callee was passed as many arguments as its call passed.
                 let count = match &self.function.inline {
                     Some(call) => self.constant(value::int32(call.passed_argument_count.cast_signed())),
-                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Tagged)),
+                    None => self.emit(Op::ArgumentCount, &[], Some(Repr::Int32)),
                 };
                 self.write(dst, count)?;
             }
@@ -1842,6 +1842,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_build_math_imul(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_build_array_is_array(instruction)? {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_build_has_own_property(instruction)? {

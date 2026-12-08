@@ -18,6 +18,7 @@
 #include <LibWeb/HTML/PolicyContainerFromFetchResponse.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/ScriptAbortHandle.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HTML/WorkerLocation.h>
@@ -59,14 +60,10 @@ WorkerGlobalScope::WorkerGlobalScope(GC::Ref<Web::Page> page)
     : DOM::EventTarget()
     , m_page(page)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE);
 }
 
 WorkerGlobalScope::~WorkerGlobalScope() = default;
-
-JS::Realm& WorkerGlobalScope::realm() const
-{
-    return Bindings::main_world_realm(*this);
-}
 
 void WorkerGlobalScope::initialize_web_interfaces_impl()
 {
@@ -122,7 +119,7 @@ void WorkerGlobalScope::terminate_a_worker()
     close_a_worker();
 
     // 3. Abort the script currently running in the worker.
-    relevant_realm(*this).vm().request_interrupt();
+    request_script_interrupt();
 
     // 4. If the worker's WorkerGlobalScope object is actually a DedicatedWorkerGlobalScope object (i.e. the worker is
     //    a dedicated worker), then empty the port message queue of the port that the worker's implicit port is
@@ -131,7 +128,7 @@ void WorkerGlobalScope::terminate_a_worker()
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#importing-scripts-and-libraries
-WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook perform_fetch)
+WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook perform_fetch)
 {
     // The algorithm may optionally be customized by supplying custom perform the fetch hooks,
     // which if provided will be used when invoking fetch a classic worker-imported script.
@@ -143,6 +140,9 @@ WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> 
 
     // 2. Let settings object be the current settings object.
     auto& settings_object = HTML::current_settings_object();
+
+    if (!perform_fetch)
+        perform_fetch = import_scripts_perform_the_fetch_hook();
 
     // 3. If urls is empty, return.
     if (urls.is_empty())
@@ -176,7 +176,8 @@ WebIDL::ExceptionOr<void> WorkerGlobalScope::import_scripts(Vector<Utf16String> 
         //       or gets prematurely aborted by the terminate a worker algorithm defined above.
         // If an exception was thrown or if the script was prematurely aborted, then abort all these steps,
         // letting the exception or aborting continue to be processed by the calling script.
-        TRY(classic_script->run(ClassicScript::RethrowErrors::Yes));
+        if (!run_classic_script(*classic_script))
+            return {};
     }
 
     return {};
@@ -196,19 +197,6 @@ GC::Ref<WorkerNavigator> WorkerGlobalScope::navigator() const
     // which represents the identity and state of the user agent (the client).
     return *m_navigator;
 }
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)                               \
-    void WorkerGlobalScope::set_##attribute_name(WebIDL::CallbackType* value) \
-    {                                                                         \
-        set_event_handler_attribute(event_name, move(value));                 \
-    }                                                                         \
-    WebIDL::CallbackType* WorkerGlobalScope::attribute_name()                 \
-    {                                                                         \
-        return event_handler_attribute(event_name);                           \
-    }
-ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
 
 GC::Ref<CSS::FontFaceSet> WorkerGlobalScope::fonts()
 {
@@ -264,6 +252,11 @@ void WorkerGlobalScope::initialize_policy_container(GC::Ref<Fetch::Infrastructur
         return owner.relevant_settings_object_policy_container;
     });
     m_policy_container->inherit_insecure_requests_policy(owner_serialized_policy_container.insecure_requests_policy, owner_serialized_policy_container.upgrade_insecure_navigations_set);
+}
+
+void WorkerGlobalScope::set_policy_container(NonnullRefPtr<PolicyContainer> policy_container)
+{
+    m_policy_container = move(policy_container);
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#check-a-global-object's-embedder-policy
@@ -323,28 +316,6 @@ ContentSecurityPolicy::Directives::Directive::Result WorkerGlobalScope::run_csp_
 }
 
 namespace Web::Bindings {
-
-HTML::WorkerGlobalScope* worker_global_scope_from_global_object(JS::Object& object)
-{
-    return Bindings::impl_from<HTML::WorkerGlobalScope>(&object);
-}
-
-HTML::WorkerGlobalScope const* worker_global_scope_from_global_object(JS::Object const& object)
-{
-    return Bindings::impl_from<HTML::WorkerGlobalScope>(&object);
-}
-
-ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global_object(JS::Object& object)
-{
-    return Bindings::impl_from<ServiceWorker::ServiceWorkerGlobalScope>(&object);
-}
-
-JS::Realm& main_world_realm(HTML::WorkerGlobalScope const& worker_global_scope)
-{
-    auto wrapper = worker_global_scope.cached_main_world_wrapper();
-    VERIFY(wrapper);
-    return wrapper->shape().realm();
-}
 
 void initialize_worker_web_interfaces(HTML::WorkerGlobalScope& worker_global_scope)
 {

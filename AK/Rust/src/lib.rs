@@ -9,6 +9,7 @@
 pub mod character_types;
 mod column;
 mod fast_hash;
+pub mod float_format;
 pub mod format;
 mod generic_lexer;
 pub mod math;
@@ -16,9 +17,20 @@ pub mod perf_map;
 mod region;
 mod row_block;
 mod scope_guard;
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64",
+        not(miri)
+    ),
+    all(windows, target_arch = "x86_64", not(miri))
+))]
+pub mod secondary_stack;
 mod slice;
 pub mod stack;
 mod string_conversions;
+pub mod unicode_utils;
 mod utf16_view;
 pub mod waiter_list;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -120,6 +132,29 @@ pub enum Utf16StringUnits<'a> {
     /// One byte per code unit, at least one of them above U+007F.
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
+}
+
+impl Utf16StringUnits<'_> {
+    #[inline]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Ascii(units) | Self::Latin1(units) => units.len(),
+            Self::Utf16(units) => units.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn code_unit_at(self, index: usize) -> u16 {
+        match self {
+            Self::Ascii(units) | Self::Latin1(units) => u16::from(units[index]),
+            Self::Utf16(units) => units[index],
+        }
+    }
 }
 
 /// The storage of a long string: one byte per code unit, all of them ASCII or not, or two bytes per code unit.
@@ -331,10 +366,7 @@ macro_rules! impl_utf16_string_owner {
             /// Returns the number of UTF-16 code units, which is the number of bytes of Latin-1 storage.
             #[inline]
             pub fn length_in_code_units(&self) -> usize {
-                match self.as_units() {
-                    Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-                    Utf16StringUnits::Utf16(units) => units.len(),
-                }
+                self.as_units().len()
             }
         }
 

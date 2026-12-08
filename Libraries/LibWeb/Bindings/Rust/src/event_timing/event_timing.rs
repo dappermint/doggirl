@@ -11,6 +11,7 @@ use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Trace, Vm};
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::relevant_settings_object;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{InterfaceCell, Ref, cell_into_abi};
@@ -18,14 +19,14 @@ use crate::event_timing::event_counts::EventCounts;
 use crate::event_timing::performance_event_timing::PerformanceEventTiming;
 use crate::performance_timeline::performance_entry::AnyPerformanceEntry;
 use crate::performance_timeline::performance_timeline::PerformanceTimeline;
-use crate::ui_events::input_event::CppInputEvent;
-use crate::ui_events::keyboard_event::CppKeyboardEvent;
+use crate::ui_events::input_event::InputEvent;
+use crate::ui_events::keyboard_event::KeyboardEvent;
 use crate::ui_events::mouse_event::is_mouse_event;
-use crate::ui_events::pointer_event::{CppPointerEvent, MOUSE_POINTER_ID};
+use crate::ui_events::pointer_event::{MOUSE_POINTER_ID, PointerEvent};
 
 unsafe extern "C" {
     fn web_event_timing_request_frame(window: *mut c_void);
-    fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
+    fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
 }
 
 /// https://w3c.github.io/event-timing/#sec-modifications-HTML
@@ -213,17 +214,17 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
 
     // 8. If type is keyup:
     if r#type == "keyup" {
-        let Some(keyboard_event) = CppKeyboardEvent::from_event(event) else {
+        let Some(keyboard_event) = KeyboardEvent::of_event(event) else {
             return 0;
         };
 
         // 1. If event's isComposing attribute value is true, return 0.
-        if keyboard_event.is_composing() {
+        if keyboard_event.is_composing_flag() {
             return 0;
         }
 
         // 2. Let code be event's keyCode attribute value.
-        let code = keyboard_event.key_code();
+        let code = keyboard_event.key_code_value();
 
         // 3. If pendingKeyDowns[code] does not exist, return 0.
         // 4. Let entry be pendingKeyDowns[code].
@@ -267,12 +268,12 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
         // 1. If event is not an instance of InputEvent, return 0.
         // NOTE: This check is done to exclude Events for which the type is input but that are not about modified text
         //       content.
-        let Some(input_event) = CppInputEvent::from_event(event) else {
+        let Some(input_event) = InputEvent::of_event(event) else {
             return 0;
         };
 
         // 2. If event's isComposing attribute value is false, return 0.
-        if !input_event.is_composing() {
+        if !input_event.is_composing_value() {
             return 0;
         }
 
@@ -287,8 +288,8 @@ fn compute_interaction_id(vm: &Vm, event: &CppEvent, window: &CppWindow) -> u64 
     // 1. Let pointerId be event's pointerId attribute value.
     // AD-HOC: We dispatch click and contextmenu events as MouseEvents rather than PointerEvents, so they have no
     //         pointerId. They come from the mouse, so they use the pointerId of the mouse instead.
-    let pointer_id = if let Some(pointer_event) = CppPointerEvent::from_event(event) {
-        pointer_event.pointer_id()
+    let pointer_id = if let Some(pointer_event) = PointerEvent::of_event(event) {
+        pointer_event.pointer_id_value()
     } else if is_mouse_event(event) {
         MOUSE_POINTER_ID
     } else {
@@ -430,7 +431,7 @@ fn finalize_event_timing(
     if r#type == "pointerdown" {
         // 1. Let pendingPointerDowns be relevantGlobal's pending pointer downs.
         // 2. Let pointerId be event's pointerId.
-        let pointer_id = CppPointerEvent::from_event(event).map_or(0, |pointer_event| pointer_event.pointer_id());
+        let pointer_id = PointerEvent::of_event(event).map_or(0, |pointer_event| pointer_event.pointer_id_value());
 
         // 3. If pendingPointerDowns[pointerId] exists:
         if let Some(previous_pointer_down_entry) = state.pending_pointer_down(pointer_id) {
@@ -450,10 +451,10 @@ fn finalize_event_timing(
     }
     // 9. Otherwise, if event's type attribute value is keydown:
     else if r#type == "keydown"
-        && let Some(keyboard_event) = CppKeyboardEvent::from_event(event)
+        && let Some(keyboard_event) = KeyboardEvent::of_event(event)
     {
         // 1. If event's isComposing attribute value is true:
-        if keyboard_event.is_composing() {
+        if keyboard_event.is_composing_flag() {
             // 1. Append timingEntry to relevantGlobal's entries to be queued.
             state.entries_to_be_queued.borrow_mut(vm).push(timing_entry);
 
@@ -463,7 +464,7 @@ fn finalize_event_timing(
 
         // 2. Let pendingKeyDowns be relevantGlobal's pending key downs.
         // 3. Let code be event's keyCode attribute value.
-        let code = keyboard_event.key_code();
+        let code = keyboard_event.key_code_value();
 
         // 4. If pendingKeyDowns[code] exists:
         if let Some(previous_key_down_entry) = state.pending_key_down(code) {
@@ -585,7 +586,9 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
     // 2. Let renderingTimestamp be the current high resolution time.
     // SAFETY: The Window's global object is live.
     let rendering_timestamp = unsafe {
-        web_high_resolution_time_current_high_resolution_time(window.realm().global_object().as_ptr().cast())
+        web_high_resolution_time_current_high_resolution_time(
+            relevant_settings_object(window.realm().global_object()).as_ptr(),
+        )
     };
 
     // 3. For each timingEntry in window's entries to be queued:
@@ -630,10 +633,10 @@ fn dispatch_pending_event_timing_entries(vm: &Vm, window: &CppWindow) {
 /// https://w3c.github.io/event-timing/#compute-interactionid
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_timing_compute_interaction_id(
-    vm: &Vm,
     window: &LentCppCell<cpp_class::Window>,
     event: &LentCppCell<cpp_class::Event>,
 ) -> u64 {
+    let vm = window.vm();
     let (window, event) = (CppWindow::from_lent(window), CppEvent::from_lent(event));
     compute_interaction_id(vm, &event, &window)
 }
@@ -641,11 +644,11 @@ pub extern "C" fn web_rust_event_timing_compute_interaction_id(
 /// https://w3c.github.io/event-timing/#initialize-event-timing
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_timing_initialize_event_timing(
-    vm: &Vm,
     event: &LentCppCell<cpp_class::Event>,
     processing_start: f64,
     interaction_id: u64,
 ) -> *mut c_void {
+    let vm = event.vm();
     let event = CppEvent::from_lent(event);
     cell_into_abi(initialize_event_timing(vm, &event, processing_start, interaction_id))
 }
@@ -653,7 +656,6 @@ pub extern "C" fn web_rust_event_timing_initialize_event_timing(
 /// https://w3c.github.io/event-timing/#finalize-event-timing
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_timing_finalize_event_timing(
-    vm: &Vm,
     timing_entry: &InterfaceCell,
     event: &LentCppCell<cpp_class::Event>,
     relevant_global: &LentCppCell<cpp_class::Window>,
@@ -661,6 +663,7 @@ pub extern "C" fn web_rust_event_timing_finalize_event_timing(
     target_selector: Utf16String,
     processing_end: f64,
 ) {
+    let vm = timing_entry.vm();
     let (timing_entry, event, relevant_global, target_node) = (
         timing_entry.object::<PerformanceEventTiming>(),
         CppEvent::from_lent(event),
@@ -680,29 +683,25 @@ pub extern "C" fn web_rust_event_timing_finalize_event_timing(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_event_timing_has_pending_event_timing_entries(
-    vm: &Vm,
     window: &LentCppCell<cpp_class::Window>,
 ) -> bool {
+    let vm = window.vm();
     let window = CppWindow::from_lent(window);
     has_pending_event_timing_entries(vm, &window)
 }
 
 /// https://w3c.github.io/event-timing/#dispatch-pending-event-timing-entries
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_timing_dispatch_pending_event_timing_entries(
-    vm: &Vm,
-    window: &LentCppCell<cpp_class::Window>,
-) {
+pub extern "C" fn web_rust_event_timing_dispatch_pending_event_timing_entries(window: &LentCppCell<cpp_class::Window>) {
+    let vm = window.vm();
     let window = CppWindow::from_lent(window);
     dispatch_pending_event_timing_entries(vm, &window);
 }
 
 /// https://w3c.github.io/event-timing/#sec-modifications-HTML
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_event_timing_has_dispatched_input_event(
-    vm: &Vm,
-    window: &LentCppCell<cpp_class::Window>,
-) -> bool {
+pub extern "C" fn web_rust_event_timing_has_dispatched_input_event(window: &LentCppCell<cpp_class::Window>) -> bool {
+    let vm = window.vm();
     let window = CppWindow::from_lent(window);
     window.event_timing_state(vm).has_dispatched_input_event()
 }

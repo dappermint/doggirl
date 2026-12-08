@@ -40,7 +40,7 @@ use crate::css::style::custom_property_cascade::{
 use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::fork::ForkReset;
 use smallvec::SmallVec;
-use std::cell::{Cell, LazyCell};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -71,6 +71,12 @@ pub(super) enum LiveField {
 pub(in super::super) struct Live {
     pub(super) index: Arc<RuleIndex>,
     invalidation: Arc<InvalidationMap>,
+    /// Whether `invalidation` needs to be rebuilt from `index` before it is next read.
+    invalidation_needs_rebuild: bool,
+    /// Entries that died from `index` since `invalidation` was last updated.
+    pending_invalidation_died: Vec<u32>,
+    /// First entry index in `index` not yet added to `invalidation`.
+    pending_invalidation_arrived_from: Option<usize>,
     pub(super) initial: Arc<InitialStyle>,
     /// What `initial` was computed from, which it is computed again for where it moves.
     initial_inputs: InitialStyleInputs,
@@ -170,6 +176,8 @@ struct LiveScratch {
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
+    /// Bumped on every invalidation pass so per-thread ancestor filter caches never cross transactions.
+    invalidation_generation: u64,
     /// What the invalidation of a transaction works in.
     invalidate: InvalidateScratch,
     /// The records the last pass replaced.
@@ -229,6 +237,14 @@ pub(super) fn recycle<T>(collection: &mut Vec<T>) {
     collection.clear();
     if collection.capacity() > KEPT_SCRATCH_CAPACITY {
         collection.shrink_to(KEPT_SCRATCH_CAPACITY);
+    }
+}
+
+/// As [`recycle`], for a map.
+fn recycle_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    map.clear();
+    if map.capacity() > KEPT_SCRATCH_CAPACITY {
+        map.shrink_to(KEPT_SCRATCH_CAPACITY);
     }
 }
 
@@ -542,15 +558,52 @@ impl Live {
         report.add(MemoryOwner::LiveScratch, self.scratch.heap_size() + hints);
     }
 
+    /// Whether `invalidation` already describes `index` with no deferred updates.
+    fn invalidation_is_current(&self) -> bool {
+        !self.invalidation_needs_rebuild
+            && self.pending_invalidation_died.is_empty()
+            && self.pending_invalidation_arrived_from.is_none()
+    }
+
+    /// Apply any deferred updates to `invalidation` so it describes `index` as it stands.
+    pub(super) fn ensure_invalidation_current(&mut self) {
+        if self.invalidation_needs_rebuild {
+            self.invalidation = Arc::new(InvalidationMap::build(&self.index));
+            self.invalidation_needs_rebuild = false;
+            self.pending_invalidation_died.clear();
+            self.pending_invalidation_arrived_from = None;
+            return;
+        }
+        if self.pending_invalidation_died.is_empty() && self.pending_invalidation_arrived_from.is_none() {
+            return;
+        }
+        let invalidation = Arc::make_mut(&mut self.invalidation);
+        let entries = self.index.entries.len();
+        let first_arrived = self.pending_invalidation_arrived_from.take().unwrap_or(entries);
+        let died = std::mem::take(&mut self.pending_invalidation_died);
+        invalidation.update(&self.index, &died, first_arrived..entries);
+    }
+
+    /// Apply any deferred updates to `invalidation` where [`Self::current_invalidation`] answers
+    /// it once they are applied, leaving them deferred where an input restyling every element, or
+    /// a change to the rules, waits for the next pass, which answers none anyway.
+    pub(super) fn ensure_invalidation_answerable(&mut self) {
+        if !self.pending_everything && !self.pending_index_rebuild {
+            self.ensure_invalidation_current();
+        }
+    }
+
     /// The invalidation map, where it describes the rules and elements as they stand: none where
     /// an input restyling every element, or a change to the rules, waits for the next pass.
     /// The invalidation map [`Self::current_invalidation`] answers, shared.
     pub(super) fn current_invalidation_shared(&self) -> Option<&Arc<InvalidationMap>> {
-        (!self.pending_everything && !self.pending_index_rebuild).then_some(&self.invalidation)
+        (!self.pending_everything && !self.pending_index_rebuild && self.invalidation_is_current())
+            .then_some(&self.invalidation)
     }
 
     pub(super) fn current_invalidation(&self) -> Option<&InvalidationMap> {
-        (!self.pending_everything && !self.pending_index_rebuild).then_some(&*self.invalidation)
+        (!self.pending_everything && !self.pending_index_rebuild && self.invalidation_is_current())
+            .then_some(&*self.invalidation)
     }
 
     /// Note what a transaction restyles, for the pass after it, while what it replaced is at hand:
@@ -1108,6 +1161,10 @@ impl Live {
         transaction: &StyleUpdate,
         changes: &[(StyleNodeID, ElementChange)],
     ) {
+        if changes.is_empty() && transaction.declarations.is_empty() && transaction.style_inputs.is_empty() {
+            return;
+        }
+        self.ensure_invalidation_current();
         if self.restyles_nothing(state, transaction, changes) {
             return;
         }
@@ -1438,10 +1495,13 @@ impl Live {
                     if !id.is_none() {
                         add(PositionKey::Id(id));
                     }
-                    for tag in [row.tag(), row.folded_tag()] {
-                        if !tag.is_none() {
-                            add(PositionKey::Tag(tag));
-                        }
+                    let tag = row.tag();
+                    if !tag.is_none() {
+                        add(PositionKey::Tag(tag));
+                    }
+                    let folded_tag = row.folded_tag();
+                    if !folded_tag.is_none() && folded_tag != tag {
+                        add(PositionKey::Tag(folded_tag));
                     }
                 }
             }
@@ -1459,6 +1519,8 @@ impl Live {
             }
         }
         self.scratch.memos_dom_order_version = (!moved_any).then_some(dom_order_version);
+        self.scratch.invalidation_generation = self.scratch.invalidation_generation.wrapping_add(1).max(1);
+        let invalidation_generation = self.scratch.invalidation_generation;
         let (map, index) = (&self.invalidation, &self.index);
         let mut serial_memo = self
             .scratch
@@ -1552,188 +1614,6 @@ impl Live {
             }
         }
 
-        // The next sibling an element that left had, which may have left as well.
-        let mut departed_next: Option<HashMap<StyleNodeID, Option<StyleNodeID>>> = None;
-        let mut live_from = |node: Option<StyleNodeID>| {
-            let first = node?;
-            if tree.is_live(first) {
-                return Some(first);
-            }
-            let departed = departed_next.get_or_insert_with(|| {
-                moves
-                    .iter()
-                    .filter(|&&(node, left, _)| left && !tree.is_live(node))
-                    .map(|&(node, _, next)| (node, next))
-                    .collect()
-            });
-            live_after_departed(first, |id| tree.is_live(id), departed)
-        };
-        // What an element arriving or leaving changes for its later siblings, as all its facts
-        // appearing or disappearing.
-        // The elements that arrived are restyled with their descendants, which nothing need be
-        // followed to.
-        let arrived: LazyCell<HashSet<StyleNodeID>, _> = LazyCell::new(|| {
-            moves
-                .iter()
-                .filter(|&&(_, left, _)| !left)
-                .map(|&(node, ..)| node)
-                .collect()
-        });
-        let restyled_whole = |node: Option<StyleNodeID>| {
-            std::iter::successors(node, |&node| projection.parent(node)).any(|node| arrived.contains(&node))
-        };
-        // NB: What the later siblings of each element are is found once over a transaction, which may move
-        //     every child of a long list.
-        let next_sibling = |node: StyleNodeID| projection.next_element_sibling(node);
-        let bloom_of = |node: StyleNodeID| projection.facts(node).map_or(0, |facts| facts.dispatch_bloom(false));
-        let mut past_arrived: HashMap<StyleNodeID, Option<StyleNodeID>> = HashMap::default();
-        let mut later_blooms: HashMap<StyleNodeID, u64> = HashMap::default();
-        for &(node, left, first_later_sibling) in moves.iter() {
-            // NB: What no child of the parent matched read of its earlier siblings cannot move with them.
-            let parent = relations_moved
-                .get(&node)
-                .and_then(|&(old, new)| if left { old } else { new })
-                .and_then(|relations| relations.parent);
-            if parent.is_some_and(|parent| {
-                !projection
-                    .structural_flags(parent)
-                    .contains(StructuralFlags::CHILDREN_READ_SIBLINGS)
-            }) {
-                continue;
-            }
-            if !left && restyled_whole(projection.parent(node)) {
-                continue;
-            }
-            let Some(first_later_sibling) = live_from(first_later_sibling)
-                .and_then(|sibling| first_not_arrived(sibling, &arrived, next_sibling, &mut past_arrived))
-            else {
-                continue;
-            };
-            let triggers = match left {
-                true => match follower.row_before(node).map(triggers_of) {
-                    Some(found) => found,
-                    // What a departed element carried is lost: everything after it restyles.
-                    None => {
-                        let mut sibling = Some(first_later_sibling);
-                        while let Some(current) = sibling {
-                            follower.add(current, RESTYLE_SELF | RESTYLE_DESCENDANTS);
-                            sibling = projection.next_element_sibling(current);
-                        }
-                        continue;
-                    }
-                },
-                false => match projection.row_of(node) {
-                    Some(row) => triggers_of(row),
-                    None => continue,
-                },
-            };
-            links.clear();
-            // NB: A compound is matched leftwards only where the compound right of it could match a later sibling
-            //     and its ancestors could match around the element, which rejects most of them for far less.
-            let next_bloom = bloom_of(first_later_sibling);
-            let mut held_effects: SmallVec<[HeldDependency; 16]> = triggers
-                .iter()
-                .flat_map(|trigger| map.held_sibling_effects(trigger))
-                .filter(|held| {
-                    map.right(held.dependency).is_some_and(|link| {
-                        let step = map.step(link);
-                        step.required_key.is_none_or(|key| {
-                            let carried = match step.combinator {
-                                ReachCombinator::NextSibling => next_bloom,
-                                _ => bloom_from(first_later_sibling, next_sibling, bloom_of, &mut later_blooms),
-                            };
-                            carried & dispatch_bloom_bit(key) != 0
-                        })
-                    })
-                })
-                .collect();
-            follower.retain_effects_around(node, &mut held_effects);
-            // NB: A compound testing several of the element's facts is matched once.
-            let mut effects: SmallVec<[Dependency; 16]> = held_effects.iter().map(|held| held.dependency).collect();
-            effects.sort_unstable();
-            effects.dedup();
-            for effect in effects {
-                // A departed element is matched where it stood.
-                let matched = follower.matches_from(effect, node, left).unwrap_or(true);
-                if matched {
-                    links.extend(follower.map.right(effect));
-                }
-            }
-            links.sort_unstable();
-            links.dedup();
-            if !links.is_empty() {
-                follower.follow_across(first_later_sibling, links);
-            }
-        }
-        // An element whose previous sibling changed is the next sibling of another element than
-        // before, which the next-sibling combinators of the compounds both match are followed to
-        // it for.
-        for &(node, previous_siblings) in new_previous_siblings.iter() {
-            let Some(node) = live_from(Some(node)) else {
-                continue;
-            };
-            if projection.parent(node).is_some_and(|parent| {
-                !projection
-                    .structural_flags(parent)
-                    .contains(StructuralFlags::CHILDREN_READ_PREVIOUS_SIBLING)
-            }) || restyled_whole(Some(node))
-            {
-                continue;
-            }
-            links.clear();
-            let carried = projection.facts(node).map_or(0, |facts| facts.dispatch_bloom(false));
-            for previous in previous_siblings.into_iter().flatten() {
-                let Some(row) = projection.row_of(previous).filter(|_| tree.is_live(previous)) else {
-                    continue;
-                };
-                // NB: The sibling may have changed in the same transaction, which its own change followed to
-                //     the sibling after it now and not to this one: it stands for what it matched then too.
-                let mut triggers = triggers_of(row);
-                let facts_moved = projection.facts_on(TransactionFactSide::Before, previous)
-                    != projection.facts_on(TransactionFactSide::After, previous);
-                if facts_moved {
-                    triggers.extend(follower.row_before(previous).map(triggers_of).into_iter().flatten());
-                }
-                // NB: As for the moves above, only where `node` could match the compound right of it.
-                let mut held_effects: SmallVec<[HeldDependency; 16]> = triggers
-                    .iter()
-                    .flat_map(|trigger| map.held_sibling_effects(trigger))
-                    .filter(|held| {
-                        map.right(held.dependency).is_some_and(|link| {
-                            let step = map.step(link);
-                            step.combinator == ReachCombinator::NextSibling
-                                && step
-                                    .required_key
-                                    .is_none_or(|key| carried & dispatch_bloom_bit(key) != 0)
-                        })
-                    })
-                    .collect();
-                follower.retain_effects_around(node, &mut held_effects);
-                let mut effects: SmallVec<[Dependency; 16]> = held_effects.iter().map(|held| held.dependency).collect();
-                effects.sort_unstable();
-                effects.dedup();
-                for effect in effects {
-                    let Some(link) = follower.map.right(effect) else {
-                        continue;
-                    };
-                    if follower.matches_from(effect, previous, false).unwrap_or(true)
-                        // NB: A compound testing names alone with nothing left of it answers by the sibling's
-                        //     facts, which answer alike on both sides where they did not move.
-                        || (facts_moved
-                            || follower.map.left(effect).is_some()
-                            || follower.map.operand_names(effect).is_empty())
-                            && follower.matches_from(effect, previous, true).unwrap_or(true)
-                    {
-                        links.push(link);
-                    }
-                }
-            }
-            links.sort_unstable();
-            links.dedup();
-            if !links.is_empty() {
-                follower.follow_across(node, links);
-            }
-        }
         // An element child arriving or leaving can change whether its parent is empty, which no
         // fact tells the side before of.
         if map.has_effects(&Trigger::Emptiness) {
@@ -1761,6 +1641,51 @@ impl Live {
         let (mut visits, mut tests) = (follower.visits, follower.tests);
         drop(serial_memo);
 
+        // The next sibling an element that left had, which may have left as well.
+        let departed_next: std::sync::OnceLock<HashMap<StyleNodeID, Option<StyleNodeID>>> = std::sync::OnceLock::new();
+        let departed_next_map = || {
+            departed_next.get_or_init(|| {
+                let mut departed: HashMap<StyleNodeID, Option<StyleNodeID>> = moves
+                    .iter()
+                    .filter(|&&(node, left, _)| left && !tree.is_live(node))
+                    .map(|&(node, _, next)| (node, next))
+                    .collect();
+                let keys: Vec<StyleNodeID> = departed.keys().copied().collect();
+                for node in keys {
+                    live_after_departed(node, |id| tree.is_live(id), &mut departed);
+                }
+                departed
+            })
+        };
+        let live_from = |node: Option<StyleNodeID>| {
+            let first = node?;
+            if tree.is_live(first) {
+                return Some(first);
+            }
+            departed_next_map().get(&first).copied().flatten()
+        };
+        // What an element arriving or leaving changes for its later siblings, as all its facts
+        // appearing or disappearing.
+        // The elements that arrived are restyled with their descendants, which nothing need be
+        // followed to.
+        let arrived: std::sync::OnceLock<HashSet<StyleNodeID>> = std::sync::OnceLock::new();
+        let arrived_set = || {
+            arrived.get_or_init(|| {
+                moves
+                    .iter()
+                    .filter(|&&(_, left, _)| !left)
+                    .map(|&(node, ..)| node)
+                    .collect()
+            })
+        };
+        let restyled_whole = |node: Option<StyleNodeID>| {
+            let arrived = arrived_set();
+            std::iter::successors(node, |&node| projection.parent(node)).any(|node| arrived.contains(&node))
+        };
+        let next_sibling = |node: StyleNodeID| projection.next_element_sibling(node);
+        let bloom_of = |node: StyleNodeID| projection.facts(node).map_or(0, |facts| facts.dispatch_bloom(false));
+        let fold_ids_and_classes = state.document_matching().fold_ids_and_classes;
+
         // What each element's own changes reach is followed apart from the others'.
         by_element.retain(|&(_, _, has_effects)| has_effects);
         by_element.sort_unstable_by_key(|&(node, ..)| node);
@@ -1770,8 +1695,205 @@ impl Live {
             start += run.len();
         }
         let by_element = &*by_element;
-        const CHANGES_PER_TASK: usize = 8;
+        let moves = &*moves;
+        let new_previous_siblings = &*new_previous_siblings;
+        let relations_moved = &*relations_moved;
+        const MOVES_PER_TASK: usize = 4;
+        const CHANGES_PER_TASK: usize = 2;
         let pool = state.style_layout_pool.as_ref().and_then(|pool| pool.started());
+
+        let follow_moves = |chunk: &[(StyleNodeID, bool, Option<StyleNodeID>)]| {
+            let thread = pool.as_ref().and_then(|pool| pool.current_thread_index());
+            let memo = self
+                .scratch
+                .memos
+                .get(thread.map_or(0, |index| index + 1) % self.scratch.memos.len())
+                .expect("every thread has a memo");
+            let mut memo = memo.lock().expect("no invalidation panicked");
+            // NB: What the thread found of sibling runs is kept across the chunks it takes, so that
+            //     a run is walked once per thread however many chunks start inside it.
+            let mut past_arrived = std::mem::take(&mut memo.past_arrived);
+            let mut later_blooms = std::mem::take(&mut memo.later_blooms);
+            let mut follower = Follower::new(state, map, index, &mut memo);
+            follower.subtrees_left = subtrees_left;
+            let mut local_links = Vec::new();
+            for &(node, left, first_later_sibling) in chunk {
+                let parent = relations_moved
+                    .get(&node)
+                    .and_then(|&(old, new)| if left { old } else { new })
+                    .and_then(|relations| relations.parent);
+                if parent.is_some_and(|parent| {
+                    !projection
+                        .structural_flags(parent)
+                        .contains(StructuralFlags::CHILDREN_READ_SIBLINGS)
+                }) {
+                    continue;
+                }
+                if !left && restyled_whole(projection.parent(node)) {
+                    continue;
+                }
+                let Some(first_later_sibling) = live_from(first_later_sibling)
+                    .and_then(|sibling| first_not_arrived(sibling, arrived_set(), next_sibling, &mut past_arrived))
+                else {
+                    continue;
+                };
+                let (triggers, node_bloom) = match left {
+                    true => match follower.row_before(node) {
+                        Some(row) => {
+                            let bloom = if fold_ids_and_classes {
+                                u64::MAX
+                            } else {
+                                projection
+                                    .facts_on(TransactionFactSide::Before, node)
+                                    .or_else(|| projection.facts(node))
+                                    .map_or(u64::MAX, |facts| facts.dispatch_bloom(false))
+                            };
+                            (triggers_of(row), bloom)
+                        }
+                        None => {
+                            let mut sibling = Some(first_later_sibling);
+                            while let Some(current) = sibling {
+                                follower.add(current, RESTYLE_SELF | RESTYLE_DESCENDANTS);
+                                sibling = projection.next_element_sibling(current);
+                            }
+                            continue;
+                        }
+                    },
+                    false => match projection.row_of(node) {
+                        Some(row) => {
+                            let bloom = if fold_ids_and_classes { u64::MAX } else { bloom_of(node) };
+                            (triggers_of(row), bloom)
+                        }
+                        None => continue,
+                    },
+                };
+                let missing_node_bloom = !node_bloom;
+                local_links.clear();
+                let next_bloom = bloom_of(first_later_sibling);
+                let mut held_effects: SmallVec<[HeldDependency; 16]> = SmallVec::new();
+                for trigger in &triggers {
+                    map.for_each_matching_sibling_effect(trigger, missing_node_bloom, |held| {
+                        if map.right(held.dependency).is_some_and(|link| {
+                            let step = map.step(link);
+                            step.required_key.is_none_or(|key| {
+                                let carried = match step.combinator {
+                                    ReachCombinator::NextSibling => next_bloom,
+                                    _ => bloom_from(first_later_sibling, next_sibling, bloom_of, &mut later_blooms),
+                                };
+                                carried & dispatch_bloom_bit(key) != 0
+                            })
+                        }) {
+                            held_effects.push(held);
+                        }
+                    });
+                }
+                follower.retain_effects_around(node, &mut held_effects);
+                let mut effects: SmallVec<[Dependency; 16]> = held_effects.iter().map(|held| held.dependency).collect();
+                effects.sort_unstable();
+                effects.dedup();
+                for effect in effects {
+                    let matched = follower.matches_from(effect, node, left).unwrap_or(true);
+                    if matched {
+                        local_links.extend(follower.map.right(effect));
+                    }
+                }
+                local_links.sort_unstable();
+                local_links.dedup();
+                if !local_links.is_empty() {
+                    follower.follow_across(first_later_sibling, &local_links);
+                }
+            }
+            let counts = (follower.visits, follower.tests);
+            memo.past_arrived = past_arrived;
+            memo.later_blooms = later_blooms;
+            counts
+        };
+
+        let follow_new_previous = |chunk: &[(StyleNodeID, [Option<StyleNodeID>; 2])]| {
+            let thread = pool.as_ref().and_then(|pool| pool.current_thread_index());
+            let memo = self
+                .scratch
+                .memos
+                .get(thread.map_or(0, |index| index + 1) % self.scratch.memos.len())
+                .expect("every thread has a memo");
+            let mut memo = memo.lock().expect("no invalidation panicked");
+            let mut follower = Follower::new(state, map, index, &mut memo);
+            follower.subtrees_left = subtrees_left;
+            let mut local_links = Vec::new();
+            for &(node, previous_siblings) in chunk {
+                let Some(node) = live_from(Some(node)) else {
+                    continue;
+                };
+                if projection.parent(node).is_some_and(|parent| {
+                    !projection
+                        .structural_flags(parent)
+                        .contains(StructuralFlags::CHILDREN_READ_PREVIOUS_SIBLING)
+                }) || restyled_whole(Some(node))
+                {
+                    continue;
+                }
+                local_links.clear();
+                let carried = projection.facts(node).map_or(0, |facts| facts.dispatch_bloom(false));
+                for previous in previous_siblings.into_iter().flatten() {
+                    let Some(row) = projection.row_of(previous).filter(|_| tree.is_live(previous)) else {
+                        continue;
+                    };
+                    let mut triggers = triggers_of(row);
+                    let facts_before = projection.facts_on(TransactionFactSide::Before, previous);
+                    let facts_after = projection.facts_on(TransactionFactSide::After, previous);
+                    let facts_moved = facts_before != facts_after;
+                    if facts_moved {
+                        triggers.extend(follower.row_before(previous).map(triggers_of).into_iter().flatten());
+                    }
+                    let prev_bloom = if fold_ids_and_classes {
+                        u64::MAX
+                    } else {
+                        facts_before.map_or(0, |f| f.dispatch_bloom(false))
+                            | facts_after.map_or(0, |f| f.dispatch_bloom(false))
+                    };
+                    let missing_prev_bloom = !prev_bloom;
+                    let mut held_effects: SmallVec<[HeldDependency; 16]> = SmallVec::new();
+                    for trigger in &triggers {
+                        map.for_each_matching_sibling_effect(trigger, missing_prev_bloom, |held| {
+                            if map.right(held.dependency).is_some_and(|link| {
+                                let step = map.step(link);
+                                step.combinator == ReachCombinator::NextSibling
+                                    && step
+                                        .required_key
+                                        .is_none_or(|key| carried & dispatch_bloom_bit(key) != 0)
+                            }) {
+                                held_effects.push(held);
+                            }
+                        });
+                    }
+                    follower.retain_effects_around(node, &mut held_effects);
+                    let mut effects: SmallVec<[Dependency; 16]> =
+                        held_effects.iter().map(|held| held.dependency).collect();
+                    effects.sort_unstable();
+                    effects.dedup();
+                    for effect in effects {
+                        let Some(link) = follower.map.right(effect) else {
+                            continue;
+                        };
+                        if follower.matches_from(effect, previous, false).unwrap_or(true)
+                            || (facts_moved
+                                || follower.map.left(effect).is_some()
+                                || follower.map.operand_names(effect).is_empty())
+                                && follower.matches_from(effect, previous, true).unwrap_or(true)
+                        {
+                            local_links.push(link);
+                        }
+                    }
+                }
+                local_links.sort_unstable();
+                local_links.dedup();
+                if !local_links.is_empty() {
+                    follower.follow_across(node, &local_links);
+                }
+            }
+            (follower.visits, follower.tests)
+        };
+
         let follow_all = |chunk: &[std::ops::Range<usize>]| {
             let thread = pool.as_ref().and_then(|pool| pool.current_thread_index());
             let memo = self
@@ -1782,23 +1904,54 @@ impl Live {
             let mut memo = memo.lock().expect("no invalidation panicked");
             let mut follower = Follower::new(state, map, index, &mut memo);
             follower.subtrees_left = subtrees_left;
+            follower.invalidation_generation = invalidation_generation;
             for run in chunk {
                 let changed = &by_element[run.clone()];
                 follower.follow_changes(changed[0].0, changed);
             }
             (follower.visits, follower.tests)
         };
+
+        let needs_pool = moves.len() > MOVES_PER_TASK
+            || new_previous_siblings.len() > MOVES_PER_TASK
+            || changes.len() > CHANGES_PER_TASK;
         let (followed_visits, followed_tests) = match pool.as_deref() {
-            Some(pool) if changes.len() > CHANGES_PER_TASK => {
+            Some(pool) if needs_pool => {
                 use rayon::prelude::*;
                 pool.install(|| {
-                    changes
-                        .par_chunks(CHANGES_PER_TASK)
-                        .map(follow_all)
-                        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                    let m = if moves.len() > MOVES_PER_TASK {
+                        moves
+                            .par_chunks(MOVES_PER_TASK)
+                            .map(follow_moves)
+                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                    } else {
+                        follow_moves(moves)
+                    };
+                    let n = if new_previous_siblings.len() > MOVES_PER_TASK {
+                        new_previous_siblings
+                            .par_chunks(MOVES_PER_TASK)
+                            .map(follow_new_previous)
+                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                    } else {
+                        follow_new_previous(new_previous_siblings)
+                    };
+                    let c = if changes.len() > CHANGES_PER_TASK {
+                        changes
+                            .par_chunks(CHANGES_PER_TASK)
+                            .map(follow_all)
+                            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                    } else {
+                        follow_all(changes)
+                    };
+                    (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
                 })
             }
-            _ => follow_all(changes),
+            _ => {
+                let m = follow_moves(moves);
+                let n = follow_new_previous(new_previous_siblings);
+                let c = follow_all(changes);
+                (m.0 + n.0 + c.0, m.1 + n.1 + c.1)
+            }
         };
         visits += followed_visits;
         tests += followed_tests;
@@ -1809,6 +1962,8 @@ impl Live {
                 self.hints.add_for(node, bits, entry);
             }
             recycle(&mut memo.added);
+            recycle_map(&mut memo.past_arrived);
+            recycle_map(&mut memo.later_blooms);
         }
         self.bump(LiveField::InvalidationTests, tests);
         self.bump(LiveField::InvalidationVisits, visits);
@@ -2072,7 +2227,9 @@ impl Live {
         let renumbering = index.renumbering_from(&self.index);
         self.records.renumber_matches(&renumbering);
         self.hints.renumber_reasons(&renumbering);
-        self.invalidation = Arc::new(InvalidationMap::build(&index));
+        self.invalidation_needs_rebuild = true;
+        self.pending_invalidation_died.clear();
+        self.pending_invalidation_arrived_from = None;
         self.index = Arc::new(index);
     }
 
@@ -2188,21 +2345,49 @@ impl Live {
             // The elements a pass does not restyle keep their matches, but for those matching
             // an entry that died, which match again.
             if changes.any_died() {
-                let numbering = changes.numbering(&self.index);
-                self.records.renumber_matches(&numbering);
-                self.hints.renumber_reasons(&numbering);
+                if changes.user_agent_moved {
+                    let numbering = changes.numbering(&self.index);
+                    self.records.renumber_matches(&numbering);
+                    self.hints.renumber_reasons(&numbering);
+                } else {
+                    let died = changes.died();
+                    if let Some(&max_dead) = died.iter().max() {
+                        let mut is_dead = vec![false; max_dead as usize + 1];
+                        for &entry in died {
+                            is_dead[entry as usize] = true;
+                        }
+                        self.records.drop_dead_matches(&is_dead);
+                        self.hints.drop_dead_reasons(&is_dead);
+                    }
+                }
             }
             // The entries that died leave the invalidation map, and those that arrived are added
             // to it, but for another user agent index, from whose map it is built again.
+            // NB: Defer updating the invalidation map until an element change or hover query
+            //     actually consults it, avoiding repeated updates across rule-only passes such as
+            //     media query resizes.
             if self.index.wants_compaction() {
                 self.rebuild_index(state);
             } else if changes.user_agent_moved {
-                self.invalidation = Arc::new(InvalidationMap::build(&self.index));
-            } else if changes.any_died() || changes.arrived_entries > 0 {
-                let invalidation = Arc::make_mut(&mut self.invalidation);
-                let entries = self.index.entries.len();
-                let first_arrived = changes.first_arrived_entry.map_or(entries, |first| first as usize);
-                invalidation.update(&self.index, changes.died(), first_arrived..entries);
+                self.invalidation_needs_rebuild = true;
+                self.pending_invalidation_died.clear();
+                self.pending_invalidation_arrived_from = None;
+            } else if !self.invalidation_needs_rebuild && (changes.any_died() || changes.arrived_entries > 0) {
+                let pending_arrived = self.pending_invalidation_arrived_from.unwrap_or(usize::MAX);
+                self.pending_invalidation_died.extend(
+                    changes
+                        .died()
+                        .iter()
+                        .copied()
+                        .filter(|&entry| (entry as usize) < pending_arrived),
+                );
+                if let Some(first_arrived) = changes.first_arrived_entry {
+                    let first = first_arrived as usize;
+                    self.pending_invalidation_arrived_from = Some(
+                        self.pending_invalidation_arrived_from
+                            .map_or(first, |prev| prev.min(first)),
+                    );
+                }
             }
         }
         self.scratch.matched_declarations.prepare(slot_count);
@@ -2616,6 +2801,28 @@ struct RelativeAnchors {
     restyled: HashSet<(StyleNodeID, u32)>,
 }
 
+struct AncestorFilterCache {
+    filter: super::bloom::AncestorFilter,
+    generation: u64,
+    parent: Option<StyleNodeID>,
+    keys: SmallVec<[u32; 32]>,
+}
+
+impl AncestorFilterCache {
+    fn new() -> Self {
+        Self {
+            filter: super::bloom::AncestorFilter::new(),
+            generation: 0,
+            parent: None,
+            keys: SmallVec::new(),
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        self.filter.heap_size() + crate::heap_size::small_vec_bytes(&self.keys)
+    }
+}
+
 /// What a thread following changes keeps between the changes it follows in a transaction.
 #[derive(Default)]
 struct FollowScratch {
@@ -2625,9 +2832,14 @@ struct FollowScratch {
     before: MatchScratch,
     /// What the followers on the thread added, which the invalidation takes once they are done.
     added: Vec<(StyleNodeID, HintBits, u32)>,
-    /// The keys of the ancestors of the changed element being followed, before and after, which
-    /// a follower leaves empty: made the first time the thread follows a change.
-    ancestors: Option<super::bloom::AncestorFilter>,
+    /// Cached ancestor Bloom filter for the parent of the last sibling followed in this transaction.
+    ancestors: Option<AncestorFilterCache>,
+    /// The first sibling that did not arrive from each arrived sibling the thread walked over in
+    /// this transaction, which the invalidation clears once it is done.
+    past_arrived: HashMap<StyleNodeID, Option<StyleNodeID>>,
+    /// The union of the dispatch blooms of each sibling the thread walked over in this transaction
+    /// and its later siblings, which the invalidation clears once it is done.
+    later_blooms: HashMap<StyleNodeID, u64>,
 }
 
 /// What the changed element being followed matches of each compound on its own and from it
@@ -2684,10 +2896,9 @@ impl FollowScratch {
             + self.after.heap_size()
             + self.before.heap_size()
             + crate::heap_size::vec_bytes(&self.added)
-            + self
-                .ancestors
-                .as_ref()
-                .map_or(0, super::bloom::AncestorFilter::heap_size)
+            + self.ancestors.as_ref().map_or(0, AncestorFilterCache::heap_size)
+            + crate::heap_size::map_bytes(&self.past_arrived)
+            + crate::heap_size::map_bytes(&self.later_blooms)
     }
 }
 
@@ -2806,6 +3017,13 @@ impl Hints {
         self.reasons.clear();
         self.descendant_reasons.clear();
         self.topmost.clear();
+    }
+
+    /// Drop any hint reasons referencing an entry flagged in `is_dead`.
+    fn drop_dead_reasons(&mut self, is_dead: &[bool]) {
+        for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
+            reasons.retain(|&(_, entry)| !is_dead.get(entry as usize).copied().unwrap_or(false));
+        }
     }
 
     /// Renumber the entries elements are restyled for for a rebuilt rule index, where
@@ -3107,7 +3325,8 @@ struct Follower<'a> {
     /// The hints the elements followed to get, with the rule index entry each is for, or
     /// `u32::MAX` for every entry.
     added: &'a mut Vec<(StyleNodeID, HintBits, u32)>,
-    ancestors: &'a mut Option<super::bloom::AncestorFilter>,
+    ancestors: &'a mut Option<AncestorFilterCache>,
+    invalidation_generation: u64,
     visits: u64,
     tests: u64,
 }
@@ -3174,6 +3393,9 @@ impl<'a> Follower<'a> {
             before: before_workspace,
             added,
             ancestors,
+            // NB: Only the moves a thread follows walk sibling runs, which they take out first.
+            past_arrived: _,
+            later_blooms: _,
         } = scratch;
         Self {
             state,
@@ -3193,6 +3415,7 @@ impl<'a> Follower<'a> {
             memo,
             added,
             ancestors,
+            invalidation_generation: 0,
             visits: 0,
             tests: 0,
         }
@@ -3206,34 +3429,57 @@ impl<'a> Follower<'a> {
             return;
         }
         self.memo.start(self.map.memo_slot_count());
-        let mut ancestors = self.ancestors.take().unwrap_or_else(super::bloom::AncestorFilter::new);
-        let ancestor_keys = self.ancestor_keys(node);
-        for &key in &ancestor_keys {
-            ancestors.insert(key);
+        let mut cache = self.ancestors.take().unwrap_or_else(AncestorFilterCache::new);
+        let after_parent = self.projection.parent(node);
+        let same_parent = after_parent.is_some()
+            && self.invalidation_generation != 0
+            && self.projection.parent_on(TransactionFactSide::Before, node) == after_parent;
+        let cache_hit = same_parent && cache.generation == self.invalidation_generation && cache.parent == after_parent;
+        if !cache_hit {
+            for &key in &cache.keys {
+                cache.filter.remove(key);
+            }
+            cache.keys.clear();
+            let ancestor_keys = self.ancestor_keys(node);
+            for &key in &ancestor_keys {
+                cache.filter.insert(key);
+            }
+            cache.keys = ancestor_keys;
+            cache.generation = self.invalidation_generation;
+            cache.parent = if same_parent { after_parent } else { None };
         }
+        let ancestors = &cache.filter;
         let map = self.map;
+        let either_bloom = if self.state.document_matching().fold_ids_and_classes {
+            u64::MAX
+        } else {
+            self.projection
+                .facts_on(TransactionFactSide::Before, node)
+                .map_or(0, |facts| facts.dispatch_bloom(false))
+                | self
+                    .projection
+                    .facts_on(TransactionFactSide::After, node)
+                    .map_or(0, |facts| facts.dispatch_bloom(false))
+        };
+        let missing_bloom = !either_bloom;
         let mut links = Vec::new();
         let mut reasons: SmallVec<[u32; 8]> = SmallVec::new();
         for (_, trigger, _) in changed {
             // NB: An element a change to the name reaches gained or lost the name these are of. A
             //     rematch tells where it matched neither way, as on the host of the tree deciding.
             reasons.extend(map.lone_entries(trigger));
-            for held in map.held_effects(trigger) {
-                let effect = held.dependency;
-                if !ancestors.might_contain_all(&held.ancestor_hashes) || !self.changed_matching(effect, node) {
-                    continue;
+            map.for_each_matching_effect(trigger, missing_bloom, ancestors, |effect| {
+                if !self.changed_matching(effect, node) {
+                    return;
                 }
                 // NB: Answering the compound above has read its record, which holds what it leads on to.
                 match map.right(effect) {
                     None => reasons.push(effect.entry),
                     Some(link) => links.push(link),
                 }
-            }
+            });
         }
-        for &key in &ancestor_keys {
-            ancestors.remove(key);
-        }
-        *self.ancestors = Some(ancestors);
+        *self.ancestors = Some(cache);
         for entry in reasons {
             self.add_for(node, RESTYLE_SELF, entry);
         }
@@ -4007,15 +4253,20 @@ impl<'a> Follower<'a> {
             }
             ancestor = self.projection.parent_on(TransactionFactSide::Before, current);
         }
-        let mut ancestors = self.ancestors.take().unwrap_or_else(super::bloom::AncestorFilter::new);
-        for &key in &keys {
-            ancestors.insert(key);
+        let mut cache = self.ancestors.take().unwrap_or_else(AncestorFilterCache::new);
+        for &key in &cache.keys {
+            cache.filter.remove(key);
         }
-        effects.retain(|held| ancestors.might_contain_all(&held.ancestor_hashes));
+        cache.keys.clear();
+        cache.parent = None;
         for &key in &keys {
-            ancestors.remove(key);
+            cache.filter.insert(key);
         }
-        *self.ancestors = Some(ancestors);
+        effects.retain(|held| cache.filter.might_contain_all(&held.ancestor_hashes));
+        for &key in &keys {
+            cache.filter.remove(key);
+        }
+        *self.ancestors = Some(cache);
     }
 
     /// The keys the ancestors of `node` carry, now and before the transaction.
@@ -4331,6 +4582,9 @@ impl StyleEngine {
         self.retained.live_style = Some(Box::new(Live {
             index: Arc::new(index),
             invalidation: Arc::new(invalidation),
+            invalidation_needs_rebuild: false,
+            pending_invalidation_died: Vec::new(),
+            pending_invalidation_arrived_from: None,
             initial: Arc::new(initial),
             initial_inputs,
             records: RetainedRecords::default(),

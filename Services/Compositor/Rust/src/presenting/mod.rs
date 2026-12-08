@@ -20,7 +20,7 @@ use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
 use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
 use crate::remote_layers::ShowingLayer;
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
 use damage::{FrameDamage, PaintedFrame, StoreDamage};
@@ -29,8 +29,8 @@ use layers::ContextLayers;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::layers::SpaceToFrame;
 use libcompositing_rust::display_list::replay::{
-    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayFrame, ReplaySelection,
-    ResolvedCompositedContext, composite_inside_effects, replay_display_list,
+    CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
+    ReplaySelection, ResolvedCompositedContext, composite_inside_effects, replay_display_list,
 };
 use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
@@ -263,6 +263,8 @@ pub struct ContextPresenting {
     pub presents_to_client: bool,
     pub display_id: Option<u64>,
     pub display_refresh_rate: f64,
+    /// None on a display that never shows high dynamic range.
+    pub display_high_dynamic_range_headroom: Option<f32>,
     /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
     pub presents_from_cpu_memory: bool,
     pub scales_frames_to_fit: bool,
@@ -311,11 +313,20 @@ pub struct ContextPresenting {
 }
 
 impl ContextPresenting {
+    pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
+        let headroom = self.display_high_dynamic_range_headroom?;
+        // Round down in sixteenths of a stop so small variations do not invalidate tiles.
+        let stops = (ak::math::log2(headroom) * 16.0).floor() / 16.0;
+        // Some screens report 1.0 until a layer requests extended range.
+        Some(ak::math::exp2(stops).min(headroom).max(1.0625))
+    }
+
     pub fn new(presents_to_client: bool) -> Self {
         Self {
             presents_to_client,
             display_id: None,
             display_refresh_rate: 60.0,
+            display_high_dynamic_range_headroom: None,
             presents_from_cpu_memory: false,
             scales_frames_to_fit: false,
             shown_in_remote_layer: false,
@@ -633,6 +644,10 @@ impl ContextPresenting {
 
     pub fn did_deliver_frame_without_store(&mut self) {
         self.frame_without_store_in_flight = false;
+    }
+
+    pub fn raster_scale(&self) -> FloatSize {
+        self.raster_scale
     }
 
     pub fn has_surface_drawn_by_parent(&self) -> bool {
@@ -1043,7 +1058,10 @@ impl ContextPresenting {
         let (surface, holds_earlier_frame) = match self.surface_drawn_by_parent.take() {
             Some(surface) if surface.size() == raster_size => (surface, true),
             _ => {
-                let Some(surface) = env.raster.create_surface(raster_size, None, false) else {
+                let Some(surface) = env
+                    .raster
+                    .create_surface(raster_size, None, false, PixelRange::Standard)
+                else {
                     // The parent draws nothing of the context into the tiles it rasters now. A new generation makes
                     // the next frame of the parent key those tiles again, and so paint the context again.
                     self.frame_generation += 1;
@@ -1207,16 +1225,18 @@ impl ContextPresenting {
         if let Some(painted_frame) = painted_frame_shown_by_window_server
             .filter(|painted_frame| painted_frame.layers.window_server_shows_every_layer())
         {
-            let composited = env
-                .raster
-                .create_surface(self.size_of_latest_rendered_frame, None, false)?;
+            let composited =
+                env.raster
+                    .create_surface(self.size_of_latest_rendered_frame, None, false, PixelRange::Standard)?;
             composite_layers_shown_by_window_server(&composited, painted_frame);
             return Some(composited);
         }
         let mut source = self.backing_stores.latest_rendered_surface()?;
         if let Some(painted_frame) = painted_frame_shown_by_window_server {
             let source_size = source.size();
-            let composited = env.raster.create_surface(source_size, Some(&source), false);
+            let composited = env
+                .raster
+                .create_surface(source_size, Some(&source), false, PixelRange::Standard);
             if let Some(composited) = composited {
                 let source_rect = rect_of_size(source_size);
                 env.raster.draw_surface(
@@ -1246,15 +1266,14 @@ impl ContextPresenting {
         apply_raster_transform(raster, surface, self.raster_scale, self.raster_translation);
     }
 
-    fn allows_lcd_text(&self, display_list: &DisplayList, frame_inputs: &FrameInputs) -> bool {
+    fn allows_lcd_text(&self, frame_inputs: &FrameInputs) -> bool {
         let tree = &frame_inputs.visual_context_tree;
-        // LCD coverage follows the physical pixel grid. Destination blending can erase pixels in the canvas fill.
+        // LCD coverage follows the physical pixel grid.
         self.backing_stores.publication() == StorePublication::Published
             && !self.scales_frames_to_fit
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
             && self.device_pixel_ratio.fract() == 0.0
-            && display_list.storage().planning_records().destination_blending_records.is_empty()
             // A blend or backdrop filter that reads the root group needs its original isolation from the canvas fill.
             && !tree.blend_mode_or_backdrop_filter_reads_root_group()
     }
@@ -1266,17 +1285,33 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
-                frame_inputs.overlays.paint(painter);
-            });
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
+                let start = painter.start;
+                frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
+            },
+        );
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
-                layer_overlay_frame.records.paint(painter);
-            });
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
+                let start = painter.start;
+                layer_overlay_frame
+                    .records
+                    .paint(&mut ReplayCanvas::new(painter, start));
+            },
+        );
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1360,6 +1395,7 @@ pub(crate) fn replay_with_scroll_offsets(
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
+        selection.gain_map_headroom,
         |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets,
@@ -1375,6 +1411,7 @@ pub(crate) fn replay_with_scroll_offsets(
                 display_list.root_group_color(),
                 &replay_frame,
                 selection,
+                painter.start,
                 painter,
             );
         },
@@ -1392,8 +1429,13 @@ pub(crate) fn composite_inside_effects_of_frame(
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
-    env.raster
-        .paint(env.context_id, target, PaintingResources::Page, false, |painter| {
+    env.raster.paint(
+        env.context_id,
+        target,
+        PaintingResources::Page,
+        false,
+        None,
+        |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
                 scrollbars: &frame_inputs.scrollbars,
@@ -1408,10 +1450,12 @@ pub(crate) fn composite_inside_effects_of_frame(
                 display_list.root_group_color(),
                 &replay_frame,
                 composited_into,
+                painter.start,
                 painter,
                 composite,
             );
-        });
+        },
+    );
 }
 
 #[cfg(test)]

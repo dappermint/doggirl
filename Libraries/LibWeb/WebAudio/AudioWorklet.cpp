@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
@@ -29,7 +28,7 @@ GC::Ref<AudioWorklet> AudioWorklet::create(GC::Ref<BaseAudioContext> context)
 AudioWorklet::AudioWorklet(GC::Ref<BaseAudioContext> context)
     : HTML::Worklet(context->relevant_global_event_target())
     , m_context(context)
-    , m_port(HTML::MessagePort::create(HTML::relevant_realm(context->relevant_global_object())))
+    , m_port(HTML::MessagePort::create(HTML::relevant_settings_object(HTML::relevant_window_or_worker_global_scope(*context->relevant_global_event_target()))))
 {
 }
 
@@ -55,16 +54,8 @@ GC::Ref<HTML::WorkletGlobalScope> AudioWorklet::create_global_scope()
     //         agent per process, so the worklet realm lives in the window's agent and shares its event
     //         loop. Realm-level isolation (global object, settings object, module map, intrinsics) is
     //         preserved. Revisit when LibGC supports per-agent heaps on separate threads.
-    GC::Ptr<AudioWorkletGlobalScope> scope;
-    auto realm_execution_context = Bindings::create_a_new_javascript_realm(
-        Bindings::main_thread_vm(),
-        outside_settings.agent_cluster_cross_origin_isolation_mode(),
-        [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-            scope = AudioWorkletGlobalScope::create(*this, m_context->sample_rate());
-            return Bindings::create_global_object_wrapper(realm, GC::Ref { *scope });
-        },
-        nullptr);
-    VERIFY(scope);
+    auto scope = AudioWorkletGlobalScope::create(*this, m_context->sample_rate());
+    auto realm_execution_context = Bindings::create_a_new_javascript_realm(outside_settings.agent_cluster_cross_origin_isolation_mode(), scope);
 
     // 2. Set up a worklet environment settings object given realmExecutionContext and outsideSettings.
     (void)HTML::WorkletEnvironmentSettingsObject::setup(page, move(realm_execution_context), *scope, outside_settings);
@@ -72,7 +63,7 @@ GC::Ref<HTML::WorkletGlobalScope> AudioWorklet::create_global_scope()
     // Bindings initialization requires the realm's [[HostDefined]] slot.
     scope->initialize_web_interfaces_impl();
 
-    auto scope_port = HTML::MessagePort::create(scope->realm());
+    auto scope_port = HTML::MessagePort::create(scope->settings_object());
     m_port->entangle_with(*scope_port);
     m_port->enable();
     scope->set_port(scope_port);

@@ -45,7 +45,7 @@ void SVGFEMorphologyElement::attribute_changed(Utf16FlyString const& name, Optio
 GC::Ref<SVGAnimatedString> SVGFEMorphologyElement::in1()
 {
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, OptionalNone {}, OptionalNone {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
 
     return *m_in1;
 }
@@ -63,7 +63,7 @@ GC::Ref<SVGAnimatedEnumeration> SVGFEMorphologyElement::operator_for_bindings()
 GC::Ref<SVGAnimatedNumber> SVGFEMorphologyElement::radius_x()
 {
     if (!m_radius_x)
-        m_radius_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { SVG::AttributeNames::radius, OptionalNone {}, OptionalNone {} }, 0.0,
+        m_radius_x = SVGAnimatedNumber::create(*this, SVG::AttributeNames::radius, 0.0,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::First);
 
     return *m_radius_x;
@@ -72,7 +72,7 @@ GC::Ref<SVGAnimatedNumber> SVGFEMorphologyElement::radius_x()
 GC::Ref<SVGAnimatedNumber> SVGFEMorphologyElement::radius_y()
 {
     if (!m_radius_y)
-        m_radius_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { SVG::AttributeNames::radius, OptionalNone {}, OptionalNone {} }, 0.0,
+        m_radius_y = SVGAnimatedNumber::create(*this, SVG::AttributeNames::radius, 0.0,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::Second);
 
     return *m_radius_y;

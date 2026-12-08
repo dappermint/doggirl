@@ -7,9 +7,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/JobCallback.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/Export.h>
@@ -20,32 +17,7 @@
 
 namespace Web::Bindings {
 
-class WebEngineCustomJobCallbackData final : public JS::Cell {
-    GC_CELL(WebEngineCustomJobCallbackData, JS::Cell);
-    GC_DECLARE_ALLOCATOR(WebEngineCustomJobCallbackData);
-
-public:
-    virtual ~WebEngineCustomJobCallbackData() override = default;
-
-    GC::Ref<HTML::EnvironmentSettingsObject> incumbent_settings;
-
-    // The realm and script or module of [[ActiveScriptContext]], or a null realm if it is null. The execution context
-    // itself is only made when the callback is called, since most of these callbacks outlive it by far.
-    GC::Ptr<JS::Realm> active_script_realm;
-    JS::ScriptOrModule active_script_or_module;
-
-private:
-    WebEngineCustomJobCallbackData(HTML::EnvironmentSettingsObject& incumbent_settings, GC::Ptr<JS::Realm> active_script_realm, JS::ScriptOrModule active_script_or_module)
-        : incumbent_settings(incumbent_settings)
-        , active_script_realm(active_script_realm)
-        , active_script_or_module(active_script_or_module)
-    {
-    }
-
-    virtual void visit_edges(Cell::Visitor&) override;
-};
-
-HTML::Script* active_script();
+class HostDefined;
 
 // Sets up the agent of the current thread, with its VM, heap and event loop. Any thread that has none can host one,
 // but a process has one window agent at most. What belongs to the process, such as the plugins, is not set up by this.
@@ -54,8 +26,14 @@ WEB_API void initialize_agent(HTML::AgentType);
 // Agents that start after this inherit it.
 WEB_API void set_collect_garbage_on_every_allocation_in_new_agents(bool);
 
-// The VM of the window agent, from that agent's thread only. Code that a worker can reach has to use JS::VM::the().
-WEB_API JS::VM& main_thread_vm();
+// The size of the stack that a thread that hosts an agent should have at least, which its JavaScript engine needs.
+WEB_API size_t agent_thread_stack_size();
+
+// Turns logging every JavaScript exception where it is thrown on or off for every agent of the process.
+WEB_API void set_log_all_javascript_exceptions(bool);
+
+// Whether errors of the window agent keep long stack traces, for DevTools and WebDriver BiDi to list their frames.
+WEB_API void set_keeps_long_stack_traces(bool);
 
 // Ends the agent of the current thread: releases what it keeps outside its heap, runs the events queued on the thread,
 // and destroys its VM and heap. The caller has run its closing steps and given up its roots. None of this ends the
@@ -65,12 +43,45 @@ WEB_API void shut_down_agent();
 // How many agents other than the window agent are alive in this process, on any thread.
 WEB_API size_t worker_agent_count();
 
-WEB_API NonnullOwnPtr<JS::ExecutionContext> create_a_new_javascript_realm(JS::VM&, HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_object, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_this_value);
+// Stops the script that runs in the agent of the current thread for good, as when its worker is terminated.
+WEB_API void request_interrupt_of_surrounding_agent();
 
-// Creates a bare Window-backed realm for tests and tools that do not need a full Document.
-WEB_API GC::Ref<JS::Realm> create_a_simple_javascript_realm();
+// Drops the hints that the JavaScript engine keeps for every thread of the process to compile scripts, as when the
+// HTTP memory cache is cleared.
+WEB_API void clear_javascript_jit_hints();
 
-// Creates a principal realm backed by a Page and window environment settings object.
-WEB_API GC::Ref<JS::Realm> create_a_principal_javascript_realm();
+// Has the JavaScript engine of every thread of the process look up the system time zone again, once it changed.
+WEB_API void clear_javascript_system_time_zone_cache();
+
+// Creates a new realm in the agent of the current thread, whose global object is the wrapper of `global` in the realm.
+// Given a browsing context, the global this binding is the browsing context's WindowProxy object for the wrapper world,
+// or for the main world without one, which is created in the new realm if the browsing context has none yet. Without
+// a browsing context, it is the global object.
+// NB: Returns the realm execution context of the new realm, in a cell that the Rust bindings create and trace, in
+//     Libraries/LibWeb/Bindings/Rust/src/html/environments.rs. Only they read it. The caller keeps it alive: the
+//     environment settings object of the realm, or else the owner of a realm of a wrapper world.
+WEB_API GC::Ref<GC::Cell> create_a_new_javascript_realm(HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, GC::Ref<Wrappable> global, GC::Ptr<HTML::BrowsingContext> = nullptr, GC::Ptr<WrapperWorld> = nullptr);
+
+// The object that the global object of the realm of a realm execution context from create_a_new_javascript_realm()
+// wraps.
+WEB_API Wrappable& global_of_realm_execution_context(GC::Cell& realm_execution_context);
+
+// Sets the [[HostDefined]] field of the realm of a realm execution context from create_a_new_javascript_realm(), and
+// lets the wrapper world of the realm remember its global object as the wrapper of its global.
+WEB_API void set_host_defined_of_new_realm(GC::Cell& realm_execution_context, HostDefined&);
+
+// Pushes a realm execution context from create_a_new_javascript_realm() onto the execution context stack. The caller
+// keeps it alive until it pops it off again.
+WEB_API void push_realm_execution_context(GC::Cell& realm_execution_context);
+
+// Creates a new realm of the wrapper world for the window, whose principal realm is the principal realm of the window,
+// and sets up the web interfaces of the window in it. Returns the realm execution context of the new realm, which the
+// caller keeps alive.
+WEB_API GC::Ref<GC::Cell> create_a_realm_of_wrapper_world_for_window(HTML::Window&, WrapperWorld&);
+
+// For tests and tools that do not need a full Document: sets up the window agent if there is none yet, creates a new
+// window, whose principal realm is backed by a Page and a window environment settings object, pushes the realm
+// execution context of the realm, which stays on the execution context stack, and returns the window.
+WEB_API HTML::Window& create_a_window_for_testing();
 
 }

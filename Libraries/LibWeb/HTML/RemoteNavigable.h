@@ -25,6 +25,7 @@ public:
 
     ReplicatedNavigableState const& replicated_state() const { return m_replicated_state; }
     void set_replicated_state(ReplicatedNavigableState);
+    void give_natural_size_to_container();
 
     Vector<GC::Ref<Navigable>> const& children() const { return m_children; }
     void append_child(GC::Ref<Navigable>);
@@ -80,7 +81,6 @@ public:
     virtual GC::Ptr<Navigable> active_browsing_context_one_permitted_sandboxed_navigator() const override;
     virtual ReplicatedContainerState container_state() const override;
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const override;
     virtual bool delays_the_load_event_of_its_container() const override;
 
     virtual GC::Ptr<DOM::Node> currently_focused_area() override;

@@ -16,7 +16,6 @@ use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, ContextRef, DisplayListCommandRun, EffectNodeIndex, SpatialNodeIndex,
     VISUAL_VIEWPORT_NODE_INDEX,
 };
-use crate::display_list::effect_clip_plan::EffectClipPlan;
 use crate::display_list::effect_geometry::{Extent, FiltersOfEffects, changed_extent_through_filters};
 use crate::display_list::reach::Reach;
 use crate::visual_context::queries::TreeCullingScratch;
@@ -47,6 +46,11 @@ const MAXIMUM_STICKY_BOX_SPACE_COUNT: usize = 32;
 /// The most spaces a placement makes: the viewport's, and one at each anchor.
 pub(super) const MAXIMUM_RASTER_SPACE_COUNT: usize =
     1 + MAXIMUM_SCROLLER_SPACE_COUNT + MAXIMUM_STICKY_BOX_SPACE_COUNT + MAXIMUM_ANIMATED_TRANSFORM_SPACE_COUNT;
+/// The most rounded clips the rasters of a node are composited within, each of which a frame applies on its own.
+pub(super) const MAXIMUM_ROUNDED_COMPOSITE_CLIP_COUNT_OF_NODE: usize = 8;
+/// The most clips the rasters of a node are composited within: one without rounded corners per space, and the rounded.
+pub(super) const MAXIMUM_COMPOSITE_CLIP_COUNT_OF_NODE: usize =
+    MAXIMUM_RASTER_SPACE_COUNT + MAXIMUM_ROUNDED_COMPOSITE_CLIP_COUNT_OF_NODE;
 /// How far past its bounds antialiasing can show content.
 pub(crate) const ANTIALIASING_MARGIN_IN_DEVICE_PIXELS: i32 = 3;
 const LARGEST_DEVICE_PIXEL_RATIO_EXTENTS_COVER_PAGES_AT: f32 = 8.0;
@@ -209,14 +213,6 @@ pub(crate) fn translation_if_only_translates(matrix: &FloatMatrix4x4) -> Option<
     })
 }
 
-fn node_keeps_whole_pixel_translations_below_it(data: &SpatialData) -> bool {
-    match data {
-        SpatialData::Scroll(_) | SpatialData::BackfaceVisibility(_) => true,
-        SpatialData::Transform(transform) => transform.matrix_including_origin() == FloatMatrix4x4::identity(),
-        _ => false,
-    }
-}
-
 /// A value per spatial node that is worked out of the node and the value of its parent, for each node asked about and
 /// the nodes above it, each once, so that questions about many nodes of a deep tree take one walk of each chain. The
 /// visual viewport's node has the value given for it. A node whose chain leaves the tree or loops has none.
@@ -277,19 +273,15 @@ impl<T: Copy> ValuesFoldedDownSpatialChains<T> {
     }
 }
 
-/// Per spatial node, whether where it lands can change while the list and the tree's structure stay: it is under a
-/// sticky box, an anchor scroll shift or a transform the compositor animates.
-pub(crate) fn spatial_nodes_that_move_on_their_own_relative_to_spaces_at(
+// The nodes that move what is under them other than as the compositor scrolls them, which no space at `anchors`
+// follows: sticky boxes, anchor scroll shifts and transforms the compositor animates.
+fn nodes_moving_what_is_under_them_without_scrolling_it(
     tree: &VisualContextTree,
-    anchors: Option<&[SpatialNodeIndex]>,
-) -> Vec<bool> {
-    let is_anchor = |node: SpatialNodeIndex| anchors.is_some_and(|anchors| anchors.contains(&node));
-    let mut roots_of_subtrees_moving_on_their_own: Vec<SpatialNodeIndex> =
-        roots_of_transform_animations(tree, |node| !is_anchor(node)).collect();
-    if let Some(anchors) = anchors {
-        roots_of_subtrees_moving_on_their_own.extend(compositor_scrolled_nodes_without_own_space(tree, anchors));
-    }
-    roots_of_subtrees_moving_on_their_own.extend(tree.spatial_nodes.iter().enumerate().filter_map(|(index, node)| {
+    anchors: &[SpatialNodeIndex],
+) -> Vec<SpatialNodeIndex> {
+    let is_anchor = |node: SpatialNodeIndex| anchors.contains(&node);
+    let mut nodes: Vec<SpatialNodeIndex> = roots_of_transform_animations(tree, |node| !is_anchor(node)).collect();
+    nodes.extend(tree.spatial_nodes.iter().enumerate().filter_map(|(index, node)| {
         let node_index = SpatialNodeIndex(index as u32);
         let moves = match node.data {
             SpatialData::Sticky(_) => !is_anchor(node_index),
@@ -298,6 +290,24 @@ pub(crate) fn spatial_nodes_that_move_on_their_own_relative_to_spaces_at(
         };
         moves.then_some(node_index)
     }));
+    nodes
+}
+
+// Per spatial node, whether it is under a sticky box, an anchor scroll shift or a transform the compositor animates
+// that is none of `anchors`.
+fn spatial_nodes_moved_without_being_scrolled(tree: &VisualContextTree, anchors: &[SpatialNodeIndex]) -> Vec<bool> {
+    tree.spatial_nodes_in_subtrees_of(&nodes_moving_what_is_under_them_without_scrolling_it(tree, anchors))
+}
+
+/// Per spatial node, whether where it lands can change while the list and the tree's structure stay: it is under a
+/// sticky box, an anchor scroll shift, a transform the compositor animates or a node the compositor scrolls that is
+/// none of `anchors`.
+pub(crate) fn spatial_nodes_that_move_on_their_own_relative_to_spaces_at(
+    tree: &VisualContextTree,
+    anchors: &[SpatialNodeIndex],
+) -> Vec<bool> {
+    let mut roots_of_subtrees_moving_on_their_own = nodes_moving_what_is_under_them_without_scrolling_it(tree, anchors);
+    roots_of_subtrees_moving_on_their_own.extend(compositor_scrolled_nodes_without_own_space(tree, anchors));
     tree.spatial_nodes_in_subtrees_of(&roots_of_subtrees_moving_on_their_own)
 }
 
@@ -311,7 +321,7 @@ pub fn spatial_nodes_whose_scroll_offset_placement_leaves_out(
     spatial_nodes_whose_scroll_offset_placement_leaves_out_of_nodes_moving(
         tree,
         anchors,
-        spatial_nodes_that_move_on_their_own_relative_to_spaces_at(tree, Some(anchors)),
+        spatial_nodes_that_move_on_their_own_relative_to_spaces_at(tree, anchors),
     )
 }
 
@@ -348,8 +358,9 @@ fn compositor_scrolled_nodes_without_own_space<'a>(
         .filter(move |node| *node != VISUAL_VIEWPORT_NODE_INDEX && !scrollers_with_spaces.contains(node))
 }
 
-// How deep below the viewport each node is, where nothing between it and the viewport transforms or moves on its own,
-// so that content of the node lands on whole device pixels wherever it is scrolled to.
+// How deep below the viewport each node is, where nothing between it and the viewport moves on its own or transforms
+// but to translate by whole device pixels, so that content of the node lands on whole device pixels wherever it is
+// scrolled to: the world transforms round its offsets by the same rule.
 struct DepthsBelowViewportOnWholeDevicePixels<'a> {
     spatial_node_moves_on_its_own: &'a [bool],
     // Per node, how many nodes from it up to the viewport there are, where none of them breaks whole pixels.
@@ -372,9 +383,8 @@ impl<'a> DepthsBelowViewportOnWholeDevicePixels<'a> {
             parent,
             Some(0),
             |node, node_count_of_chain_from_parent| {
-                let node_breaks_whole_pixels =
-                    !node_keeps_whole_pixel_translations_below_it(&tree.spatial_nodes[node.0 as usize].data)
-                        || spatial_node_moves_on_its_own[node.0 as usize];
+                let node_breaks_whole_pixels = spatial_node_moves_on_its_own[node.0 as usize]
+                    || !tree.local_transform(node, &[]).keeps_content_on_whole_device_pixels();
                 node_count_of_chain_from_parent
                     .filter(|_| !node_breaks_whole_pixels)
                     .map(|count| count + 1)
@@ -531,23 +541,23 @@ fn scrollers_to_give_spaces_parents_first(
     chosen_depths_and_nodes.into_iter().map(|(_, node)| node).collect()
 }
 
-/// The nodes that layers can be rastered at, parents first, which the tree alone decides. First the scroll nodes the
-/// compositor scrolls, over a scroll range, whose content lands on whole device pixels of the viewport wherever they
-/// are scrolled to, since nothing between them and the viewport transforms, or can be animated to. Those the user can
-/// scroll with a wheel go ahead of the rest, with the scrollers they are nested in. Then the sticky boxes within those
-/// scrollers that can be held at a sticky edge, held or not, so that a box that starts or stops being held moves its
-/// space rather than changing the spaces. Each kind goes shallowest first and then in tree order up to as many as it
-/// may have.
-pub fn raster_space_anchors(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
-    let spatial_nodes_that_move_on_their_own = &spatial_nodes_that_move_on_their_own_relative_to_spaces_at(tree, None);
-    let mut depths_below_viewport = DepthsBelowViewportOnWholeDevicePixels::new(spatial_nodes_that_move_on_their_own);
-    let candidate_scrollers: Vec<ScrollerThatCanHaveSpace> = tree
-        .compositor_scroll_table()
+// The scroll nodes the compositor scrolls over a scroll range that have no space among `anchors`, and whose content
+// lands on whole device pixels wherever the spaces at `anchors` and the node itself are scrolled or held.
+fn scrollers_that_can_have_spaces(
+    tree: &VisualContextTree,
+    spatial_node_moves_on_its_own: &[bool],
+    anchors: &[SpatialNodeIndex],
+) -> Vec<ScrollerThatCanHaveSpace> {
+    let mut depths_below_viewport = DepthsBelowViewportOnWholeDevicePixels::new(spatial_node_moves_on_its_own);
+    tree.compositor_scroll_table()
         .nodes
         .iter()
         .filter_map(|record| {
             let node = record.scroll_node_index;
-            if node == VISUAL_VIEWPORT_NODE_INDEX || record.min_scroll_offset == record.max_scroll_offset {
+            if node == VISUAL_VIEWPORT_NODE_INDEX
+                || record.min_scroll_offset == record.max_scroll_offset
+                || anchors.contains(&node)
+            {
                 return None;
             }
             if !matches!(tree.spatial_nodes.get(node.0 as usize)?.data, SpatialData::Scroll(_)) {
@@ -560,14 +570,42 @@ pub fn raster_space_anchors(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
                     || record.can_be_wheel_scrolled_vertically,
             })
         })
-        .collect();
-    let mut anchors = scrollers_to_give_spaces_parents_first(tree, candidate_scrollers, MAXIMUM_SCROLLER_SPACE_COUNT);
+        .collect()
+}
+
+/// The nodes that layers can be rastered at, parents first, which the tree alone decides. First the scroll nodes the
+/// compositor scrolls, over a scroll range, whose content lands on whole device pixels of the viewport wherever they
+/// are scrolled to, since nothing between them and the viewport can be animated, or transforms but to translate by
+/// whole device pixels. Those the user can scroll with a wheel go ahead of the rest, with the scrollers they are nested
+/// in. Then the sticky boxes within those scrollers that can be held at a sticky edge, held or not, so that a box that
+/// starts or stops being held moves its space rather than changing the spaces. Then the scrollers inside those sticky
+/// boxes, as a side bar that sticks and scrolls its own content is, up to as many as the scrollers before them leave.
+/// Each kind goes shallowest first and then in tree order up to as many as it may have.
+pub fn raster_space_anchors(tree: &VisualContextTree) -> Vec<SpatialNodeIndex> {
+    let spatial_nodes_that_move_on_their_own = &spatial_nodes_moved_without_being_scrolled(tree, &[]);
+    let mut anchors = scrollers_to_give_spaces_parents_first(
+        tree,
+        scrollers_that_can_have_spaces(tree, spatial_nodes_that_move_on_their_own, &[]),
+        MAXIMUM_SCROLLER_SPACE_COUNT,
+    );
+    let scroller_count_outside_sticky_boxes = anchors.len();
     let holdable_sticky_boxes =
         sticky_boxes_that_can_be_held_with_depths(tree, spatial_nodes_that_move_on_their_own, &anchors);
     anchors.extend(shallowest_first_up_to(
         holdable_sticky_boxes,
         MAXIMUM_STICKY_BOX_SPACE_COUNT,
     ));
+    let some_sticky_box_has_space = anchors.len() > scroller_count_outside_sticky_boxes;
+    if some_sticky_box_has_space && scroller_count_outside_sticky_boxes < MAXIMUM_SCROLLER_SPACE_COUNT {
+        let spatial_nodes_moving_within_spaces_of_sticky_boxes =
+            spatial_nodes_moved_without_being_scrolled(tree, &anchors);
+        let scrollers_inside_sticky_boxes = scrollers_to_give_spaces_parents_first(
+            tree,
+            scrollers_that_can_have_spaces(tree, &spatial_nodes_moving_within_spaces_of_sticky_boxes, &anchors),
+            MAXIMUM_SCROLLER_SPACE_COUNT - scroller_count_outside_sticky_boxes,
+        );
+        anchors.extend(scrollers_inside_sticky_boxes);
+    }
     anchors.extend(animated_transform_anchors(tree));
     anchors
 }
@@ -813,25 +851,24 @@ pub struct FiltersAndClipsOfList<'a> {
     /// The filters of the whole effect chain of each effect: of every sample of the animations of the tree, as placing
     /// follows them, or those the tree holds, as keying the tiles of a frame follows them.
     pub filters: &'a FiltersOfEffects,
-    pub effect_clips: &'a EffectClipPlan,
 }
 
 impl FiltersAndClipsOfList<'_> {
     /// The clip that bounds how far the filters that content of `context` is drawn through spread it: the clip outside
     /// every such filter, or the clip of the context where no filter spreads it.
     pub(crate) fn clip_bounding_filter_spread(&self, context: ContextRef) -> ClipNodeIndex {
-        clip_bounding_spread_of_filters(self.filters, self.effect_clips, context)
+        clip_bounding_spread_of_filters(self.filters, self.tree, context)
     }
 }
 
 fn clip_bounding_spread_of_filters(
     filters: &FiltersOfEffects,
-    effect_clips: &EffectClipPlan,
+    tree: &VisualContextTree,
     context: ContextRef,
 ) -> ClipNodeIndex {
     filters
         .effect_bounding_spread_of(context.effect)
-        .map_or(context.clip, |effect| effect_clips.output_clip(effect))
+        .map_or(context.clip, |effect| tree.effect_output_clip(effect))
 }
 
 /// What `bounds_by_clip` holds for `clip`, or none for no clip.
@@ -1126,11 +1163,8 @@ impl<'a> RasterSpaceGeometry<'a> {
             return Reach::Nothing;
         };
         let clip_bounding_filter_spread =
-            clip_bounding_spread_of_filters(filters_inside_composited_effects, list.effect_clips, context);
-        let clip_composited_effect_is_entered_within = list
-            .effect_clips
-            .output_clip_if_participating(composited_effect)
-            .unwrap_or(ClipNodeIndex::NONE);
+            clip_bounding_spread_of_filters(filters_inside_composited_effects, list.tree, context);
+        let clip_composited_effect_is_entered_within = list.tree.effect_output_clip(composited_effect);
         let bounds_of_clips_inside_composited_effect =
             bounds_of_rastered_clips(clip_bounding_filter_spread, clip_composited_effect_is_entered_within);
         let clips_entered_within_widened_by_what_filters_left_out_read =
@@ -1209,142 +1243,21 @@ pub(crate) fn intersect_bounds(bounds: Option<FloatRect>, limit: Option<FloatRec
     }
 }
 
-/// The index of a run group among the `RunGroups` of a list, and in `ListPlacement::run_groups`, which places them in
-/// the same order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunGroupIndex(pub usize);
-
-/// Runs that are placed together, as they hold every run of the group effects and of the 3D sorting contexts that sort
-/// their planes by depth among them, in paint order.
-pub struct RunGroups {
-    first_and_last_run_of_groups: Vec<(u32, u32)>,
-    group_of_run: Vec<u32>,
+/// Depth-sorting information shared by placement, tile selection and replay.
+pub struct DepthSorting {
     roots_of_contexts_sorting_planes_by_depth: Vec<Option<SpatialNodeIndex>>,
     run_is_sorted_by_depth: Vec<bool>,
 }
 
-// By the tree's structure rather than effect values, so that groups stay put while an opacity animates. An effect that
-// `effect_leaves_its_runs_ungrouped_by_effect_index` marks groups nothing, which holds only where no effect around it
-// groups.
-fn outermost_grouping_effects(
-    tree: &VisualContextTree,
-    effect_leaves_its_runs_ungrouped_by_effect_index: &[bool],
-) -> Vec<EffectNodeIndex> {
-    let mut outermost_grouping_effect_of_effect = vec![EffectNodeIndex::NONE; tree.effect_nodes.len()];
-    tree.visit_effect_nodes_parents_first(|index| {
-        let node = &tree.effect_nodes[index];
-        let outermost_of_parent = if node.parent.is_none() {
-            EffectNodeIndex::NONE
-        } else {
-            outermost_grouping_effect_of_effect[node.parent.0 as usize]
-        };
-        let leaves_its_runs_ungrouped = effect_leaves_its_runs_ungrouped_by_effect_index
-            .get(index)
-            .copied()
-            .unwrap_or(false);
-        let is_grouping = node.data.pushes_layer()
-            && tree.root_isolation_effect != Some(EffectNodeIndex(index as u32))
-            && !leaves_its_runs_ungrouped;
-        outermost_grouping_effect_of_effect[index] = if !outermost_of_parent.is_none() {
-            outermost_of_parent
-        } else if is_grouping {
-            EffectNodeIndex(index as u32)
-        } else {
-            EffectNodeIndex::NONE
-        };
-    });
-    outermost_grouping_effect_of_effect
-}
-
-fn first_and_last_run_of_groups_holding_whole_grouping_effects_and_sorting_contexts(
-    grouping_effect_of_run: &[EffectNodeIndex],
-    sorting_context_of_run: &[Option<SpatialNodeIndex>],
-) -> Vec<(u32, u32)> {
-    let mut last_run_of_grouping_effect = HashMap::new();
-    let mut last_run_of_sorting_context = HashMap::new();
-    for (run_index, (grouping_effect, sorting_context)) in
-        grouping_effect_of_run.iter().zip(sorting_context_of_run).enumerate()
-    {
-        if !grouping_effect.is_none() {
-            last_run_of_grouping_effect.insert(grouping_effect.0, run_index);
-        }
-        if let Some(sorting_context) = sorting_context {
-            last_run_of_sorting_context.insert(sorting_context.0, run_index);
-        }
-    }
-    let mut first_and_last_run_of_groups = Vec::new();
-    let mut run_index = 0;
-    while run_index < grouping_effect_of_run.len() {
-        let first = run_index;
-        let mut last = run_index;
-        let mut run_that_may_extend_group = run_index;
-        while run_that_may_extend_group <= last {
-            let grouping_effect = grouping_effect_of_run[run_that_may_extend_group];
-            if !grouping_effect.is_none() {
-                last = last.max(last_run_of_grouping_effect[&grouping_effect.0]);
-            }
-            if let Some(sorting_context) = sorting_context_of_run[run_that_may_extend_group] {
-                last = last.max(last_run_of_sorting_context[&sorting_context.0]);
-            }
-            run_that_may_extend_group += 1;
-        }
-        first_and_last_run_of_groups.push((first as u32, last as u32));
-        run_index = last + 1;
-    }
-    first_and_last_run_of_groups
-}
-
-impl RunGroups {
-    /// The groups of the runs of a list, which the structure of its tree decides, with the 3D sorting contexts of the
-    /// tree that sort their planes by depth, which the transforms of their planes decide.
-    pub fn new<'a>(
-        tree: &VisualContextTree,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
-    ) -> Self {
-        Self::new_leaving_runs_of_effects_ungrouped(tree, command_runs, &[])
-    }
-
-    /// As `new`, but the runs of each effect that `effect_leaves_its_runs_ungrouped_by_effect_index` marks are grouped
-    /// only as the effects inside it group them. No effect around a marked effect may group its runs.
-    pub fn new_leaving_runs_of_effects_ungrouped<'a>(
-        tree: &VisualContextTree,
-        command_runs: impl IntoIterator<Item = &'a DisplayListCommandRun>,
-        effect_leaves_its_runs_ungrouped_by_effect_index: &[bool],
-    ) -> Self {
-        let roots_of_contexts_sorting_planes_by_depth = tree.roots_of_contexts_sorting_planes_by_depth();
-        let mut sorting_context_of_run = Vec::new();
-        let outermost_grouping_effects =
-            outermost_grouping_effects(tree, effect_leaves_its_runs_ungrouped_by_effect_index);
-        let grouping_effect_of_run: Vec<EffectNodeIndex> = command_runs
+impl DepthSorting {
+    pub fn new<'a>(tree: &VisualContextTree, runs: impl IntoIterator<Item = &'a DisplayListCommandRun>) -> Self {
+        let roots = tree.roots_of_contexts_sorting_planes_by_depth();
+        let run_is_sorted_by_depth = runs
             .into_iter()
-            .map(|run| {
-                sorting_context_of_run.push(
-                    roots_of_contexts_sorting_planes_by_depth
-                        .get(run.context.spatial.0 as usize)
-                        .copied()
-                        .flatten(),
-                );
-                if run.context.effect.is_none() {
-                    EffectNodeIndex::NONE
-                } else {
-                    outermost_grouping_effects[run.context.effect.0 as usize]
-                }
-            })
+            .map(|run| roots.get(run.context.spatial.0 as usize).copied().flatten().is_some())
             .collect();
-        let first_and_last_run_of_groups =
-            first_and_last_run_of_groups_holding_whole_grouping_effects_and_sorting_contexts(
-                &grouping_effect_of_run,
-                &sorting_context_of_run,
-            );
-        let mut group_of_run = vec![0u32; grouping_effect_of_run.len()];
-        for (group_index, &(first, last)) in first_and_last_run_of_groups.iter().enumerate() {
-            group_of_run[first as usize..=last as usize].fill(group_index as u32);
-        }
-        let run_is_sorted_by_depth: Vec<bool> = sorting_context_of_run.iter().map(Option::is_some).collect();
         Self {
-            first_and_last_run_of_groups,
-            group_of_run,
-            roots_of_contexts_sorting_planes_by_depth,
+            roots_of_contexts_sorting_planes_by_depth: roots,
             run_is_sorted_by_depth,
         }
     }
@@ -1356,7 +1269,7 @@ impl RunGroups {
             .flatten()
     }
 
-    /// Whether the groups are those of a tree whose 3D sorting contexts sort the same content by depth.
+    /// Whether a different tree sorts the same spatial nodes by depth.
     pub fn match_depth_sorting_roots(
         &self,
         roots_of_contexts_sorting_planes_by_depth: &[Option<SpatialNodeIndex>],
@@ -1368,13 +1281,5 @@ impl RunGroups {
     /// wherever any of them shows, as sorting the planes reads all of them.
     pub fn run_is_sorted_by_depth(&self, run_index: usize) -> bool {
         self.run_is_sorted_by_depth[run_index]
-    }
-
-    pub fn first_and_last_run_of_groups(&self) -> &[(u32, u32)] {
-        &self.first_and_last_run_of_groups
-    }
-
-    pub fn group_of_run(&self, run_index: usize) -> RunGroupIndex {
-        RunGroupIndex(self.group_of_run[run_index] as usize)
     }
 }

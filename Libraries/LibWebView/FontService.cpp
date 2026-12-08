@@ -71,7 +71,7 @@ ErrorOr<FontCatalogDescriptor> FontService::clone_catalog()
     MutexLocker locker(m_mutex);
     TRY(wait_until_ready());
     return FontCatalogDescriptor {
-        .file = TRY(IPC::File::clone_fd(m_catalog_file.fd())),
+        .file = TRY(m_catalog_file.clone()),
         .size = m_catalog_size,
         .generation = m_generation,
     };
@@ -85,7 +85,7 @@ ErrorOr<void> FontService::build_catalog()
     u64 next_face_id = 1;
 
     struct CollectedFace {
-        FlyString family;
+        String family;
         u64 face_id { 0 };
         u32 ttc_index { 0 };
         u16 weight { 0 };
@@ -127,7 +127,7 @@ ErrorOr<void> FontService::build_catalog()
                 m_local_font_names.set(folded_name.release_value(), face_id, AK::HashSetExistingEntryBehavior::Keep);
             }
             collected_faces.append({
-                .family = typeface->family(),
+                .family = MUST(typeface->family().view().to_utf8()),
                 .face_id = face_id,
                 .ttc_index = ttc_index,
                 .weight = typeface->weight(),
@@ -152,7 +152,7 @@ ErrorOr<void> FontService::build_catalog()
             if (face.is_symbol_font != symbol_fonts)
                 continue;
             TRY(builder->add_face({
-                .family = face.family.bytes_as_string_view(),
+                .family = face.family,
                 .face_id = face.face_id,
                 .ttc_index = face.ttc_index,
                 .weight = face.weight,
@@ -192,7 +192,7 @@ ErrorOr<IPC::File> FontService::create_immutable_font_data(ReadonlyBytes bytes)
 #elif defined(AK_OS_WINDOWS)
     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
     bytes.copy_to({ buffer.data<u8>(), buffer.size() });
-    return IPC::File::clone_fd(buffer.fd());
+    return IPC::File::adopt_handle(TRY(buffer.handle().duplicate()));
 #else
     // Without file seals, hand out a descriptor that was opened read-only, so that a helper cannot map the data writable
     // and change it for every other process that uses it. Fill the object through a descriptor that nobody else sees.
@@ -322,27 +322,27 @@ Gfx::BrokeredFont FontService::match_font(String const& family, u16 weight, u16 
     return materialize(match.release_value(), move(cache_key));
 }
 
-Gfx::BrokeredFont FontService::match_font_for_code_point(u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+Gfx::BrokeredFont FontService::match_font_for_code_point(u32 code_point, String const& base_family, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
 {
     MutexLocker locker(m_mutex);
     if (wait_until_ready().is_error())
         return {};
-    auto cache_key = MUST(String::formatted("character:{}:{}:{}:{}:{}", code_point, weight, width, slope, prefer_color_emoji));
+    auto cache_key = MUST(String::formatted("character:{}:{}:{}:{}:{}:{}", code_point, weight, width, slope, prefer_color_emoji, base_family));
     if (auto face_id = m_dynamic_match_cache.get(cache_key); face_id.has_value())
         return { .face_id = *face_id, .source = Empty {} };
 
-    auto match = Gfx::SystemFontMatcher::match_code_point(code_point, weight, width, slope, prefer_color_emoji);
+    auto match = Gfx::SystemFontMatcher::match_code_point(code_point, base_family, weight, width, slope, prefer_color_emoji);
     if (!match.has_value())
         return {};
     return materialize(match.release_value(), move(cache_key));
 }
 
-Optional<FlyString> FontService::resolve_generic_family(String const& family, u16 weight, u8 slope)
+Optional<Utf16FlyString> FontService::resolve_family(String const& family, u16 weight, u8 slope)
 {
     MutexLocker locker(m_mutex);
     if (wait_until_ready().is_error())
         return {};
-    return Gfx::SystemFontMatcher::resolve_generic_family(family, weight, slope);
+    return Gfx::SystemFontMatcher::resolve_family(family, weight, slope);
 }
 
 }

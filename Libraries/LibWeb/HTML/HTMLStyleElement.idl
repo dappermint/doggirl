@@ -1,11 +1,11 @@
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlstyleelement
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface HTMLStyleElement : HTMLElement {
     [HTMLConstructor] constructor();
 
-    attribute boolean disabled;
+    [ImplementedIn=Rust] attribute boolean disabled;
     [CEReactions, Reflect] attribute DOMString media;
-    [SameObject, PutForwards=value] readonly attribute DOMTokenList blocking;
+    [SameObject, PutForwards=value, ImplementedIn=Rust] readonly attribute DOMTokenList blocking;
 
     // Obsolete
     [Reflect] attribute DOMString type;

@@ -12,7 +12,6 @@ use core::ptr::NonNull;
 use libjs_abi::{ArgumentsKind, FunctionNamePrefix};
 
 use super::strict_at;
-use crate::bytecode::encoding::OptionalOperand;
 use crate::bytecode::executable::Executable;
 use crate::bytecode::op;
 use crate::bytecode::property_access::Strict;
@@ -158,11 +157,6 @@ pub fn get_super_constructor(vm: &Vm, pc: u32, values: &mut op::GetSuperConstruc
     SlowPathControl::continue_at(pc + op::GetSuperConstructor::LENGTH)
 }
 
-/// The element key operands NewClass stores after its fixed fields.
-fn element_key_operands(instruction: &op::NewClass) -> &[OptionalOperand] {
-    instruction.element_keys()
-}
-
 /// The [[ClassFieldInitializerName]] of the running field initializer, whose field has a computed key.
 pub fn get_class_field_initializer_name(
     vm: &Vm,
@@ -191,7 +185,7 @@ pub fn new_class(
     pc: u32,
     instruction: &op::NewClass,
     values: &mut op::NewClassValues,
-    element_keys: &mut [Value],
+    element_keys: &[Value],
 ) -> SlowPathControl {
     let mut heritage = None;
     if instruction.super_class.get().is_some() {
@@ -201,20 +195,16 @@ pub fn new_class(
             proto_parent: values.proto_parent,
         });
     }
-    // NB: The element keys stay in the operand record the interpreter passed, which lives on its stack, so the keys
-    //     of elements without one become undefined in place.
-    for (element_key, operand) in element_keys.iter_mut().zip(element_key_operands(instruction)) {
-        if operand.get().is_none() {
-            *element_key = Value::UNDEFINED;
-        }
-    }
     let element_keys = super::operand_list(vm, instruction.element_keys_are_in_array, element_keys);
     let element_keys = element_keys.values();
     let element_keys = &*element_keys;
 
-    let class_environment = values.class_environment.as_environment();
     let outer_environment = running_execution_context(vm).lexical_environment.get();
 
+    let class_environment = instruction
+        .class_environment
+        .get()
+        .map_or(outer_environment, |_| Some(values.class_environment.as_environment()));
     let executable = vm.current_executable();
     let blueprint = executable.class_blueprint(instruction.class_blueprint_index);
 
@@ -228,7 +218,9 @@ pub fn new_class(
         class_name = ClassElementName::PropertyKey(asm_try!(vm, pc, values.computed_name.to_property_key(vm)));
     } else {
         class_name = ClassElementName::PropertyKey(PropertyKey::from(blueprint.name.clone()));
-        binding_name = Some(blueprint.name.clone());
+        if blueprint.has_name {
+            binding_name = Some(blueprint.name.clone());
+        }
     }
 
     let retval = asm_try!(
@@ -238,7 +230,7 @@ pub fn new_class(
             vm,
             blueprint,
             executable,
-            Some(class_environment),
+            class_environment,
             outer_environment,
             heritage,
             element_keys,

@@ -1,0 +1,381 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/Utf16String.h>
+#include <LibWeb/CSS/FontFaceSet.h>
+#include <LibWeb/DOM/BindingsGlue.h>
+#include <LibWeb/DOM/DOMImplementation.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Event.h>
+#include <LibWeb/DOM/FragmentDirective.h>
+#include <LibWeb/DOM/NodeList.h>
+#include <LibWeb/DOM/Range.h>
+#include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
+#include <LibWeb/HTML/HTMLAllCollection.h>
+#include <LibWeb/HTML/HTMLHeadElement.h>
+#include <LibWeb/HTML/HTMLScriptElement.h>
+#include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/SVG/SVGSVGElement.h>
+#include <LibWeb/SVG/SVGScriptElement.h>
+#include <LibWeb/Selection/Selection.h>
+#include <LibWeb/TrustedTypes/TrustedHTML.h>
+#include <LibWeb/WebIDL/Promise.h>
+
+// NB: The engine functions that the Rust bindings of the members of Document that read or change the state of the
+//     document that C++ keeps call, see Bindings/Rust/src/dom/document.rs.
+
+namespace Web::DOM {
+
+// The strings of a document that web_dom_document_string() reads.
+enum class DocumentString : u8 {
+    URL,
+    CharacterSet,
+    ContentType,
+    Referrer,
+    LastModified,
+    CompatMode,
+    DesignMode,
+    Domain,
+};
+
+// The strings of a document that web_dom_document_set_string() sets.
+enum class DocumentSetString : u8 {
+    Domain,
+    Cookie,
+    DesignMode,
+};
+
+// The booleans of a document that web_dom_document_boolean() reads.
+enum class DocumentBoolean : u8 {
+    Hidden,
+    HasFocus,
+    Fullscreen,
+    FullscreenEnabled,
+    PictureInPictureEnabled,
+};
+
+// The elements of a document that web_dom_document_element() reads.
+enum class DocumentElement : u8 {
+    Head,
+    ScrollingElement,
+    RootElement,
+};
+
+// The objects of a document that web_dom_document_object() reads.
+enum class DocumentObject : u8 {
+    Implementation,
+    FragmentDirective,
+    All,
+    Fonts,
+    Selection,
+    Range,
+};
+
+// The steps of a document without arguments that web_dom_document_run() runs.
+enum class DocumentSteps : u8 {
+    WebkitExitFullscreen,
+};
+
+// The queries of the editing commands that web_dom_document_query_command() runs.
+enum class QueryCommand : u8 {
+    Enabled,
+    Indeterm,
+    State,
+    Supported,
+    Value,
+};
+
+static TrustedTypes::TrustedHTMLOrString trusted_html_or_string(TrustedTypes::TrustedHTML* trusted_html, FlatPtr string)
+{
+    if (trusted_html)
+        return GC::Ref { *trusted_html };
+    return Utf16String::from_raw(string);
+}
+
+extern "C" {
+
+// Called by Bindings/Rust/src/dom/document.rs.
+FlatPtr web_dom_document_string(Document*, DocumentString);
+bool web_dom_document_cookie(RustFFI::HookException*, Document*, FlatPtr* result);
+bool web_dom_document_set_string(RustFFI::HookException*, Document*, DocumentSetString, FlatPtr value);
+bool web_dom_document_boolean(Document*, DocumentBoolean);
+u8 web_dom_document_ready_state(Document*);
+Element* web_dom_document_element(Document*, DocumentElement);
+void* web_dom_document_object(Document*, DocumentObject);
+HTML::WindowProxy* web_dom_document_default_view(Document*);
+bool web_dom_document_create_element(RustFFI::HookException*, Document*, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result);
+bool web_dom_document_import_node(RustFFI::HookException*, Document*, Node*, bool self_only, HTML::CustomElementRegistry* registry, Node** result);
+bool web_dom_document_create_event(RustFFI::HookException*, Document*, FlatPtr interface, Event** result);
+bool web_dom_document_open(RustFFI::HookException*, Document*);
+bool web_dom_document_open_window(RustFFI::HookException*, Document*, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result);
+bool web_dom_document_close(RustFFI::HookException*, Document*);
+bool web_dom_document_write(RustFFI::HookException*, Document*, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count);
+bool web_dom_document_exec_command(RustFFI::HookException*, Document*, FlatPtr command, bool show_ui, TrustedTypes::TrustedHTML* trusted_html, FlatPtr value, bool* result);
+bool web_dom_document_query_command(RustFFI::HookException*, Document*, QueryCommand, FlatPtr command, bool* boolean_result, FlatPtr* string_result);
+void web_dom_document_run(Document*, DocumentSteps);
+void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
+void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
+
+FlatPtr web_dom_document_string(Document* document, DocumentString which)
+{
+    switch (which) {
+    case DocumentString::URL:
+        return document->url_string_for_bindings().to_raw_leaked();
+    case DocumentString::CharacterSet:
+        return document->character_set().to_raw_leaked();
+    case DocumentString::ContentType:
+        return document->content_type().to_utf16_string().to_raw_leaked();
+    case DocumentString::Referrer:
+        return Utf16String { document->referrer() }.to_raw_leaked();
+    case DocumentString::LastModified:
+        return document->last_modified().to_raw_leaked();
+    case DocumentString::CompatMode:
+        // NB: The Rust bindings take this one as a fly string.
+        return document->compat_mode().to_raw_leaked();
+    case DocumentString::DesignMode:
+        return document->design_mode().to_utf16_string().to_raw_leaked();
+    case DocumentString::Domain:
+        return document->domain().to_raw_leaked();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+bool web_dom_document_cookie(RustFFI::HookException* exception, Document* document, FlatPtr* result)
+{
+    *result = 0;
+    auto cookie = document->cookie();
+    if (!completed_normally(*exception, cookie))
+        return false;
+    *result = cookie.release_value().to_raw_leaked();
+    return true;
+}
+
+bool web_dom_document_set_string(RustFFI::HookException* exception, Document* document, DocumentSetString which, FlatPtr raw_value)
+{
+    auto value = Utf16String::from_raw(raw_value);
+    auto result = [&]() -> WebIDL::ExceptionOr<void> {
+        switch (which) {
+        case DocumentSetString::Domain:
+            return document->set_domain(value);
+        case DocumentSetString::Cookie:
+            return document->set_cookie(value);
+        case DocumentSetString::DesignMode:
+            return document->set_design_mode(value);
+        }
+        VERIFY_NOT_REACHED();
+    }();
+    return completed_normally(*exception, result);
+}
+
+bool web_dom_document_boolean(Document* document, DocumentBoolean which)
+{
+    switch (which) {
+    case DocumentBoolean::Hidden:
+        return document->hidden();
+    case DocumentBoolean::HasFocus:
+        return document->has_focus_for_bindings();
+    case DocumentBoolean::Fullscreen:
+        return document->fullscreen();
+    case DocumentBoolean::FullscreenEnabled:
+        return document->fullscreen_enabled();
+    case DocumentBoolean::PictureInPictureEnabled:
+        return document->picture_in_picture_enabled();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+u8 web_dom_document_ready_state(Document* document)
+{
+    return to_underlying(document->readiness());
+}
+
+Element* web_dom_document_element(Document* document, DocumentElement which)
+{
+    switch (which) {
+    case DocumentElement::Head:
+        return const_cast<HTML::HTMLHeadElement*>(document->head());
+    case DocumentElement::ScrollingElement:
+        return const_cast<Element*>(document->scrolling_element().ptr());
+    case DocumentElement::RootElement:
+        return document->root_element().ptr();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void* web_dom_document_object(Document* document, DocumentObject which)
+{
+    switch (which) {
+    case DocumentObject::Implementation:
+        return document->implementation();
+    case DocumentObject::FragmentDirective:
+        return document->fragment_directive().ptr();
+    case DocumentObject::All:
+        return document->all().ptr();
+    case DocumentObject::Fonts:
+        return document->fonts().ptr();
+    case DocumentObject::Selection:
+        return document->get_selection().ptr();
+    case DocumentObject::Range:
+        return document->create_range().ptr();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// NB: The bindings convert the WindowProxy to the object that scripts of the realm of the call see for it.
+HTML::WindowProxy* web_dom_document_default_view(Document* document)
+{
+    return document->default_view().ptr();
+}
+
+bool web_dom_document_create_element(RustFFI::HookException* exception, Document* document, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result)
+{
+    *result = nullptr;
+    Document::ElementCreationOptions options;
+    if (options_is_string) {
+        options.is = Utf16FlyString { Utf16String::from_raw(is) };
+    } else {
+        if (has_is)
+            options.is = Utf16FlyString { Utf16String::from_raw(is) };
+        if (has_registry)
+            options.custom_element_registry = GC::Ptr<HTML::CustomElementRegistry> { registry };
+    }
+
+    auto element = [&] {
+        if (!is_namespaced)
+            return document->create_element(Utf16FlyString { Utf16String::from_raw(name) }, options);
+        Optional<Utf16String> element_namespace;
+        if (has_namespace)
+            element_namespace = Utf16String::from_raw(namespace_);
+        return document->create_element_ns(element_namespace, Utf16String::from_raw(name), options);
+    }();
+    if (!completed_normally(*exception, element))
+        return false;
+    *result = element.release_value().ptr();
+    return true;
+}
+
+bool web_dom_document_import_node(RustFFI::HookException* exception, Document* document, Node* node, bool self_only, HTML::CustomElementRegistry* registry, Node** result)
+{
+    *result = nullptr;
+    Document::ImportNodeOptions options;
+    options.self_only = self_only;
+    if (registry)
+        options.custom_element_registry = registry;
+    auto imported_node = document->import_node(*node, options);
+    if (!completed_normally(*exception, imported_node))
+        return false;
+    *result = imported_node.release_value().ptr();
+    return true;
+}
+
+bool web_dom_document_create_event(RustFFI::HookException* exception, Document* document, FlatPtr interface, Event** result)
+{
+    *result = nullptr;
+    auto event = document->create_event(Utf16FlyString { Utf16String::from_raw(interface) });
+    if (!completed_normally(*exception, event))
+        return false;
+    *result = event.release_value().ptr();
+    return true;
+}
+
+bool web_dom_document_open(RustFFI::HookException* exception, Document* document)
+{
+    auto result = document->open();
+    return completed_normally(*exception, result);
+}
+
+bool web_dom_document_open_window(RustFFI::HookException* exception, Document* document, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result)
+{
+    *result = nullptr;
+    auto window_proxy = document->open(Utf16String::from_raw(url), Utf16String::from_raw(name), Utf16String::from_raw(features));
+    if (!completed_normally(*exception, window_proxy))
+        return false;
+    *result = window_proxy.release_value().ptr();
+    return true;
+}
+
+bool web_dom_document_close(RustFFI::HookException* exception, Document* document)
+{
+    auto result = document->close();
+    return completed_normally(*exception, result);
+}
+
+bool web_dom_document_write(RustFFI::HookException* exception, Document* document, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count)
+{
+    // NB: The TrustedHTML objects are arguments of the running function, which keeps them alive.
+    ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html_span { trusted_html, count };
+    Vector<Utf16String> text;
+    text.ensure_capacity(count);
+    for (size_t i = 0; i < count; ++i)
+        text.unchecked_append(trusted_html[i] ? Utf16String {} : Utf16String::from_raw(strings[i]));
+    auto result = is_writeln ? Bindings::writeln(*document, trusted_html_span, text) : Bindings::write(*document, trusted_html_span, text);
+    return completed_normally(*exception, result);
+}
+
+bool web_dom_document_exec_command(RustFFI::HookException* exception, Document* document, FlatPtr command, bool show_ui, TrustedTypes::TrustedHTML* trusted_html, FlatPtr value, bool* result)
+{
+    *result = false;
+    auto executed = document->exec_command(Utf16FlyString { Utf16String::from_raw(command) }, show_ui, trusted_html_or_string(trusted_html, value));
+    if (!completed_normally(*exception, executed))
+        return false;
+    *result = executed.release_value();
+    return true;
+}
+
+bool web_dom_document_query_command(RustFFI::HookException* exception, Document* document, QueryCommand which, FlatPtr raw_command, bool* boolean_result, FlatPtr* string_result)
+{
+    *boolean_result = false;
+    *string_result = 0;
+    auto command = Utf16FlyString { Utf16String::from_raw(raw_command) };
+    if (which == QueryCommand::Value) {
+        auto value = document->query_command_value(command);
+        if (!completed_normally(*exception, value))
+            return false;
+        *string_result = value.release_value().to_raw_leaked();
+        return true;
+    }
+    auto answer = [&] {
+        switch (which) {
+        case QueryCommand::Enabled:
+            return document->query_command_enabled(command);
+        case QueryCommand::Indeterm:
+            return document->query_command_indeterm(command);
+        case QueryCommand::State:
+            return document->query_command_state(command);
+        case QueryCommand::Supported:
+            return document->query_command_supported(command);
+        case QueryCommand::Value:
+            break;
+        }
+        VERIFY_NOT_REACHED();
+    }();
+    if (!completed_normally(*exception, answer))
+        return false;
+    *boolean_result = answer.release_value();
+    return true;
+}
+
+void web_dom_document_run(Document* document, DocumentSteps steps)
+{
+    switch (steps) {
+    case DocumentSteps::WebkitExitFullscreen:
+        return document->webkit_exit_fullscreen();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_dom_document_exit_fullscreen(Document* document, WebIDL::Promise* promise)
+{
+    document->exit_fullscreen(promise);
+}
+
+void web_dom_document_exit_picture_in_picture(Document* document, WebIDL::Promise* promise)
+{
+    document->exit_picture_in_picture(*promise);
+}
+}
+
+}

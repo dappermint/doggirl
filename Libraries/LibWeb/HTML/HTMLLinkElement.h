@@ -30,8 +30,6 @@ class WEB_API HTMLLinkElement final : public HTMLElement {
 public:
     virtual ~HTMLLinkElement() override;
 
-    GC::Ref<DOM::DOMTokenList> blocking();
-
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
@@ -42,9 +40,6 @@ public:
     void set_type(Utf16View value) { set_attribute_value(HTML::AttributeNames::type, value); }
     Utf16String href() const { return get_attribute_value(HTML::AttributeNames::href); }
     void set_href(Utf16View value) { set_attribute_value(HTML::AttributeNames::href, value); }
-
-    GC::Ref<DOM::DOMTokenList> rel_list();
-    GC::Ref<DOM::DOMTokenList> sizes();
 
     bool has_loaded_icon() const;
     bool has_icon_keyword() const;
@@ -63,11 +58,9 @@ public:
     void set_parser_document(Badge<XMLDocumentBuilder>, GC::Ref<DOM::Document> document) { m_parser_document = document; }
     void set_was_enabled_when_created_by_parser(Badge<XMLDocumentBuilder>, bool was_enabled_when_created_by_parser) { m_was_enabled_when_created_by_parser = was_enabled_when_created_by_parser; }
 
-    void set_media(Utf16View);
     Utf16String media() const;
 
     RefPtr<CSS::StyleSheetState> sheet() const;
-    CSS::CSSStyleSheet* cssom_sheet() const;
 
     enum class AnyFailed : u8 {
         No,
@@ -77,8 +70,8 @@ public:
 
 private:
     // https://html.spec.whatwg.org/multipage/semantics.html#link-processing-options
-    struct LinkProcessingOptions final : public JS::Cell {
-        GC_CELL(LinkProcessingOptions, JS::Cell);
+    struct LinkProcessingOptions final : public GC::Cell {
+        GC_CELL(LinkProcessingOptions, GC::Cell);
         GC_DECLARE_ALLOCATOR(LinkProcessingOptions);
 
         LinkProcessingOptions(
@@ -159,7 +152,6 @@ private:
 
     explicit HTMLLinkElement(DOM::RustMadePrefix);
 
-    GC::Ptr<DOM::DOMTokenList> m_blocking;
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;
 
@@ -228,8 +220,6 @@ private:
     RefPtr<CSS::StyleSheetState> m_style_sheet_kept_while_disabled;
     u64 m_style_sheet_kept_while_disabled_fetch_generation { 0 };
 
-    GC::Ptr<DOM::DOMTokenList> m_rel_list;
-    GC::Ptr<DOM::DOMTokenList> m_sizes;
     unsigned m_relationship { 0 };
     u64 m_current_fetch_generation { 0 };
     bool m_stylesheet_processing_pending { false };

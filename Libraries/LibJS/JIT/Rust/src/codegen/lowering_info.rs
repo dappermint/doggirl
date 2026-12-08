@@ -368,7 +368,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             }
         }
         // Native accessor calls build the callee's frame in temps, and return
-        // the result.
+        // the result. In inlined callees, they run without the frames of the
+        // inlined calls they are in.
         Op::CallNativeAccessor { .. } => LoweringInfo {
             output: OutputConstraint::Return,
             may_leave_from_inlined_callee: true,
@@ -582,6 +583,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::Extensible
         | BranchCondition::ArrayIterator
         | BranchCondition::GeneratorObject
+        | BranchCondition::ProxyObject
         | BranchCondition::HoldsValidWatchpointSet
         | BranchCondition::Shape(_)
         | BranchCondition::Float64(_)

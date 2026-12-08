@@ -209,9 +209,10 @@ public:
 
         auto output = m_withheld_outputs->m_released.take_first();
         m_withheld_outputs->m_handed_out_count++;
-        return make_ref_counted<Media::VideoFrame>(output.timestamp, output.duration, FRAME_SIZE, 8, Media::Subsampling::yuv420(), container_color_metadata, move(acquired_slot->storage));
+        return make_ref_counted<Media::VideoFrame>(output.timestamp, output.duration, FRAME_SIZE, 8, Media::Subsampling::yuv420(), container_color_metadata, move(acquired_slot->storage), Optional<Gfx::AlphaType> {});
     }
 
+    virtual String name() const override { return "Withholding test decoder"_string; }
     virtual void flush() override
     {
         m_reached_end_of_stream = false;
@@ -231,7 +232,7 @@ private:
         return Media::DecoderCapabilities { .smooth = true, .power_efficient = false };
     }
 
-    static Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>> create(Media::CodecID, ReadonlyBytes, Media::DecoderLatency)
+    static Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>> create(Media::CodecID, ReadonlyBytes)
     {
         RefPtr<WithheldOutputs> withheld_outputs;
         {

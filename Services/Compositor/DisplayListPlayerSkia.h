@@ -54,7 +54,7 @@ public:
     // The painter paints into `surface`, with `fonts`, `image_frames` and the caches of `raster_cache`, until
     // end_painting(). It draws no image frame without `image_frames`, no canvas without `canvas_surfaces`, and no video
     // without `current_video_frame`.
-    Compositing::RustFFI::FfiRasterPainter begin_painting(Gfx::PaintingSurface&, DrawnFonts const&, DrawnImageFrames const*, DisplayListRasterCache&, OwnedCanvasSurfaces const*, CurrentVideoFrame, bool allows_lcd_text = false);
+    Compositing::RustFFI::FfiRasterPainter begin_painting(Gfx::PaintingSurface&, DrawnFonts const&, DrawnImageFrames const*, DisplayListRasterCache&, OwnedCanvasSurfaces const*, CurrentVideoFrame, bool allows_lcd_text = false, float gain_map_headroom = 1.f);
     void end_painting();
 
     static void flush(Gfx::PaintingSurface&);
@@ -91,9 +91,6 @@ private:
 #undef DECLARE_PLAY_COMMAND
 
     void set_matrix(Gfx::FloatMatrix4x4 const&);
-    Gfx::FloatMatrix4x4 canvas_matrix() const;
-    bool would_be_fully_clipped_by_painter(Gfx::IntRect) const;
-    Gfx::IntRect device_clip_bounds() const;
     void push_clip(Compositing::ReplayClip const&);
     void push_clip_path(Gfx::PathData const&, u64 path_identity, Gfx::WindingRule);
     void push_clip_path_bytes(ReadonlyBytes, Gfx::WindingRule, Compositing::ClipMode);
@@ -137,6 +134,7 @@ private:
     DisplayListRasterCache* m_raster_cache { nullptr };
     OwnedCanvasSurfaces const* m_canvas_surfaces { nullptr };
     bool m_allows_lcd_text { false };
+    float m_gain_map_headroom { 1.f };
     CurrentVideoFrame m_current_video_frame;
     ReadonlyBytes m_current_command_payload;
 

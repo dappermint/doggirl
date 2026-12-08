@@ -274,6 +274,22 @@ StyleEngineFFI::FfiRecordDemandAnswer StyleEngine::answer_record_demand(Layout::
     return StyleEngineFFI::style_engine_answer_record_demand(m_render_document->host(), &read, node.value(), to_underlying(demand));
 }
 
+// Whether a style scope of the document holds a @starting-style rule, without which every element's starting style is
+// its after-change style.
+// OPTIMIZATION: Only a change to the document's style sheets or shadow roots moves the answer.
+bool StyleEngine::has_starting_style_rules()
+{
+    auto& document = m_style_computer->document();
+    if (m_starting_style_rules_checked_generation != document.style_sheet_set_generation()) {
+        m_starting_style_rules_checked_generation = document.style_sheet_set_generation();
+        m_document_has_starting_style_rules = document.style_scope().rule_cache().has_starting_style_rules();
+        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
+            m_document_has_starting_style_rules = m_document_has_starting_style_rules || shadow_root.style_scope().rule_cache().has_starting_style_rules();
+        });
+    }
+    return m_document_has_starting_style_rules;
+}
+
 StyleAtomID StyleEngine::intern_atom(Utf16FlyString const& name)
 {
     return StyleAtomID { StyleEngineFFI::document_host_intern_atom(host(), name.raw_identity()) };
@@ -377,12 +393,34 @@ void StyleEngine::note_pending_arrivals(size_t count)
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
     request_frame_for_first_recorded_input(*this, m_style_computer);
     m_pending_arrival_count += count;
+    publish_arrival_state();
+}
+
+void StyleEngine::forget_pending_arrivals()
+{
+    m_pending_arrival_count = 0;
+    publish_arrival_state();
+}
+
+void StyleEngine::set_may_have_waiting_children(bool value)
+{
+    m_may_have_waiting_children = value;
+    publish_arrival_state();
 }
 
 void StyleEngine::note_waiting_arrivals_may_arrive()
 {
     request_frame_for_first_recorded_input(*this, m_style_computer);
     ++m_pending_arrival_count;
+    publish_arrival_state();
+}
+
+// NB: libweb_rust reads from the document whether a connecting node that waits to arrive with its parent element needs
+//     an arrival of its own recorded, see Node::inserted().
+void StyleEngine::publish_arrival_state() const
+{
+    if (m_style_computer)
+        m_style_computer->document().set_style_engine_notes_arrivals_without_waiting_children(has_pending_arrivals() && !m_may_have_waiting_children);
 }
 
 void StyleEngine::note_waiting_arrivals_if_keys_moved(Layout::BegunRead const& read)
@@ -815,6 +853,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .media_length_resolution_context = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.length_resolution_context),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
+        .has_starting_style_rules = has_starting_style_rules(),
     };
     if (auto supported = m_style_computer->document().supported_color_schemes(); supported.has_value()) {
         lent.inputs.has_document_supported_schemes = true;

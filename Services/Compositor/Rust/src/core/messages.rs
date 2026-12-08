@@ -29,7 +29,7 @@ use libcompositing_rust::ipc_types::compositor_control_server::messages::{
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
     HandleAndDispatchKeyEvent, HandleAndDispatchMouseEvent, HandleAndDispatchPinchEvent, PresentedBitmapReadyToPaint,
-    SetClientGpuPresentationCapability, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
+    SetClientGpuPresentationCapability, SetReducesMotion, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
 };
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     ApplyScrollRequests, BeginInputTraceForTesting, BeginInputTraceForTestingResponse,
@@ -273,7 +273,7 @@ impl MessagesFromWebContent<'_> {
             ));
         }
         if properties.compatible_visual_context_tree_structural_epoch != tree.structural_epoch
-            || !tree.display_list_references_only_live_nodes(storage.runs())
+            || !tree.display_list_contexts_are_valid(storage.runs())
         {
             return not_rasterized("Display list does not match its visual context tree");
         }
@@ -284,12 +284,10 @@ impl MessagesFromWebContent<'_> {
                     "WebContent asked to rasterize what a display list draws inside a context its tree does not hold",
                 ));
             }
-            if inside_context.composited_effect().is_some_and(|effect| {
-                storage
-                    .effect_clip_plan(&tree)
-                    .output_clip_if_participating(effect)
-                    .is_none()
-            }) {
+            if inside_context
+                .composited_effect()
+                .is_some_and(|effect| !storage.effects_entered(&tree)[effect.0 as usize])
+            {
                 return not_rasterized("Display list draws nothing inside the context to rasterize");
             }
         }
@@ -308,14 +306,24 @@ impl MessagesFromWebContent<'_> {
                 scroll_offsets: &scroll_offsets,
                 ..ReplayFrame::unscrolled(time_ns)
             };
+            let mut start = painter.start;
             let selection = match &inside_context {
                 Some((inside_context, clips_left_to_composite)) => {
-                    painter.set_matrix(&inside_context.canvas_matrix());
+                    start.matrix = inside_context.canvas_matrix();
+                    painter.set_matrix(&start.matrix);
                     inside_context.replay_selection(clips_left_to_composite)
                 }
                 None => ReplaySelection::default(),
             };
-            replay_display_list(&tree, &storage, properties.root_group_color, &frame, selection, painter);
+            replay_display_list(
+                &tree,
+                &storage,
+                properties.root_group_color,
+                &frame,
+                selection,
+                start,
+                painter,
+            );
         });
         Ok(success)
     }
@@ -377,6 +385,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
     fn create_webgl_context(&mut self, message: CreateWebglContext) -> Result<CreateWebglContextResponse, Misbehavior> {
         let options = ContextOptions {
             webgl2: message.webgl_version == Compositing_WebGL_WebGLVersion::WebGL2,
+            alpha: message.alpha,
             depth: message.depth,
             stencil: message.stencil,
             antialias: message.antialias,
@@ -638,10 +647,10 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
             );
             return Ok(());
         }
-        if !tree.display_list_references_only_live_nodes(storage.runs()) {
+        if !tree.display_list_contexts_are_valid(storage.runs()) {
             let _ = writeln!(
                 std::io::stderr(),
-                "Compositor: Dropping display list update that names nodes its visual context tree does not hold"
+                "Compositor: Dropping display list update with a recorded context incompatible with its visual context tree"
             );
             return Ok(());
         }
@@ -1141,6 +1150,12 @@ impl compositor_presentation_server::Stub for MessagesFromPresentation<'_> {
         Ok(())
     }
 
+    fn set_reduces_motion(&mut self, message: SetReducesMotion) -> Result<(), Misbehavior> {
+        self.core
+            .set_reduces_motion(self.presentation_id, message.reduces_motion, self.now);
+        Ok(())
+    }
+
     fn set_scrollbars_always_shown(&mut self, message: SetScrollbarsAlwaysShown) -> Result<(), Misbehavior> {
         self.core
             .set_scrollbars_always_shown(self.presentation_id, message.always_shown, self.now);
@@ -1253,8 +1268,19 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
         if !message.refresh_rate.is_finite() || message.refresh_rate <= 0.0 {
             return Err(Misbehavior("Invalid display refresh rate"));
         }
-        self.core
-            .set_display_metadata(message.context_id, message.display_id, message.refresh_rate, self.now);
+        if message
+            .high_dynamic_range_headroom
+            .is_some_and(|headroom| !headroom.is_finite() || headroom < 1.0)
+        {
+            return Err(Misbehavior("Invalid display HDR headroom"));
+        }
+        self.core.set_display_metadata(
+            message.context_id,
+            message.display_id,
+            message.refresh_rate,
+            message.high_dynamic_range_headroom,
+            self.now,
+        );
         Ok(())
     }
 

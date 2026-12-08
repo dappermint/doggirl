@@ -1237,10 +1237,17 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_down_action(ActionObject
     event.type = Web::MouseEvent::Type::MouseDown;
     event.position = position;
     event.screen_position = position;
+    static constexpr auto double_click_interval = AK::Duration::from_milliseconds(500);
+    auto continues_click_sequence = source.last_release_click_count > 0 && source.last_released_button == button
+        && source.last_release_position == source.position && MonotonicTime::now_coarse() - source.last_release_time <= double_click_interval;
+    auto click_count = continues_click_sequence ? source.last_release_click_count + 1 : 1;
+    if (auto button_code = UIEvents::mouse_button_to_button_code(button); button_code >= 0)
+        source.pressed_click_counts[button_code] = click_count;
+
     event.button = button;
     event.buttons = buttons;
     event.modifiers = global_key_state.modifiers();
-    event.click_count = 1;
+    event.click_count = click_count;
     event.pointer_data = pointer_input_data(action_object, source, true);
     dispatch_mouse_event(move(event));
 
@@ -1276,6 +1283,9 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_up_action(ActionObject::
     //    and metaKey equal to the corresponding items in global key state. Type specific properties for the pointer
     //    that are not exposed through the webdriver API must be set to the default value specified for hardware that
     //    doesn't support that property.
+    auto button_code = UIEvents::mouse_button_to_button_code(button);
+    auto click_count = button_code >= 0 ? source.pressed_click_counts[button_code] : 0;
+
     Web::MouseEvent event;
     event.type = Web::MouseEvent::Type::MouseUp;
     event.position = position;
@@ -1283,8 +1293,14 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_up_action(ActionObject::
     event.button = button;
     event.buttons = buttons;
     event.modifiers = global_key_state.modifiers();
+    event.click_count = click_count;
     event.pointer_data = pointer_input_data(action_object, source, buttons != UIEvents::MouseButton::None);
     dispatch_mouse_event(move(event));
+
+    source.last_release_click_count = click_count;
+    source.last_released_button = button;
+    source.last_release_position = source.position;
+    source.last_release_time = MonotonicTime::now_coarse();
 
     // 8. Return success with data null.
     return {};
@@ -1451,8 +1467,8 @@ static ErrorOr<void, WebDriver::Error> dispatch_scroll_action(ActionObject::Scro
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions-inner
 static ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState&, ReadonlySpan<ActionObject>, AK::Duration, HTML::BrowsingContext&, ActionsOptions const&, DispatchMouseEvent const&);
 
-class ActionExecutor final : public JS::Cell {
-    GC_CELL(ActionExecutor, JS::Cell);
+class ActionExecutor final : public GC::Cell {
+    GC_CELL(ActionExecutor, GC::Cell);
     GC_DECLARE_ALLOCATOR(ActionExecutor);
 
 public:
@@ -1538,8 +1554,8 @@ public:
             queue_next_tick->function()();
             return;
         }
-        auto& realm = HTML::relevant_realm(*document);
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        auto& settings_object = document->relevant_settings_object();
+        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         GC::RootVector<GC::Ref<WebIDL::Promise>> scroll_promises;
         for (auto& navigable : HTML::all_local_navigables()) {
             if (&navigable.page() == &m_browsing_context->page() && !navigable.has_been_destroyed())
@@ -1549,10 +1565,7 @@ public:
             queue_next_tick->function()();
             return;
         }
-        WebIDL::wait_for_all(
-            realm, scroll_promises,
-            GC::create_function(GC::Heap::the(), GC::captures(queue_next_tick), [](auto& queue_next_tick, Vector<JS::Value> const&) { queue_next_tick->function()(); }),
-            GC::create_function(GC::Heap::the(), GC::captures(queue_next_tick), [](auto& queue_next_tick, JS::Value) { queue_next_tick->function()(); }));
+        WebIDL::wait_for_all(settings_object, scroll_promises, queue_next_tick, queue_next_tick);
     }
 
 private:
@@ -1598,7 +1611,7 @@ void wait_for_an_action_queue_token(InputState& input_state)
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions
-GC::Ref<JS::Cell> dispatch_actions(InputState& input_state, Vector<Vector<ActionObject>> actions_by_tick, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_actions(InputState& input_state, Vector<Vector<ActionObject>> actions_by_tick, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
 {
     // 1. Wait for an action queue token with input state.
     wait_for_an_action_queue_token(input_state);
@@ -1722,7 +1735,7 @@ static ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState& input_s
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-list-of-actions
-GC::Ref<JS::Cell> dispatch_list_of_actions(InputState& input_state, Vector<ActionObject> actions, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_list_of_actions(InputState& input_state, Vector<ActionObject> actions, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
 {
     // 1. Let tick actions be the list «actions»
     // 2. Let actions by tick be the list «tick actions».
@@ -1734,7 +1747,7 @@ GC::Ref<JS::Cell> dispatch_list_of_actions(InputState& input_state, Vector<Actio
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-the-events-for-a-typeable-string
-static GC::Ref<JS::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
+static GC::Ref<GC::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
 {
     auto& input_source = source.get<Web::WebDriver::KeyInputSource>();
 
@@ -1807,7 +1820,7 @@ static GC::Ref<JS::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDrive
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions-for-a-string
-GC::Ref<JS::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
 {
     // FIXME: 1. Let clusters be an array created by breaking text into extended grapheme clusters.
     // FIXME: 2. Let undo actions be an empty map.

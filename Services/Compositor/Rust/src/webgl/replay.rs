@@ -16,8 +16,9 @@ use libcompositing_rust::webgl::wire::{
     DataSpan, WireStruct, decode_sync_request, encode_reply, records, reply_data_spans,
 };
 
+use super::custom::{clear_alpha_of_drawing_buffer_to_one, default_framebuffer_is_bound_for_drawing};
 use super::gl::GlFunctions;
-use super::gl_constants::{GL_COLOR, GL_NO_ERROR};
+use super::gl_constants::{GL_COLOR, GL_COLOR_WRITEMASK, GL_NO_ERROR};
 use super::host::{DefaultBuffers, WebGLHost};
 use super::object_map::ObjectMap;
 use crate::host::WebContentClientId;
@@ -36,14 +37,14 @@ pub struct PayloadInSharedMemory {
     pub size: usize,
 }
 
-/// Data that only GL reads, which can be in memory that WebContent writes.
+/// The values of pixels, which can be in memory that WebContent writes.
 #[derive(Clone, Copy)]
-pub(super) struct OpaqueData {
+pub(super) struct PixelData {
     pub pointer: *const u8,
     pub size: usize,
 }
 
-impl OpaqueData {
+impl PixelData {
     pub const EMPTY: Self = Self {
         pointer: core::ptr::null(),
         size: 0,
@@ -59,6 +60,12 @@ pub struct Replayer<'a, H: WebGLHost> {
     pub objects: &'a mut ObjectMap,
     pub stashed_errors: &'a mut Vec<u32>,
     pub defaults: DefaultBuffers,
+    /// Whether the drawing buffer has an alpha channel. One without keeps its alpha at one, as if it had no alpha
+    /// channel: writes to its alpha are masked while it is bound for drawing (see `keep_drawing_buffer_opaque()`).
+    pub alpha: bool,
+    /// The color mask that the page set, which GL has only while the page draws to something other than an opaque
+    /// drawing buffer.
+    pub page_color_mask: &'a mut [u8; 4],
     pub image_sources: &'a [ImageSource],
     pub payload_in_shared_memory: Option<PayloadInSharedMemory>,
 }
@@ -68,13 +75,72 @@ impl<H: WebGLHost> Replayer<'_, H> {
         for record in records(commands) {
             let (command_type, payload) = record.map_err(ReplayError)?;
             self.replay_record(command_type, payload)?;
+            // NB: The records that replay_records_in_shared_memory() replays in place only upload pixels, so this
+            //     sees every command that can change what keeps an opaque drawing buffer opaque.
+            if !self.alpha {
+                self.keep_drawing_buffer_opaque_after(command_type, payload)?;
+            }
         }
         Ok(())
     }
 
     pub fn handle_sync_request(&mut self, request: &[u8]) -> Result<Vec<u8>, ReplayError> {
         let (call_type, payload) = decode_sync_request(request).map_err(ReplayError)?;
-        self.handle_sync_call(call_type, payload)
+        if self.alpha || call_type != SyncCallType::GetBooleanvRobustANGLE {
+            return self.handle_sync_call(call_type, payload);
+        }
+        // The page asks GL for its own color mask, not the one that keeps the drawing buffer opaque.
+        let request: sync_calls::GetBooleanvRobustANGLERequest = decode(payload)?;
+        if request.pname != GL_COLOR_WRITEMASK {
+            return self.handle_sync_call(call_type, payload);
+        }
+        let [red, green, blue, alpha] = *self.page_color_mask;
+        // SAFETY: The context of the replayer is current.
+        unsafe { (self.gl.color_mask)(red, green, blue, alpha) };
+        let reply = self.handle_sync_call(call_type, payload);
+        self.keep_drawing_buffer_opaque();
+        reply
+    }
+
+    /// WebGL's drawing buffer without an alpha channel is one whose alpha GL has, but keeps at one: the page's writes
+    /// to its alpha are masked while it is bound for drawing, and what clears it clears its alpha to one.
+    pub fn keep_drawing_buffer_opaque(&mut self) {
+        if self.alpha {
+            return;
+        }
+        let [red, green, blue, page_alpha] = *self.page_color_mask;
+        let alpha = if default_framebuffer_is_bound_for_drawing(self.gl, self.webgl2, self.defaults) {
+            0
+        } else {
+            page_alpha
+        };
+        // SAFETY: The context of the replayer is current.
+        unsafe { (self.gl.color_mask)(red, green, blue, alpha) };
+    }
+
+    fn keep_drawing_buffer_opaque_after(
+        &mut self,
+        command_type: CommandType,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
+        match command_type {
+            CommandType::ColorMask => {
+                let command: commands::ColorMask = decode(payload)?;
+                *self.page_color_mask = [command.red, command.green, command.blue, command.alpha];
+                self.keep_drawing_buffer_opaque();
+            }
+            // Deleting the framebuffer that is bound changes what is bound.
+            CommandType::BindFramebuffer | CommandType::DeleteFramebuffers => self.keep_drawing_buffer_opaque(),
+            // A blit can write alpha whatever the color mask.
+            CommandType::BlitFramebuffer
+                if default_framebuffer_is_bound_for_drawing(self.gl, self.webgl2, self.defaults) =>
+            {
+                clear_alpha_of_drawing_buffer_to_one(self.gl, self.webgl2);
+                self.keep_drawing_buffer_opaque();
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The errors that the Compositor's own GL work raised are kept apart, for WebGL to collect before those of GL.
@@ -102,10 +168,10 @@ impl<H: WebGLHost> Replayer<'_, H> {
         }
     }
 
-    pub(super) fn opaque_data(&self, payload: &[u8], span: DataSpan) -> Result<OpaqueData, ReplayError> {
+    pub(super) fn pixel_data(&self, payload: &[u8], span: DataSpan) -> Result<PixelData, ReplayError> {
         let Some(payload_in_shared_memory) = self.payload_in_shared_memory else {
             let bytes = data_span(payload, span)?;
-            return Ok(OpaqueData {
+            return Ok(PixelData {
                 pointer: bytes.as_ptr(),
                 size: bytes.len(),
             });
@@ -115,7 +181,7 @@ impl<H: WebGLHost> Replayer<'_, H> {
             .checked_add(span.size as usize)
             .filter(|&end| end <= payload_in_shared_memory.size)
             .ok_or(ReplayError("WebGL data span lies outside its payload"))?;
-        Ok(OpaqueData {
+        Ok(PixelData {
             // SAFETY: The span lies inside the payload, which stays mapped while the record is replayed.
             pointer: unsafe { payload_in_shared_memory.start.add(start) },
             size: span.size as usize,
@@ -147,17 +213,10 @@ pub(super) fn data_span(payload: &[u8], span: DataSpan) -> Result<&[u8], ReplayE
 }
 
 pub(super) fn typed_data<T>(bytes: &[u8]) -> Result<*const T, ReplayError> {
-    typed_opaque_data(OpaqueData {
-        pointer: bytes.as_ptr(),
-        size: bytes.len(),
-    })
-}
-
-pub(super) fn typed_opaque_data<T>(data: OpaqueData) -> Result<*const T, ReplayError> {
-    if !data.pointer.cast::<T>().is_aligned() || !data.size.is_multiple_of(size_of::<T>()) {
+    if !bytes.as_ptr().cast::<T>().is_aligned() || !bytes.len().is_multiple_of(size_of::<T>()) {
         return Err(ReplayError("WebGL data does not hold whole values"));
     }
-    Ok(data.pointer.cast())
+    Ok(bytes.as_ptr().cast())
 }
 
 /// A string that ends at the last byte of its span.

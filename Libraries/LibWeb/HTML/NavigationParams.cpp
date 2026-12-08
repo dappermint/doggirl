@@ -11,13 +11,13 @@
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
 
 namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(NavigationParams);
-GC_DEFINE_ALLOCATOR(NonFetchSchemeNavigationParams);
 
 void NavigationParams::visit_edges(Visitor& visitor)
 {
@@ -25,7 +25,8 @@ void NavigationParams::visit_edges(Visitor& visitor)
     visitor.visit(navigable);
     visitor.visit(response);
     visitor.visit(commit_early_hints);
-    visitor.visit(reserved_environment);
+    visitor.visit(window_to_reuse);
+    visitor.visit(reserved_environment_target_browsing_context);
     visitor.visit(browsing_context);
 }
 
@@ -42,12 +43,6 @@ bool stop_body_delivery(RefPtr<Fetch::Engine::NetworkTransportHandle> const& net
         return false;
     network_transport->post_stop();
     return true;
-}
-
-void NonFetchSchemeNavigationParams::visit_edges(Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(navigable);
 }
 
 }

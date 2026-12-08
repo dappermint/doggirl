@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Module records: creating them, loading, linking and evaluating module graphs, the module requests that
+//! Module records: loading, linking and evaluating module graphs, the module requests that
 //! HostLoadImportedModule receives and FinishLoadingImportedModule completes, and module namespaces.
 //!
 //! The exported functions run on the thread that owns the VM and trust their arguments, as object.rs states: `vm` is
@@ -23,31 +23,18 @@
 use core::ffi::c_void;
 
 use crate::embedding::abi_types::{
-    CellAbi, JSRealm, JSUtf16View, append_to_string_sink, cell_from_abi, cell_into_abi, completion_from_abi,
-    completion_into_abi, optional_cell_into_abi, vm_from_abi,
+    CellAbi, JSRealm, JSUtf16View, cell_from_abi, cell_into_abi, completion_into_abi, optional_cell_into_abi,
+    vm_from_abi,
 };
 use crate::embedding::environment::JSEnvironment;
-use crate::embedding::hooks::{
-    JSImportedModulePayload, JSImportedModuleReferrer, JSModuleRequest, imported_module_payload_from_abi,
-    imported_module_referrer_from_abi, module_request_from_abi, module_request_into_abi,
-};
+use crate::embedding::hooks::{JSModuleRequest, module_request_from_abi};
 use crate::embedding::realm::host_defined_slot_of;
-use crate::embedding::script::{JSParserErrorSink, append_to_parser_error_sink};
 use crate::layout::cell::Gc;
-use crate::layout::host_class::{
-    JS_RESOLVED_BINDING_AMBIGUOUS, JS_RESOLVED_BINDING_BINDING_NAME, JS_RESOLVED_BINDING_NAMESPACE,
-    JS_RESOLVED_BINDING_NULL, JSCompletion, JSModule, JSPromiseCapability, JSResolvedBinding, JSVM, JSValue,
-};
-use crate::layout::value::Value;
-use crate::runtime::completion::ThrowCompletionOr;
+use crate::layout::host_class::{JSCompletion, JSModule, JSPromiseCapability, JSVM};
 use crate::runtime::cyclic_module::CyclicModule;
-use crate::runtime::module::{Module, ResolvedBindingType, finish_loading_imported_module};
+use crate::runtime::module::Module;
 use crate::runtime::module_request::{ImportAttribute, ModuleRequest};
 use crate::runtime::promise_capability::PromiseCapability;
-use crate::runtime::source_text_module::SourceTextModule;
-use crate::runtime::synthetic_module::{SyntheticModule, create_text_module, parse_json_module};
-use crate::source_code::SourceCode;
-use crate::utf16::Utf16View;
 
 impl CellAbi for JSModule {
     type Cell = Module;
@@ -117,154 +104,6 @@ pub unsafe extern "C" fn js_module_request_destroy(module_request: *mut JSModule
     drop(unsafe { Box::from_raw(module_request.cast::<ModuleRequest>()) });
 }
 
-/// The [[Specifier]] of the module request, valid while the request lives. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_request_specifier(module_request: *const JSModuleRequest) -> JSUtf16View {
-    // SAFETY: See the module documentation.
-    let module_request = unsafe { module_request_from_abi(module_request) };
-    JSUtf16View::of(Utf16View::of_fly_string(&module_request.module_specifier))
-}
-
-/// The number of [[Attributes]] of the module request. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_request_attribute_count(module_request: *const JSModuleRequest) -> usize {
-    // SAFETY: See the module documentation.
-    unsafe { module_request_from_abi(module_request) }.attributes.len()
-}
-
-/// The attribute at `index` of the module request's [[Attributes]], whose strings are valid while the request lives.
-/// Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_request_attribute(
-    module_request: *const JSModuleRequest,
-    index: usize,
-) -> JSImportAttribute {
-    // SAFETY: See the module documentation.
-    let attribute = &unsafe { module_request_from_abi(module_request) }.attributes[index];
-    JSImportAttribute {
-        key: JSUtf16View::of(Utf16View::of_string(&attribute.key)),
-        value: JSUtf16View::of(Utf16View::of_string(&attribute.value)),
-    }
-}
-
-// Creating module records
-
-/// SourceTextModule::parse(source_text, realm, filename, display_filename, host_defined, line_number_offset):
-/// ParseModule ( sourceText, realm, hostDefined ) for `source`, which starts `line_number_offset` lines into the text
-/// it was taken from. Module loading resolves the module's imports against `filename`, and its code reports
-/// `display_filename`, or the filename if that is empty, in its stack frames and errors. `host_defined` is null or one
-/// of the embedder's cells, which the module keeps alive as its [[HostDefined]]. Returns an unrooted module, or null
-/// after appending the syntax errors to `errors` (which may be null). Main thread only.
-#[unsafe(no_mangle)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "C++ SourceTextModule::parse takes all of these"
-)]
-pub unsafe extern "C" fn js_module_parse_source_text_module(
-    vm: *mut JSVM,
-    realm: *mut JSRealm,
-    source: JSUtf16View,
-    filename: JSUtf16View,
-    display_filename: JSUtf16View,
-    host_defined: *mut c_void,
-    line_number_offset: usize,
-    errors: *const JSParserErrorSink,
-) -> *mut JSModule {
-    // SAFETY: See the module documentation.
-    let (vm, realm, source, filename, display_filename, host_defined) = unsafe {
-        (
-            vm_from_abi(vm),
-            cell_from_abi(realm),
-            source.as_view(),
-            filename.as_view(),
-            display_filename.as_view(),
-            host_defined_slot_of(host_defined),
-        )
-    };
-    let display_filename = if display_filename.is_empty() {
-        filename.to_utf16_string()
-    } else {
-        display_filename.to_utf16_string()
-    };
-    let source_code = SourceCode::create(display_filename, source.to_utf16_string());
-    match SourceTextModule::parse_with_host_defined(
-        vm,
-        source_code,
-        realm,
-        &filename.to_utf8(),
-        host_defined,
-        line_number_offset,
-    ) {
-        Ok(module) => cell_into_abi(module.upcast::<Module>()),
-        Err(parser_errors) => {
-            // SAFETY: See the module documentation.
-            unsafe { append_to_parser_error_sink(errors, &parser_errors) };
-            core::ptr::null_mut()
-        }
-    }
-}
-
-/// ParseJSONModule ( source ): a normal completion whose payload is the new Synthetic Module Record, which exports the
-/// parsed value as its default, or the throw completion of ParseJSON. Like ParseJSON, it creates the value and any
-/// SyntaxError in the current realm, so the embedder calls it with an execution context of `realm` running, as HTML
-/// does with a TemporaryExecutionContext. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_parse_json_module(
-    vm: *mut JSVM,
-    realm: *mut JSRealm,
-    source: JSUtf16View,
-    filename: JSUtf16View,
-) -> JSCompletion {
-    // SAFETY: See the module documentation.
-    let (vm, realm, source, filename) = unsafe {
-        (
-            vm_from_abi(vm),
-            cell_from_abi(realm),
-            source.as_view(),
-            filename.as_view().to_utf8(),
-        )
-    };
-    let module = parse_json_module(vm, realm, source, filename);
-    completion_into_abi(module.map(|module| cell_into_abi::<JSModule>(module.upcast())))
-}
-
-/// CreateTextModule ( source ): a new Synthetic Module Record whose default export is the text. Returns an unrooted
-/// module. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_create_text_module(
-    vm: *mut JSVM,
-    realm: *mut JSRealm,
-    text: JSUtf16View,
-    filename: JSUtf16View,
-) -> *mut JSModule {
-    // SAFETY: See the module documentation.
-    let (vm, realm, text, filename) = unsafe {
-        (
-            vm_from_abi(vm),
-            cell_from_abi(realm),
-            text.as_view(),
-            filename.as_view().to_utf8(),
-        )
-    };
-    cell_into_abi(create_text_module(vm, realm, text, filename).upcast::<Module>())
-}
-
-/// CreateDefaultExportSyntheticModule ( defaultExport ): a new Synthetic Module Record whose default export is the
-/// value, as CSS module scripts export their style sheet. Returns an unrooted module. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_create_default_export_synthetic_module(
-    vm: *mut JSVM,
-    realm: *mut JSRealm,
-    default_export: JSValue,
-    filename: JSUtf16View,
-) -> *mut JSModule {
-    // SAFETY: See the module documentation.
-    let (vm, realm, filename) = unsafe { (vm_from_abi(vm), cell_from_abi(realm), filename.as_view().to_utf8()) };
-    let module =
-        SyntheticModule::create_default_export_synthetic_module(vm, realm, Value::from_bits(default_export), filename);
-    cell_into_abi(module.upcast::<Module>())
-}
-
 // The fields of module records
 
 /// The module's [[Realm]]. Main thread only.
@@ -289,23 +128,6 @@ pub unsafe extern "C" fn js_module_environment(module: *mut JSModule) -> *mut JS
     // SAFETY: See the module documentation.
     let environment = unsafe { cell_from_abi::<JSModule>(module) }.environment();
     optional_cell_into_abi::<JSEnvironment>(environment.map(Gc::upcast))
-}
-
-/// The number of [[RequestedModules]] of a Cyclic Module Record. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_requested_module_count(module: *mut JSModule) -> usize {
-    // SAFETY: See the module documentation.
-    let module = unsafe { cell_from_abi::<JSModule>(module) };
-    cyclic_module_of(&module).requested_modules().len()
-}
-
-/// The module request at `index` of a Cyclic Module Record's [[RequestedModules]], which the module lends for as long
-/// as it lives. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_requested_module(module: *mut JSModule, index: usize) -> *const JSModuleRequest {
-    // SAFETY: See the module documentation.
-    let module = unsafe { cell_from_abi::<JSModule>(module) };
-    module_request_into_abi(&cyclic_module_of(&module).requested_modules()[index])
 }
 
 /// GetImportedModule ( referrer, request ): the module that loading the requested modules of the Cyclic Module Record
@@ -364,69 +186,4 @@ pub unsafe extern "C" fn js_module_evaluate(vm: *mut JSVM, module: *mut JSModule
     completion_into_abi(module.evaluate(vm).map(promise_capability_into_abi))
 }
 
-/// FinishLoadingImportedModule ( referrer, moduleRequest, payload, result ), for a referrer, module request and payload
-/// that the load_imported_module hook received, sooner or later after it did, and that the embedder kept alive in
-/// between. A normal `result` carries the loaded module as its payload, and a throw completion the reason loading
-/// failed. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_finish_loading_imported_module(
-    vm: *mut JSVM,
-    referrer: JSImportedModuleReferrer,
-    module_request: *const JSModuleRequest,
-    payload: JSImportedModulePayload,
-    result: JSCompletion,
-) {
-    let result: ThrowCompletionOr<Gc<Module>> = completion_from_abi(result).map(|module| {
-        let module = core::ptr::with_exposed_provenance_mut::<JSModule>(module.0 as usize);
-        // SAFETY: A normal result carries a live module.
-        unsafe { cell_from_abi(module) }
-    });
-    // SAFETY: See the module documentation.
-    let (vm, referrer, module_request, payload) = unsafe {
-        (
-            vm_from_abi(vm),
-            imported_module_referrer_from_abi(referrer),
-            module_request_from_abi(module_request),
-            imported_module_payload_from_abi(payload),
-        )
-    };
-    finish_loading_imported_module(vm, referrer, module_request, payload, result);
-}
-
 // Exports and namespaces
-
-fn resolved_binding_type_into_abi(binding_type: ResolvedBindingType) -> u8 {
-    match binding_type {
-        ResolvedBindingType::BindingName => JS_RESOLVED_BINDING_BINDING_NAME,
-        ResolvedBindingType::Namespace => JS_RESOLVED_BINDING_NAMESPACE,
-        ResolvedBindingType::Ambiguous => JS_RESOLVED_BINDING_AMBIGUOUS,
-        ResolvedBindingType::Null => JS_RESOLVED_BINDING_NULL,
-    }
-}
-
-/// ResolveExport ( exportName ) of a module whose graph has loaded, which fills in `out` as a host module's
-/// resolve_export hook does: it sets the type and the module, and appends the binding name to out->binding_name once
-/// for a binding of type JS_RESOLVED_BINDING_BINDING_NAME. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_module_resolve_export(
-    vm: *mut JSVM,
-    module: *mut JSModule,
-    export_name: JSUtf16View,
-    out: *mut JSResolvedBinding,
-) {
-    // SAFETY: See the module documentation.
-    let (vm, module, export_name, out) = unsafe {
-        (
-            vm_from_abi(vm),
-            cell_from_abi::<JSModule>(module),
-            export_name.as_view().to_utf16_fly_string(),
-            out.as_mut().expect("the embedder passes an out record"),
-        )
-    };
-    let binding = module.resolve_export(vm, &export_name);
-    out.r#type = resolved_binding_type_into_abi(binding.binding_type);
-    out.module = optional_cell_into_abi::<JSModule>(binding.module);
-    if binding.binding_type == ResolvedBindingType::BindingName {
-        append_to_string_sink(&out.binding_name, Utf16View::of_fly_string(&binding.export_name));
-    }
-}

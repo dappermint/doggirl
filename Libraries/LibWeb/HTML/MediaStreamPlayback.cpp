@@ -7,7 +7,9 @@
 #include <AK/Atomic.h>
 #include <AK/Mutex.h>
 #include <LibCore/EventLoop.h>
+#include <LibGC/WeakInlines.h>
 #include <LibMedia/FFmpeg/FFmpegAudioConverter.h>
+#include <LibMediaClient/RemoteLiveSource.h>
 #include <LibMediaClient/RemotePlaybackManager.h>
 #include <LibMediaCodecs/AudioBlock.h>
 #include <LibWeb/HTML/MediaStreamPlayback.h>
@@ -30,10 +32,10 @@ struct MediaStreamPlayback::AudioInput final : public AtomicRefCounted<AudioInpu
     RefPtr<Core::WeakEventLoopReference> main_event_loop;
 
     // Only touched on the main thread.
-    Function<void(ReadonlySpan<float> interleaved_samples)> on_samples;
+    Function<void(ReadonlySpan<float> interleaved_samples, MonotonicTime captured_at)> on_samples;
 };
 
-static void receive_audio(NonnullRefPtr<MediaStreamPlayback::AudioInput> const& input, float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate)
+static void receive_audio(NonnullRefPtr<MediaStreamPlayback::AudioInput> const& input, float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at)
 {
     if (frame_count == 0 || channel_count == 0 || sample_rate == 0)
         return;
@@ -81,10 +83,11 @@ static void receive_audio(NonnullRefPtr<MediaStreamPlayback::AudioInput> const& 
     if (!main_event_loop || input->pending_deliveries.load() >= MAXIMUM_PENDING_AUDIO_DELIVERIES)
         return;
     input->pending_deliveries.fetch_add(1);
-    main_event_loop->deferred_invoke([input, converted_samples = move(converted_samples)] {
+    // The converter holds on to a little of what it is given, so the converted audio starts slightly before this.
+    main_event_loop->deferred_invoke([input, converted_samples = move(converted_samples), captured_at] {
         input->pending_deliveries.fetch_sub(1);
         if (input->on_samples)
-            input->on_samples(converted_samples);
+            input->on_samples(converted_samples, captured_at);
     });
 }
 
@@ -92,13 +95,6 @@ NonnullOwnPtr<MediaStreamPlayback> MediaStreamPlayback::create(MediaClient::Remo
 {
     auto playback = adopt_own(*new MediaStreamPlayback(playback_manager, stream, activity_of));
     stream.add_observer(*playback);
-    playback->m_playback_manager.on_live_source_key_frame_needed = [playback = playback.ptr()](u64 live_source_id) {
-        auto* subscription = playback->find_subscription_for_live_source(live_source_id);
-        if (!subscription)
-            return;
-        if (auto track = subscription->track.ptr())
-            track->request_video_key_frame();
-    };
     playback->update_subscriptions();
     playback->m_is_active = playback->stream_has_active_tracks();
     return playback;
@@ -127,20 +123,20 @@ MediaStreamPlayback::~MediaStreamPlayback()
 {
     // This can run while the garbage collector is sweeping, when the stream and its tracks may already be gone, so the
     // sinks are only switched off here. Owners stop() beforehand to let go of them properly.
-    m_playback_manager.on_live_source_key_frame_needed = nullptr;
     for (auto& subscription : m_subscriptions) {
         if (subscription.audio_sink)
             subscription.audio_sink->deactivate();
         if (subscription.audio_input)
             subscription.audio_input->on_samples = nullptr;
-        if (subscription.video_sink)
+        if (subscription.video_sink) {
             subscription.video_sink->on_frame = nullptr;
+            subscription.video_sink->on_output_change = nullptr;
+        }
     }
 }
 
 void MediaStreamPlayback::stop()
 {
-    m_playback_manager.on_live_source_key_frame_needed = nullptr;
     if (auto stream = m_stream.ptr())
         stream->remove_observer(*this);
     m_stream = nullptr;
@@ -151,24 +147,38 @@ void MediaStreamPlayback::stop()
 
 void MediaStreamPlayback::media_stream_tracks_changed()
 {
-    update_subscriptions();
     update_active_state();
 }
 
 void MediaStreamPlayback::update_active_state()
 {
+    update_subscriptions();
     auto is_active = stream_has_active_tracks();
     if (is_active == m_is_active)
         return;
     m_is_active = is_active;
+    // A stream that is no longer active, or audible, has given all the media it will. New tracks join it with sources
+    // of their own.
+    if (!is_active) {
+        for (auto& subscription : m_subscriptions) {
+            detach_sinks_from_track(subscription);
+            subscription.live_source->end();
+            subscription.source_has_ended = true;
+        }
+    }
     if (on_active_change)
         on_active_change(is_active);
 }
 
-MediaStreamPlayback::Subscription* MediaStreamPlayback::find_subscription_for_live_source(u64 live_source_id)
+bool MediaStreamPlayback::is_adding_tracks() const
+{
+    return any_of(m_subscriptions, [](auto const& subscription) { return !subscription.addition_is_settled; });
+}
+
+MediaStreamPlayback::Subscription* MediaStreamPlayback::find_subscription_for_live_source(MediaClient::RemoteLiveSource const& live_source)
 {
     for (auto& subscription : m_subscriptions) {
-        if (subscription.live_source_id == live_source_id)
+        if (subscription.live_source.ptr() == &live_source)
             return &subscription;
     }
     return nullptr;
@@ -180,47 +190,78 @@ void MediaStreamPlayback::update_subscriptions()
     if (!stream)
         return;
     auto tracks = stream->get_tracks();
+    auto is_ended = [](MediaCapture::MediaStreamTrack const& track) { return track.track_ready_state() == Bindings::MediaStreamTrackState::Ended; };
+    // HTML lets a track that has ended be removed once all of its media is before the earliest possible position, which
+    // for a stream is where it is playing. The tracks of a stream that is no longer active, including those that left
+    // it, play out what they have so that playback ends once they have, and are removed if the stream becomes active
+    // again. A track that is still live then plays from a new source, as the one it had was ended.
+    auto stream_is_active = stream_has_active_tracks();
 
     for (size_t index = m_subscriptions.size(); index-- > 0;) {
         auto track = m_subscriptions[index].track.ptr();
         auto still_present = track && any_of(tracks, [&](auto const& candidate) { return candidate.ptr() == track.ptr(); });
-        if (still_present)
+        if (!stream_is_active || (still_present && !is_ended(*track) && !m_subscriptions[index].source_has_ended))
             continue;
-        auto live_source_id = m_subscriptions[index].live_source_id;
+        auto live_source = m_subscriptions[index].live_source;
         unsubscribe(m_subscriptions[index]);
         m_subscriptions.remove(index);
-        // NB: A playback track is identified by the live source that plays it.
-        if (live_source_id.has_value() && on_track_removed)
-            on_track_removed(*live_source_id);
+        // A playback track is identified by the live source that plays it.
+        if (on_track_removed)
+            on_track_removed(live_source->id());
     }
 
     for (auto const& track : tracks) {
-        if (any_of(m_subscriptions, [&](auto const& subscription) { return subscription.track.ptr().ptr() == track.ptr(); }))
+        if (is_ended(track) || any_of(m_subscriptions, [&](auto const& subscription) { return subscription.track.ptr().ptr() == track.ptr(); }))
             continue;
         subscribe(track);
     }
 }
 
-void MediaStreamPlayback::announce_live_source(MediaClient::RemotePlaybackManager::LiveSource const& live_source, Utf16String media_stream_track_id)
+NonnullRefPtr<MediaClient::RemoteLiveSource> MediaStreamPlayback::create_live_source(MediaCapture::MediaStreamTrack& track)
 {
-    live_source.track->when_resolved([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source_id = live_source.id, media_stream_track_id = move(media_stream_track_id)](Media::Track const& track) {
-        if (!weak_self)
+    RefPtr<MediaClient::RemoteLiveSource> maybe_live_source;
+    if (track.is_audio())
+        maybe_live_source = MediaClient::RemoteLiveSource::create_for_audio(m_playback_manager, PLAYBACK_SAMPLE_RATE, PLAYBACK_CHANNEL_COUNT, track.label());
+    else
+        maybe_live_source = MediaClient::RemoteLiveSource::create_for_video(m_playback_manager, track.label());
+    auto live_source = maybe_live_source.release_nonnull();
+    live_source->on_keyframe_needed = [track = GC::Weak { track }] {
+        if (track)
+            track->request_video_key_frame();
+    };
+    return live_source;
+}
+
+// The addition may have settled already, so this is only called once the subscription is stored.
+void MediaStreamPlayback::watch_addition_of_live_source(MediaClient::RemoteLiveSource& live_source, Utf16String media_stream_track_id)
+{
+    live_source.added().when_resolved([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source, media_stream_track_id = move(media_stream_track_id)](Media::Track const& playback_track) {
+        // The track may have left the stream in the meantime, which removed its source.
+        auto* subscription = weak_self ? weak_self->find_subscription_for_live_source(*live_source) : nullptr;
+        if (!subscription)
             return;
-        // The track may have left the stream in the meantime, which ended its source.
-        if (!weak_self->find_subscription_for_live_source(live_source_id))
-            return;
+        subscription->addition_is_settled = true;
         if (weak_self->on_track_added)
-            weak_self->on_track_added(track, media_stream_track_id);
+            weak_self->on_track_added(playback_track, media_stream_track_id);
     });
-    live_source.track->when_rejected([](Media::DecoderError const& error) {
+    live_source.added().when_rejected([weak_self = make_weak_ptr<MediaStreamPlayback>(), live_source = &live_source](Media::DecoderError const& error) {
+        // A source that is removed while being added goes with its subscription.
+        if (error.category() == Media::DecoderErrorCategory::Aborted)
+            return;
         dbgln("MediaStreamPlayback: Unable to play a track: {}", error.description());
+        auto* subscription = weak_self ? weak_self->find_subscription_for_live_source(*live_source) : nullptr;
+        if (!subscription)
+            return;
+        subscription->addition_is_settled = true;
+        if (weak_self->on_track_failed)
+            weak_self->on_track_failed();
     });
 }
 
 void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
 {
-    Subscription subscription;
-    subscription.track = track;
+    Subscription subscription { .track = track, .live_source = create_live_source(track) };
+    auto live_source = subscription.live_source;
     // An ended track stays in its stream, which is inactive once all of its tracks have ended.
     subscription.ended_callback_id = track.add_ended_callback([weak_self = make_weak_ptr<MediaStreamPlayback>()] {
         if (weak_self)
@@ -228,43 +269,37 @@ void MediaStreamPlayback::subscribe(MediaCapture::MediaStreamTrack& track)
     });
 
     if (track.is_audio()) {
-        auto live_source = m_playback_manager.add_live_audio_source(PLAYBACK_SAMPLE_RATE, PLAYBACK_CHANNEL_COUNT, track.label());
-        subscription.live_source_id = live_source.id;
-
         auto input = adopt_ref(*new AudioInput);
         input->main_event_loop = Core::EventLoop::current_weak();
-        input->on_samples = [this, live_source_id = live_source.id](ReadonlySpan<float> interleaved_samples) {
-            m_playback_manager.add_to_live_audio_source(live_source_id, ReadonlyBytes { interleaved_samples.data(), interleaved_samples.size() * sizeof(float) });
+        input->on_samples = [live_source](ReadonlySpan<float> interleaved_samples, MonotonicTime captured_at) {
+            live_source->push_audio(captured_at, ReadonlyBytes { interleaved_samples.data(), interleaved_samples.size() * sizeof(float) });
         };
         auto sink = adopt_ref(*new MediaCapture::AudioFrameSink);
-        sink->on_frames = [input](float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate) {
-            receive_audio(input, samples, frame_count, channel_count, sample_rate);
+        sink->on_frames = [input](float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at) {
+            receive_audio(input, samples, frame_count, channel_count, sample_rate, captured_at);
         };
         subscription.audio_input = input;
         subscription.audio_sink = sink;
         m_subscriptions.append(move(subscription));
+        watch_addition_of_live_source(live_source, track.id());
         track.add_audio_sink(sink);
-        announce_live_source(live_source, track.id());
         return;
     }
 
-    // A video track joins the playback with its first frame, so that a track that has nothing to show doesn't keep
-    // the rest of the stream from playing.
     auto sink = adopt_ref(*new MediaCapture::VideoFrameSink);
-    sink->on_frame = [this, track = GC::Weak { track }](MediaCapture::EncodedVideoFrame const& frame) {
-        auto index = m_subscriptions.find_first_index_if([&](auto const& subscription) { return subscription.track.ptr().ptr() == track.ptr().ptr(); });
-        if (!index.has_value())
-            return;
-        auto& subscription = m_subscriptions[*index];
-        if (!subscription.live_source_id.has_value()) {
-            auto live_source = m_playback_manager.add_live_video_source(track ? track->label() : Utf16String {});
-            subscription.live_source_id = live_source.id;
-            announce_live_source(live_source, track ? track->id() : Utf16String {});
-        }
-        m_playback_manager.add_to_live_video_source(*subscription.live_source_id, frame.codec_id, frame.is_key_frame, frame.timestamp, frame.data);
+    sink->on_frame = [live_source](MediaCapture::EncodedVideoFrame const& frame) {
+        live_source->push_video_frame(frame.codec_id, frame.is_key_frame, frame.captured_at, frame.data);
     };
+    // A disabled track is shown as black by its source in playback, from the frames that its track still gives.
+    sink->on_output_change = [live_source, track = GC::Weak { track }] {
+        if (track)
+            live_source->set_enabled(track->enabled(), track->video_picture_size());
+    };
+    if (!track.enabled())
+        live_source->set_enabled(false, track.video_picture_size());
     subscription.video_sink = sink;
     m_subscriptions.append(move(subscription));
+    watch_addition_of_live_source(live_source, track.id());
     track.add_video_sink(sink);
 }
 
@@ -272,22 +307,28 @@ void MediaStreamPlayback::unsubscribe(Subscription& subscription)
 {
     auto track = subscription.track.ptr();
     if (track && subscription.ended_callback_id.has_value())
-        track->remove_ended_callback(*subscription.ended_callback_id);
-    if (subscription.audio_sink) {
+        track->remove_ended_callback(subscription.ended_callback_id.value());
+    detach_sinks_from_track(subscription);
+    m_playback_manager.remove_media_source(subscription.live_source);
+}
+
+void MediaStreamPlayback::detach_sinks_from_track(Subscription& subscription)
+{
+    auto track = subscription.track.ptr();
+    if (auto sink = move(subscription.audio_sink)) {
         if (track)
-            track->remove_audio_sink(*subscription.audio_sink);
+            track->remove_audio_sink(*sink);
         else
-            subscription.audio_sink->deactivate();
+            sink->deactivate();
     }
-    if (subscription.audio_input)
-        subscription.audio_input->on_samples = nullptr;
-    if (subscription.video_sink) {
-        subscription.video_sink->on_frame = nullptr;
+    if (auto input = move(subscription.audio_input))
+        input->on_samples = nullptr;
+    if (auto sink = move(subscription.video_sink)) {
+        sink->on_frame = nullptr;
+        sink->on_output_change = nullptr;
         if (track)
-            track->remove_video_sink(*subscription.video_sink);
+            track->remove_video_sink(*sink);
     }
-    if (subscription.live_source_id.has_value())
-        m_playback_manager.end_live_source(*subscription.live_source_id);
 }
 
 }

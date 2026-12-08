@@ -5,17 +5,23 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/ScopeGuard.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/CDATASection.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/ProcessingInstruction.h>
+#include <LibWeb/HTML/CustomElements/CustomElementReactions.h>
+#include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
+#include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
 #include <LibWeb/HTML/Parser/Entities.h>
 #include <LibWeb/HTML/Parser/NamedCharacterReferences.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/SVG/TagNames.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
 
@@ -121,7 +127,32 @@ void XMLDocumentBuilder::element_start(Utf16FlyString const& name, Vector<XML::L
 
     auto qualified_name = qualified_name_or_error.value();
 
-    auto node_or_error = DOM::create_element(*m_document, qualified_name.local_name(), qualified_name.namespace_(), qualified_name.prefix());
+    // INTEROP: The spec doesn't say how an XML parser creates a custom element. Other engines follow the steps of
+    //          creating an element for a token in the HTML parser, which construct it synchronously after a microtask
+    //          checkpoint. We do the same. There is no throw-on-dynamic-markup-insertion counter to increment, since
+    //          document.open() and document.write() throw for an XML document anyway.
+    //          https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
+    Optional<Utf16FlyString> is_value;
+    if (auto is_attribute = attributes.find_if([](auto const& attribute) { return attribute.name == "is"sv; }); is_attribute != attributes.end())
+        is_value = Utf16FlyString::from_utf16(is_attribute->value.utf16_view());
+    auto registry = HTML::look_up_a_custom_element_registry(*current_node());
+    // NB: XML scripting support is disabled for the XML fragment parsing algorithm, among others.
+    bool will_execute_script = m_scripting_support == XMLScriptingSupport::Enabled
+        && HTML::look_up_a_custom_element_definition(registry, qualified_name.namespace_(), qualified_name.local_name(), is_value);
+    if (will_execute_script) {
+        if (HTML::javascript_execution_context_stack_is_empty())
+            HTML::perform_a_microtask_checkpoint();
+        HTML::relevant_similar_origin_window_agent(*m_document).custom_element_reactions_stack.element_queue_stack.append({});
+    }
+    // NB: The reactions of the element run once it is inserted and has its attributes.
+    ScopeGuard invoke_reactions = [&] {
+        if (!will_execute_script)
+            return;
+        auto queue = HTML::relevant_similar_origin_window_agent(*m_document).custom_element_reactions_stack.element_queue_stack.take_last();
+        HTML::invoke_custom_element_reactions(queue);
+    };
+
+    auto node_or_error = DOM::create_element(*m_document, qualified_name.local_name(), qualified_name.namespace_(), qualified_name.prefix(), is_value, will_execute_script, registry);
 
     if (node_or_error.is_error()) {
         m_has_error = true;
@@ -129,6 +160,12 @@ void XMLDocumentBuilder::element_start(Utf16FlyString const& name, Vector<XML::L
     }
 
     auto node = node_or_error.value();
+
+    // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+    // When a media element is created by an HTML parser or XML parser, the user agent must set the element's
+    // blocked-on-parser flag to true.
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(*node))
+        media_element->set_blocked_on_parser();
 
     // When an XML parser with XML scripting support enabled creates a script element,
     // it must have its parser document set and its "force async" flag must be unset.
@@ -197,6 +234,14 @@ void XMLDocumentBuilder::element_end(Utf16FlyString const& name)
     }
 
     VERIFY(current_node()->node_name().equals_ignoring_ascii_case(name));
+
+    // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+    // When a media element is popped off the stack of open elements of an HTML parser or XML parser, the user agent
+    // must honor user preferences for automatic text track selection, populate the list of pending text tracks, and set
+    // the element's blocked-on-parser flag to false.
+    if (auto* media_element = as_if<HTML::HTMLMediaElement>(*current_node()))
+        media_element->did_pop_off_parser_stack_of_open_elements();
+
     // When an XML parser with XML scripting support enabled creates a script element, [...]
     // When the element's end tag is subsequently parsed,
     if (auto* script_element = as_if<HTML::HTMLOrSVGScriptElement>(*current_node()); script_element && m_scripting_support == XMLScriptingSupport::Enabled) {
@@ -292,7 +337,17 @@ DOM::Node* XMLDocumentBuilder::current_node() const
 void XMLDocumentBuilder::document_end()
 {
     // When an XML parser reaches the end of its input, it must stop parsing, following the same rules as the HTML parser.
-    m_open_elements.clear();
+    // NB: Stopping parsing pops every element off the stack of open elements, which includes the ones that a fatal
+    //     error left open.
+    while (!m_open_elements.is_empty()) {
+        auto node = m_open_elements.take_last();
+        // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+        // When a media element is popped off the stack of open elements of an HTML parser or XML parser, the user
+        // agent must honor user preferences for automatic text track selection, populate the list of pending text
+        // tracks, and set the element's blocked-on-parser flag to false.
+        if (auto* media_element = as_if<HTML::HTMLMediaElement>(*node))
+            media_element->did_pop_off_parser_stack_of_open_elements();
+    }
     m_document_ended = true;
 
     HTML::HTMLParser::the_end(*m_document, nullptr);

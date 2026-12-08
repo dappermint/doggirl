@@ -16,11 +16,12 @@
 namespace WebView {
 
 enum class InstallMethod : u8 {
-    MacOSApp,
-    DEB,
-    RPM,
-    Flatpak,
     AppImage,
+    DEB,
+    Flatpak,
+    MacOSApp,
+    Pacman,
+    RPM,
     Source,
 };
 
@@ -28,6 +29,26 @@ enum class Architecture : u8 {
     X86_64,
     AArch64,
     Other,
+};
+
+struct InstallMethodTraits {
+    InstallMethod install_method;
+    StringView name;
+    Optional<StringView> package_format {};
+    Optional<StringView> repository {};
+    Optional<StringView> aarch64_name {};
+    Optional<StringView> x86_64_name {};
+    bool is_native_package { false };
+};
+
+inline constexpr Array install_methods {
+    InstallMethodTraits { .install_method = InstallMethod::AppImage, .name = "appimage"sv, .package_format = "AppImage"sv, .aarch64_name = "aarch64"sv, .x86_64_name = "x86_64"sv },
+    InstallMethodTraits { .install_method = InstallMethod::DEB, .name = "deb"sv, .package_format = "DEB"sv, .repository = "apt"sv, .aarch64_name = "arm64"sv, .x86_64_name = "amd64"sv, .is_native_package = true },
+    InstallMethodTraits { .install_method = InstallMethod::Flatpak, .name = "flatpak"sv, .repository = "flatpak"sv, .aarch64_name = "aarch64"sv, .x86_64_name = "x86_64"sv },
+    InstallMethodTraits { .install_method = InstallMethod::MacOSApp, .name = "app"sv, .aarch64_name = "arm64"sv, .x86_64_name = "x86_64"sv },
+    InstallMethodTraits { .install_method = InstallMethod::Pacman, .name = "pacman"sv, .package_format = "pacman"sv, .repository = "pacman"sv, .aarch64_name = "aarch64"sv, .x86_64_name = "x86_64"sv, .is_native_package = true },
+    InstallMethodTraits { .install_method = InstallMethod::RPM, .name = "rpm"sv, .package_format = "RPM"sv, .repository = "rpm"sv, .aarch64_name = "aarch64"sv, .x86_64_name = "x86_64"sv, .is_native_package = true },
+    InstallMethodTraits { .install_method = InstallMethod::Source, .name = "source"sv },
 };
 
 struct OSRelease {
@@ -48,12 +69,13 @@ WEBVIEW_API Optional<String> flatpak_runtime_from(StringView flatpak_info);
 WEBVIEW_API Optional<String> package_target_from(StringView package_target);
 WEBVIEW_API Optional<String> c_library_from_loaded_object(StringView path);
 WEBVIEW_API Optional<String> hypervisor_from_dmi(StringView sys_vendor, StringView product_name);
+WEBVIEW_API bool is_wsl_kernel_release(StringView);
 WEBVIEW_API StringView session_type_from(StringView xdg_session_type, StringView wayland_display, StringView x11_display);
 WEBVIEW_API String desktop_from(StringView xdg_current_desktop);
 WEBVIEW_API StringView container_kind_from(StringView container_variable);
 WEBVIEW_API StringView version_number_from(StringView);
 WEBVIEW_API String describe_memory_size(u64 bytes);
-WEBVIEW_API StringView install_method_name(InstallMethod);
+WEBVIEW_API InstallMethodTraits const& install_method_traits(InstallMethod);
 WEBVIEW_API SystemDescription describe_current_system();
 
 // A line of a report about the system it came from, and the key of the field it is sent as.

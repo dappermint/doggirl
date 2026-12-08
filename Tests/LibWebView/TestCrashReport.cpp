@@ -467,6 +467,31 @@ TEST_CASE(assertion_text_and_source_location)
 #endif
 }
 
+TEST_CASE(error_returned_from_main)
+{
+    cleanup();
+    ScopeGuard guard = cleanup;
+    auto report = MUST(WebView::CrashReport::create(WebView::ProcessType::WebContent));
+    auto pid = fork();
+    VERIFY(pid >= 0);
+    if (pid == 0) {
+        MUST(Core::CrashHandler::initialize(report->fd()));
+        AK::report_main_returned_error("landlock_restrict_self: Operation not permitted at startup (errno=1)");
+        _exit(1);
+    }
+    int status;
+    VERIFY(waitpid(pid, &status, 0) == pid);
+    EXPECT(WIFEXITED(status));
+    MUST(report->save(status, test_directory()));
+    auto paths = report_paths();
+    VERIFY(paths.size() == 1);
+    auto file = MUST(Core::File::open(paths[0], Core::File::OpenMode::Read));
+    auto contents = MUST(file->read_until_eof());
+    auto text = ByteString { StringView { contents } };
+    EXPECT(text.contains("Exit code: 1\n"sv));
+    EXPECT(text.contains("Main returned error: landlock_restrict_self: Operation not permitted at startup (errno=1)\n"sv));
+}
+
 static void report_sandbox_violation(int, siginfo_t* info, void* context)
 {
     Core::CrashHandler::handle_sandbox_violation(info, context, "disallowed syscall fcntl (72), args [0x5, 0x406]");
@@ -521,6 +546,11 @@ TEST_CASE(resolved_backtrace_descriptions_are_private_and_bounded)
     AK::AssertionBacktraceFrame resolved {
         0, "private_function"sv, "/home/private/checkout/Tests/Example.cpp"sv, 42, 7, true
     };
+    Core::CrashReportData::describe_backtrace_frame(frame, resolved);
+    EXPECT_EQ((StringView { frame.description.data(), frame.description_length }), "(inlined) private_function at Tests/Example.cpp:42:7"sv);
+
+    frame = {};
+    resolved.filename = "C:\\private\\checkout\\Tests\\Example.cpp"sv;
     Core::CrashReportData::describe_backtrace_frame(frame, resolved);
     EXPECT_EQ((StringView { frame.description.data(), frame.description_length }), "(inlined) private_function at Tests/Example.cpp:42:7"sv);
 

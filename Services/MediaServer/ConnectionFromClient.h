@@ -62,7 +62,7 @@ private:
     virtual void close_media_stream(u64 stream_id) override;
     virtual void set_media_stream_may_idle(u64 stream_id, bool may_idle) override;
 
-    virtual void create_playback_session(u64 session_id, Audio::PlaybackGroupId audio_group) override;
+    virtual void create_playback_session(u64 session_id, Audio::PlaybackGroupId audio_group, Media::PlaybackMode mode) override;
     virtual void destroy_playback_session(u64 session_id) override;
     virtual void add_media_stream_source(u64 session_id, u64 stream_id) override;
     virtual void start_playback(u64 session_id, u64 seek_request_id) override;
@@ -71,6 +71,7 @@ private:
     virtual void seek(u64 session_id, u64 seek_request_id, AK::Duration timestamp, Media::SeekMode mode) override;
     virtual void set_volume(u64 session_id, double volume) override;
     virtual void set_playback_rate(u64 session_id, float rate) override;
+    virtual void set_playback_session_reports_debug_info(u64 session_id, bool reports) override;
     virtual void set_audio_group(u64 session_id, Audio::PlaybackGroupId audio_group) override;
     virtual void set_duration(u64 session_id, AK::Duration duration) override;
     virtual void set_live_seekable_range(u64 session_id, Optional<Media::TimeRanges::Range> range) override;
@@ -81,9 +82,11 @@ private:
 
     virtual void add_live_audio_source(u64 session_id, u64 source_id, u32 sample_rate, u8 channel_count, Utf16String label) override;
     virtual void add_live_video_source(u64 session_id, u64 source_id, Utf16String label) override;
-    virtual void add_to_live_audio_source(u64 session_id, u64 source_id, ByteBuffer interleaved_samples) override;
-    virtual void add_to_live_video_source(u64 session_id, u64 source_id, Media::CodecID codec_id, bool is_key_frame, AK::Duration source_timestamp, ByteBuffer data) override;
+    virtual void add_to_live_audio_source(u64 session_id, u64 source_id, MonotonicTime captured_at, ByteBuffer interleaved_samples) override;
+    virtual void add_to_live_video_source(u64 session_id, u64 source_id, Media::CodecID codec_id, bool is_keyframe, MonotonicTime captured_at, ByteBuffer data) override;
     virtual void end_live_source(u64 session_id, u64 source_id) override;
+    virtual void set_live_source_enabled(u64 session_id, u64 source_id, bool enabled, Optional<Gfx::IntSize> picture_size) override;
+    virtual void remove_live_source(u64 session_id, u64 seek_request_id, u64 source_id) override;
 
     virtual void create_source_buffer(u64 session_id, u64 source_buffer_id) override;
     virtual void destroy_source_buffer(u64 session_id, u64 source_buffer_id) override;

@@ -12,6 +12,8 @@
 #    include <unistd.h>
 #else
 #    include <AK/Windows.h>
+#    include <io.h>
+#    include <stdio.h>
 #endif
 
 namespace Core {
@@ -26,6 +28,23 @@ ErrorOr<NonnullOwnPtr<File>> File::open(StringView filename, OpenMode mode, mode
     return file;
 }
 
+ErrorOr<NonnullOwnPtr<File>> File::adopt_handle(Handle handle, OpenMode mode, ShouldCloseFileDescriptor should_close_file_descriptor)
+{
+    if (!handle.is_valid()) {
+        return Error::from_errno(EBADF);
+    }
+
+    if (!has_any_flag(mode, OpenMode::ReadWrite)) {
+        dbgln("Core::File::adopt_handle: Attempting to adopt a file with neither Read nor Write specified in mode");
+        return Error::from_errno(EINVAL);
+    }
+
+    auto file = TRY(adopt_nonnull_own_or_enomem(new (nothrow) File(mode, should_close_file_descriptor)));
+    file->m_handle = move(handle);
+    return file;
+}
+
+#if !defined(AK_OS_WINDOWS)
 ErrorOr<NonnullOwnPtr<File>> File::adopt_fd(int fd, OpenMode mode, ShouldCloseFileDescriptor should_close_file_descriptor)
 {
     if (fd < 0) {
@@ -38,17 +57,49 @@ ErrorOr<NonnullOwnPtr<File>> File::adopt_fd(int fd, OpenMode mode, ShouldCloseFi
     }
 
     auto file = TRY(adopt_nonnull_own_or_enomem(new (nothrow) File(mode, should_close_file_descriptor)));
-    file->m_fd = fd;
+    file->m_handle = Handle::adopt(fd);
     return file;
 }
 
+int File::fd() const
+{
+    return m_handle.fd();
+}
+#endif
+
+#if defined(AK_OS_WINDOWS)
+static ErrorOr<NonnullOwnPtr<File>> adopt_standard_stream(FILE* stream, File::OpenMode mode)
+{
+    auto handle = _get_osfhandle(_fileno(stream));
+    if (handle < 0)
+        return Error::from_errno(EBADF);
+    return File::adopt_handle(Handle::adopt(reinterpret_cast<HANDLE>(handle)), mode, File::ShouldCloseFileDescriptor::No);
+}
+#endif
+
 ErrorOr<NonnullOwnPtr<File>> File::standard_input()
 {
+#if defined(AK_OS_WINDOWS)
+    return adopt_standard_stream(stdin, OpenMode::Read);
+#else
     return File::adopt_fd(STDIN_FILENO, OpenMode::Read, ShouldCloseFileDescriptor::No);
+#endif
 }
 ErrorOr<NonnullOwnPtr<File>> File::standard_output()
 {
+#if defined(AK_OS_WINDOWS)
+    return adopt_standard_stream(stdout, OpenMode::Write);
+#else
     return File::adopt_fd(STDOUT_FILENO, OpenMode::Write, ShouldCloseFileDescriptor::No);
+#endif
+}
+ErrorOr<NonnullOwnPtr<File>> File::standard_error()
+{
+#if defined(AK_OS_WINDOWS)
+    return adopt_standard_stream(stderr, OpenMode::Write);
+#else
+    return File::adopt_fd(STDERR_FILENO, OpenMode::Write, ShouldCloseFileDescriptor::No);
+#endif
 }
 ErrorOr<ByteBuffer> File::read_until_eof(size_t block_size)
 {
@@ -59,7 +110,7 @@ ErrorOr<ByteBuffer> File::read_until_eof(size_t block_size)
 }
 
 bool File::is_eof() const { return m_last_read_was_eof; }
-bool File::is_open() const { return m_fd >= 0; }
+bool File::is_open() const { return m_handle.is_valid(); }
 
 void File::close()
 {
@@ -67,16 +118,20 @@ void File::close()
         return;
     }
 
+#if defined(AK_OS_WINDOWS)
+    m_handle.close();
+#else
     // NOTE: The closing of the file can be interrupted by a signal, in which
     // case EINTR will be returned by the close syscall. So let's try closing
     // the file until we aren't interrupted by rude signals. :^)
+    auto fd = m_handle.release();
     ErrorOr<void> result;
     do {
-        result = System::close(m_fd);
+        result = System::close(fd);
     } while (result.is_error() && result.error().code() == EINTR);
 
     VERIFY(!result.is_error());
-    m_fd = -1;
+#endif
 }
 
 ErrorOr<size_t> File::tell() const

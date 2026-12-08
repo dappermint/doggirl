@@ -47,6 +47,7 @@ public:
 private:
     virtual bool eventFilter(QObject* object, QEvent* event) override;
     virtual void paintEvent(QPaintEvent*) override;
+    virtual void changeEvent(QEvent*) override;
 
     bool handle_left_mouse_click(QMouseEvent*, QObject*);
     bool handle_middle_mouse_click(QMouseEvent*, QObject*);
@@ -94,8 +95,6 @@ private:
 
     bool m_has_been_built { false };
     QPointer<QMenu> m_context_menu;
-
-    void report_context_menu_item() const;
 
     String m_selected_bookmark_menu_item_id;
     QString m_selected_bookmark_menu_item_type;

@@ -12,6 +12,7 @@
 #include <LibCore/System.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Transport.h>
+#include <LibTest/SocketPair.h>
 #include <LibTest/TestCase.h>
 
 using namespace AK::TimeLiterals;
@@ -117,7 +118,7 @@ TEST_CASE(attachments_arrive_through_the_handle_broker)
     auto buffer = MUST(Core::AnonymousBuffer::create_with_size(16));
     memset(buffer.data<u8>(), 'W', 16);
     Vector<IPC::Attachment> attachments;
-    attachments.append(IPC::Attachment::from_fd(MUST(Core::System::dup(buffer.fd()))));
+    attachments.append(IPC::Attachment::from_handle(MUST(buffer.handle().duplicate())));
     MUST(pair.local->post_message(payload_of_size(1, 1), attachments));
 
     auto received = receive(*receiver, 1);
@@ -125,15 +126,43 @@ TEST_CASE(attachments_arrive_through_the_handle_broker)
     EXPECT_EQ(received.attachments.size(), 1u);
     if (received.attachments.is_empty())
         return;
-    auto section = MUST(Core::AnonymousBuffer::create_from_anon_fd(received.attachments[0].to_fd(), 16));
+    auto section = MUST(Core::AnonymousBuffer::create_from_handle(received.attachments[0].release_handle(), 16));
     EXPECT_EQ(section.bytes()[15], 'W');
+}
+
+TEST_CASE(attachments_keep_their_kind_through_the_handle_broker)
+{
+    auto pair = MUST(IPC::Transport::create_paired());
+    auto receiver = MUST(pair.remote_handle.create_transport());
+
+    auto pipe = MUST(Core::System::pipe2(O_CLOEXEC));
+    auto sockets = MUST(Test::create_socket_pair());
+    Vector<IPC::Attachment> attachments;
+    attachments.append(IPC::Attachment::from_handle(move(pipe[1])));
+    attachments.append(IPC::Attachment::from_handle(move(pipe[0])));
+    attachments.append(IPC::Attachment::from_socket(move(sockets[1])));
+    MUST(pair.local->post_message(payload_of_size(1, 1), attachments));
+
+    auto received = receive(*receiver, 1);
+    EXPECT_EQ(received.attachments.size(), 3u);
+    if (received.attachments.size() != 3)
+        return;
+    EXPECT(received.attachments[0].kind() == IPC::Attachment::Kind::Handle);
+    EXPECT(received.attachments[1].kind() == IPC::Attachment::Kind::OverlappedHandle);
+    EXPECT(received.attachments[2].kind() == IPC::Attachment::Kind::Socket);
+
+    auto socket = received.attachments[2].release_socket();
+    EXPECT(socket.is_valid());
+    MUST(Core::System::send(sockets[0].native(), "x"sv.bytes(), 0));
+    char byte = 0;
+    EXPECT_EQ(MUST(Core::System::recv(socket.native(), { &byte, 1 }, 0)), 1u);
+    EXPECT_EQ(byte, 'x');
 }
 
 TEST_CASE(a_transport_that_disconnects_when_the_peer_stops_reading_refuses_a_post_that_must_wait)
 {
     auto handles = MUST(Core::System::duplex_pipe());
-    ScopeGuard close_peer = [&] { MUST(Core::System::close(handles[1])); };
-    auto transport = MUST(IPC::Transport::adopt_fd(handles[0]));
+    auto transport = MUST(IPC::Transport::adopt_pipe(move(handles[0])));
     transport->set_disconnects_when_peer_stops_reading(true);
 
     bool refused = false;
@@ -147,10 +176,9 @@ TEST_CASE(a_transport_that_disconnects_when_the_peer_stops_reading_refuses_a_pos
 
 TEST_CASE(socket_transports_carry_messages)
 {
-    int fds[2] {};
-    MUST(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, fds));
-    auto sender = MUST(IPC::Transport::from_socket(MUST(Core::LocalSocket::adopt_fd(fds[0]))));
-    auto receiver = MUST(IPC::Transport::from_socket(MUST(Core::LocalSocket::adopt_fd(fds[1]))));
+    auto sockets = MUST(Test::create_socket_pair());
+    auto sender = MUST(IPC::Transport::from_socket(MUST(Core::LocalSocket::adopt(move(sockets[0])))));
+    auto receiver = MUST(IPC::Transport::from_socket(MUST(Core::LocalSocket::adopt(move(sockets[1])))));
 
     post(*sender, payload_of_size(10, 1));
     post(*sender, payload_of_size(2 * MiB, 2));

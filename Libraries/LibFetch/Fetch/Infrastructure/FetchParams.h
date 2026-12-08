@@ -11,13 +11,13 @@
 #include <AK/Weakable.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
 #include <LibFetch/Fetch/Infrastructure/FetchControlBlock.h>
-#include <LibFetch/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibGC/HoldsNoCellEdges.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibWebCommon/FileAPI/SerializedBlobURLEntry.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -67,6 +67,10 @@ public:
 
     [[nodiscard]] bool has_response_body_transfer_lease() const { return m_has_response_body_transfer_lease; }
     void set_has_response_body_transfer_lease(bool value) { m_has_response_body_transfer_lease = value; }
+
+    // Whether the fetch's caller processes the next manual redirect of the fetch's controller.
+    [[nodiscard]] bool caller_processes_manual_redirects() const { return m_caller_processes_manual_redirects; }
+    void set_caller_processes_manual_redirects(bool value) { m_caller_processes_manual_redirects = value; }
 
     [[nodiscard]] Optional<FileAPI::SerializedBlobURLEntry> const& blob_url_entry() const { return m_blob_url_entry; }
     void set_blob_url_entry(Optional<FileAPI::SerializedBlobURLEntry> blob_url_entry) { m_blob_url_entry = move(blob_url_entry); }
@@ -128,6 +132,8 @@ private:
 
     // Non-spec process integration: a navigation response is retained while the UI process selects its document host.
     bool m_has_response_body_transfer_lease { false };
+
+    bool m_caller_processes_manual_redirects { false };
 
     // The blob URL entry of the request's URL, when that is a blob: URL, as it was when the fetch started.
     Optional<FileAPI::SerializedBlobURLEntry> m_blob_url_entry;

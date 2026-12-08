@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import FrozenSet
 from typing import List
 from typing import Optional
+from typing import Tuple
 
 from Generators.libweb_bindings.context import GenerationContext
 from Utils.utils import string_to_cpp_enum_name
@@ -25,7 +26,10 @@ from Utils.webidl_parser import IDLParameterizedType
 from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import IDLUnionType
 from Utils.webidl_parser import Interface
+from Utils.webidl_parser import Operation
 from Utils.webidl_parser import OperationParameter
+from Utils.webidl_parser import Parser
+from Utils.webidl_parser import SpecialOperation
 
 # The typed arrays, whose names are the variants of the runtime's TypedArrayKind.
 TYPED_ARRAY_NAMES = {
@@ -55,6 +59,7 @@ SUPPORTED_TYPE_EXTENDED_ATTRIBUTES = {
 
 # The integer types, with the Rust type of their values.
 INTEGER_TYPES = {
+    "octet": "u8",
     "short": "i16",
     "unsigned short": "u16",
     "long": "i32",
@@ -87,6 +92,9 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 SHARED_UNNAMED_UNIONS = {
     "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
     "NodeOrDOMString": "crate::bindings::dom_node",
+    "TrustedHTMLOrDOMString": "crate::trusted_types::trusted_html",
+    "TrustedScriptOrDOMString": "crate::trusted_types::trusted_script",
+    "TrustedScriptURLOrUSVString": "crate::trusted_types::trusted_script_url",
 }
 
 # The shared unions whose node members the bindings always hold as DomNode handles (see dom_node_handles()). The IDL
@@ -140,8 +148,45 @@ def is_implemented_in_rust(interface: Optional[Interface]) -> bool:
 
 def is_member_implemented_in_rust(member) -> bool:
     """Whether an attribute or an operation of an interface implemented in C++ is [ImplementedIn=Rust]: its bindings
-    and its steps are Rust code, which the C++ bindings call to define it on the interface prototype object."""
-    return member.extended_attributes.get("ImplementedIn") == "Rust"
+    and its steps are Rust code, which the C++ bindings call to define it on the interface prototype object. A member
+    with [RustBindings] has Rust bindings too, whose steps are C++, see has_cpp_steps()."""
+    return member.extended_attributes.get("ImplementedIn") == "Rust" or has_cpp_steps(member)
+
+
+def without_rust_bindings(interface: Interface, member: str) -> RuntimeError:
+    """The error for a member of an interface that has no Rust bindings, which every member that JS can call needs: the
+    C++ bindings define the properties of the members, but write no native functions."""
+    return RuntimeError(
+        f"{interface.path}: {interface.name}.{member} needs Rust bindings, such as those that [RustBindings] gives it"
+    )
+
+
+def has_cpp_steps(member) -> bool:
+    """Whether an attribute or an operation of an interface implemented in C++ is [RustBindings], which an interface
+    with [RustBindings] gives its members: its bindings are Rust code that checks the this value and converts the
+    arguments, and its steps are the C++ method of the implementation, which the Rust bindings call through one
+    export per interface, rust_cpp_steps.cpp_steps_export(). The export converts the result to a JS value."""
+    return "RustBindings" in member.extended_attributes
+
+
+# The interfaces of the global objects, and of WorkerGlobalScope that the worker global objects inherit from, whose
+# members can be [ImplementedIn=Rust], with the flag of the C++ EventTarget core that tells their objects apart. The
+# Rust bindings hold the object such a member runs on as a DomEventTarget.
+GLOBAL_SCOPE_EVENT_TARGET_FLAGS = {
+    "Window": "EVENT_TARGET_IS_WINDOW",
+    "WorkerGlobalScope": "EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE",
+    "DedicatedWorkerGlobalScope": "EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE",
+    "SharedWorkerGlobalScope": "EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE",
+    "ServiceWorkerGlobalScope": "EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE",
+}
+
+
+def global_scope_event_target_flag(interface: Optional[Interface]) -> Optional[str]:
+    """The flag of the C++ EventTarget core of the objects of a global interface, or of WorkerGlobalScope, whose members
+    the Rust bindings can implement."""
+    if interface is None:
+        return None
+    return GLOBAL_SCOPE_EVENT_TARGET_FLAGS.get(interface.name)
 
 
 def is_stringifier_implemented_in_rust(interface: Interface) -> bool:
@@ -156,12 +201,142 @@ def is_stringifier_implemented_in_rust(interface: Interface) -> bool:
     return is_member_implemented_in_rust(stringifier)
 
 
+def is_cpp_getter(attribute) -> bool:
+    """Whether an [ImplementedIn=Rust] attribute of an interface implemented in C++ is [CppGetter]: its getter returns
+    the object that the C++ getter of the attribute returns, through an export that the C++ bindings generate, so its
+    Rust bindings need no Rust implementation."""
+    return "CppGetter" in attribute.extended_attributes
+
+
+def cpp_getter_export(interface: Interface) -> str:
+    """The export of the C++ bindings of an interface through which the Rust bindings of its [CppGetter] attributes
+    get their objects, by the number of the attribute among them."""
+    return f"web_bindings_{title_case_to_snake_case(interface.name)}_cpp_getter"
+
+
+def cpp_getter_attributes(interface: Interface) -> List:
+    """The [CppGetter] attributes of an interface implemented in C++, in the order that numbers them."""
+    return [
+        attribute
+        for attribute in interface.regular_attributes
+        if is_member_implemented_in_rust(attribute) and is_cpp_getter(attribute)
+    ]
+
+
 def rust_member_definition_entry_point(interface: Interface, member) -> str:
-    """The entry point of the Rust bindings that defines an [ImplementedIn=Rust] member of an interface implemented in
-    C++ on its interface prototype object."""
+    """The function of the Rust module of an interface implemented in C++ that defines an [ImplementedIn=Rust] member
+    of the interface on its interface prototype object."""
     # NB: A stringifier that is no attribute defines toString().
     name = getattr(member, "name", "toString")
-    return f"web_rust_{title_case_to_snake_case(interface.name)}_define_{title_case_to_snake_case(name)}"
+    return f"define_member_{title_case_to_snake_case(name)}"
+
+
+def cpp_constructors(interface: Optional[Interface]) -> List:
+    """The constructors of an interface implemented in C++ whose Rust bindings convert the arguments and call the C++
+    steps through the export of the interface, see rust_cpp_steps.cpp_steps_export(). An [HTMLConstructor] takes no
+    arguments, and its C++ bindings run its steps."""
+    if interface is None or is_implemented_in_rust(interface) or interface.is_namespace:
+        return []
+    if interface.is_callback_interface:
+        return []
+    return [
+        constructor
+        for constructor in interface.constructors
+        if "HTMLConstructor" not in constructor.extended_attributes
+    ]
+
+
+def is_constructor_implemented_in_rust(constructor) -> bool:
+    """Whether the constructor of an interface implemented in C++ is [ImplementedIn=Rust]: its steps are Rust code that
+    creates the C++ object, whose wrapper the Rust bindings then create, see write_rust_cpp_constructors()."""
+    return constructor.extended_attributes.get("ImplementedIn") == "Rust"
+
+
+def legacy_factory_function(interface: Optional[Interface]) -> Optional[Tuple[str, List[OperationParameter]]]:
+    """The name and the parameters of the [LegacyFactoryFunction] of an interface implemented in C++, whose Rust
+    bindings convert the arguments and create the wrapper of the object that the Rust steps create, see
+    write_rust_legacy_factory_function(). https://webidl.spec.whatwg.org/#LegacyFactoryFunction"""
+    if interface is None or is_implemented_in_rust(interface):
+        return None
+    legacy_factory_function = interface.extended_attributes.get("LegacyFactoryFunction")
+    if not legacy_factory_function:
+        return None
+    name, opening_parenthesis, rest_of_argument_list = legacy_factory_function.partition("(")
+    parameters = []
+    if opening_parenthesis:
+        argument_list = opening_parenthesis + rest_of_argument_list
+        parameters = Parser(interface.path, argument_list).parse_parenthesized_parameters()
+    return name.strip(), parameters
+
+
+def rust_legacy_factory_function_entry_point(name: str) -> str:
+    """The entry point of the Rust bindings that the legacy factory function with the name runs when it is
+    constructed."""
+    return f"web_rust_{title_case_to_snake_case(name)}_legacy_factory_function_construct"
+
+
+def has_rust_bindings_module(interface: Optional[Interface]) -> bool:
+    """Whether the Rust bindings have a module for an interface implemented in C++: for its [ImplementedIn=Rust] and
+    [RustBindings] members, its constructor, see cpp_constructors(), or its legacy factory function, see
+    legacy_factory_function()."""
+    return (
+        rust_implemented_members(interface) is not None
+        or bool(cpp_constructors(interface))
+        or legacy_factory_function(interface) is not None
+    )
+
+
+def rust_cpp_constructor_entry_point(interface: Interface) -> str:
+    """The entry point of the Rust bindings that constructs an object of an interface implemented in C++, which the
+    construct() of the C++ bindings of the interface object calls."""
+    return f"web_rust_{title_case_to_snake_case(interface.name)}_construct"
+
+
+def rust_static_operation_definition_entry_point(interface: Interface, operation) -> str:
+    """The function of the Rust module of an interface implemented in C++ that defines a [RustBindings] static operation
+    of the interface on its interface object."""
+    return f"define_static_member_{title_case_to_snake_case(operation.name)}"
+
+
+def cpp_defines_rust_attribute(attribute) -> bool:
+    """Whether the C++ bindings define an attribute of an interface implemented in C++ that the Rust bindings implement,
+    with the functions that rust_attribute_function() names: an unforgeable one, which every object of the interface
+    has, without calling into Rust for each, and a [DirectGetter] one whose steps are C++, whose getter the engine
+    skips by reading the C++ object at an offset that only C++ knows."""
+    return "LegacyUnforgeable" in attribute.extended_attributes or (
+        "DirectGetter" in attribute.extended_attributes and has_cpp_steps(attribute)
+    )
+
+
+def rust_attribute_function(interface: Interface, attribute, kind: str) -> str:
+    """The static of the Rust module of an interface that holds the getter or the setter, as `kind` says, of an
+    attribute that the interface objects define by it, see cpp_defines_rust_attribute()."""
+    return f"{title_case_to_snake_case(attribute.name)}_{kind}".upper()
+
+
+def named_special_operations(interface: Interface) -> List[SpecialOperation]:
+    """The special operations of an interface that have an identifier, for each of which the interface prototype object
+    has a regular operation too, https://webidl.spec.whatwg.org/#idl-special-operations"""
+    return [
+        special_operation
+        for special_operation in (
+            interface.indexed_property_getter,
+            interface.named_property_getter,
+            interface.named_property_setter,
+            interface.named_property_deleter,
+        )
+        if special_operation is not None and special_operation.name
+    ]
+
+
+def special_operation_as_operation(special_operation: SpecialOperation) -> Operation:
+    """The regular operation of a special operation with an identifier."""
+    return Operation(
+        special_operation.name,
+        special_operation.return_type,
+        special_operation.parameters,
+        special_operation.extended_attributes,
+    )
 
 
 def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interface]:
@@ -171,8 +346,17 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
         return None
     attributes = [attribute for attribute in interface.regular_attributes if is_member_implemented_in_rust(attribute)]
     operations = [operation for operation in interface.regular_operations if is_member_implemented_in_rust(operation)]
+    # NB: The Rust bindings write the regular operation of a special operation with an identifier as any other.
+    operations.extend(
+        special_operation_as_operation(special_operation)
+        for special_operation in named_special_operations(interface)
+        if is_member_implemented_in_rust(special_operation)
+    )
+    static_operations = [
+        operation for operation in interface.static_operations if is_member_implemented_in_rust(operation)
+    ]
     stringifier = interface.stringifier if is_stringifier_implemented_in_rust(interface) else None
-    if not attributes and not operations and stringifier is None:
+    if not attributes and not operations and not static_operations and stringifier is None:
         return None
 
     def without_implemented_in(member):
@@ -190,7 +374,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
         regular_attributes=[without_implemented_in(attribute) for attribute in attributes],
         static_attributes=[],
         regular_operations=[without_implemented_in(operation) for operation in operations],
-        static_operations=[],
+        static_operations=[without_implemented_in(operation) for operation in static_operations],
         constructors=[],
         stringifier=without_implemented_in(stringifier) if stringifier is not None else None,
         iterable=None,
@@ -207,7 +391,7 @@ def rust_implemented_members(interface: Optional[Interface]) -> Optional[Interfa
 
 # The interfaces implemented in C++ that an interface implemented in Rust can inherit from
 # (Libraries/LibWeb/Bindings/RustEventTarget.h).
-CPP_PARENT_INTERFACES = ("EventTarget", "Event", "MouseEvent")
+CPP_PARENT_INTERFACES = ("EventTarget", "Event", "UIEvent")
 
 
 def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[Interface]:
@@ -217,6 +401,41 @@ def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[I
     while ancestor is not None and is_implemented_in_rust(ancestor):
         ancestor = context.interfaces.get(ancestor.parent_name)
     return ancestor
+
+
+# The interfaces implemented in C++, other than those of nodes, ranges and event targets, whose Rust bindings hold the
+# nodes they receive and return as DomNode handles, see dom_node_handles(): the maps and collections of nodes, and the
+# internals of an element.
+NODE_HANDLE_INTERFACES = {"ElementInternals", "HTMLCollection", "NamedNodeMap"}
+
+
+def holds_dom_node_handles(interface: Interface, context: GenerationContext) -> bool:
+    """Whether the Rust bindings of the members of an interface implemented in C++ hold the nodes they receive and
+    return as DomNode handles, and its ranges as DomRange handles, see dom_node_handles()."""
+    return (
+        node_class_name(interface, context) is not None
+        or range_interface_name(interface, context) is not None
+        or interface.name == "EventTarget"
+        or global_scope_event_target_flag(interface) is not None
+        or interface.name in NODE_HANDLE_INTERFACES
+    )
+
+
+def wrapper_host_class_checks_this(interface: Interface, context: GenerationContext) -> bool:
+    """Whether the Rust bindings of the members of an interface implemented in C++ that are [ImplementedIn=Rust] check
+    their this value against the host class of the interface's wrappers, without calling into C++: only a wrapper of an
+    object of the interface has that host class or one that derives from it, the host class of the wrappers of an
+    interface that inherits from it, and its object is no global object or node or range, whose members check their
+    this value as they do on every interface of their kind."""
+    return (
+        not is_implemented_in_rust(interface)
+        and rust_implemented_members(interface) is not None
+        and "Global" not in interface.extended_attributes
+        and global_scope_event_target_flag(interface) is None
+        and interface.name != "EventTarget"
+        and node_class_name(interface, context) is None
+        and range_interface_name(interface, context) is None
+    )
 
 
 def node_class_name(interface: Optional[Interface], context: GenerationContext) -> Optional[str]:
@@ -310,13 +529,20 @@ def rust_interface(idl_type: IDLType, context: GenerationContext) -> Optional[In
     return interface if is_implemented_in_rust(interface) else None
 
 
+# NB: The modules of the IDL files whose names title_case_to_snake_case() cannot split into their words.
+RUST_MODULE_NAMES = {
+    "HTMLIFrameElement": "html_iframe_element",
+}
+
+
 def rust_module_path(idl_path: Path) -> str:
     """The Rust module of the hand-written definitions of an IDL file, which follows from its path:
     Encoding/TextEncoder.idl names crate::encoding::text_encoder."""
     parts = idl_path.parts
     namespace = parts[parts.index("LibWeb") + 1]
     module = "webidl" if namespace == "WebIDL" else title_case_to_snake_case(namespace)
-    return f"crate::{module}::{title_case_to_snake_case(idl_path.stem)}"
+    stem = RUST_MODULE_NAMES.get(idl_path.stem, title_case_to_snake_case(idl_path.stem))
+    return f"crate::{module}::{stem}"
 
 
 def cpp_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
@@ -382,9 +608,41 @@ def rust_any_interface_path(interface: Interface) -> str:
     return f"{rust_module_path(interface.path)}::Any{interface.name}"
 
 
+# The module of the generated Rust bindings that defines the types of the enumerations, the dictionaries and the unions
+# that rust_definition_is_generated() says the bindings define themselves.
+GENERATED_DEFINITIONS_MODULE = "crate::bindings::generated::definitions"
+
+
+# Whether the bindings being written are those of a member whose steps are C++, see cpp_steps_types().
+_holds_cpp_steps_types = False
+
+
+@contextmanager
+def cpp_steps_types() -> Iterator[None]:
+    """Within this, the Rust types of enumerations, dictionaries and unions are those that the bindings define
+    themselves, in GENERATED_DEFINITIONS_MODULE, which the bindings of the members whose steps are C++ convert the
+    arguments to: no other Rust code uses them, and they follow the IDL exactly, as the slots that hand their values to
+    the C++ steps do, see rust_cpp_steps.py."""
+    global _holds_cpp_steps_types
+    previous = _holds_cpp_steps_types
+    _holds_cpp_steps_types = True
+    try:
+        yield
+    finally:
+        _holds_cpp_steps_types = previous
+
+
+def rust_definition_is_generated() -> bool:
+    """Whether the Rust bindings define the types of enumerations, dictionaries and unions themselves, see
+    cpp_steps_types()."""
+    return _holds_cpp_steps_types
+
+
 def rust_dictionary_path(dictionary: Dictionary, context: GenerationContext) -> str:
     """The Rust path of the struct of a dictionary, which is in the module of the IDL file that defines the
     dictionary: crate::encoding::text_encoder::TextEncoderEncodeIntoResult."""
+    if rust_definition_is_generated():
+        return f"{GENERATED_DEFINITIONS_MODULE}::{dictionary.name}"
     for module in context.modules:
         if any(defined.name == dictionary.name for defined in module.dictionaries):
             return f"{rust_module_path(module.path)}::{dictionary.name}"
@@ -522,10 +780,15 @@ def is_named_union(idl_type: IDLType, context: GenerationContext) -> bool:
     )
 
 
-def rust_union_variant(member_type: IDLType) -> str:
+def rust_union_variant(member_type: IDLType, context: Optional[GenerationContext] = None) -> str:
     """The variant of a member of a union in the enum of the union, which has the type name of the member, such as
     DOMString or UnrestrictedDouble. A union has at most one sequence type and one record type, whose variants are
-    Sequence and Record."""
+    Sequence and Record. Given the context, a member union that the bindings runtime has a type for has the name of
+    that type, BufferSource, as the conversion of the union names it."""
+    if context is not None:
+        runtime_type = runtime_union_type(member_type, context)
+        if runtime_type is not None:
+            return runtime_type
     if isinstance(member_type, IDLParameterizedType) and member_type.name == "sequence":
         return "Sequence"
     if isinstance(member_type, IDLParameterizedType) and member_type.name == "record":
@@ -536,6 +799,8 @@ def rust_union_variant(member_type: IDLType) -> str:
 def rust_enumeration_path(enumeration: Enumeration, context: GenerationContext) -> str:
     """The Rust path of the enum of an enumeration, which is in the module of the IDL file that defines the
     enumeration: crate::web_gl::web_gl_rendering_context::WebGLPowerPreference."""
+    if rust_definition_is_generated():
+        return f"{GENERATED_DEFINITIONS_MODULE}::{enumeration.name}"
     return f"{rust_module_path(enumeration.path)}::{enumeration.name}"
 
 
@@ -544,7 +809,11 @@ def rust_enumeration_variant(value: str, enumeration: Enumeration) -> str:
     way."""
     variant = string_to_cpp_enum_name(value)
     is_plain = value.isascii() and value.isprintable() and '"' not in value and "\\" not in value
-    if not is_plain or not re.fullmatch(r"(?:[A-Z]|_[0-9])[A-Za-z0-9]*", variant) or variant == "Self":
+    if (
+        not is_plain
+        or not re.fullmatch(r"(?:[A-Z]|_[0-9])[A-Za-z0-9]*(?:_[A-Z0-9][A-Za-z0-9]*)*", variant)
+        or variant == "Self"
+    ):
         raise UnsupportedByRustBindings(
             f"The value {value!r} of the enumeration {enumeration.name} has no name that the Rust bindings can give "
             "its variant"
@@ -562,11 +831,15 @@ def rust_union_path(idl_type: IDLUnionType, context: GenerationContext, what: st
         raise UnsupportedByRustBindings(f"{what} has the union type {idl_type}, which the typedefs {names} all name")
     if not names:
         type_name = idl_type_name(idl_type.without_nullable(), what, context)
+        if rust_definition_is_generated():
+            return f"{GENERATED_DEFINITIONS_MODULE}::{type_name}"
         if type_name in SHARED_UNNAMED_UNIONS:
             return f"{SHARED_UNNAMED_UNIONS[type_name]}::{type_name}"
         idl_path = unnamed_union_idl_path(idl_type, context, what)
         return f"{rust_module_path(idl_path)}::{type_name}"
     name = names[0]
+    if rust_definition_is_generated():
+        return f"{GENERATED_DEFINITIONS_MODULE}::{name}"
     for module in context.modules:
         if any(typedef.name == name for typedef in module.typedefs):
             return f"{rust_module_path(module.path)}::{name}"
@@ -599,11 +872,12 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
             return f"Vec<({rust_type(key_type, context, what)}, {rust_type(value_type, context, what)})>"
         raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the Rust bindings do not convert yet")
     if "FlyString" in idl_type.extended_attributes:
+        if name != "DOMString":
+            raise UnsupportedByRustBindings(f"{what} is [FlyString], which only a DOMString may be")
         # NB: A [FlyString] string that the implementation returns converts through the VM's cache of JS strings for
-        #     interned strings, as in the C++ bindings.
-        if name != "DOMString" or not is_result:
-            raise UnsupportedByRustBindings(f"{what} is [FlyString], which only a DOMString result may be")
-        return "Utf16FlyString"
+        #     interned strings, as in the C++ bindings. One that it receives is a string like any other, which C++
+        #     interns where it keeps it.
+        return "Utf16FlyString" if is_result else "Utf16String"
     if name in PLAIN_DATA_TYPES:
         return PLAIN_DATA_TYPES[name]
     if name == "any":
@@ -621,7 +895,10 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
         if is_result:
             return "Gc<FunctionObject>"
         return "PromiseCallbackFunction" if is_promise_type(callback_function.return_type) else "CallbackFunction"
-    if is_callback_interface(idl_type, context) and not is_result:
+    if is_callback_interface(idl_type, context):
+        # NB: A callback interface value that the implementation returns is the object that it represents.
+        if is_result:
+            return "Gc<Object>"
         return callback_interface_rust_type()
     interface = rust_interface(idl_type, context)
     if interface is not None:
@@ -633,8 +910,6 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
     if dom_node_interface(idl_type, context) is not None:
         return "DomNode"
     if dom_range_interface(idl_type, context) is not None:
-        if is_result:
-            raise UnsupportedByRustBindings(f"{idl_type} is a range, which the Rust bindings do not return")
         return "DomRange"
     if (
         is_window_proxy(idl_type)
@@ -705,11 +980,11 @@ def holds_cells(
 
 
 def is_sequence_of_cells(idl_type: IDLType, context: GenerationContext) -> bool:
-    """Whether the type is a sequence whose elements are or can hold cells, which the bindings gather in a MarkedVec
-    for a parameter."""
+    """Whether the type is a sequence, or a frozen array, whose elements are or can hold cells, which the bindings
+    gather in a MarkedVec for a parameter or the value of an attribute setter."""
     return (
         isinstance(idl_type, IDLParameterizedType)
-        and idl_type.name == "sequence"
+        and idl_type.name in ("sequence", "FrozenArray")
         and not idl_type.nullable
         and holds_cells(idl_type.parameters[0], context)
     )
@@ -752,6 +1027,10 @@ def dictionary_holds_sequence_of_cells(
             member_dictionary, context, enclosing_dictionary_names | {dictionary.name}
         )
 
+    # NB: The struct of a dictionary holds that of the dictionary it inherits from, with its lifetime.
+    parent = context.dictionaries.get(dictionary.parent_name) if dictionary.parent_name else None
+    if parent is not None and dictionary_holds_sequence_of_cells(parent, context, enclosing_dictionary_names):
+        return True
     return any(
         is_sequence_of_cells(member.type, context)
         or union_holds_sequence_of_cells(member.type, context)

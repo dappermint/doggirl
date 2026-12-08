@@ -1613,15 +1613,6 @@ impl RuntimeFunctions for Runtime {
         control::iterator_close_slow_path(vm, pc, instruction, values)
     }
 
-    fn iterator_next(
-        vm: &Vm,
-        pc: u32,
-        _instruction: &op::IteratorNext,
-        values: &mut op::IteratorNextValues,
-    ) -> SlowPathControl {
-        control::iterator_next_slow_path(vm, pc, values)
-    }
-
     fn iterator_step(
         vm: &Vm,
         pc: u32,
@@ -1701,15 +1692,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::GetCompletionFieldsValues,
     ) -> SlowPathControl {
         control::get_completion_fields(vm, pc, values)
-    }
-
-    fn set_completion_type(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::SetCompletionType,
-        values: &mut op::SetCompletionTypeValues,
-    ) -> SlowPathControl {
-        control::set_completion_type(vm, pc, instruction, values)
     }
 
     fn debugger(vm: &Vm, pc: u32, _instruction: &op::Debugger, _values: &mut op::DebuggerValues) -> SlowPathControl {

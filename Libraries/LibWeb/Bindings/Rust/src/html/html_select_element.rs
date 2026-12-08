@@ -7,6 +7,7 @@
 //! The members of HTMLSelectElement that are implemented in Rust,
 //! https://html.spec.whatwg.org/multipage/form-elements.html#htmlselectelement
 
+pub(crate) use super::autocomplete_element::{autocomplete, set_autocomplete};
 use ak::Utf16String;
 use libweb_rust::dom::bindings::{self as dom_bindings, CollectionFilter, OptionsAddBefore, OptionsException};
 use libweb_rust::dom::node::NodeCell;
@@ -117,6 +118,12 @@ pub(crate) fn length(this: &DomNode, _: &mut CallContext) -> WebIdlResult<u32> {
 pub(crate) fn set_length(this: &DomNode, _: &mut CallContext, value: u32) -> WebIdlResult<()> {
     // SAFETY: The node is a live select element, and the bindings run on the main thread.
     unsafe { dom_bindings::set_select_length(this.cell(), value) }.map_err(options_exception)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
+pub(crate) fn item(this: &DomNode, _: &mut CallContext, index: u32) -> WebIdlResult<Option<DomNode>> {
+    // SAFETY: The node is a live select element, and the bindings run on the main thread.
+    Ok(unsafe { dom_bindings::select_item(this.cell(), index) }.map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-nameditem

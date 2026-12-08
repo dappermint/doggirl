@@ -18,8 +18,7 @@ namespace Web::SVG {
 class SVGImageElement final
     : public SVGGraphicsElement
     , public SVGURIReferenceMixin<SupportsXLinkHref::Yes>
-    , public Layout::ImageProvider
-    , public HTML::DecodedImageData::Client {
+    , public Layout::ImageProvider {
     WEB_WRAPPABLE(SVGImageElement, SVGGraphicsElement);
 
 public:
@@ -56,19 +55,27 @@ protected:
 
     void process_the_url(Optional<Utf16String> const& href);
     void fetch_the_document(URL::URL const& url);
+    void fire_event_for_fetch(u64 fetch_id, Utf16FlyString const& event_name);
     void abandon_the_current_fetch();
 
 private:
     virtual void finalize() override;
 
-    virtual void decoded_image_data_did_update() override;
-    virtual bool decoded_image_data_may_be_rendered() const override { return has_layout_box(); }
+    // ^Layout::ImageProvider
+    virtual DOM::Element const* element_showing_image() const override { return this; }
 
     Optional<URL::URL> m_href;
 
     GC::Ptr<HTML::SharedResourceRequest> m_resource_request;
     Optional<DOM::DocumentLoadEventDelayer> m_load_event_delayer;
     u64 m_current_fetch_id { 0 };
+
+    struct PendingEvent {
+        u64 fetch_id { 0 };
+        Utf16FlyString event_name;
+    };
+    Optional<PendingEvent> m_pending_event;
+    u64 m_current_event_task_id { 0 };
     GC::Ptr<SVGAnimatedPreserveAspectRatio> m_preserve_aspect_ratio;
 };
 

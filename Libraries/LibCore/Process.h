@@ -20,6 +20,7 @@
 #include <AK/Vector.h>
 #include <LibCore/Export.h>
 #include <LibCore/File.h>
+#include <LibCore/InheritedHandles.h>
 
 #if defined(AK_OS_WINDOWS)
 #    include <AK/AtomicRefCounted.h>
@@ -29,6 +30,7 @@
 
 namespace Core {
 
+#if !defined(AK_OS_WINDOWS)
 namespace FileAction {
 
 struct OpenFile {
@@ -48,6 +50,7 @@ struct DupFd {
 };
 
 }
+#endif
 
 #if defined(AK_OS_WINDOWS)
 // The files that a sandbox lets a process read. The sandbox may keep the process from opening anything by name, and
@@ -58,7 +61,7 @@ public:
 
     // Opens the file or directory at the path, if the process may read it. The handle belongs to this process, and
     // allows what was asked for and nothing else.
-    virtual ErrorOr<int> open(StringView path, AccessBroker::File) const = 0;
+    virtual ErrorOr<Handle> open(StringView path, AccessBroker::File) const = 0;
 };
 #endif
 
@@ -93,6 +96,40 @@ public:
 #endif
 };
 
+class StandardStream {
+public:
+    enum class Kind : u8 {
+        Inherited,
+        NullDevice,
+        Handle,
+    };
+
+    StandardStream() = default;
+
+    static StandardStream inherited() { return {}; }
+    static StandardStream null_device() { return StandardStream { Kind::NullDevice, nullptr }; }
+    static StandardStream handle(Handle const& handle) { return StandardStream { Kind::Handle, &handle }; }
+    static StandardStream handle(Handle&&) = delete;
+
+    Kind kind() const { return m_kind; }
+    bool is_inherited() const { return m_kind == Kind::Inherited; }
+    Handle const& given_handle() const
+    {
+        VERIFY(m_kind == Kind::Handle);
+        return *m_handle;
+    }
+
+private:
+    StandardStream(Kind kind, Handle const* handle)
+        : m_kind(kind)
+        , m_handle(handle)
+    {
+    }
+
+    Kind m_kind { Kind::Inherited };
+    Handle const* m_handle { nullptr };
+};
+
 struct ProcessSpawnOptions {
     StringView name {};
     ByteString executable {};
@@ -113,8 +150,15 @@ struct ProcessSpawnOptions {
     // process.
     Optional<Vector<ByteString>> environment {};
 
+    StandardStream standard_input {};
+    StandardStream standard_output {};
+    StandardStream standard_error {};
+    Vector<InheritedHandle> inherited_handles {};
+
+#if !defined(AK_OS_WINDOWS)
     using FileActionType = Variant<FileAction::OpenFile, FileAction::CloseFile, FileAction::DupFd>;
     Vector<FileActionType> file_actions {};
+#endif
 
     // Where the system confines a process from outside, the sandbox to start this one in.
     RefPtr<ProcessLaunchSandbox> sandbox {};
@@ -141,13 +185,19 @@ public:
         Graceful,
         Forceful,
     };
+#if !defined(AK_OS_WINDOWS)
     static ErrorOr<void> terminate_process(pid_t, TerminationMode);
+#endif
 
     static void wait_for_debugger_and_break();
     static ErrorOr<bool> is_being_debugged();
 
     pid_t pid() const;
+#if defined(AK_OS_WINDOWS)
+    Handle const& handle() const { return m_handle; }
+#endif
 
+    ErrorOr<void> terminate(TerminationMode) const;
     ErrorOr<int> wait_for_termination() const;
 
 private:
@@ -159,12 +209,12 @@ private:
 
     pid_t m_pid;
 #else
-    Process(void* handle = 0)
-        : m_handle(handle)
+    explicit Process(Handle handle)
+        : m_handle(move(handle))
     {
     }
 
-    void* m_handle;
+    Handle m_handle;
 #endif
 };
 

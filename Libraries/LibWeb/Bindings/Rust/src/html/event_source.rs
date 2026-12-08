@@ -19,7 +19,7 @@ use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{BasicParseOptions, RustUrl, Url, basic_parse};
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::environment_settings_object::relevant_settings_object;
+use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, queue_a_task};
@@ -37,9 +37,13 @@ unsafe extern "C" {
         url: *const RustUrl,
         use_credentials: bool,
     ) -> *mut c_void;
-    fn web_html_event_source_fetch(realm: *mut c_void, request: *mut c_void, event_source: *mut c_void) -> *mut c_void;
+    fn web_html_event_source_fetch(
+        settings_object: *mut c_void,
+        request: *mut c_void,
+        event_source: *mut c_void,
+    ) -> *mut c_void;
     fn web_html_event_source_incrementally_read_body(
-        realm: *mut c_void,
+        settings_object: *mut c_void,
         response: *mut c_void,
         event_source: *mut c_void,
     );
@@ -280,10 +284,10 @@ impl EventSource {
     }
 
     fn fetch(this: Ref<Self>, request: &CppRequest) {
-        // SAFETY: The realm, the request and this are live, and LibWeb returns a live fetch controller.
+        // SAFETY: The settings object, the request and this are live, and LibWeb returns a live fetch controller.
         let fetch_controller = unsafe {
             CppFetchController::from_raw(web_html_event_source_fetch(
-                this.realm.as_ptr().cast(),
+                settings_object_of_realm(Vm::of_this_thread(), this.realm).as_ptr(),
                 request.as_ptr(),
                 cell_into_abi(this),
             ))
@@ -343,10 +347,10 @@ impl EventSource {
             this.event_type.borrow_mut().clear();
             *this.last_event_id_buffer.borrow_mut() = this.last_event_id.borrow().clone();
 
-            // SAFETY: The realm, the response and this are live.
+            // SAFETY: The settings object, the response and this are live.
             unsafe {
                 web_html_event_source_incrementally_read_body(
-                    this.realm.as_ptr().cast(),
+                    settings_object_of_realm(vm, this.realm).as_ptr(),
                     response.as_ptr(),
                     cell_into_abi(this),
                 );

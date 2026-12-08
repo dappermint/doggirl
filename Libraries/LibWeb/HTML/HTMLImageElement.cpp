@@ -59,7 +59,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLImageElement) == 608);
+static_assert(sizeof(HTMLImageElement) == 416);
 #endif
 
 // NB: The steps of an image that finished loading run as a task of their own, in the order the images finished. An image
@@ -96,7 +96,7 @@ void HTMLImageElement::record_box_kind()
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
@@ -261,6 +261,7 @@ static ReferrerPolicy::ReferrerPolicy referrer_policy_attribute_state(Optional<U
     return ReferrerPolicy::from_string(value.value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
 }
 
+// NB: own_attribute_change_step_names lists every name this acts on.
 void HTMLImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     Base::attribute_changed(name, old_value, value, namespace_);
@@ -370,11 +371,26 @@ void HTMLImageElement::update_alt_text_shadow_tree()
     }
 
     if (!m_alt_text_node) {
-        create_alt_text_shadow_tree();
+        // OPTIMIZATION: Only a connected image is rendered, so one that is not connected gets its alternative text as
+        //               it is prepared for style computation once it connects. An image that the parser or a script
+        //               gives an alt attribute before a src attribute, which makes it pending, never needs it then.
+        if (is_connected())
+            create_alt_text_shadow_tree();
         return;
     }
 
     m_alt_text_node->set_data(alt_text);
+}
+
+bool HTMLImageElement::needs_preparation_for_style_computation() const
+{
+    return !m_alt_text_node && renders_as_alt_text() && !alt().is_empty();
+}
+
+void HTMLImageElement::prepare_for_style_computation()
+{
+    if (needs_preparation_for_style_computation())
+        create_alt_text_shadow_tree();
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#img-dimensions
@@ -477,8 +493,8 @@ CSSPixelSize HTMLImageElement::density_corrected_natural_width_and_height() cons
     // 2. Let dimensions be img's current request's preferred density-corrected dimensions.
     auto const& dimensions = m_current_request->preferred_density_corrected_dimensions();
 
-    // 3. If dimensions is not null, then set dimensions's width to dimensions's width divided by density, set
-    //    dimensions's height to dimensions's height divided by density, and return dimensions.
+    // 3. If dimensions is not null, then return a struct with its width set to dimensions's width divided by density
+    //    and its height set to dimensions's height divided by density.
     if (dimensions.has_value())
         return { CSSPixels::nearest_value_for(dimensions->width() / density), CSSPixels::nearest_value_for(dimensions->height() / density) };
 
@@ -580,14 +596,6 @@ Utf16String HTMLImageElement::current_src() const
 }
 
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
-GC::Ref<WebIDL::Promise> HTMLImageElement::decode() const
-{
-    auto promise = WebIDL::create_promise_for(*this);
-    decode(promise);
-    return promise;
-}
-
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode
 void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
 {
     // 1. Let promise be a new promise.
@@ -595,7 +603,8 @@ void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
     // 2. Queue a microtask to perform the following steps:
     queue_a_microtask(&document(), GC::create_function(GC::Heap::the(), GC::captures(*this, promise), [](auto& self, auto& promise) {
         // 1. Let global be this's relevant global object.
-        auto& global = relevant_global_object(self);
+        // NB: queue_global_task() takes the relevant settings object of global.
+        auto& global_settings_object = relevant_settings_object(self);
 
         auto reject_promise = GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise, Utf16String const& message) {
             auto exception = WebIDL::EncodingError::create(message);
@@ -603,14 +612,14 @@ void HTMLImageElement::decode(GC::Ref<WebIDL::Promise> promise) const
             WebIDL::reject_promise(promise, exception);
         });
 
-        auto queue_reject_task = GC::create_function(GC::Heap::the(), GC::captures(reject_promise, global), [](auto& reject_promise, auto& global, Utf16String const& message) {
-            queue_global_task(Task::Source::DOMManipulation, global, GC::create_function(GC::Heap::the(), GC::captures(reject_promise, message), [](auto& reject_promise, auto& message) {
+        auto queue_reject_task = GC::create_function(GC::Heap::the(), GC::captures(reject_promise, global_settings_object), [](auto& reject_promise, auto& global_settings_object, Utf16String const& message) {
+            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(reject_promise, message), [](auto& reject_promise, auto& message) {
                 reject_promise->function()(message);
             }));
         });
 
-        auto queue_resolve_task = GC::create_function(GC::Heap::the(), GC::captures(self, promise, global), [](auto& self, auto& promise, auto& global) {
-            queue_global_task(Task::Source::DOMManipulation, global, GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise) {
+        auto queue_resolve_task = GC::create_function(GC::Heap::the(), GC::captures(self, promise, global_settings_object), [](auto& self, auto& promise, auto& global_settings_object) {
+            queue_global_task(Task::Source::DOMManipulation, global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(self, promise), [](auto& self, auto& promise) {
                 HTML::TemporaryExecutionContext context(self.document().relevant_settings_object());
                 WebIDL::resolve_promise(promise);
             }));
@@ -798,6 +807,7 @@ Optional<ARIA::Role> HTMLImageElement::default_role() const
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
 void HTMLImageElement::update_the_image_data(bool restart_animations, bool maybe_omit_events)
 {
+    // NB: Step 2 waits for a fully active document, but dimension hints follow DOM changes right away.
     update_dimension_attribute_source(*this);
 
     // NB: This selects a source for the viewport as it is, so only another viewport is a change in the environment.
@@ -886,24 +896,23 @@ NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fet
     VERIFY(url_record.has_value());
 
     // Let request be the result of creating a potential-CORS request given urlString, "image", and the current state of
-    // the element's crossorigin content attribute.
+    // element's crossorigin content attribute.
     auto request = create_potential_CORS_request(*url_record, Fetch::Infrastructure::Request::Destination::Image, cors_setting());
 
-    // Set request's client to the element's node document's relevant settings object.
+    // Set request's client to element's node document's relevant settings object.
     request->set_client(document().relevant_settings_object().address());
 
-    // AD-HOC: The spec doesn't set an initiator type for img requests, so they would never report resource timing.
-    //         Spec PR: https://github.com/whatwg/html/pull/13101
+    // Set request's initiator type to "img".
     request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::IMG);
 
-    // If the element uses srcset or picture, set request's initiator to "imageset".
+    // If element uses srcset or picture, set request's initiator to "imageset".
     if (state.flags & DOM::RustFFI::IMAGE_CONTINUATION_INITIATOR_IS_IMAGESET)
         request->set_initiator(Fetch::Infrastructure::Request::Initiator::ImageSet);
 
-    // Set request's referrer policy to the current state of the element's referrerpolicy attribute.
+    // Set request's referrer policy to the current state of element's referrerpolicy attribute.
     request->set_referrer_policy(ReferrerPolicy::from_string(attribute(HTML::AttributeNames::referrerpolicy).value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString));
 
-    // Set request's priority to the current state of the element's fetchpriority attribute.
+    // Set request's priority to the current state of element's fetchpriority attribute.
     // FIXME: "React to changes in the environment" does not set the priority yet.
     if (continuation != DOM::RustFFI::ImageContinuation::FetchTheImageForEnvironment)
         request->set_priority(Fetch::Infrastructure::request_priority_from_string(attribute(HTML::AttributeNames::fetchpriority).value_or({})).value_or(Fetch::Infrastructure::Request::Priority::Auto));
@@ -964,8 +973,11 @@ void HTMLImageElement::rust_queue_image_continuation(DOM::Node* node, DOM::RustF
         return;
     case FetchTheImageForEnvironment: {
         auto request = image.create_image_fetch_request(continuation, *state);
-        image_request->add_callbacks(image.continuation(EnvironmentFetchFinished, *state), GC::create_function(GC::Heap::the(), GC::captures(image), [](auto& self) {
-            self.m_pending_request = nullptr;
+        image_request->add_callbacks(image.continuation(EnvironmentFetchFinished, *state), GC::create_function(GC::Heap::the(), GC::captures(image, GC::Ptr<ImageRequest> { image_request }), [](auto& self, auto& image_request) {
+            self.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(self, image_request), [](auto& self, auto& image_request) {
+                if (self.m_pending_request == image_request)
+                    self.m_pending_request = nullptr;
+            }));
         }));
         image_request->fetch_image(request);
         return;
@@ -1005,6 +1017,9 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         return 0;
     case CurrentPixelDensityIs:
         return static_cast<float>(number) == image.m_current_request->current_pixel_density();
+    case SetRequestCurrentPixelDensity:
+        request->set_current_pixel_density(static_cast<float>(number));
+        return 0;
     case RequestWasAborted:
         return request->was_aborted();
     case RequestIsAvailableOrFetching:
@@ -1197,7 +1212,11 @@ double HTMLImageElement::rust_image_step(DOM::Node* node, DOM::RustFFI::ImageSte
         as<HTMLImageElement>(*node).set_dimension_attribute_source(as_if<DOM::Element>(other));
         return 0;
     case DOM::RustFFI::ImageStep::DevicePixelRatio:
-        if (auto window = node->document().window())
+        // https://html.spec.whatwg.org/multipage/images.html#select-an-image-source-from-a-source-set
+        // 5. Let devicePixelRatio be 1.0.
+        // 6. If document is fully active, then set devicePixelRatio to the result of determining the device pixel ratio
+        //    for document.
+        if (auto window = node->document().window(); window && node->document().is_fully_active())
             return window->device_pixel_ratio();
         return 1.0;
     }
@@ -1227,13 +1246,6 @@ GC::Ptr<DecodedImageData> HTMLImageElement::decoded_image_data() const
     if (!m_current_request)
         return nullptr;
     return m_current_request->image_data();
-}
-
-void HTMLImageElement::decoded_image_data_did_update()
-{
-    // An SVG image works out its natural size again after it redraws itself or changes color scheme.
-    CSS::record_element_replaced_content_input(*this);
-    Painting::push_replaced_image_paint_facts(*this, *this);
 }
 
 bool HTMLImageElement::is_image_pending() const

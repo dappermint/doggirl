@@ -30,8 +30,8 @@ static ReportSubmission::Contents describe_report(CrashReportSubmission::Options
 
     contents.add_text("stack"sv, "stack_trace"sv, diagnostics.stack);
     contents.add_text("process"sv, "text"sv, diagnostics.header("Process"sv));
-    contents.add_build_information(diagnostics.header("Platform"sv), diagnostics.header("Architecture"sv),
-        diagnostics.header("Git commit"sv), diagnostics.header("Build configuration"sv));
+    contents.add_build_information(diagnostics.header("Browser"sv), diagnostics.header("Platform"sv),
+        diagnostics.header("Architecture"sv), diagnostics.header("Git commit"sv), diagnostics.header("Build configuration"sv));
     contents.add_text("cpp_compiler"sv, "text"sv, diagnostics.header("C++ compiler"sv));
     for (auto label : { "Verification failed"sv, "Assertion failed"sv, "Rust panic"sv }) {
         auto value = diagnostics.header(label);
@@ -41,9 +41,16 @@ static ReportSubmission::Contents describe_report(CrashReportSubmission::Options
         contents.add_text("failure_reason"sv, "text"sv, failure_reason);
         break;
     }
-    contents.add_text("signal"sv, "text"sv, diagnostics.signal.name);
-    if (diagnostics.signal.number.has_value())
-        contents.add("signal_number"sv, "number"sv, *diagnostics.signal.number);
+    if (diagnostics.exception.name.is_empty() || !diagnostics.signal.name.is_empty()) {
+        contents.add_text("signal"sv, "text"sv, diagnostics.signal.name);
+        if (diagnostics.signal.number.has_value())
+            contents.add("signal_number"sv, "number"sv, *diagnostics.signal.number);
+    }
+    if (!diagnostics.exception.name.is_empty()) {
+        contents.add_text("exception"sv, "text"sv, diagnostics.exception.name);
+        if (diagnostics.exception.code.has_value())
+            contents.add("exception_code"sv, "number"sv, *diagnostics.exception.code);
+    }
     contents.add_text("description"sv, "multiline"sv, options.description);
     contents.add_text("url"sv, "text"sv, options.url);
     contents.add_platform_features(text);

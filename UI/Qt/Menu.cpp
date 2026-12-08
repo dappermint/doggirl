@@ -7,25 +7,29 @@
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
-#include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
-#include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
 
 #include <QAction>
+#include <QActionGroup>
 #include <QCryptographicHash>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHash>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
+#include <QPainter>
 #include <QPointer>
 #include <QPushButton>
+#include <QSlider>
+#include <QStyle>
+#include <QStyleOptionMenuItem>
 #include <QTimer>
-#include <QToolButton>
 #include <QWidget>
 
 namespace Ladybird {
@@ -34,398 +38,48 @@ static constexpr auto DYNAMIC_HISTORY_MENU_ITEM_PROPERTY = "LadybirdDynamicHisto
 static constexpr auto HISTORY_NAVIGATION_SEPARATOR_PROPERTY = "LadybirdHistoryNavigationSeparator";
 static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 
-static void set_action_shortcuts(QAction&, ActionID);
-
-class ActionObserver final : public Action::Observer {
-public:
-    static NonnullOwnPtr<ActionObserver> create(Action& action, QAction& qaction, IncludeActionIcon include_action_icon)
-    {
-        return adopt_own(*new ActionObserver(action, qaction, include_action_icon));
-    }
-
-    virtual ~ActionObserver() override
-    {
-        QObject::disconnect(m_triggered_connection);
-        QObject::disconnect(m_destroyed_connection);
-    }
-
-    virtual void on_text_changed(Action& action) override
-    {
-        if (m_action)
-            m_action->setText(qstring_from_ak_string(action.text()));
-    }
-
-    virtual void on_tooltip_changed(Action& action) override
-    {
-        if (m_action)
-            m_action->setToolTip(qstring_from_ak_string(action.tooltip()));
-    }
-
-    virtual void on_enabled_state_changed(Action& action) override
-    {
-        if (m_action)
-            m_action->setEnabled(action.enabled());
-    }
-
-    virtual void on_visible_state_changed(Action& action) override
-    {
-        if (m_action) {
-            m_action->setVisible(action.visible());
-
-            for (auto* object : m_action->associatedObjects()) {
-                if (auto* tool_button = as_if<QToolButton>(object))
-                    tool_button->setVisible(action.visible());
-            }
-        }
-    }
-
-    virtual void on_engaged_state_changed(Action& action) override
-    {
-        if (m_include_action_icon == IncludeActionIcon::No)
-            return;
-
-        if (!m_action)
-            return;
-
-        switch (action.id()) {
-        case ActionID::ToggleVerticalTabsExpanded:
-            if (auto* parent = as_if<QWidget>(m_action->parent())) {
-                auto const& tab_settings = Application::settings().tab_settings();
-                auto icon = tab_settings.vertical_tabs_position == WebView::VerticalTabsPosition::Right ? ChromeIcon::SidebarRight : ChromeIcon::Sidebar;
-                m_action->setIcon(create_chrome_icon(icon, parent->palette()));
-            }
-            break;
-
-        case ActionID::ToggleBookmark:
-        case ActionID::ToggleBookmarkViaToolbar:
-            // A bookmarked page's star is filled in.
-            if (auto* parent = as_if<QWidget>(m_action->parent())) {
-                auto icon = action.engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star;
-                m_action->setIcon(create_chrome_icon(icon, parent->palette()));
-            }
-            break;
-
-        case ActionID::TranslatePage:
-            if (auto* parent = as_if<QWidget>(m_action->parent()))
-                m_action->setIcon(create_translate_icon(parent->palette(), action.engaged()));
-            break;
-
-        default:
-            break;
-        }
-    }
-
-    virtual void on_checked_state_changed(Action& action) override
-    {
-        if (m_action)
-            m_action->setChecked(action.checked());
-    }
-
-    // QAction has no busy state, so it's a property, and the buttons that show it learn of a change as of any other.
-    virtual void on_busy_state_changed(Action& action) override
-    {
-        if (!m_action || m_action->property(BUSY_ACTION_PROPERTY).toBool() == action.busy())
-            return;
-        m_action->setProperty(BUSY_ACTION_PROPERTY, action.busy());
-        Q_EMIT m_action->changed();
-    }
-
-    virtual void on_shortcut_hint_changed(Action& action) override
-    {
-        if (!m_action)
-            return;
-
-        auto hint = action.shortcut_hint();
-        set_action_shortcuts(*m_action, hint.value_or(action.id()));
-
-        // A hint leaves the window shortcut with the action that owns it.
-        m_action->setShortcutContext(hint.has_value() ? Qt::WidgetShortcut : Qt::WindowShortcut);
-    }
-
-private:
-    ActionObserver(Action& action, QAction& qaction, IncludeActionIcon include_action_icon)
-        : m_action(&qaction)
-        , m_include_action_icon(include_action_icon)
-    {
-        m_triggered_connection = QObject::connect(m_action, &QAction::triggered, [weak_action = action.make_weak_ptr()](bool checked) {
-            if (auto action = weak_action.strong_ref()) {
-                if (action->is_checkable())
-                    action->set_checked(checked);
-                action->activate();
-
-                if (first_is_one_of(action->id(), ActionID::BookmarkItem, ActionID::Reload, ActionID::ReloadBypassingCache)) {
-                    if (auto* active_tab = Application::the().active_tab())
-                        active_tab->view().setFocus();
-                }
-            }
-        });
-        m_destroyed_connection = QObject::connect(&qaction, &QObject::destroyed, [this, weak_action = action.make_weak_ptr()]() {
-            if (auto action = weak_action.strong_ref())
-                action->remove_observer(*this);
-        });
-    }
-
-    QPointer<QAction> m_action;
-    IncludeActionIcon m_include_action_icon { IncludeActionIcon::Yes };
-    QMetaObject::Connection m_triggered_connection;
-    QMetaObject::Connection m_destroyed_connection;
-};
-
-class MenuObserver final : public Menu::Observer {
-public:
-    static NonnullOwnPtr<MenuObserver> create(Menu& menu, QMenu& qmenu)
-    {
-        return adopt_own(*new MenuObserver(menu, qmenu));
-    }
-
-    virtual void on_visible_state_changed(Menu& menu) override
-    {
-        if (m_menu && m_menu->menuAction())
-            m_menu->menuAction()->setVisible(menu.visible());
-    }
-
-private:
-    MenuObserver(Menu& menu, QMenu& qmenu)
-        : m_menu(&qmenu)
-    {
-        QObject::connect(&qmenu, &QObject::destroyed, [this, weak_menu = menu.make_weak_ptr()]() {
-            if (auto menu = weak_menu.strong_ref())
-                menu->remove_observer(*this);
-        });
-    }
-
-    QPointer<QMenu> m_menu;
-};
-
-template<typename T>
-static void add_properties(QObject& object, T& menu_or_action)
+QAction* create_action(QObject& parent, StringView text, Function<void()> callback)
 {
-    for (auto const& [key, value] : menu_or_action.properties())
-        object.setProperty(key.to_byte_string().characters(), qstring_from_ak_string(value));
+    auto* action = new QAction(qstring_from_ak_string(text), &parent);
+    action->setShortcutVisibleInContextMenu(true);
+    if (callback) {
+        QObject::connect(action, &QAction::triggered, action, [callback = move(callback)] {
+            callback();
+        });
+    }
+    return action;
 }
 
-static void set_action_shortcuts(QAction& qaction, ActionID id)
+QAction* add_menu_action(QMenu& menu, StringView text, Function<void()> callback)
 {
-    qaction.setShortcuts({});
-
-    switch (id) {
-    case ActionID::NavigateBack:
-        qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Back));
-        break;
-    case ActionID::NavigateForward:
-        qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Forward));
-        break;
-    case ActionID::Reload:
-        qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::Key_R), QKeySequence(Qt::Key_F5) });
-        break;
-    case ActionID::ReloadBypassingCache:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_R), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R) });
-#else
-        qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R), QKeySequence(Qt::CTRL | Qt::Key_F5) });
-#endif
-        break;
-    case ActionID::ViewDownloads:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_L));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
-#endif
-        break;
-
-    case ActionID::Undo:
-        qaction.setShortcut(QKeySequence::StandardKey::Undo);
-        break;
-    case ActionID::Redo:
-        qaction.setShortcuts(QKeySequence::keyBindings(QKeySequence::StandardKey::Redo));
-        break;
-    case ActionID::CopySelection:
-        qaction.setShortcut(QKeySequence::StandardKey::Copy);
-        break;
-    case ActionID::CutSelection:
-        qaction.setShortcut(QKeySequence::StandardKey::Cut);
-        break;
-    case ActionID::Paste:
-        qaction.setShortcut(QKeySequence::StandardKey::Paste);
-        break;
-    case ActionID::PasteAndMatchStyle:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcuts({ QKeySequence(Qt::CTRL | Qt::ALT | Qt::SHIFT | Qt::Key_V), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V) });
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V));
-#endif
-        break;
-    case ActionID::SelectAll:
-        qaction.setShortcut(QKeySequence::StandardKey::SelectAll);
-        break;
-
-    case ActionID::ToggleBookmark:
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_D));
-        break;
-    case ActionID::ToggleBookmarksBar:
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
-        break;
-    case ActionID::ToggleVerticalTabsExpanded:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_S));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
-#endif
-        break;
-    case ActionID::AddBookmarkAllTabs:
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D));
-        break;
-    case ActionID::ViewHistory:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Y));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
-#endif
-        break;
-    case ActionID::ManageBookmarks:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_B));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
-#endif
-        break;
-    case ActionID::ClearBrowsingData:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backspace));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Delete));
-#endif
-        break;
-    case ActionID::OpenTaskManager:
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M));
-        break;
-    case ActionID::OpenSettingsPage:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence::StandardKey::Preferences);
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
-#endif
-        break;
-    case ActionID::ToggleDevTools:
-        qaction.setShortcuts({
-            QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I),
-            QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C),
-            QKeySequence(Qt::Key_F12),
-        });
-        break;
-    case ActionID::ViewSource:
-#if defined(AK_OS_MACOS)
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_U));
-#else
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_U));
-#endif
-        break;
-
-    case ActionID::ZoomIn: {
-        auto zoom_in_shortcuts = QKeySequence::keyBindings(QKeySequence::StandardKey::ZoomIn);
-        auto secondary_zoom_in_shortcut = QKeySequence(Qt::CTRL | Qt::Key_Equal);
-
-        if (!zoom_in_shortcuts.contains(secondary_zoom_in_shortcut))
-            zoom_in_shortcuts.append(move(secondary_zoom_in_shortcut));
-
-        qaction.setShortcuts(zoom_in_shortcuts);
-        break;
-    }
-    case ActionID::ZoomOut:
-        qaction.setShortcut(QKeySequence::StandardKey::ZoomOut);
-        break;
-    case ActionID::ResetZoom:
-        qaction.setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
-        break;
-
-    default:
-        break;
-    }
+    auto* action = create_action(menu, text, move(callback));
+    menu.addAction(action);
+    return action;
 }
 
-static Action::Observer& initialize_native_control(Action& action, QAction& qaction, QPalette const& palette, IncludeActionIcon include_action_icon)
+QAction* add_checkable_menu_action(QMenu& menu, StringView text, Function<void(bool)> callback, QActionGroup* group)
 {
-    static constexpr int const MENU_ICON_SIZE = 16;
-
-    switch (action.id()) {
-    case ActionID::NavigateBack:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_chrome_icon(ChromeIcon::Back, palette));
-        break;
-    case ActionID::NavigateForward:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_chrome_icon(ChromeIcon::Forward, palette));
-        break;
-    case ActionID::Reload:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_chrome_icon(ChromeIcon::Reload, palette));
-        break;
-    case ActionID::ViewDownloads:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_chrome_icon(ChromeIcon::Download, palette));
-        break;
-    case ActionID::ToggleBookmark:
-    case ActionID::ToggleBookmarkViaToolbar:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_chrome_icon(action.engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star, palette));
-        break;
-    case ActionID::TranslatePage:
-        if (include_action_icon == IncludeActionIcon::Yes)
-            qaction.setIcon(create_translate_icon(palette, action.engaged()));
-        break;
-    case ActionID::BookmarkItem:
-        if (auto icon = action.png_icon(); icon.has_value())
-            qaction.setIcon(favicon_from_png(icon->bytes(), MENU_ICON_SIZE));
-        else
-            qaction.setIcon(create_chrome_icon(ChromeIcon::Globe, palette));
-        break;
-    default:
-        break;
-    }
-
-    qaction.setShortcutVisibleInContextMenu(true);
-
-    if (action.is_checkable())
-        qaction.setCheckable(true);
-
-    auto observer = ActionObserver::create(action, qaction, include_action_icon);
-    auto& observer_reference = *observer;
-    action.add_observer(move(observer));
-    add_properties(qaction, action);
-    return observer_reference;
+    auto* action = add_menu_action(menu, text);
+    action->setCheckable(true);
+    if (group)
+        group->addAction(action);
+    QObject::connect(action, &QAction::triggered, action, [callback = move(callback)](bool checked) {
+        callback(checked);
+    });
+    return action;
 }
 
-static void add_items_to_menu(QMenu& qmenu, Menu& menu)
+void set_shortcut_hint(QAction& action, QAction const& shortcut_owner)
 {
-    for (auto& menu_item : menu.items()) {
-        menu_item.visit(
-            [&](NonnullRefPtr<Action>& action) {
-                auto* qaction = create_application_action(qmenu, action, IncludeActionIcon::No);
-                qmenu.addAction(qaction);
-            },
-            [&](NonnullRefPtr<Menu> const& submenu) {
-                auto* qsubmenu = create_application_menu(qmenu, submenu);
-
-                if (submenu->render_group_icon())
-                    qsubmenu->setIcon(create_chrome_icon(ChromeIcon::Folder, qmenu.palette()));
-
-                qmenu.addMenu(qsubmenu);
-            },
-            [&](Separator) {
-                qmenu.addSeparator();
-            });
-    }
-
-#if defined(AK_OS_MACOS)
-    enable_menu_icons(qmenu);
-#endif
+    action.setShortcuts(shortcut_owner.shortcuts());
+    action.setShortcutContext(Qt::WidgetShortcut);
 }
 
 static QAction* create_session_history_traversal_menu_action(QMenu& menu, RemoteView::SessionHistoryTraversalMenuItem const& item)
 {
     static constexpr int const MENU_ICON_SIZE = 16;
 
-    auto* action = new QAction(qstring_from_ak_string(item.title), &menu);
+    auto* action = new QAction(escape_ampersands(qstring_from_ak_string(item.title)), &menu);
     action->setToolTip(qstring_from_ak_string(item.url));
     if (item.favicon_png.has_value())
         action->setIcon(favicon_from_png(item.favicon_png->bytes(), MENU_ICON_SIZE));
@@ -457,15 +111,6 @@ void populate_session_history_traversal_menu(QMenu& menu, WebContentView& view, 
     append_session_history_traversal_menu_items(menu, view, direction);
 }
 
-QMenu* create_application_menu(QWidget& parent, Menu& menu)
-{
-    auto* application_menu = new QMenu(qstring_from_ak_string(menu.title()), &parent);
-    menu.add_observer(MenuObserver::create(menu, *application_menu));
-    add_properties(*application_menu, menu);
-    add_items_to_menu(*application_menu, menu);
-    return application_menu;
-}
-
 // NB: Qt deletes the native items of a menu's actions when they are removed from it, but not when the menu is
 //     destroyed. So the actions are removed from the menu and its submenus first.
 static void remove_actions(QMenu& menu)
@@ -483,36 +128,25 @@ void delete_menu_later(QMenu& menu)
     menu.deleteLater();
 }
 
-QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu)
+QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QMenu& menu)
 {
     // NB: A menu is kept until another is shown in its place, as Cocoa delivers a native menu's choice through queued
     //     events after the menu closes.
     if (shown_menu)
         delete_menu_later(*shown_menu);
-    shown_menu = create_application_menu(parent, menu);
+    shown_menu = &menu;
     return *shown_menu;
 }
 
-void execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu, QPoint const& global_position)
+void execute_context_menu_later(QPointer<QMenu>& shown_menu, QMenu& menu, QPoint const& global_position)
 {
-    auto& context_menu = replace_context_menu(shown_menu, parent, menu);
+    auto& context_menu = replace_context_menu(shown_menu, menu);
 
     // NB: Showing a menu runs a nested event loop, which may destroy whatever asked for the menu. So it runs with
     //     nothing of the caller's on the stack.
     QTimer::singleShot(0, &context_menu, [&context_menu, global_position] {
         execute_context_menu(context_menu, global_position);
     });
-}
-
-void repopulate_application_menu(QMenu& menu, Menu& source)
-{
-    // NB: A submenu's action belongs to the submenu, so clearing the menu only removes it.
-    for (auto* action : menu.actions()) {
-        if (auto* submenu = action->menu())
-            delete_menu_later(*submenu);
-    }
-    menu.clear();
-    add_items_to_menu(menu, source);
 }
 
 static void insert_dynamic_history_action(QMenu& menu, QAction* before, QAction& action)
@@ -568,7 +202,7 @@ static void show_history_entry_in_action(QAction& action, QMenu& menu, QObject& 
     static constexpr int const MENU_ICON_SIZE = 16;
 
     auto title = entry.title.has_value() && !entry.title->is_empty() ? *entry.title : entry.url;
-    action.setText(qstring_from_ak_string(title));
+    action.setText(escape_ampersands(qstring_from_ak_string(title)));
     action.setToolTip(qstring_from_ak_string(entry.url));
     if (entry.favicon_png.has_value())
         action.setIcon(history_menu_favicon(entry.favicon_png->bytes(), MENU_ICON_SIZE));
@@ -699,13 +333,6 @@ void update_history_menu(QMenu& menu, QObject* context, Vector<WebView::HistoryE
 #endif
 }
 
-QAction* create_application_action(QWidget& parent, Action& action, IncludeActionIcon include_action_icon)
-{
-    auto* qaction = new QAction(&parent);
-    initialize_native_control(action, *qaction, parent.palette(), include_action_icon);
-    return qaction;
-}
-
 // The menu's zoom row: its label like an item's, and the page's zoom level between buttons to zoom out and in.
 MenuZoomRow::MenuZoomRow(QMenu& menu, QAction& zoom_out, QAction& reset_zoom, QAction& zoom_in, QAction& zoom_level)
     : QWidgetAction(&menu)
@@ -753,22 +380,226 @@ void MenuZoomRow::update_style()
     m_zoom_in->setIcon(create_chrome_icon(ChromeIcon::NewTab, Theme::panel().body));
 }
 
-ActionBinding::ActionBinding(QWidget& parent, IncludeActionIcon include_action_icon)
-    : m_action(new QAction(&parent))
-    , m_include_action_icon(include_action_icon)
+static constexpr int PLAYBACK_SPEED_SLIDER_STEPS_PER_UNIT = 20;
+static_assert(PLAYBACK_SPEED_SLIDER_STEPS_PER_UNIT * PLAYBACK_SPEED_DRAG_STEP == 1);
+static constexpr int NORMAL_PLAYBACK_SPEED_SLIDER_VALUE = NORMAL_PLAYBACK_SPEED * PLAYBACK_SPEED_SLIDER_STEPS_PER_UNIT;
+static constexpr int PLAYBACK_SPEED_SLIDER_MINIMUM_WIDTH = 140;
+static constexpr int PLAYBACK_SPEED_ROW_SPACING = 8;
+
+static int playback_speed_slider_value(double playback_speed)
 {
+    return round_to<int>(playback_speed * PLAYBACK_SPEED_SLIDER_STEPS_PER_UNIT);
 }
 
-void ActionBinding::bind(Action& action)
+static double playback_speed_for_slider_value(int value)
 {
-    if (m_bound_action.ptr() == &action)
-        return;
-    if (auto bound_action = m_bound_action.strong_ref())
-        bound_action->remove_observer(*m_observer);
+    return static_cast<double>(value) / PLAYBACK_SPEED_SLIDER_STEPS_PER_UNIT;
+}
 
-    m_bound_action = action;
-    auto const& palette = static_cast<QWidget*>(m_action->parent())->palette();
-    m_observer = &initialize_native_control(action, *m_action, palette, m_include_action_icon);
+QString format_playback_speed(double playback_speed)
+{
+    return QString::number(playback_speed, 'f', 2) + QChar(0x00D7);
+}
+
+double playback_speed_after_key_step(double playback_speed, int direction)
+{
+    // From between two multiples of the key step, a key moves to the nearer one in its direction.
+    auto steps = playback_speed / PLAYBACK_SPEED_KEY_STEP;
+    auto target = direction > 0 ? floor(steps + 1e-9) + 1 : ceil(steps - 1e-9) - 1;
+    return clamp(target * PLAYBACK_SPEED_KEY_STEP, MINIMUM_PLAYBACK_SPEED, MAXIMUM_PLAYBACK_SPEED);
+}
+
+// QMenu draws no item for a widget action, so the row has the style draw one for it, with the speed as its shortcut
+// text. The slider then sits between the item's label and that text.
+class PlaybackSpeedRowWidget final : public QWidget {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    PlaybackSpeedRowWidget(QMenu& menu, QAction& action, double playback_speed)
+        : QWidget(&menu)
+        , m_menu(menu)
+        , m_action(action)
+        , m_slider(new QSlider(Qt::Horizontal, this))
+    {
+        // The speed is drawn in figures of one width, so it doesn't shift as it changes.
+        auto row_font = font();
+        row_font.setFeature(QFont::Tag("tnum"), 1);
+        setFont(row_font);
+
+        // The menu keeps the focus, so that Up and Down still move between its items.
+        m_slider->setFocusPolicy(Qt::NoFocus);
+        m_slider->setRange(playback_speed_slider_value(MINIMUM_PLAYBACK_SPEED), playback_speed_slider_value(MAXIMUM_PLAYBACK_SPEED));
+        m_slider->setValue(playback_speed_slider_value(playback_speed));
+        set_speed_text(playback_speed);
+
+        // A move without a button pressed stops at the first widget that doesn't track the mouse. Tracking it lets it
+        // reach the menu, which then makes this row its active item.
+        setMouseTracking(true);
+        m_slider->setMouseTracking(true);
+    }
+
+    QSlider& slider() { return *m_slider; }
+
+    static QString title() { return QStringLiteral("Speed"); }
+
+    void set_speed_text(double playback_speed)
+    {
+        m_speed_text = format_playback_speed(playback_speed);
+        update();
+    }
+
+    // Whether the pointer's distance on screen from the normal speed is near enough to snap to it.
+    bool is_near_normal_speed(int value) const
+    {
+        auto span = m_slider->width() - m_slider->style()->pixelMetric(QStyle::PM_SliderLength, nullptr, m_slider);
+        auto position = [&](int value) { return QStyle::sliderPositionFromValue(m_slider->minimum(), m_slider->maximum(), value, span); };
+        return abs(position(value) - position(NORMAL_PLAYBACK_SPEED_SLIDER_VALUE)) <= PLAYBACK_SPEED_SNAP_DISTANCE;
+    }
+
+    virtual QSize sizeHint() const override
+    {
+        auto option = menu_item_option();
+        auto const& metrics = option.fontMetrics;
+        auto contents_width = metrics.horizontalAdvance(title()) + PLAYBACK_SPEED_ROW_SPACING
+            + PLAYBACK_SPEED_SLIDER_MINIMUM_WIDTH + PLAYBACK_SPEED_ROW_SPACING + widest_speed_text_width();
+        return m_menu.style()->sizeFromContents(QStyle::CT_MenuItem, &option, { contents_width, metrics.height() }, &m_menu);
+    }
+
+protected:
+    virtual void paintEvent(QPaintEvent*) override
+    {
+        auto option = menu_item_option();
+        QPainter painter(this);
+        m_menu.style()->drawControl(QStyle::CE_MenuItem, &option, &painter, &m_menu);
+    }
+
+    virtual void resizeEvent(QResizeEvent*) override
+    {
+        auto option = menu_item_option();
+        auto text_rect = ChromeStyle::menu_item_text_rect(option);
+        auto left = text_rect.left() + option.fontMetrics.horizontalAdvance(title()) + PLAYBACK_SPEED_ROW_SPACING;
+        auto right = text_rect.right() + 1 - widest_speed_text_width() - PLAYBACK_SPEED_ROW_SPACING;
+        auto slider_height = m_slider->sizeHint().height();
+        m_slider->setGeometry(QStyle::visualRect(layoutDirection(), rect(), { left, (height() - slider_height) / 2, right - left, slider_height }));
+    }
+
+private:
+    QStyleOptionMenuItem menu_item_option() const
+    {
+        QStyleOptionMenuItem option;
+        option.initFrom(&m_menu);
+        option.rect = rect();
+        option.state = QStyle::State_None;
+        if (m_action.isEnabled())
+            option.state |= QStyle::State_Enabled;
+        if (m_menu.activeAction() == &m_action)
+            option.state |= QStyle::State_Selected;
+        option.menuItemType = QStyleOptionMenuItem::Normal;
+        option.checkType = QStyleOptionMenuItem::NotCheckable;
+        option.text = title() + u'\t' + m_speed_text;
+        option.font = font();
+        option.fontMetrics = QFontMetrics(option.font);
+
+        // NB: QMenu::initStyleOption() is protected, so these are found from the menu's actions as QMenu finds them.
+        auto icon_width = m_menu.style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, &m_menu) + 4;
+        for (auto const* action : m_menu.actions()) {
+            if (!action->isVisible())
+                continue;
+            option.menuHasCheckableItems |= action->isCheckable();
+            if (!action->isSeparator() && !action->icon().isNull() && action->isIconVisibleInMenu())
+                option.maxIconWidth = icon_width;
+        }
+        return option;
+    }
+
+    int widest_speed_text_width() const
+    {
+        return QFontMetrics(font()).horizontalAdvance(format_playback_speed(MINIMUM_PLAYBACK_SPEED));
+    }
+
+    QMenu& m_menu;
+    QAction& m_action;
+    QSlider* m_slider { nullptr };
+    QString m_speed_text;
+};
+
+MenuPlaybackSpeedRow::MenuPlaybackSpeedRow(QMenu& menu, double playback_speed, Function<void(double)> on_change)
+    : QWidgetAction(&menu)
+    , m_menu(menu)
+    , m_row(new PlaybackSpeedRowWidget(menu, *this, playback_speed))
+    , m_on_change(move(on_change))
+{
+    auto& slider = m_row->slider();
+    QObject::connect(&slider, &QSlider::valueChanged, &slider, [this, &slider](int value) {
+        // Only the pointer snaps, so that small scrolls can still move off the normal speed. A press that moves the
+        // handle to the pointer changes the value before the slider counts as down, so the button is checked instead.
+        if (QGuiApplication::mouseButtons() != Qt::NoButton && value != NORMAL_PLAYBACK_SPEED_SLIDER_VALUE && m_row->is_near_normal_speed(value)) {
+            slider.setValue(NORMAL_PLAYBACK_SPEED_SLIDER_VALUE);
+            return;
+        }
+        auto playback_speed = playback_speed_for_slider_value(value);
+        m_row->set_speed_text(playback_speed);
+        m_on_change(playback_speed);
+    });
+
+    setDefaultWidget(m_row);
+    menu.installEventFilter(this);
+}
+
+bool MenuPlaybackSpeedRow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched != &m_menu || event->type() != QEvent::KeyPress || m_menu.activeAction() != this)
+        return false;
+
+    auto key = static_cast<QKeyEvent*>(event)->key();
+    if (key != Qt::Key_Left && key != Qt::Key_Right)
+        return false;
+
+    auto direction = key == Qt::Key_Right ? 1 : -1;
+    if (m_menu.layoutDirection() == Qt::RightToLeft)
+        direction = -direction;
+
+    auto& slider = m_row->slider();
+    slider.setValue(playback_speed_slider_value(playback_speed_after_key_step(playback_speed_for_slider_value(slider.value()), direction)));
+    return true;
+}
+
+ActionBinding::ActionBinding(QWidget& parent)
+    : m_action(new QAction(&parent))
+{
+    update();
+    QObject::connect(m_action, &QAction::triggered, m_action, [this] {
+        if (m_source)
+            m_source->trigger();
+    });
+}
+
+ActionBinding::~ActionBinding()
+{
+    delete m_action;
+}
+
+void ActionBinding::bind(QAction* source)
+{
+    if (m_source == source)
+        return;
+    QObject::disconnect(m_changed_connection);
+    QObject::disconnect(m_destroyed_connection);
+
+    m_source = source;
+    if (source) {
+        m_changed_connection = QObject::connect(source, &QAction::changed, m_action, [this] { update(); });
+        m_destroyed_connection = QObject::connect(source, &QObject::destroyed, m_action, [this] { update(); });
+    }
+    update();
+}
+
+void ActionBinding::update()
+{
+    m_action->setText(m_source ? m_source->text() : QString {});
+    m_action->setToolTip(m_source ? m_source->toolTip() : QString {});
+    m_action->setEnabled(m_source && m_source->isEnabled());
+    m_action->setVisible(!m_source || m_source->isVisible());
 }
 
 #if !defined(AK_OS_MACOS)

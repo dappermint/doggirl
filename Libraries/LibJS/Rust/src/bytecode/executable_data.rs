@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
 use ak::Utf16String;
+use libjs_abi::ClassElementKind;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
@@ -108,26 +109,22 @@ impl PrecompiledFunction {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum PendingLiteralValueKind {
-    None,
-    Number,
-    BooleanTrue,
-    BooleanFalse,
+/// The value of a field whose initializer is a literal.
+pub enum PendingLiteralValue {
+    Number(f64),
+    Boolean(bool),
     Null,
-    String,
+    String(Utf16String),
 }
 
 pub struct PendingClassElement {
-    pub kind: u8,
+    pub kind: ClassElementKind,
     pub is_static: bool,
     pub is_private: bool,
-    pub private_identifier: Option<Utf16String>,
+    pub identifier: Option<Utf16String>,
     pub shared_function_data_index: Option<u32>,
     pub has_initializer: bool,
-    pub literal_value_kind: PendingLiteralValueKind,
-    pub literal_value_number: f64,
-    pub literal_value_string: Option<Utf16String>,
+    pub literal_value: Option<PendingLiteralValue>,
 }
 
 pub struct PendingClassBlueprint {
@@ -149,7 +146,13 @@ impl PendingClassBlueprint {
             + self
                 .elements
                 .iter()
-                .map(|element| string_size(&element.private_identifier) + string_size(&element.literal_value_string))
+                .map(|element| {
+                    let literal_size = match &element.literal_value {
+                        Some(PendingLiteralValue::String(string)) => utf16_string_memory_size(string),
+                        _ => 0,
+                    };
+                    string_size(&element.identifier) + literal_size
+                })
                 .sum::<usize>()
     }
 }

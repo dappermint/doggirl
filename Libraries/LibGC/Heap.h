@@ -16,6 +16,7 @@
 #include <AK/RefPtr.h>
 #include <AK/StackInfo.h>
 #include <AK/String.h>
+#include <AK/ThreadID.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
@@ -33,7 +34,6 @@
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakBlock.h>
 #include <LibGC/WeakContainer.h>
-#include <pthread.h>
 
 namespace GC {
 
@@ -87,14 +87,6 @@ public:
     Ref<T> allocate(Args&&... args)
     {
         return construct_cell<T>(allocate_cell<T>(), forward<Args>(args)...);
-    }
-
-    // Like allocate(), but takes the cell from the given allocator instead of T's own. This lets one C++ type keep
-    // several kinds of objects apart, each in blocks of its own.
-    template<typename T, typename... Args>
-    Ref<T> allocate_with_descriptor(TypeIsolatingCellAllocator<T>& descriptor, Args&&... args)
-    {
-        return construct_cell<T>(allocate_cell(descriptor), forward<Args>(args)...);
     }
 
     // Like allocate(), for a T that adds no state to the class whose allocator it inherits. A cell of that allocator is
@@ -157,7 +149,10 @@ public:
     // A heap belongs to the thread that created it: the collector only scans that thread's stack, and nothing in the heap
     // is synchronized. That thread has to destroy it as well. Collections and destruction verify this, allocation and
     // rooting are debug assertions.
-    bool is_on_owner_thread() const { return pthread_equal(m_owner_thread, pthread_self()); }
+    bool is_on_owner_thread() const { return m_owner_thread == AK::ThreadID::current(); }
+
+    // Whether no allocator has a run of a block's cells out, see is_allocated().
+    bool has_given_back_local_free_lists() const;
 
     bool should_collect_on_every_allocation() const { return m_should_collect_on_every_allocation; }
     bool is_collecting() const { return m_collecting_garbage; }
@@ -357,6 +352,9 @@ private:
 
     Cell* allocate_cell_slow(CellAllocator&, TriggersCollection);
     size_t total_unused_local_bytes() const;
+
+    // Finishes the pending sweeps and gives back the local free lists of this heap and the others of its group.
+    void stabilize_for_walk();
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
     void update_allocation_rate();
     double next_growth_factor(size_t live_cell_bytes);
@@ -432,7 +430,7 @@ private:
     };
     OwnPtr<Stats> m_stats;
 
-    pthread_t m_owner_thread { pthread_self() };
+    AK::ThreadID m_owner_thread { AK::ThreadID::current() };
 
     size_t m_gc_bytes_threshold { 0 };
     size_t m_allocated_bytes_since_last_gc { 0 };

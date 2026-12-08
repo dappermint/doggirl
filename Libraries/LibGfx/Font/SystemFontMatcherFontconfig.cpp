@@ -9,6 +9,7 @@
 #include <AK/HashMap.h>
 #include <AK/Mutex.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/Utf8View.h>
 #include <AK/Vector.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/GlobalFontConfig.h>
@@ -151,6 +152,11 @@ static OwnedPattern match_font_for_family(StringView family, u16 weight, u16 wid
     if (!font.get())
         return font;
 
+    // The font that fontconfig matches for these generic families is the user's default for them, which no rule of the
+    // configuration has to list as an alias.
+    if (family.is_one_of("serif"sv, "sans-serif"sv, "monospace"sv))
+        return font;
+
     bool has_accepted_family = false;
     for_each_string(font.get(), FC_FAMILY, [&](FcChar8 const* name, int) {
         for (auto const& accepted_family : accepted_families) {
@@ -247,7 +253,12 @@ Optional<SystemFontMatch> match_family_style(StringView family, u16 weight, u16 
     return loadable_match(file);
 }
 
-Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+bool code_point_match_depends_on_base_family()
+{
+    return false;
+}
+
+Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
 {
     auto covers_code_point = [code_point](FcPattern* font) {
         FcCharSet* char_set = nullptr;
@@ -307,7 +318,7 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width
     return {};
 }
 
-Optional<FlyString> resolve_generic_family(StringView family, u16 weight, u8 slope)
+Optional<Utf16FlyString> resolve_family(StringView family, u16 weight, u8 slope)
 {
     ByteString family_name;
     {
@@ -320,10 +331,9 @@ Optional<FlyString> resolve_generic_family(StringView family, u16 weight, u8 slo
             return {};
         family_name = reinterpret_cast<char const*>(name);
     }
-    auto resolved_family = FlyString::from_utf8(family_name.view());
-    if (resolved_family.is_error())
+    if (!Utf8View { family_name.view() }.validate())
         return {};
-    return resolved_family.release_value();
+    return Utf16FlyString::from_utf8_without_validation(family_name.view());
 }
 
 }

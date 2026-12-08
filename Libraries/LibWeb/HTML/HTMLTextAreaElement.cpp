@@ -35,7 +35,7 @@
 namespace Web::HTML {
 
 // NB: Keep the element from growing; its state moves to Rust over time.
-static_assert(sizeof(HTMLTextAreaElement) <= 464);
+static_assert(sizeof(HTMLTextAreaElement) == 256);
 
 HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
@@ -47,7 +47,7 @@ HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
     static_assert(offsetof(HTMLTextAreaElement, m_text_control_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + sizeof(void*));
     static_assert(offsetof(HTMLTextAreaElement, m_text_node) == sizeof(DOM::RustFFI::HTMLElementPrefix) + sizeof(void*) + sizeof(DOM::RustFFI::TextControlCore));
     static_assert(sizeof(FormAssociatedTextControlElement) == DOM::RustFFI::FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE);
-    static_assert(offsetof(HTMLTextAreaElement, m_text_area_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + DOM::RustFFI::FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE + DOM::RustFFI::SELECT_AUTOCOMPLETE_ELEMENT_SIZE);
+    static_assert(offsetof(HTMLTextAreaElement, m_text_area_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + DOM::RustFFI::FORM_ASSOCIATED_TEXT_CONTROL_ELEMENT_SIZE);
 #pragma GCC diagnostic pop
 }
 
@@ -101,14 +101,20 @@ void HTMLTextAreaElement::did_lose_focus()
     if (!m_value_before_first_user_edit.has_value())
         return;
     auto value_before_first_user_edit = m_value_before_first_user_edit.release_value();
-    if (!is_connected() || value_before_first_user_edit == api_value())
+    if (!is_connected())
+        return;
+
+    // INTEROP: The spec never sets the user validity of a textarea, but other engines count any edit that the user
+    //          made as interaction, even one that left the value as it was, like they do for an input element.
+    set_user_validity(true);
+    if (value_before_first_user_edit == api_value())
         return;
 
     // The change event fires when the value is committed, if that makes sense for the control,
     // or else when the control loses focus
     auto change_event = DOM::Event::create(
         HTML::EventNames::change,
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+        HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     change_event->set_bubbles(true);
     dispatch_event(change_event);
 }
@@ -134,16 +140,14 @@ void HTMLTextAreaElement::clear_algorithm()
         m_value_before_first_user_edit.clear();
 
     if (m_text_node) {
-        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
+        MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), api_value()));
         update_placeholder_visibility();
     }
 
     // Unlike their associated reset algorithms, changes made to form controls as part of these algorithms do count as
     // changes caused by the user (and thus, e.g. do cause input events to fire).
-    UIEvents::InputEventInit input_event_init;
-    input_event_init.bubbles = true;
-    input_event_init.composed = true;
-    auto input_event = UIEvents::InputEvent::create_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    UIEvents::InputEventOptions input_event_init;
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     dispatch_event(input_event);
 }
 
@@ -170,7 +174,7 @@ void HTMLTextAreaElement::run_text_area_step(DOM::RustFFI::TextAreaStep step)
         CSS::Invalidation::invalidate_style_after_validity_change(*this);
 
         if (m_text_node) {
-            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
+            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), api_value()));
             update_placeholder_visibility();
         }
 
@@ -181,7 +185,7 @@ void HTMLTextAreaElement::run_text_area_step(DOM::RustFFI::TextAreaStep step)
         CSS::Invalidation::invalidate_style_after_validity_change(*this);
 
         if (m_text_node) {
-            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), m_text_control_core.value));
+            MUST(m_text_node->replace_data(0, m_text_node->length_in_utf16_code_units(), api_value()));
             update_placeholder_visibility();
         }
         return;
@@ -307,7 +311,9 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"display: flex;"sv);
+            // NB: unicode-bidi is not inherited, but the paragraphs of the text take the textarea's, which is plaintext with
+            //     dir=auto.
+            style->set_declarations_from_text(u"display: flex; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*element, *style);
     }
@@ -318,7 +324,7 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
         static auto& style = *new GC::Root<CSS::CSSStyleProperties>;
         if (!style) {
             style = CSS::CSSStyleProperties::create({}, {});
-            style->set_declarations_from_text(u"width: 100%;"sv);
+            style->set_declarations_from_text(u"width: 100%; unicode-bidi: inherit;"sv);
         }
         set_own_inline_style(*m_inner_text_element, *style);
     }
@@ -326,18 +332,28 @@ void HTMLTextAreaElement::create_shadow_tree_if_needed()
 
     // NOTE: If `children_changed()` was called before now, the raw value will hold the text content.
     //       Otherwise, it will get filled in whenever that does get called.
-    m_text_node = DOM::Text::create(document(), m_text_control_core.value);
+    m_text_node = DOM::Text::create(document(), api_value());
     handle_maxlength_attribute();
     MUST(m_inner_text_element->append_child(*m_text_node));
 
+    create_placeholder_element_if_needed();
+    update_placeholder_visibility();
+}
+
+// OPTIMIZATION: Most textareas have no placeholder attribute, so the element that shows the placeholder and its text
+//               node are made only once the attribute is there. They are kept, hidden, when the attribute goes away.
+void HTMLTextAreaElement::create_placeholder_element_if_needed()
+{
+    if (m_placeholder_element || !m_inner_text_element || !has_attribute(HTML::AttributeNames::placeholder))
+        return;
+
+    // NB: The placeholder comes right after the editable text.
     m_placeholder_element = MUST(DOM::create_element(document(), HTML::TagNames::div, Namespace::HTML));
-    MUST(element->append_child(*m_placeholder_element));
+    MUST(m_inner_text_element->parent()->append_child(*m_placeholder_element));
     m_placeholder_element->set_associated_shadow_host_pseudo_element(CSS::PseudoElement::Placeholder);
 
     m_placeholder_text_node = DOM::Text::create(document(), get_attribute_value(HTML::AttributeNames::placeholder));
     MUST(m_placeholder_element->append_child(*m_placeholder_text_node));
-
-    update_placeholder_visibility();
 }
 
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-maxlength
@@ -403,7 +419,7 @@ void HTMLTextAreaElement::children_changed(ChildrenChangedMetadata const& metada
     if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_DIRTY_VALUE)) {
         set_raw_value(child_text_content());
         if (m_text_node)
-            m_text_node->set_data(m_text_control_core.value);
+            m_text_node->set_data(api_value());
         update_placeholder_visibility();
         CSS::Invalidation::invalidate_style_after_placeholder_shown_change(*this);
     }
@@ -418,6 +434,8 @@ void HTMLTextAreaElement::attribute_changed(Utf16FlyString const& name, Optional
     if (name == HTML::AttributeNames::placeholder) {
         if (m_placeholder_text_node)
             m_placeholder_text_node->set_data(value.has_value() ? value->utf16_view() : u""sv);
+        else
+            create_placeholder_element_if_needed();
         update_placeholder_visibility();
     } else if (name == HTML::AttributeNames::maxlength) {
         handle_maxlength_attribute();
@@ -437,10 +455,9 @@ void HTMLTextAreaElement::attribute_changed(Utf16FlyString const& name, Optional
 void HTMLTextAreaElement::record_user_edit(Utf16View previous_value)
 {
     // NB: set_range_text() already updated the raw value, so callers supply the pre-edit value.
+    // NB: An edit that brings the value back to what it was is still interaction, so the pending edit stays.
     if (!m_value_before_first_user_edit.has_value())
         m_value_before_first_user_edit = Utf16String::from_utf16(previous_value);
-    if (*m_value_before_first_user_edit == api_value())
-        m_value_before_first_user_edit.clear();
 }
 
 void HTMLTextAreaElement::did_edit_text_node(Utf16FlyString const& input_type, Optional<Utf16String> const& data, Utf16View previous_value)
@@ -460,14 +477,12 @@ void HTMLTextAreaElement::did_edit_text_node(Utf16FlyString const& input_type, O
     // Any time the user causes the element's raw value to change, the user agent must queue an element task on the user
     // interaction task source given the textarea element to fire an event named input at the textarea element, with the
     // bubbles and composed attributes initialized to true.
-    UIEvents::InputEventInit input_event_init;
-    input_event_init.bubbles = true;
-    input_event_init.composed = true;
+    UIEvents::InputEventOptions input_event_init;
     input_event_init.input_type = input_type;
     input_event_init.data = data;
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
     input_event_init.is_composing = document().is_input_method_composing();
-    auto input_event = UIEvents::InputEvent::create_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
     dispatch_event(input_event);
 
     update_placeholder_visibility();

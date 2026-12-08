@@ -35,7 +35,7 @@
                     "HTML::HTMLDivElement": "shell",
                     "HTML::HTMLFieldSetElement": ["shell", "insertion steps", "children changed steps"],
                     "HTML::HTMLFontElement": "shell",
-                    "HTML::HTMLFormElement": ["shell", "inlines", "insertion steps", "named properties"],
+                    "HTML::HTMLFormElement": ["shell", "inlines", "insertion steps", "removing steps", "named properties"],
                     "HTML::HTMLFrameSetElement": ["shell", "children changed steps"],
                     "HTML::HTMLHRElement": "shell",
                     "HTML::HTMLHeadElement": "shell",
@@ -48,7 +48,7 @@
                     "HTML::HTMLLegendElement": ["shell", "insertion steps", "moving steps"],
                     "HTML::HTMLLinkElement": {},
                     "HTML::HTMLMapElement": ["shell", "insertion steps", "removing steps"],
-                    "HTML::HTMLMarqueeElement": "shell",
+                    "HTML::HTMLMarqueeElement": ["shell", "insertion steps", "removing steps"],
                     "HTML::HTMLMediaElement": {
                         "HTML::HTMLAudioElement": "shell",
                         "HTML::HTMLVideoElement": {}
@@ -71,7 +71,7 @@
                     "HTML::HTMLSelectElement": {},
                     "HTML::HTMLSelectedContentElement": ["shell", "removing steps", "post-connection steps"],
                     "HTML::HTMLSlotElement": ["shell", "inlines"],
-                    "HTML::HTMLSourceElement": ["shell", "insertion steps", "removing steps", "moving steps"],
+                    "HTML::HTMLSourceElement": ["shell", "insertion steps", "removing steps", "moving steps", "adopting steps"],
                     "HTML::HTMLSpanElement": "shell",
                     "HTML::HTMLStyleElement": {},
                     "HTML::HTMLSummaryElement": ["non-IDL shell", "activation behavior"],

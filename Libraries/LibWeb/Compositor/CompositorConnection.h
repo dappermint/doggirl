@@ -15,6 +15,7 @@
 #include <Compositor/CompositorWebContentServerEndpoint.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/Types.h>
+#include <LibCore/Handle.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Rect.h>
@@ -52,7 +53,7 @@ struct FfiSharedBuffer {
     u8* data;
     size_t size;
     // A descriptor of the memory of its own, which the caller takes over.
-    int descriptor;
+    Core::Handle::NativeType descriptor;
     void* owner;
 };
 
@@ -144,6 +145,7 @@ private:
     virtual void rendering_opportunity(Web::CompositorContextId, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) override;
     virtual void async_scroll_updates(Web::CompositorContextId, Compositing::PendingAsyncScrollUpdates) override;
     virtual void animated_content_moved_under_pointer(Web::CompositorContextId, i64 frame_time_nanoseconds) override;
+    virtual void raster_scale_of_embedding_changed(Web::CompositorContextId, double raster_scale) override;
     bool did_rasterize(Layout::RustFFI::RasterizationOutcome);
     virtual void video_sink_is_up_to_date(u64 token) override;
     virtual void did_complete_screenshot(Compositing::ScreenshotRequestId) override;

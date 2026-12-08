@@ -191,26 +191,27 @@ impl PathGeometry {
     }
 
     pub fn clear(&mut self) {
-        const MAX_RETAINED_CAPACITY: usize = 4096;
-        if self.verbs.capacity() > MAX_RETAINED_CAPACITY {
-            self.verbs = Vec::new();
-        } else {
-            self.verbs.clear();
+        // OPTIMIZATION: A path that is cleared is mostly built again at once, as a canvas does for each shape it draws,
+        //               so a small one keeps its room. A large one gives its room back.
+        const LARGEST_ROOM_KEPT_IN_POINTS: usize = 4096;
+        if self.points.capacity() > LARGEST_ROOM_KEPT_IN_POINTS {
+            *self = Self::new();
+            return;
         }
-        if self.points.capacity() > MAX_RETAINED_CAPACITY {
-            self.points = Vec::new();
-        } else {
-            self.points.clear();
-        }
-        if self.conic_weights.capacity() > MAX_RETAINED_CAPACITY {
-            self.conic_weights = Vec::new();
-        } else {
-            self.conic_weights.clear();
-        }
-        self.fill_rule = WindingRule::Nonzero;
-        self.has_only_finite_points = true;
-        self.has_current_point = false;
-        self.last_move_to = FloatPoint::default();
+        let (mut verbs, mut points, mut conic_weights) = (
+            std::mem::take(&mut self.verbs),
+            std::mem::take(&mut self.points),
+            std::mem::take(&mut self.conic_weights),
+        );
+        verbs.clear();
+        points.clear();
+        conic_weights.clear();
+        *self = Self {
+            verbs,
+            points,
+            conic_weights,
+            ..Self::new()
+        };
     }
 
     /// The elements of the path. A move that ends the path starts nothing, and is left out.
@@ -465,6 +466,24 @@ impl PathGeometry {
 
     pub fn arc_to(&mut self, point: FloatPoint, radius: f32, large_arc: bool, sweep: bool) {
         self.elliptical_arc_to(point, (radius, radius), 0.0, large_arc, sweep);
+    }
+
+    /// An arc of the ellipse with the given center, radii and rotation, from the current point, which is on the
+    /// ellipse, to the given point, turning by the sweep angle on the unit circle that the ellipse is a mapping of. A
+    /// positive angle turns from the x axis to the y axis. The rotation is in radians.
+    pub fn elliptical_arc_around_center_to(
+        &mut self,
+        point: FloatPoint,
+        center: FloatPoint,
+        radii: (f32, f32),
+        x_axis_rotation: f32,
+        sweep_angle: f64,
+    ) {
+        if !self.has_current_point {
+            self.move_to(point);
+            return;
+        }
+        arcs::append_elliptical_arc_around_center(self, point, center, radii, x_axis_rotation, sweep_angle);
     }
 
     /// Closes the subpath, and starts the next one where it started.

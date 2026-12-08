@@ -266,6 +266,9 @@ pub struct FfiDocumentStyleComputationInputs {
     /// keeps the inputs.
     pub custom_functions: FfiHostHandle,
     pub custom_function_count: usize,
+    /// Whether a style scope of the document holds a `@starting-style` rule, without which every element's starting
+    /// style is its after-change style.
+    pub has_starting_style_rules: bool,
 }
 
 /// One `@function` rule of a scope (a `StyleScope`'s identity), or, with no function, a scope that
@@ -348,6 +351,7 @@ impl Default for FfiDocumentStyleComputationInputs {
             media_length_resolution_context: FfiHostHandle { address: 0 },
             custom_functions: FfiHostHandle { address: 0 },
             custom_function_count: 0,
+            has_starting_style_rules: false,
         }
     }
 }
@@ -795,6 +799,14 @@ pub mod element_construction_fact {
     /// collapses into the cell's or the body's own start or end.
     pub const HAS_QUIRKY_BLOCK_START_MARGIN: u32 = 1 << 11;
     pub const HAS_QUIRKY_BLOCK_END_MARGIN: u32 = 1 << 12;
+    /// The element holds the editable text of a text input, inside the input's internal shadow tree. Its box has the
+    /// baselines of one empty line while it has no content, as the text has none before the input has a value.
+    pub const IS_TEXT_INPUT_INNER_EDITOR: u32 = 1 << 13;
+    /// The element is a shape, a text or a use element, the elements that can draw a clipPath's clipping path.
+    /// https://drafts.fxtf.org/css-masking/#ClipPathElement
+    pub const IS_SVG_CLIP_PATH_CONTENT_ELEMENT: u32 = 1 << 14;
+    /// An input whose type makes it a text field, whatever its appearance.
+    pub const IS_TEXT_FIELD: u32 = 1 << 15;
     /// The layout algorithm a MathML element's tag name selects, as a `MathLayoutKind` in these bits.
     pub const MATHML_LAYOUT_KIND_SHIFT: u32 = 16;
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
@@ -1392,16 +1404,29 @@ pub extern "C" fn style_engine_set_element_inline_style_properties(
     let Some(node) = StyleNodeID::from_raw(node) else {
         return false;
     };
+    let has_transitions = block.is_some_and(DeclarationBlock::declares_transitions);
+    let reads_attributes = block.is_some_and(DeclarationBlock::reads_attributes);
+    let declares_custom = block.is_some_and(DeclarationBlock::has_custom_properties);
+    let memo = host.engine_memo();
+    let previous_had_custom = memo.projection.borrow().inline_declarations_has_custom_properties(node);
+
+    // OPTIMIZATION: Defer freezing a mutable inline declaration block into a packed
+    // SharedDeclarationBlock until the next publication barrier when neither attr() nor
+    // custom properties require immediate inspection.
+    if !reads_attributes && !declares_custom && !previous_had_custom {
+        let staged = block.filter(|block| !block.is_empty()).cloned();
+        memo.unpublished.borrow_mut().inline_declarations.insert(node, staged);
+        return has_transitions;
+    }
+
+    memo.unpublished.borrow_mut().inline_declarations.remove(&node);
     let data = block.map(DeclarationBlock::data).filter(|data| !data.is_empty());
-    let has_transitions = data.as_ref().is_some_and(|data| data.declares_transitions());
     if let Some(data) = &data
         && data.reads_attributes()
     {
         super::host_atoms::note_attr_names_read_by_block(host, data);
     }
-    let declares_custom = data.as_ref().is_some_and(|data| !data.custom_properties().is_empty());
-    let previous = host
-        .engine_memo()
+    let previous = memo
         .projection
         .borrow_mut()
         .write_inline_declarations(node, data.clone());

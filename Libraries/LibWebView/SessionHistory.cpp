@@ -321,39 +321,6 @@ ErrorOr<void> TraversableSessionHistory::restore_from_ui_snapshot(Vector<Web::HT
     return {};
 }
 
-Optional<i32> TraversableSessionHistory::append_nested_history(CanonicalNavigable const& parent_navigable, CanonicalDocumentState& parent_document_state, Web::HTML::CrossProcessId child_navigable_id, NonnullRefPtr<CanonicalSessionHistoryEntry> history_entry)
-{
-    // https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
-    // Steps 2 to 6 of the session history traversal steps appended by "create a new child navigable".
-
-    // 2. Let parentNavigableEntries be the result of getting session history entries for parentNavigable.
-    auto parent_entries = get_session_history_entries(parent_navigable);
-    if (!parent_entries.has_value())
-        return {};
-
-    // 3. Let targetStepSHE be the first session history entry in parentNavigableEntries whose document state equals
-    //    parentDocState.
-    auto target_step_entry = parent_entries->find_if([&](auto const& entry) {
-        return entry->document_state.ptr() == &parent_document_state;
-    });
-    if (target_step_entry == parent_entries->end())
-        return {};
-
-    // 4. Set historyEntry's step to targetStepSHE's step.
-    // 5. Let nestedHistory be a new nested history whose id is navigable's id and entries list is « historyEntry ».
-    // 6. Append nestedHistory to parentDocState's nested histories.
-    auto target_step = (*target_step_entry)->step;
-    auto existing_nested_history = parent_document_state.nested_histories.find_if([&](auto const& existing_nested_history) {
-        return existing_nested_history.id == child_navigable_id;
-    });
-    if (existing_nested_history == parent_document_state.nested_histories.end()) {
-        history_entry->step = target_step;
-        parent_document_state.nested_histories.append({ .id = child_navigable_id, .entries = { move(history_entry) } });
-    }
-
-    return target_step;
-}
-
 bool TraversableSessionHistory::remove_nested_history(CanonicalNavigable const& parent_navigable, Web::HTML::CrossProcessId parent_document_state_id, Web::HTML::CrossProcessId child_navigable_id)
 {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#destroy-a-child-navigable
@@ -747,8 +714,8 @@ Vector<CanonicalNavigable&> TraversableSessionHistory::get_all_navigables_whose_
         if (!navigable->current_session_history_entry_is(*target_entry) || target_entry->document_state->reload_pending)
             results.append(*navigable);
 
-        // 3. If targetEntry's document is navigable's document, and targetEntry's document state's reload pending is
-        //    false, then extend navigablesToCheck with the child navigables of navigable.
+        // 3. If targetEntry's document is navigable's active document, and targetEntry's document state's reload
+        //    pending is false, then extend navigablesToCheck with the child navigables of navigable.
         if (navigable->active_document_is(*target_entry) && !target_entry->document_state->reload_pending) {
             for (auto const& child : navigable->children())
                 navigables_to_check.append(child.ptr());
@@ -777,8 +744,8 @@ Vector<Web::HTML::CrossProcessId> TraversableSessionHistory::get_all_navigables_
         if (!target_entry)
             continue;
 
-        // 2. If targetEntry's document is not navigable's document or targetEntry's document state's reload pending
-        //    is true, then append navigable to results.
+        // 2. If targetEntry's document is not navigable's active document or targetEntry's document state's reload
+        //    pending is true, then append navigable to results.
         if (!navigable->active_document_is(*target_entry) || target_entry->document_state->reload_pending) {
             results.append(navigable->id());
         }

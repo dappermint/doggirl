@@ -52,6 +52,8 @@ use super::tree_version::last_stamp;
 use super::tree_version::take_next_stamp;
 use crate::html::form_owner::is_listed;
 use crate::html::option;
+use crate::html::presentational_hints::attribute_in_no_namespace;
+use crate::html::presentational_hints::has_attribute;
 use crate::html::table;
 use crate::stage::MainThread;
 
@@ -130,6 +132,27 @@ pub enum CollectionFilter {
     ///     selectedness version changes.
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedoptions
     SelectedOptions,
+    /// No element, which the applets attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-applets
+    NoElements,
+    /// The a elements with name attributes, which the anchors attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-anchors
+    NamedAnchorElements,
+    /// The img elements, which the images attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-images
+    ImageElements,
+    /// The embed elements, which the embeds and plugins attributes of a document match.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-embeds
+    EmbedElements,
+    /// The a elements and area elements with href attributes, which the links attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-links
+    LinkElements,
+    /// The form elements, which the forms attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-forms
+    FormElements,
+    /// The script elements, which the scripts attribute of a document matches.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
+    ScriptElements,
 }
 
 impl CollectionFilter {
@@ -157,6 +180,13 @@ impl CollectionFilter {
                 | Self::ListedElements
                 | Self::SelectOptions
                 | Self::SelectedOptions
+                | Self::NoElements
+                | Self::NamedAnchorElements
+                | Self::ImageElements
+                | Self::EmbedElements
+                | Self::LinkElements
+                | Self::FormElements
+                | Self::ScriptElements
         )
     }
 }
@@ -222,7 +252,8 @@ pub struct CollectionCore {
     attribute_type: u8,
     /// The COLLECTION_* flags.
     flags: u8,
-    /// A byte that only C++ reads and writes, for the state of its collection classes.
+    /// A byte that only C++ writes, for the state of its collection classes, and that is zero for a collection that
+    /// C++ keeps no state of its own for, see HTMLCollection.h.
     cpp_state: u8,
     /// The nodes the collection represents, as many as its length, or null where it remembers no list of them. The
     /// collection owns the list, which forget_nodes() frees, and holds its nodes weakly, see the module.
@@ -234,6 +265,7 @@ const _: () = assert!(size_of::<CollectionCore>() == 56 && align_of::<Collection
 // NB: HTMLCollection.cpp asserts the same layout of the struct it includes.
 const _: () = assert!(offset_of!(CollectionCore, stamp) == 32);
 const _: () = assert!(offset_of!(CollectionCore, filter) == 40);
+const _: () = assert!(offset_of!(CollectionCore, cpp_state) == 45);
 const _: () = assert!(offset_of!(CollectionCore, list) == 48);
 
 /// The names a named filter compares with, which only DOM::HTMLCollection has, right after its core, as only its
@@ -248,7 +280,7 @@ pub struct CollectionNames {
     class_names: ClassNamesField,
 }
 
-const _: () = assert!(size_of::<CollectionNames>() == 40 && align_of::<CollectionNames>() == 8);
+const _: () = assert!(size_of::<CollectionNames>() == 24 && align_of::<CollectionNames>() == 8);
 // NB: HTMLCollection.cpp asserts the same layout of the struct it includes.
 const _: () = assert!(offset_of!(CollectionNames, class_names) == 16);
 
@@ -411,6 +443,12 @@ impl CollectionCell {
         }
     }
 
+    /// Whether C++ keeps state of its own for the collection, with which C++ finds the nodes it represents.
+    #[inline(always)]
+    pub(crate) fn has_cpp_state(&self) -> bool {
+        self.core().cpp_state != 0
+    }
+
     /// The names of a collection whose filter is a named one, see CollectionNames.
     #[inline(always)]
     fn names(&self) -> &CollectionNames {
@@ -472,7 +510,14 @@ fn element_matches(collection: &CollectionCell, element: Element<'_>) -> bool {
         | CollectionFilter::TableRows
         | CollectionFilter::ListedElements
         | CollectionFilter::SelectOptions
-        | CollectionFilter::SelectedOptions => unreachable!("the filter is a named one"),
+        | CollectionFilter::SelectedOptions
+        | CollectionFilter::NoElements
+        | CollectionFilter::NamedAnchorElements
+        | CollectionFilter::ImageElements
+        | CollectionFilter::EmbedElements
+        | CollectionFilter::LinkElements
+        | CollectionFilter::FormElements
+        | CollectionFilter::ScriptElements => unreachable!("the filter is a named one"),
         CollectionFilter::QualifiedName => qualified_name() == name().raw_identity(),
         CollectionFilter::QualifiedNameInHtmlDocument => {
             // NB: An element is in the HTML namespace exactly when it is an HTMLElement.
@@ -537,6 +582,20 @@ fn builtin_filter_matches(main_thread: &MainThread<'_>, collection: &CollectionC
         CollectionFilter::ListedElements => is_listed(node),
         CollectionFilter::SelectOptions => is_option_of_select(node, core.root()),
         CollectionFilter::SelectedOptions => is_option_of_select(node, core.root()) && option::selectedness(node),
+        CollectionFilter::NoElements => false,
+        // NB: C++'s Element::name() keeps the value of the name attribute where it is not empty.
+        CollectionFilter::NamedAnchorElements => {
+            node.class_id().is_a(NodeClassId::HTMLAnchorElement)
+                && attribute_in_no_namespace(element(), "name").is_some_and(|name| !name.is_empty())
+        }
+        CollectionFilter::ImageElements => node.class_id().is_a(NodeClassId::HTMLImageElement),
+        CollectionFilter::EmbedElements => node.class_id().is_a(NodeClassId::HTMLEmbedElement),
+        CollectionFilter::LinkElements => {
+            (node.class_id().is_a(NodeClassId::HTMLAnchorElement) || node.class_id().is_a(NodeClassId::HTMLAreaElement))
+                && has_attribute(element(), "href")
+        }
+        CollectionFilter::FormElements => node.class_id().is_a(NodeClassId::HTMLFormElement),
+        CollectionFilter::ScriptElements => node.class_id().is_a(NodeClassId::HTMLScriptElement),
         _ => element_matches(collection, element()),
     }
 }

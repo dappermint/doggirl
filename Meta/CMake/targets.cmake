@@ -30,8 +30,7 @@ function(ladybird_generate_export_header name fs_name)
 endfunction()
 
 # What the objects of every library are compiled and linked with, whether the library is a target of its own or an
-# object library another one takes in: the clang plugin, AK, the warnings of the platform, and on Windows the
-# pthread and mman shims.
+# object library another one takes in: the clang plugin, AK, and the warnings of the platform.
 function(ladybird_library_setup name)
     target_link_libraries(${name} PUBLIC GenericClangPlugin)
     if ((APPLE AND NOT IOS) OR (LINUX AND NOT ANDROID))
@@ -40,14 +39,6 @@ function(ladybird_library_setup name)
 
     if (NOT "${name}" STREQUAL "AK")
         target_link_libraries(${name} PRIVATE AK)
-    endif()
-
-    if (WIN32)
-        target_include_directories(${name} PRIVATE ${PTHREAD_INCLUDE_DIR})
-        target_link_libraries(${name} PRIVATE ${PTHREAD_LIBRARY})
-
-        target_include_directories(${name} PRIVATE ${MMAN_INCLUDE_DIR})
-        target_link_libraries(${name} PRIVATE ${MMAN_LIBRARY})
     endif()
 endfunction()
 
@@ -109,8 +100,15 @@ function(ladybird_subsystem_windows target_name)
 endfunction()
 
 function(ladybird_windows_bin target_name)
-    cmake_parse_arguments(LAGOM_WINDOWS_BIN "CONSOLE" "" "" ${ARGN})
+    cmake_parse_arguments(LAGOM_WINDOWS_BIN "CONSOLE" "MANIFEST" "" ${ARGN})
     ladybird_copy_runtime_dlls(${target_name})
+    if (WIN32)
+        set(manifest "${LADYBIRD_SOURCE_DIR}/Meta/CMake/utf8-code-page.manifest")
+        if (LAGOM_WINDOWS_BIN_MANIFEST)
+            set(manifest "${LAGOM_WINDOWS_BIN_MANIFEST}")
+        endif()
+        target_sources(${target_name} PRIVATE "${manifest}")
+    endif()
     if (NOT LAGOM_WINDOWS_BIN_CONSOLE)
         ladybird_subsystem_windows(${target_name})
     else()
@@ -118,6 +116,20 @@ function(ladybird_windows_bin target_name)
             WIN32_EXECUTABLE FALSE
         )
     endif()
+endfunction()
+
+function(ladybird_delay_load target_name)
+    if (NOT WIN32)
+        return()
+    endif()
+    set(visibility PRIVATE)
+    if (NOT BUILD_SHARED_LIBS)
+        set(visibility INTERFACE)
+    endif()
+    target_link_libraries(${target_name} ${visibility} delayimp.lib)
+    foreach (library IN LISTS ARGN)
+        target_link_options(${target_name} ${visibility} "/DELAYLOAD:${library}")
+    endforeach()
 endfunction()
 
 function(ladybird_bin name)
@@ -188,14 +200,6 @@ function(ladybird_test test_src sub_dir)
     ladybird_windows_bin(${LADYBIRD_TEST_NAME} CONSOLE)
     ladybird_generate_dsym(${LADYBIRD_TEST_NAME})
 
-    if (WIN32)
-        target_include_directories(${LADYBIRD_TEST_NAME} PRIVATE ${PTHREAD_INCLUDE_DIR})
-        target_link_libraries(${LADYBIRD_TEST_NAME} PRIVATE ${PTHREAD_LIBRARY})
-
-        target_include_directories(${LADYBIRD_TEST_NAME} PRIVATE ${MMAN_INCLUDE_DIR})
-        target_link_libraries(${LADYBIRD_TEST_NAME} PRIVATE ${MMAN_LIBRARY})
-    endif()
-
     if (NOT LADYBIRD_TEST_NO_TEST)
         add_test(
             NAME ${LADYBIRD_TEST_NAME}
@@ -241,6 +245,7 @@ function(ladybird_utility name)
 
     add_executable("${name}" ${LADYBIRD_UTILITY_SOURCES})
     target_link_libraries("${name}" PRIVATE AK LibCore ${LADYBIRD_UTILITY_LIBS})
+    ladybird_windows_bin(${name} CONSOLE)
     ladybird_generate_dsym(${name})
 endfunction()
 

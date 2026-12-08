@@ -262,6 +262,9 @@ pub(crate) struct RunState {
     fragments: Option<fragment_tree::RunFragmentBuilder>,
     /// For the run of a fragmentainer, what it found out so far about breaking in it.
     fragmentainer_outcome: RefCell<super::fragmentation::FragmentainerOutcome>,
+    /// How many times a sizing step of the run asked for a size the contents of a box give it. A sizing step that
+    /// leaves the count as it found it took nothing from the contents of the box it sized.
+    content_sizes_asked_for: Cell<u64>,
 }
 
 /// Where a box is placed: the offset of its content box in the containing block it is placed in.
@@ -335,8 +338,9 @@ pub(crate) struct PercentageBlockSizeDependency {
     pub(crate) has_descendant_that_depends_on_percentage_block_size: bool,
 }
 
-type PercentageBlockSizeDependenciesInProgress =
-    RefCell<smallvec::SmallVec<[(Node, PercentageBlockSizeDependency); 8]>>;
+pub(crate) type PercentageBlockSizeDependenciesSoFar = smallvec::SmallVec<[(Node, PercentageBlockSizeDependency); 8]>;
+
+type PercentageBlockSizeDependenciesInProgress = RefCell<PercentageBlockSizeDependenciesSoFar>;
 
 /// Keeps tracking the percentage block size dependency of a box while its layout is in progress.
 pub(crate) struct PercentageBlockSizeDependencyTracking<'state> {
@@ -458,6 +462,7 @@ impl RunState {
             host_findings: HostFindingsSink::default(),
             fragments,
             fragmentainer_outcome: RefCell::default(),
+            content_sizes_asked_for: Cell::new(0),
         };
         run(&state, pass.for_run(root, root_containing_block, &state.host_findings))
     }
@@ -481,6 +486,15 @@ impl RunState {
     pub(crate) fn take_host_findings(&self) -> Option<Box<HostFindings>> {
         let findings = self.host_findings.take();
         (!findings.is_empty()).then(|| Box::new(findings))
+    }
+
+    pub(crate) fn content_sizes_asked_for(&self) -> u64 {
+        self.content_sizes_asked_for.get()
+    }
+
+    pub(crate) fn note_content_size_asked_for(&self) {
+        self.content_sizes_asked_for
+            .set(self.content_sizes_asked_for.get().wrapping_add(1));
     }
 
     pub(crate) fn is_content_sizing(&self) -> bool {
@@ -536,6 +550,19 @@ impl RunState {
         self.update_percentage_block_size_dependency_of(node, |dependency| {
             dependency.depends_on_percentage_block_size = true;
         });
+    }
+
+    /// The percentage block size dependencies found so far for the run's root and the boxes whose layout is in
+    /// progress, which a check of a reused layout compares and puts back.
+    pub(crate) fn percentage_block_size_dependencies_so_far(&self) -> PercentageBlockSizeDependenciesSoFar {
+        self.percentage_block_size_dependencies_in_progress.borrow().clone()
+    }
+
+    pub(crate) fn put_back_percentage_block_size_dependencies(
+        &self,
+        dependencies: PercentageBlockSizeDependenciesSoFar,
+    ) {
+        *self.percentage_block_size_dependencies_in_progress.borrow_mut() = dependencies;
     }
 
     /// Whether this run resolves the percentage block size dependency of `node`: the run root, or a box whose layout is

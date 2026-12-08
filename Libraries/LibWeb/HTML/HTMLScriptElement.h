@@ -24,31 +24,8 @@ class HTMLScriptElement final
 public:
     virtual ~HTMLScriptElement() override;
 
-    GC::Ref<DOM::DOMTokenList> blocking();
-
     virtual void children_changed(ChildrenChangedMetadata const&) override;
     virtual void post_connection() override;
-
-    // https://html.spec.whatwg.org/multipage/scripting.html#dom-script-supports
-    static bool supports(Utf16String const& type)
-    {
-        return type.is_one_of("classic"sv, "module"sv, "importmap"sv);
-    }
-
-    TrustedTypes::TrustedScriptOrString text() const { return child_text_content(); }
-    WebIDL::ExceptionOr<void> set_text(TrustedTypes::TrustedScriptOrString);
-
-    TrustedTypes::TrustedScriptURLOrString src() const;
-    WebIDL::ExceptionOr<void> set_src(TrustedTypes::TrustedScriptURLOrString);
-
-    Variant<GC::Ref<TrustedTypes::TrustedScript>, Utf16String, Empty> text_content() const;
-    WebIDL::ExceptionOr<void> set_text_content(TrustedTypes::NullableTrustedScriptOrString);
-
-    TrustedTypes::TrustedScriptOrString inner_text();
-    WebIDL::ExceptionOr<void> set_inner_text(TrustedTypes::TrustedScriptOrString);
-
-    [[nodiscard]] bool async() const;
-    void set_async(bool);
 
     virtual WebIDL::ExceptionOr<void> cloned(Node&, bool) const override;
 
@@ -58,8 +35,6 @@ protected:
 
 private:
     explicit HTMLScriptElement(DOM::RustMadePrefix);
-
-    GC::Ptr<DOM::DOMTokenList> m_blocking;
 
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void adopted_from(DOM::Document&) override;

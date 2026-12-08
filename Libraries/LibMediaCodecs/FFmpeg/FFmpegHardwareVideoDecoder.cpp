@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHardwareVideoDecoder.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
 #include <LibMediaCodecs/Limits.h>
 #include <LibMediaCodecs/VideoFrame.h>
-#include <LibThreading/Thread.h>
 
 namespace FFMPEG_ABI_NAMESPACE {
 
@@ -70,6 +70,36 @@ bool library_matches_these_headers(FFmpegFunctions const& functions)
     return negotiates_formats_where_expected;
 }
 
+DecoderErrorOr<AVBufferRef*> shared_device_context(FFmpegFunctions const& functions, AVHWDeviceType device_type, StringView acceleration_name, Function<void(AVHWDeviceContext&)> const& describe_device)
+{
+    struct SharedDeviceContext {
+        FFmpegFunctions const* functions { nullptr };
+        AVHWDeviceType device_type { AV_HWDEVICE_TYPE_NONE };
+        AVBufferRef* reference { nullptr };
+    };
+    static NeverDestroyed<Mutex> mutex;
+    static NeverDestroyed<Vector<SharedDeviceContext>> shared_device_contexts;
+
+    MutexLocker locker { *mutex };
+    for (auto const& shared_device_context : *shared_device_contexts) {
+        if (shared_device_context.functions == &functions && shared_device_context.device_type == device_type)
+            return shared_device_context.reference;
+    }
+
+    auto* reference = functions.av_hwdevice_ctx_alloc(device_type);
+    if (reference == nullptr)
+        return DecoderError::format(DecoderErrorCategory::Memory, "Could not allocate an FFmpeg {} device context", acceleration_name);
+    ArmedScopeGuard free_reference = [&] { functions.av_buffer_unref(&reference); };
+
+    describe_device(*reinterpret_cast<AVHWDeviceContext*>(reference->data));
+    if (functions.av_hwdevice_ctx_init(reference) < 0)
+        return DecoderError::format(DecoderErrorCategory::NotImplemented, "FFmpeg could not use the {} device", acceleration_name);
+
+    shared_device_contexts->append({ &functions, device_type, reference });
+    free_reference.disarm();
+    return reference;
+}
+
 HardwareFrameContents::~HardwareFrameContents()
 {
     m_functions.av_frame_free(&m_frame);
@@ -81,10 +111,13 @@ FFmpegHardwareVideoDecoder::FFmpegHardwareVideoDecoder(FFmpegFunctions const& fu
     , m_device_type(device_type)
     , m_pixel_format(pixel_format)
     , m_codec_id(codec_id)
+    , m_name(ffmpeg_decoder_name(functions, acceleration_name, codec_id))
     , m_device_context(device_context)
     , m_frames_awaiting_output(codec_id, codec_configuration.span())
     , m_codec_configuration(move(codec_configuration))
 {
+    if (m_codec_id == CodecID::H265)
+        m_base_layer_restriction = Codecs::H265::BaseLayerRestriction {};
 }
 
 DecoderErrorOr<void> FFmpegHardwareVideoDecoder::initialize(StringView completion_thread_name)
@@ -97,38 +130,25 @@ DecoderErrorOr<void> FFmpegHardwareVideoDecoder::initialize(StringView completio
         return DecoderError::with_description(DecoderErrorCategory::Memory, "Failed to allocate FFmpeg frame"sv);
     m_codec_context = TRY(create_codec_context());
 
-    m_completion_thread = DECODER_TRY_ALLOC(Threading::Thread::try_create(completion_thread_name, [this] -> intptr_t {
-        complete_frames_until_exit();
-        return 0;
-    }));
-    m_completion_thread->start();
-    return {};
+    return m_completion_queue.start(completion_thread_name, [this](DecodingFrame& decoding_frame) {
+        auto output = complete_frame(decoding_frame);
+        m_functions.av_frame_free(&decoding_frame.frame);
+        return output;
+    });
 }
 
 void FFmpegHardwareVideoDecoder::stop_completion_thread()
 {
-    {
-        MutexLocker locker { m_mutex };
-        m_completion_thread_should_exit = true;
-        m_condition.broadcast();
-    }
-    if (m_completion_thread)
-        (void)m_completion_thread->join();
-    m_completion_thread = nullptr;
+    m_completion_queue.stop();
 }
 
 FFmpegHardwareVideoDecoder::~FFmpegHardwareVideoDecoder()
 {
-    // The thread completes frames through the acceleration, which has been destroyed by now.
-    VERIFY(m_completion_thread == nullptr);
+    // The thread completes frames through the acceleration, which has been destroyed by now, so the queue checks that
+    // it was stopped.
+    free_decoding_frames(m_completion_queue.discard_all());
 
-    Vector<DecodingFrame> decoding_frames;
-    while (!m_decoding_frames.is_empty())
-        decoding_frames.append(m_decoding_frames.dequeue());
-    free_decoding_frames(decoding_frames);
-    m_outputs.clear();
-
-    m_surfaces_by_key.clear();
+    m_surface_cache.clear();
     m_functions.av_buffer_unref(&m_frames_context_of_surfaces);
 
     m_functions.av_packet_free(&m_packet);
@@ -139,16 +159,12 @@ FFmpegHardwareVideoDecoder::~FFmpegHardwareVideoDecoder()
 
 void FFmpegHardwareVideoDecoder::set_decode_completed_callback(Function<void(DecodeCompletion)> callback)
 {
-    MutexLocker locker { m_mutex };
-    m_decode_completed_callback = move(callback);
+    m_completion_queue.set_decode_completed_callback(move(callback));
 }
 
 bool FFmpegHardwareVideoDecoder::has_any_decode_in_progress() const
 {
-    MutexLocker locker { m_mutex };
-    if (!m_decoding_frames.is_empty() || m_frame_is_completing)
-        return true;
-    return !m_outputs.is_empty() || m_decode_failure.has_value();
+    return m_completion_queue.has_any_decode_in_progress();
 }
 
 DecoderErrorOr<AVCodecContext*> FFmpegHardwareVideoDecoder::create_codec_context()
@@ -161,7 +177,13 @@ DecoderErrorOr<AVCodecContext*> FFmpegHardwareVideoDecoder::create_codec_context
         return DecoderError::format(DecoderErrorCategory::Memory, "Failed to allocate FFmpeg codec context for codec {}", m_codec_id);
     ArmedScopeGuard free_codec_context = [&] { m_functions.avcodec_free_context(&codec_context); };
 
-    TRY(set_codec_initialization_data(m_functions, *codec_context, m_codec_id, m_codec_configuration.span()));
+    auto configuration = m_codec_configuration.span();
+    Optional<ByteBuffer> restricted_configuration;
+    if (m_base_layer_restriction.has_value())
+        restricted_configuration = DECODER_TRY_ALLOC(m_base_layer_restriction.value().restricted_configuration(configuration));
+    if (restricted_configuration.has_value())
+        configuration = restricted_configuration.value().bytes();
+    TRY(set_codec_initialization_data(m_functions, *codec_context, m_codec_id, configuration));
     // The device already decodes several frames at a time, and frame threading would only hold frames back.
     VERIFY(m_functions.av_opt_set_int(codec_context, "threads", 1, 0) == 0);
     codec_context->max_pixels = MAX_VIDEO_FRAME_AREA;
@@ -192,7 +214,7 @@ DecoderErrorOr<void> FFmpegHardwareVideoDecoder::replace_codec_context()
 
     auto* codec_context = TRY(create_codec_context());
     // Freeing the old context ends the session that its frames were decoded in, so they must have finished first.
-    wait_until_frames_decoding_are_fewer_than(1);
+    m_completion_queue.wait_until_decodes_in_progress_are_fewer_than(1);
     m_functions.avcodec_free_context(&m_codec_context);
     m_functions.av_buffer_unref(&m_codec_frames_context);
     m_codec_context = codec_context;
@@ -292,13 +314,18 @@ DecoderErrorOr<void> FFmpegHardwareVideoDecoder::receive_coded_data(CodedFrame c
 
 DecoderErrorOr<void> FFmpegHardwareVideoDecoder::decode_coded_frame(CodedFrame const& coded_frame, u64 key)
 {
-    wait_until_frames_decoding_are_fewer_than(maximum_frames_decoding());
+    m_completion_queue.wait_until_decodes_in_progress_are_fewer_than(maximum_frames_decoding());
 
-    auto result = send_coded_frame(m_functions, *m_codec_context, *m_packet, coded_frame, key);
+    Optional<CodedFrame> restricted_frame;
+    if (m_base_layer_restriction.has_value())
+        restricted_frame = DECODER_TRY_ALLOC(m_base_layer_restriction.value().restricted_frame(coded_frame));
+    auto const& frame_to_send = restricted_frame.has_value() ? restricted_frame.value() : coded_frame;
+
+    auto result = send_coded_frame(m_functions, *m_codec_context, *m_packet, frame_to_send, key);
     // FFmpeg takes no more until the frames it has decoded are taken out.
     if (result.is_error() && result.error().category() == DecoderErrorCategory::TryAgain) {
         TRY(receive_decoded_frames());
-        result = send_coded_frame(m_functions, *m_codec_context, *m_packet, coded_frame, key);
+        result = send_coded_frame(m_functions, *m_codec_context, *m_packet, frame_to_send, key);
     }
     if (result.is_error() && m_pixel_format_error.has_value())
         return *m_pixel_format_error;
@@ -316,11 +343,8 @@ void FFmpegHardwareVideoDecoder::signal_end_of_stream()
 
     auto result = m_functions.avcodec_send_packet(m_codec_context, m_packet);
     VERIFY(result == 0 || result == AVERROR_EOF);
-    if (auto received = receive_decoded_frames(); received.is_error()) {
-        MutexLocker locker { m_mutex };
-        if (!m_decode_failure.has_value())
-            m_decode_failure = received.release_error();
-    }
+    if (auto received = receive_decoded_frames(); received.is_error())
+        m_completion_queue.record_failure(received.release_error());
 }
 
 DecoderErrorOr<void> FFmpegHardwareVideoDecoder::receive_decoded_frames(EndOfStreamIsFinal end_of_stream_is_final)
@@ -332,9 +356,7 @@ DecoderErrorOr<void> FFmpegHardwareVideoDecoder::receive_decoded_frames(EndOfStr
         if (result == AVERROR_EOF) {
             if (end_of_stream_is_final == EndOfStreamIsFinal::Yes && !m_received_end_of_stream) {
                 m_received_end_of_stream = true;
-                DecodingFrame end_of_stream;
-                end_of_stream.generation = m_generation;
-                enqueue_decoding_frame(move(end_of_stream));
+                m_completion_queue.enqueue_end_of_stream();
             }
             return {};
         }
@@ -361,125 +383,57 @@ DecoderErrorOr<void> FFmpegHardwareVideoDecoder::receive_decoded_frames(EndOfStr
         decoding_frame.frame = frame;
         decoding_frame.timing = *timing;
         decoding_frame.cicp = coding_independent_code_points_of(m_functions, *m_codec_context, {});
-        decoding_frame.generation = m_generation;
         decoding_frame.completion_value = completion_value_of(*frame);
-        enqueue_decoding_frame(move(decoding_frame));
+        m_completion_queue.enqueue(move(decoding_frame));
     }
 }
 
-void FFmpegHardwareVideoDecoder::wait_until_frames_decoding_are_fewer_than(size_t count)
-{
-    MutexLocker locker { m_mutex };
-    auto frames_decoding = [&] { return m_decoding_frames.size() + (m_frame_is_completing ? 1 : 0); };
-    while (frames_decoding() >= count && !m_completion_thread_should_exit)
-        m_condition.wait();
-}
-
-void FFmpegHardwareVideoDecoder::enqueue_decoding_frame(DecodingFrame decoding_frame)
-{
-    MutexLocker locker { m_mutex };
-    m_decoding_frames.enqueue(move(decoding_frame));
-    m_condition.broadcast();
-}
-
-void FFmpegHardwareVideoDecoder::free_decoding_frames(Vector<DecodingFrame>& decoding_frames)
+void FFmpegHardwareVideoDecoder::free_decoding_frames(Vector<DecodingFrame> decoding_frames)
 {
     for (auto& decoding_frame : decoding_frames)
         m_functions.av_frame_free(&decoding_frame.frame);
-    decoding_frames.clear();
 }
 
-void FFmpegHardwareVideoDecoder::complete_frames_until_exit()
+FFmpegHardwareVideoDecoder::DecodedOutput FFmpegHardwareVideoDecoder::output_holding_frame(DecodingFrame& decoding_frame, NonnullRefPtr<VideoSurface> surface)
 {
-    while (true) {
-        DecodingFrame decoding_frame;
-        {
-            MutexLocker locker { m_mutex };
-            while (m_decoding_frames.is_empty() && !m_completion_thread_should_exit)
-                m_condition.wait();
-            if (m_completion_thread_should_exit)
-                return;
-            decoding_frame = m_decoding_frames.dequeue();
-            m_frame_is_completing = true;
-        }
-
-        Optional<DecoderErrorOr<DecodedOutput>> output;
-        if (decoding_frame.frame != nullptr) {
-            output = complete_frame(decoding_frame);
-            m_functions.av_frame_free(&decoding_frame.frame);
-        }
-
-        MutexLocker locker { m_mutex };
-        m_frame_is_completing = false;
-        auto completion = DecodeCompletion::ProducedNothing;
-        if (decoding_frame.generation == m_generation) {
-            if (!output.has_value()) {
-                m_completed_end_of_stream = true;
-            } else if (output->is_error()) {
-                // The first failure is the one that says whether another decoder can take the stream over.
-                if (!m_decode_failure.has_value())
-                    m_decode_failure = output->release_error();
-            } else if (!m_decode_failure.has_value()) {
-                // Frames after a failure would go out before it, skipping the failed frame.
-                m_outputs.append(output->release_value());
-            }
-            completion = DecodeCompletion::ProducedOutput;
-        }
-        auto caller_needs_waking = completion == DecodeCompletion::ProducedOutput || m_decoding_frames.is_empty();
-        if (caller_needs_waking && !m_caller_is_waiting_for_output && m_decode_completed_callback)
-            m_decode_completed_callback(completion);
-        m_condition.broadcast();
-    }
+    auto const& frame = *decoding_frame.frame;
+    Gfx::Size<u32> size { static_cast<u32>(frame.width), static_cast<u32>(frame.height) };
+    auto bit_depth = bit_depth_of(frames_context_of(frame));
+    auto contents = make_ref_counted<HardwareFrameContents>(m_functions, decoding_frame.frame);
+    decoding_frame.frame = nullptr;
+    return DecodedOutput { move(surface), move(contents), decoding_frame.timing, size, bit_depth, decoding_frame.cicp };
 }
 
 DecoderErrorOr<NonnullRefPtr<VideoSurface>> FFmpegHardwareVideoDecoder::cached_surface_for_frame(AVFrame const& frame, u64 key, Function<DecoderErrorOr<NonnullRefPtr<VideoSurface>>()> const& create)
 {
     if (m_frames_context_of_surfaces == nullptr || m_frames_context_of_surfaces->data != frame.hw_frames_ctx->data) {
-        m_surfaces_by_key.clear();
+        m_surface_cache.clear();
         m_functions.av_buffer_unref(&m_frames_context_of_surfaces);
         m_frames_context_of_surfaces = m_functions.av_buffer_ref(frame.hw_frames_ctx);
         if (m_frames_context_of_surfaces == nullptr)
             return DecoderError::with_description(DecoderErrorCategory::Memory, "Could not reference the exported frames' context"sv);
     }
 
-    if (auto surface = m_surfaces_by_key.get(key); surface.has_value())
-        return NonnullRefPtr { **surface };
-    auto surface = TRY(create());
-    DECODER_TRY_ALLOC(m_surfaces_by_key.try_set(key, surface));
-    return surface;
+    return m_surface_cache.surface_for(key, create);
 }
 
 DecoderErrorOr<NonnullRefPtr<VideoFrame>> FFmpegHardwareVideoDecoder::take_next_output(ColorMetadata const& container_color_metadata, Optional<AK::Duration>)
 {
     TRY(receive_decoded_frames());
 
-    MutexLocker locker { m_mutex };
-    while (m_outputs.is_empty()) {
-        if (m_decode_failure.has_value())
-            return m_decode_failure.release_value();
-        if (m_completed_end_of_stream)
-            return DecoderError::with_description(DecoderErrorCategory::EndOfStream, "FFmpeg decoder has been flushed"sv);
-        // Frames still being completed wake the caller when they come out, unless it is draining, when nothing else
-        // can arrive to do so.
-        if (!m_received_end_of_stream)
-            return DecoderError::format(DecoderErrorCategory::NeedsMoreInput, "The {} decoder has no finished frame to hand out", m_acceleration_name);
-
-        m_caller_is_waiting_for_output = true;
-        m_condition.wait();
-        m_caller_is_waiting_for_output = false;
-    }
-
-    auto const& output = m_outputs.first();
+    // Frames still being completed wake the caller when they come out, unless it is draining, when nothing else can
+    // arrive to do so.
+    auto output = TRY(m_completion_queue.take_completed(m_received_end_of_stream));
     auto storage = m_surface_budget->try_hold(output.surface, output.contents);
-    if (!storage)
+    if (!storage) {
+        m_completion_queue.return_to_front(move(output));
         return DecoderError::with_description(DecoderErrorCategory::TryAgain, "Every video surface the decoder may hand out is held elsewhere"sv);
+    }
 
     auto color_metadata = container_color_metadata;
     color_metadata.adopt_specified_values(output.timing.high_dynamic_range_metadata);
     color_metadata.cicp.adopt_specified_values(output.cicp);
-    auto frame = DECODER_TRY_ALLOC(try_make_ref_counted<VideoFrame>(output.timing.timestamp, output.timing.duration, output.size, output.bit_depth, Subsampling::yuv420(), move(color_metadata), storage.release_nonnull()));
-    m_outputs.take_first();
-    return frame;
+    return make_ref_counted<VideoFrame>(output.timing.timestamp, output.timing.duration, output.size, output.bit_depth, Subsampling::yuv420(), move(color_metadata), storage.release_nonnull(), Optional<Gfx::AlphaType> {});
 }
 
 void FFmpegHardwareVideoDecoder::flush()
@@ -487,19 +441,7 @@ void FFmpegHardwareVideoDecoder::flush()
     m_functions.avcodec_flush_buffers(m_codec_context);
     m_frames_awaiting_output.flush();
     m_received_end_of_stream = false;
-
-    Vector<DecodingFrame> stale_frames;
-    Vector<DecodedOutput> stale_outputs;
-    {
-        MutexLocker locker { m_mutex };
-        m_generation++;
-        while (!m_decoding_frames.is_empty())
-            stale_frames.append(m_decoding_frames.dequeue());
-        stale_outputs = move(m_outputs);
-        m_decode_failure.clear();
-        m_completed_end_of_stream = false;
-    }
-    free_decoding_frames(stale_frames);
+    free_decoding_frames(m_completion_queue.discard_all());
 }
 
 }

@@ -96,6 +96,15 @@ pub const TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL: u16 = 1 << 10;
 pub const INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR: u16 = 1 << 11;
 /// The indeterminateness of an input element before its legacy-pre-activation behavior ran.
 pub const INPUT_INDETERMINATE_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR: u16 = 1 << 12;
+/// Whether the user interacted with the element, as far as conditional mediation of Web Authentication goes, since it
+/// got the focus.
+#[expect(dead_code, reason = "C++ reads and writes the flag")]
+pub const TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS: u16 = 1 << 13;
+/// Whether an input element has changes to its value that it did not commit yet, as by firing a change event.
+#[expect(dead_code, reason = "C++ reads and writes the flag")]
+pub const INPUT_HAS_UNCOMMITTED_CHANGES: u16 = 1 << 14;
+/// Whether the fragment parser is appending the attributes of an input element that it made.
+pub const INPUT_PARSER_IS_APPENDING_ATTRIBUTES: u16 = 1 << 15;
 
 // The directions of a selection, as C++'s HTML::SelectionDirection has them.
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#selection-direction
@@ -253,19 +262,12 @@ fn relevant_value_length(main_thread: &mut MainThread<'_>, text_control: NodeRef
         return text_area::api_value_length(text_control);
     }
     if let Some(text_node) = text_node(&text_control) {
-        return units_length(&text_node.read(main_thread).data().units());
+        return text_node.read(main_thread).data().units().len();
     }
     if input_state::facts(input_state::type_state(text_control)) & input_state::INPUT_FACT_VALUE_MODE_VALUE != 0 {
-        return units_length(&text_control_core(&text_control).value.units());
+        return text_control_core(&text_control).value.units().len();
     }
     input_state::value(main_thread, text_control).length_in_code_units()
-}
-
-pub(crate) fn units_length(units: &ak::Utf16StringUnits<'_>) -> usize {
-    match units {
-        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => units.len(),
-        ak::Utf16StringUnits::Utf16(units) => units.len(),
-    }
 }
 
 /// Sets the relevant value of `text_control` to `value`, as the steps that edit it do.
@@ -282,7 +284,7 @@ fn set_relevant_value(main_thread: &mut MainThread<'_>, text_control: NodeRef, v
 
 /// Sets the data of `text_node`, a Text node, to `data`, as its data setter does.
 pub(crate) fn set_text_node_data(main_thread: &mut MainThread<'_>, text_node: NodeRef, data: &ak::Utf16String) {
-    let length = units_length(&text_node.read(main_thread).data().units());
+    let length = text_node.read(main_thread).data().units().len();
     // SAFETY: The string lives for the call.
     let data_string = unsafe { crate::dom::strings::BorrowedString::from_raw(data.raw_identity()) };
     // NB: Since the offset is 0, it can never be above data's length, so this can never throw.

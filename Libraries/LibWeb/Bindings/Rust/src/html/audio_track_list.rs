@@ -44,6 +44,23 @@ impl GetTheParent for AudioTrackList {
 }
 
 impl AudioTrackList {
+    /// A new list, of the media element if any.
+    pub(crate) fn create(vm: &Vm, media_element: Option<CppCell>) -> Ref<Self> {
+        let list = allocate(vm, |_| Self {
+            event_target: CppEventTarget::new(),
+            this: Cell::new(None),
+            audio_tracks: GcRefCell::new(Vec::new()),
+            media_element,
+        });
+        list.event_target.set_owner(list);
+        list.this.set(Some(list));
+        list
+    }
+
+    pub(crate) fn event_target(&self) -> &CppEventTarget {
+        &self.event_target
+    }
+
     pub(crate) fn event_target_ptr(&self) -> *mut c_void {
         self.event_target.as_ptr()
     }
@@ -59,12 +76,12 @@ impl AudioTrackList {
         self.this.get().expect("a list knows itself once created")
     }
 
-    fn add_track(&self, vm: &Vm, track: Ref<AudioTrack>) {
+    pub(crate) fn add_track(&self, vm: &Vm, track: Ref<AudioTrack>) {
         self.audio_tracks.borrow_mut(vm).push(track);
         track.add_audio_track_list(vm, self.this());
     }
 
-    fn remove_track(&self, vm: &Vm, track: Ref<AudioTrack>) -> bool {
+    pub(crate) fn remove_track(&self, vm: &Vm, track: Ref<AudioTrack>) -> bool {
         {
             let mut tracks = self.audio_tracks.borrow_mut(vm);
             let Some(index) = tracks.iter().position(|entry| entry.as_ptr() == track.as_ptr()) else {
@@ -78,7 +95,7 @@ impl AudioTrackList {
 
     fn remove_all_tracks(&self, vm: &Vm) {
         for track in self.audio_tracks.borrow().iter() {
-            track.set_enabled_value(false);
+            track.set_enabled_value(vm, false);
             track.remove_audio_track_list(vm, self.this());
         }
         self.audio_tracks.borrow_mut(vm).clear();
@@ -115,6 +132,10 @@ impl AudioTrackList {
             .copied())
     }
 
+    pub(crate) fn audio_tracks(&self) -> core::cell::Ref<'_, Vec<Ref<AudioTrack>>> {
+        self.audio_tracks.borrow()
+    }
+
     pub(crate) fn has_enabled_track(&self) -> bool {
         self.audio_tracks.borrow().iter().any(|track| track.enabled_value())
     }
@@ -123,18 +144,10 @@ impl AudioTrackList {
 /// A new AudioTrackList, of the media element if any.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_audio_track_list_create(
-    vm: &Vm,
     media_element: Option<&LentCppCell<cpp_class::Cell>>,
 ) -> *mut c_void {
-    let list = allocate(vm, |_| AudioTrackList {
-        event_target: CppEventTarget::new(),
-        this: Cell::new(None),
-        audio_tracks: GcRefCell::new(Vec::new()),
-        media_element: media_element.map(CppCell::from_lent),
-    });
-    list.event_target.set_owner(list);
-    list.this.set(Some(list));
-    cell_into_abi(list)
+    let vm = Vm::of_this_thread();
+    cell_into_abi(AudioTrackList::create(vm, media_element.map(CppCell::from_lent)))
 }
 
 #[unsafe(no_mangle)]
@@ -143,20 +156,23 @@ pub extern "C" fn web_rust_audio_track_list_event_target(list: &InterfaceCell) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_add_track(vm: &Vm, list: &InterfaceCell, track: &InterfaceCell) {
+pub extern "C" fn web_rust_audio_track_list_add_track(list: &InterfaceCell, track: &InterfaceCell) {
+    let vm = list.vm();
     list.implementation::<AudioTrackList>()
         .add_track(vm, track.object::<AudioTrack>());
 }
 
 /// Removes the track from the list, and answers whether the list had it.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_remove_track(vm: &Vm, list: &InterfaceCell, track: &InterfaceCell) -> bool {
+pub extern "C" fn web_rust_audio_track_list_remove_track(list: &InterfaceCell, track: &InterfaceCell) -> bool {
+    let vm = list.vm();
     list.implementation::<AudioTrackList>()
         .remove_track(vm, track.object::<AudioTrack>())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_audio_track_list_remove_all_tracks(vm: &Vm, list: &InterfaceCell) {
+pub extern "C" fn web_rust_audio_track_list_remove_all_tracks(list: &InterfaceCell) {
+    let vm = list.vm();
     list.implementation::<AudioTrackList>().remove_all_tracks(vm);
 }
 

@@ -29,13 +29,14 @@ use crate::embedding::host::class_table::{
     get_cache_metadata_into_abi, host_class_from_abi, host_class_into_abi, lend_object_to_hook, lookup_phase_into_abi,
     optional_object_completion_from_hook, set_cache_metadata_into_abi,
 };
-use crate::embedding::host::host_array::as_host_array;
-use crate::embedding::host::host_function::as_host_function;
+use crate::embedding::host::host_array::{HostArray, as_host_array};
+use crate::embedding::host::host_function::{HostFunction, as_host_function};
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::embedding::object::{property_descriptor_from_abi, property_descriptor_to_abi};
-use crate::gc::class::{Class, Finalize, cast_ref, define_cell, downcast_ref};
+use crate::gc::class::{Class, cast_ref, define_cell, downcast_ref};
 use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
+use crate::gc::heap::RuntimeClassAllocator;
 use crate::gc::root::MarkedVec;
 use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
@@ -53,7 +54,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in_allocator_of_subclass,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -61,7 +62,7 @@ use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
 
 // The class that the class of every host class table of this kind extends. Its own internal methods are ordinary,
-// and no object has it as its class. Finalization is attached per derived host class only when its hooks provide one.
+// and no object has it as its class.
 define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_METHODS);
 
 // SAFETY: Visits the object and the embedder's two cells, which are all the cells a host object reaches.
@@ -70,15 +71,6 @@ unsafe impl Trace for HostObject {
         self.base.trace(visitor);
         self.wrappable.trace(visitor);
         self.host_data.trace(visitor);
-    }
-}
-
-impl Finalize for HostObject {
-    fn finalize(&self) {
-        if let Some(finalize) = self.host_class.host_object_hooks().finalize {
-            // SAFETY: The hook takes a dying object of its class, which stays intact while it runs.
-            unsafe { finalize(lend_object_to_hook(&self.base)) };
-        }
     }
 }
 
@@ -176,16 +168,10 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
 
 /// The class of the objects of `table`, which extends `parent`.
 pub fn derive_host_object_class(table: &'static JSHostClass, parent: &'static Class) -> &'static Class {
-    let finalize_fn = if table.host_object_hooks().finalize.is_some() {
-        Some(crate::gc::class::finalize::<HostObject> as unsafe extern "C" fn(*mut c_void))
-    } else {
-        parent.type_info.finalize
-    };
-    Class::derive_runtime_with_finalize(
+    Class::derive_runtime(
         parent,
         table.class_name(),
         Box::leak(Box::new(host_object_methods(table))),
-        finalize_fn,
     )
 }
 
@@ -511,54 +497,126 @@ impl HostObject {
         wrappable: Option<NonNull<c_void>>,
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
-        let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
-        let base = if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS) {
+        let shape = Self::shared_shape_for_new_object(vm, realm, table, prototype).unwrap_or_else(|| {
             let shape = Shape::create(vm, realm);
             if let Some(prototype) = prototype {
                 shape.set_prototype_without_transition(vm, prototype);
             }
-            Object::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::No)
-        } else {
-            Object::new_with_prototype(vm, class, realm, prototype, MayInterfereWithIndexedPropertyAccess::No)
-        };
-        copy_host_class_flags_into_object(vm, table, &base);
-        let host_object = HostObject {
-            base,
-            host_class: table,
-            wrappable: ForeignCellSlot::empty(),
-            host_data: ForeignCellSlot::empty(),
-        };
-        // SAFETY: The caller passes absent or live cells, which the slots then keep alive.
-        unsafe {
-            host_object.wrappable.set(wrappable);
-            host_object.host_data.set(host_data);
-        }
-        let host_object = allocate_object_in(vm, allocator, |_| host_object);
-        debug_assert!(core::ptr::fn_addr_eq(
-            host_object.methods().initialize,
-            ORDINARY_OBJECT_METHODS.initialize
-        ));
-        host_object
+            shape
+        });
+        // SAFETY: The caller passes a table of this kind and absent or live cells, and the shape is a new object's.
+        unsafe { Self::create_with_shape(vm, table, shape, wrappable, host_data) }
     }
 
-    /// HostObject::create_with_shape(): a host object of the class `table` describes with a premade `shape`,
-    /// skipping the prototype-transition lookup on `realm.empty_object_shape()`.
+    /// The shape that create() gives each new host object of the class `table` describes with `prototype` as its
+    /// [[Prototype]] in `realm`, which all of them share, or none if each of them gets a shape of its own, as the
+    /// objects of a class with JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS do. Like any shape that objects share, it
+    /// does not change: an object that changes moves to another shape.
+    pub fn shared_shape_for_new_object(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        table: &'static JSHostClass,
+        prototype: Option<Gc<Object>>,
+    ) -> Option<Gc<Shape>> {
+        if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS) {
+            return None;
+        }
+        Some(Object::shape_for_new_object_with_prototype(vm, realm, prototype))
+    }
+
+    /// create() with the shape that shared_shape_for_new_object() returned for the table, the prototype and the realm,
+    /// which an embedder that creates many objects of the class keeps, so that it does not have to be found again for
+    /// each of them.
     ///
     /// # Safety
     ///
-    /// `table` must be of kind JS_HOST_CLASS_OBJECT without `JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS`, `shape` must
-    /// belong to `realm`, and `wrappable` and `host_data` must be absent or live cells of the VM's heap.
-    pub unsafe fn create_with_shape(
+    /// As for create(), and `shape` must be a shape that shared_shape_for_new_object() returned for `table`.
+    pub unsafe fn create_with_shared_shape(
         vm: &Vm,
-        _realm: Gc<Realm>,
         table: &'static JSHostClass,
         shape: Gc<Shape>,
         wrappable: Option<NonNull<c_void>>,
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
-        debug_assert!(!table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS));
+        assert!(
+            !table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS),
+            "the objects of the host class {} share no shape",
+            table.class_name()
+        );
+        // SAFETY: The caller passes a table of this kind, absent or live cells, and a shape that the new objects of the
+        //         table share.
+        unsafe { Self::create_with_shape(vm, table, shape, wrappable, host_data) }
+    }
+
+    /// create_with_shared_shape() with the allocator of the table, which an embedder that keeps the shape may keep
+    /// next to it, so that each new object does not have to find the runtime class and the allocator of the table.
+    ///
+    /// # Safety
+    ///
+    /// As for create_with_shared_shape(), with the table of the allocator as `table`, and the allocator must be one
+    /// that HostObjectAllocator::of() returned for the VM's heap.
+    pub unsafe fn create_with_shared_shape_and_allocator(
+        vm: &Vm,
+        allocator: HostObjectAllocator,
+        shape: Gc<Shape>,
+        wrappable: Option<NonNull<c_void>>,
+        host_data: Option<NonNull<c_void>>,
+    ) -> Gc<HostObject> {
+        let table = allocator.table;
+        assert!(
+            !table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS),
+            "the objects of the host class {} share no shape",
+            table.class_name()
+        );
+        // SAFETY: Guaranteed by the caller, and the allocator is the one of the table.
+        unsafe {
+            Self::create_with_shape_class_and_allocator(
+                vm,
+                table,
+                shape,
+                allocator.class,
+                allocator.allocator,
+                wrappable,
+                host_data,
+            )
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As for create(), and `shape` must be the shape of a new object of the table.
+    unsafe fn create_with_shape(
+        vm: &Vm,
+        table: &'static JSHostClass,
+        shape: Gc<Shape>,
+        wrappable: Option<NonNull<c_void>>,
+        host_data: Option<NonNull<c_void>>,
+    ) -> Gc<HostObject> {
         let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
-        let base = Object::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::No);
+        // SAFETY: Guaranteed by the caller, and the class and the allocator are those of the table.
+        unsafe { Self::create_with_shape_class_and_allocator(vm, table, shape, class, allocator, wrappable, host_data) }
+    }
+
+    /// # Safety
+    ///
+    /// As for create_with_shape(), and `class` and `allocator` must be what runtime_class_and_allocator_of_host_class()
+    /// returned for the table in the VM.
+    unsafe fn create_with_shape_class_and_allocator(
+        vm: &Vm,
+        table: &'static JSHostClass,
+        shape: Gc<Shape>,
+        class: &'static Class,
+        allocator: RuntimeClassAllocator,
+        wrappable: Option<NonNull<c_void>>,
+        host_data: Option<NonNull<c_void>>,
+    ) -> Gc<HostObject> {
+        // OPTIMIZATION: The class of a host class table of this kind extends HostObject and has cells of its size, which
+        //               was asserted once, when the allocator of the table was created (see
+        //               runtime_class_and_allocator_of_host_class()), so neither the object nor its allocation walks the
+        //               chain of the class's parents again.
+        // SAFETY: The class extends HostObject, which extends Object.
+        let base =
+            unsafe { Object::new_with_shape_of_object_class(class, shape, MayInterfereWithIndexedPropertyAccess::No) };
         copy_host_class_flags_into_object(vm, table, &base);
         let host_object = HostObject {
             base,
@@ -571,12 +629,38 @@ impl HostObject {
             host_object.wrappable.set(wrappable);
             host_object.host_data.set(host_data);
         }
-        let host_object = allocate_object_in(vm, allocator, |_| host_object);
-        debug_assert!(core::ptr::fn_addr_eq(
-            host_object.methods().initialize,
-            ORDINARY_OBJECT_METHODS.initialize
-        ));
-        host_object
+        // NB: The class of a host class table of this kind has the ordinary initialize method (see
+        //     host_object_methods()), which does nothing, so the object is not initialized through its class.
+        // SAFETY: The allocator's class extends HostObject and has cells of its size, as the allocators of host class
+        //         tables of this kind do.
+        unsafe { allocate_object_in_allocator_of_subclass(vm, allocator, |_| host_object) }
+    }
+}
+
+/// The runtime class and the allocator of the objects of a host class table of kind JS_HOST_CLASS_OBJECT in the heap of
+/// a VM, which an embedder that creates many objects of the table may keep, see
+/// HostObject::create_with_shared_shape_and_allocator().
+#[derive(Clone, Copy)]
+pub struct HostObjectAllocator {
+    table: &'static JSHostClass,
+    class: &'static Class,
+    allocator: RuntimeClassAllocator,
+}
+
+impl HostObjectAllocator {
+    /// The allocator of the objects of `table`, which must be of kind JS_HOST_CLASS_OBJECT, in the heap of the VM.
+    pub fn of(vm: &Vm, table: &'static JSHostClass) -> Self {
+        let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_OBJECT);
+        Self {
+            table,
+            class,
+            allocator,
+        }
+    }
+
+    /// The table whose objects the allocator allocates.
+    pub fn table(&self) -> &'static JSHostClass {
+        self.table
     }
 }
 
@@ -611,16 +695,24 @@ pub fn is_host_instance_of(object: &Object, table: &'static JSHostClass) -> bool
 }
 
 /// The slot of an object of any host kind that holds the embedder's companion cell.
+#[inline]
 fn host_data_slot_of(object: &Object) -> Option<&ForeignCellSlot> {
-    match object.class().id {
-        ClassId::HostObject => Some(&as_host_object(object).host_data),
-        ClassId::HostFunction => Some(&as_host_function(object).host_data),
-        ClassId::HostArray => Some(&as_host_array(object).host_data),
-        _ => None,
+    // OPTIMIZATION: The class of the object, which every host class of a kind shares the layout of, tells its kind, so
+    //               the object is not cast with another look at its class.
+    let object = core::ptr::from_ref(object);
+    // SAFETY: Each cast is to the layout of the kind of the object, which its class tells.
+    unsafe {
+        match (*object).class().id {
+            ClassId::HostObject => Some(&(*object.cast::<HostObject>()).host_data),
+            ClassId::HostFunction => Some(&(*object.cast::<HostFunction>()).host_data),
+            ClassId::HostArray => Some(&(*object.cast::<HostArray>()).host_data),
+            _ => None,
+        }
     }
 }
 
 /// host_data_of(): the companion cell of a host object of any kind, or none.
+#[inline]
 pub fn host_data_of(object: &Object) -> Option<NonNull<c_void>> {
     host_data_slot_of(object).and_then(ForeignCellSlot::get)
 }
@@ -704,7 +796,7 @@ pub unsafe extern "C" fn js_host_object_initial_shape_for_prototype(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_host_object_create_with_shape(
     vm: *mut JSVM,
-    realm: *mut JSRealm,
+    _realm: *mut JSRealm,
     host_class: *const JSHostClass,
     shape: *mut JSShape,
     wrappable_or_null: *mut c_void,
@@ -712,9 +804,8 @@ pub unsafe extern "C" fn js_host_object_create_with_shape(
 ) -> *mut JSObject {
     // SAFETY: See the module documentation.
     unsafe {
-        object_into_abi(HostObject::create_with_shape(
+        object_into_abi(HostObject::create_with_shared_shape(
             vm_from_abi(vm),
-            cell_from_abi::<JSRealm>(realm),
             host_class_from_abi(host_class),
             cell_from_abi::<JSShape>(shape),
             NonNull::new(wrappable_or_null),

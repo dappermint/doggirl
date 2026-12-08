@@ -25,6 +25,7 @@ use libjs_abi::register::RESERVED_REGISTER_COUNT;
 impl ExecutionContext {
     /// The [[ScriptOrModule]] of the context. That of a frame with a function is the function's, which is null for a
     /// native function.
+    #[inline]
     pub fn script_or_module(&self) -> ScriptOrModule {
         match self.function.get() {
             Some(function) => as_ecmascript_function_object(function)
@@ -34,6 +35,7 @@ impl ExecutionContext {
     }
 
     /// The [[Realm]] of the context. That of a frame with a function is the function's.
+    #[inline]
     pub fn realm(&self) -> Option<Gc<Realm>> {
         match self.function.get() {
             Some(function) => function.function_realm(),
@@ -130,8 +132,24 @@ impl ExecutionContext {
     /// The [[PrivateEnvironment]] of the context. One that does not keep its own has its function's.
     pub fn private_environment(&self) -> Option<Gc<PrivateEnvironment>> {
         if self.keeps_private_environment() {
-            return self.private_environment_in_frame.get();
+            let private_environment = self.private_environment_in_frame.get();
+            // NB: The trace of a frame with a function that was never entered does not visit the field (see the trace
+            //     below), so until then it may hold only what the function keeps alive: nothing, or the function's
+            //     [[PrivateEnvironment]], which compiled code stores there before it initializes the frame.
+            debug_assert!(
+                self.frame_initialized.get()
+                    || self.function.get().is_none()
+                    || private_environment.is_none()
+                    || private_environment == self.function_private_environment(),
+                "a frame that was never entered holds a private environment that its trace does not visit"
+            );
+            return private_environment;
         }
+        self.function_private_environment()
+    }
+
+    /// The [[PrivateEnvironment]] of the context's function, if it is an ECMAScript function.
+    fn function_private_environment(&self) -> Option<Gc<PrivateEnvironment>> {
         self.function
             .get()
             .and_then(|function| function.downcast::<EcmascriptFunctionObject>())
@@ -250,6 +268,21 @@ impl ExecutionContext {
         self.arguments().get(index).map_or(Value::UNDEFINED, Cell::get)
     }
 
+    /// The name of the function or script that the context runs, as call stacks show it, or the empty string for a
+    /// context that runs no executable.
+    pub fn function_name(&self) -> ak::Utf16FlyString {
+        self.executable
+            .get()
+            .map(|executable| Executable::from_head(executable).name())
+            .unwrap_or_default()
+    }
+
+    /// The source code of the executable that the context runs, if it runs one that has source code.
+    pub fn source_code(&self) -> Option<std::rc::Rc<crate::source_code::SourceCode>> {
+        let executable = Executable::from_head(self.executable.get()?);
+        executable.source_code.clone()
+    }
+
     /// ExecutionContext::copy(), for the generator that keeps the context of the call that created it.
     pub fn copy(&self) -> OwnedExecutionContext {
         let slot_count = self.registers_and_constants_and_locals_and_arguments_count.get();
@@ -290,12 +323,11 @@ impl ExecutionContext {
         copy
     }
 
-    /// A copy of the context that runs nothing: an uninitialized frame of the same function, realm, script and
-    /// environments, whose slots hold no values. It keeps none of the values the context's frame held alive.
+    /// A copy of the context that runs nothing: an uninitialized frame of the same function, realm, script, and lexical
+    /// and variable environments, with only empty reserved registers. It keeps none of the values the context's frame
+    /// held alive.
     pub fn copy_without_values(&self) -> OwnedExecutionContext {
-        let slot_count = self.registers_and_constants_and_locals_and_arguments_count.get();
-        let argument_count = self.argument_count.get();
-        let copy = OwnedExecutionContext::create(slot_count - argument_count, 0, argument_count);
+        let copy = OwnedExecutionContext::create(RESERVED_REGISTER_COUNT, 0, 0);
         copy.function.set(self.function.get());
         copy.realm_without_function.set(self.realm_without_function.get());
         copy.script_or_module_without_function
@@ -303,8 +335,9 @@ impl ExecutionContext {
         copy.lexical_environment.set(self.lexical_environment.get());
         copy.variable_environment_in_frame
             .set(self.variable_environment_in_frame.get());
-        copy.private_environment_in_frame
-            .set(self.private_environment_in_frame.get());
+        // NB: The copy holds no private environment: its trace would not visit one, as it is never entered, so the
+        //     private environment of a class whose computed key the context awaits in could be collected while the copy
+        //     still pointed to it.
         copy.program_counter.set(self.program_counter.get());
         copy.frame_id.set(self.frame_id.get());
         copy.caller_is_construct.set(self.caller_is_construct.get());
@@ -313,11 +346,6 @@ impl ExecutionContext {
         copy.this_value.set(self.this_value.get());
         copy.new_target.set(self.new_target.get());
         copy.executable.set(self.executable.get());
-        // NB: An uninitialized frame holds values only in its reserved registers, which the new context starts with
-        //     empty, and its arguments.
-        for argument in copy.arguments() {
-            argument.set(Value::EMPTY);
-        }
         copy
     }
 }

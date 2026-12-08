@@ -26,6 +26,7 @@ use crate::token::TagId;
 use crate::token::TagSet;
 #[cfg(test)]
 use crate::token::tag_set;
+use ak::Utf16View;
 use std::cell::Cell;
 
 #[repr(u8)]
@@ -82,8 +83,12 @@ pub struct RustFfiHtmlFragmentOperation {
     pub kind: RustFfiHtmlFragmentOperationKind,
     /// Whether the text of `AppendText` is all ASCII.
     pub is_ascii: bool,
+    /// Whether the text of `AppendText` is a newline followed by nothing but spaces.
+    pub is_newline_then_spaces: bool,
     /// Compact supported tag kind for `OpenElement` and `AppendVoidElement`, or `None` for other operations.
     pub tag_kind: RustFfiHtmlFragmentTag,
+    /// The number of the local name of the element to make in the tag names of the scan.
+    pub tag_slot: u8,
     pub start: u32,
     pub length: u32,
 }
@@ -147,13 +152,32 @@ pub struct RustFfiHtmlFragmentScan {
     pub operation_count: usize,
     pub attributes: *const RustFfiHtmlFragmentAttribute,
     pub attribute_count: usize,
+    /// The identity of the `Utf16FlyString` with each local name of an element to make, once each, by tag slot.
+    pub tag_names: *const usize,
+    pub tag_name_count: usize,
 }
+
+const TAG_KIND_COUNT: usize = 29;
 
 #[derive(Default)]
 pub struct RustHtmlFragmentTape {
     operations: Vec<RustFfiHtmlFragmentOperation>,
     attributes: Vec<RustFfiHtmlFragmentAttribute>,
-    open_elements: Vec<RustFfiHtmlFragmentTag>,
+    open_elements: Vec<UnclosedElement>,
+    /// The tags of the elements to make, once each, and the identity of the fly string of each, by tag slot.
+    tags: Vec<RustFfiHtmlFragmentTag>,
+    tag_names: Vec<usize>,
+    /// One more than the tag slot of each tag in `tags`, by tag kind, and 0 for every other tag.
+    tag_slots: [u8; TAG_KIND_COUNT],
+}
+
+/// An element whose start tag the scanner has read, and whose end tag it has not read yet.
+#[derive(Clone, Copy)]
+struct UnclosedElement {
+    tag: RustFfiHtmlFragmentTag,
+    /// The range of code units of the input with the tag name of the start tag.
+    name_start: u32,
+    name_length: u32,
 }
 
 thread_local! {
@@ -198,6 +222,8 @@ pub unsafe extern "C" fn rust_html_fragment_scan(input: RustFfiHtmlUtf16View) ->
             operation_count: 0,
             attributes: std::ptr::null(),
             attribute_count: 0,
+            tag_names: std::ptr::null(),
+            tag_name_count: 0,
         };
     }
     RustFfiHtmlFragmentScan {
@@ -205,6 +231,8 @@ pub unsafe extern "C" fn rust_html_fragment_scan(input: RustFfiHtmlUtf16View) ->
         operation_count: tape.operations.len(),
         attributes: tape.attributes.as_ptr(),
         attribute_count: tape.attributes.len(),
+        tag_names: tape.tag_names.as_ptr(),
+        tag_name_count: tape.tag_names.len(),
         tape: Box::into_raw(tape),
     }
 }
@@ -220,11 +248,50 @@ pub unsafe extern "C" fn rust_html_fragment_tape_release(tape: *mut RustHtmlFrag
 }
 
 /// Lowercase ASCII tag name bytes indexed by `RustFfiHtmlFragmentTag as usize`.
-const TAG_BYTES: [&[u8]; 29] = [
+#[cfg(test)]
+const TAG_BYTES: [&[u8]; TAG_KIND_COUNT] = [
     b"", b"a", b"article", b"aside", b"b", b"big", b"br", b"button", b"code", b"div", b"em", b"footer", b"header",
     b"i", b"input", b"label", b"li", b"main", b"nav", b"ol", b"s", b"section", b"small", b"span", b"strike", b"strong",
     b"tt", b"u", b"ul",
 ];
+
+#[cfg(not(test))]
+fn tag_name_identities() -> &'static [usize; TAG_KIND_COUNT] {
+    static TAG_NAMES: std::sync::OnceLock<[usize; TAG_KIND_COUNT]> = std::sync::OnceLock::new();
+    TAG_NAMES.get_or_init(|| {
+        use RustFfiHtmlFragmentTag as Kind;
+        let mut tag_names = [0; TAG_KIND_COUNT];
+        tag_names[Kind::A as usize] = crate::known_names::tag_name!("a").raw_identity();
+        tag_names[Kind::Article as usize] = crate::known_names::tag_name!("article").raw_identity();
+        tag_names[Kind::Aside as usize] = crate::known_names::tag_name!("aside").raw_identity();
+        tag_names[Kind::B as usize] = crate::known_names::tag_name!("b").raw_identity();
+        tag_names[Kind::Big as usize] = crate::known_names::tag_name!("big").raw_identity();
+        tag_names[Kind::Br as usize] = crate::known_names::tag_name!("br").raw_identity();
+        tag_names[Kind::Button as usize] = crate::known_names::tag_name!("button").raw_identity();
+        tag_names[Kind::Code as usize] = crate::known_names::tag_name!("code").raw_identity();
+        tag_names[Kind::Div as usize] = crate::known_names::tag_name!("div").raw_identity();
+        tag_names[Kind::Em as usize] = crate::known_names::tag_name!("em").raw_identity();
+        tag_names[Kind::Footer as usize] = crate::known_names::tag_name!("footer").raw_identity();
+        tag_names[Kind::Header as usize] = crate::known_names::tag_name!("header").raw_identity();
+        tag_names[Kind::I as usize] = crate::known_names::tag_name!("i").raw_identity();
+        tag_names[Kind::Input as usize] = crate::known_names::tag_name!("input").raw_identity();
+        tag_names[Kind::Label as usize] = crate::known_names::tag_name!("label").raw_identity();
+        tag_names[Kind::Li as usize] = crate::known_names::tag_name!("li").raw_identity();
+        tag_names[Kind::Main as usize] = crate::known_names::tag_name!("main").raw_identity();
+        tag_names[Kind::Nav as usize] = crate::known_names::tag_name!("nav").raw_identity();
+        tag_names[Kind::Ol as usize] = crate::known_names::tag_name!("ol").raw_identity();
+        tag_names[Kind::S as usize] = crate::known_names::tag_name!("s").raw_identity();
+        tag_names[Kind::Section as usize] = crate::known_names::tag_name!("section").raw_identity();
+        tag_names[Kind::Small as usize] = crate::known_names::tag_name!("small").raw_identity();
+        tag_names[Kind::Span as usize] = crate::known_names::tag_name!("span").raw_identity();
+        tag_names[Kind::Strike as usize] = crate::known_names::tag_name!("strike").raw_identity();
+        tag_names[Kind::Strong as usize] = crate::known_names::tag_name!("strong").raw_identity();
+        tag_names[Kind::Tt as usize] = crate::known_names::tag_name!("tt").raw_identity();
+        tag_names[Kind::U as usize] = crate::known_names::tag_name!("u").raw_identity();
+        tag_names[Kind::Ul as usize] = crate::known_names::tag_name!("ul").raw_identity();
+        tag_names
+    })
+}
 
 #[cfg(test)]
 macro_rules! supported_tags {
@@ -294,10 +361,31 @@ fn equals_ascii<T: CodeUnit>(code_units: &[T], ascii: &[u8]) -> bool {
     true
 }
 
+/// Whether the `length` code units of `input` at `first` are the ones at `second`. Both runs must be in the input.
+#[inline(always)]
+fn runs_are_equal<T: CodeUnit>(input: &[T], first: usize, second: usize, length: usize) -> bool {
+    // OPTIMIZATION: Tag names are short, so for input of one byte per code unit two names that fit in a word are
+    //               compared as one word each, instead of with a call to compare memory.
+    if let Utf16View::Latin1(bytes) = T::view(input)
+        && length <= 8
+        && first.max(second) + 8 <= bytes.len()
+    {
+        let word_at = |offset: usize| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        // NB: The low `length` bytes of a little-endian word are the first `length` bytes of the input there.
+        let mask = u64::MAX.checked_shr(64 - 8 * length as u32).unwrap_or(0);
+        return (word_at(first) ^ word_at(second)) & mask == 0;
+    }
+    input[first..first + length] == input[second..second + length]
+}
+
 fn scan<T: CodeUnit>(input: &[T], tape: &mut RustHtmlFragmentTape) -> bool {
     tape.operations.clear();
     tape.attributes.clear();
     tape.open_elements.clear();
+    for tag in tape.tags.drain(..) {
+        tape.tag_slots[tag as usize] = 0;
+    }
+    tape.tag_names.clear();
     // NB: The tape has offsets into the input as 32-bit numbers.
     if u32::try_from(input.len()).is_err() {
         return false;
@@ -337,51 +425,77 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
     }
 
     fn scan_text(&mut self) -> bool {
+        let input = self.input;
+        let start = self.offset;
+
+        // OPTIMIZATION: Markup is often indented with a newline and spaces between tags, and the host shares one string
+        //               for each length of such a run. The run is found and marked here, so that the host does not
+        //               compare the text with one again.
+        let mut spaces_end = start;
+        if input[start].into() == u16::from(b'\n') {
+            spaces_end += 1 + scan::space_run(&input[start + 1..]);
+            if spaces_end == input.len() || input[spaces_end].into() == u16::from(b'<') {
+                self.push_text(start, spaces_end, true, true);
+                return true;
+            }
+        }
+
         // NB: Character references and input preprocessing use the general parser, which also replaces a surrogate
         //     that isn't half of a pair with U+FFFD. The run ends at all of those, so it has to end at a tag or at the
-        //     end of the input.
-        let run = scan::data_run(&self.input[self.offset..]);
-        let end = self.offset + run.length;
-        if end < self.input.len() && self.input[end].into() != u16::from(b'<') {
+        //     end of the input. The newline and spaces before spaces_end are none of those, so the run goes on from
+        //     there.
+        let run = scan::data_run(&input[spaces_end..]);
+        let end = spaces_end + run.length;
+        if end < input.len() && input[end].into() != u16::from(b'<') {
             return false;
         }
+        self.push_text(start, end, run.is_ascii, false);
+        true
+    }
+
+    /// Appends the text at `start..end` of the input, and moves the offset past it.
+    #[inline]
+    fn push_text(&mut self, start: usize, end: usize, is_ascii: bool, is_newline_then_spaces: bool) {
         self.tape.operations.push(RustFfiHtmlFragmentOperation {
             kind: RustFfiHtmlFragmentOperationKind::AppendText,
-            is_ascii: run.is_ascii,
+            is_ascii,
+            is_newline_then_spaces,
             tag_kind: RustFfiHtmlFragmentTag::None,
-            start: self.offset as u32,
-            length: run.length as u32,
+            tag_slot: 0,
+            start: start as u32,
+            length: (end - start) as u32,
         });
         self.offset = end;
-        true
     }
 
     #[inline]
     fn scan_end_tag(&mut self) -> bool {
-        let Some(&expected_tag) = self.tape.open_elements.last() else {
+        // OPTIMIZATION: The end tag has to close the innermost open element, so its name is compared with the name in
+        //               the start tag of that element, instead of being read and looked up.
+        let Some(open_element) = self.tape.open_elements.pop() else {
             return false;
         };
-        let expected = TAG_BYTES[expected_tag as usize];
-        let end = self.offset + expected.len();
-        if end > self.input.len() || !equals_ascii(&self.input[self.offset..end], expected) {
+        let input = self.input;
+        let name_start = open_element.name_start as usize;
+        let name_length = open_element.name_length as usize;
+        let name_end = self.offset + name_length;
+        if name_end > input.len() || !runs_are_equal(input, name_start, self.offset, name_length) {
             return false;
         }
-        self.offset = end;
+        // NB: An end tag with a longer name is turned down below, as it has a name character where '>' has to be.
+        self.offset = name_end;
         if !self.consume(b'>') {
-            let next = self.peek();
-            if next <= 0x7A && NAME_CHAR_TABLE[next as usize] {
-                return false;
-            }
             self.skip_whitespace();
             if !self.consume(b'>') {
                 return false;
             }
         }
-        self.tape.open_elements.pop();
         self.tape.operations.push(RustFfiHtmlFragmentOperation {
             kind: RustFfiHtmlFragmentOperationKind::CloseElement,
             is_ascii: false,
+            is_newline_then_spaces: false,
             tag_kind: RustFfiHtmlFragmentTag::None,
+            tag_slot: 0,
             start: 0,
             length: 0,
         });
@@ -389,19 +503,21 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
     }
 
     fn scan_start_tag(&mut self) -> bool {
+        let name_start = self.offset;
         let Some(tag_kind) = self.scan_supported_tag() else {
             return false;
         };
+        let name_length = self.offset - name_start;
         let open_elements = &self.tape.open_elements;
 
         // Leave implicit closing of anchors, buttons, and list items to the general parser.
         if (tag_kind == RustFfiHtmlFragmentTag::A || tag_kind == RustFfiHtmlFragmentTag::Button)
-            && open_elements.contains(&tag_kind)
+            && open_elements.iter().any(|open_element| open_element.tag == tag_kind)
         {
             return false;
         }
         if tag_kind == RustFfiHtmlFragmentTag::Li {
-            for &ancestor in open_elements.iter().rev() {
+            for ancestor in open_elements.iter().rev().map(|open_element| open_element.tag) {
                 if ancestor == RustFfiHtmlFragmentTag::Li {
                     return false;
                 }
@@ -436,6 +552,7 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
             return false;
         }
 
+        let tag_slot = self.tag_slot(tag_kind);
         self.tape.operations.push(RustFfiHtmlFragmentOperation {
             kind: if is_void {
                 RustFfiHtmlFragmentOperationKind::AppendVoidElement
@@ -443,12 +560,18 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
                 RustFfiHtmlFragmentOperationKind::OpenElement
             },
             is_ascii: false,
+            is_newline_then_spaces: false,
             tag_kind,
+            tag_slot,
             start: first_attribute as u32,
             length: (self.tape.attributes.len() - first_attribute) as u32,
         });
         if !is_void {
-            self.tape.open_elements.push(tag_kind);
+            self.tape.open_elements.push(UnclosedElement {
+                tag: tag_kind,
+                name_start: name_start as u32,
+                name_length: name_length as u32,
+            });
         }
         true
     }
@@ -592,6 +715,33 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         (advance, slice)
     }
 
+    /// The tag slot of `tag`, which is the next one if the fragment has had no element with this tag yet.
+    // OPTIMIZATION: The host finds what it needs to make an element once for each tag slot, and then for each element
+    //               takes it by its slot, without looking for it.
+    fn tag_slot(&mut self, tag: RustFfiHtmlFragmentTag) -> u8 {
+        let index = tag as usize;
+        if self.tape.tag_slots[index] == 0 {
+            let tag_name = self.tag_name(tag);
+            self.tape.tags.push(tag);
+            self.tape.tag_names.push(tag_name);
+            // NB: There are fewer supported tags than a byte holds.
+            self.tape.tag_slots[index] = self.tape.tags.len() as u8;
+        }
+        self.tape.tag_slots[index] - 1
+    }
+
+    #[inline(always)]
+    fn tag_name(&self, tag: RustFfiHtmlFragmentTag) -> usize {
+        #[cfg(not(test))]
+        {
+            tag_name_identities()[tag as usize]
+        }
+        #[cfg(test)]
+        {
+            tag_id_for_name(TAG_BYTES[tag as usize]).index()
+        }
+    }
+
     /// The code unit at the offset, or U+0000 NULL at the end of the input. Nothing the scanner takes has a NULL in it.
     #[inline(always)]
     fn peek(&self) -> u16 {
@@ -641,10 +791,8 @@ impl<'a, T: CodeUnit> Scanner<'a, T> {
         }
         if let Some(index) = hot_attribute_index(bytes) {
             let kind = HOT_ATTRIBUTE_KINDS[index];
-            // NB: C++ resolves hot attributes directly from `hot_kind` via its immortal table and never reads
-            //     `known_name` when `hot_kind != None`.
             #[cfg(not(test))]
-            let identity = 0;
+            let identity = hot_attribute_identities()[index];
             #[cfg(test)]
             let identity = 1;
             return (kind, identity);
@@ -763,7 +911,6 @@ fn supported_tag_for_name(name: &[u8]) -> Option<RustFfiHtmlFragmentTag> {
     }
 }
 
-#[cfg(test)]
 const HOT_ATTRIBUTE_NAMES: [&[u8]; 17] = [
     b"class",
     b"id",
@@ -783,6 +930,14 @@ const HOT_ATTRIBUTE_NAMES: [&[u8]; 17] = [
     b"tabindex",
     b"autocomplete",
 ];
+
+#[cfg(not(test))]
+fn hot_attribute_identities() -> &'static [usize; 17] {
+    static IDENTITIES: std::sync::OnceLock<[usize; 17]> = std::sync::OnceLock::new();
+    IDENTITIES.get_or_init(|| {
+        core::array::from_fn(|i| known_attribute_name(HOT_ATTRIBUTE_NAMES[i]).map_or(0, |name| name.raw_identity()))
+    })
+}
 
 const HOT_ATTRIBUTE_KINDS: [RustFfiHtmlFragmentAttributeKind; 17] = [
     RustFfiHtmlFragmentAttributeKind::Class,
@@ -827,8 +982,9 @@ mod tests {
             match operation.kind {
                 OpenElement | AppendVoidElement => {
                     text.push_str(if operation.kind == OpenElement { "open" } else { "void" });
-                    let tag = tag_id_for_name(TAG_BYTES[operation.tag_kind as usize]);
-                    text.push_str(&format!(" #{}", tag.index()));
+                    let tag_index = tape.tag_names[operation.tag_slot as usize];
+                    assert_eq!(tag_index, tag_id_for_name(TAG_BYTES[operation.tag_kind as usize]).index());
+                    text.push_str(&format!(" #{tag_index}"));
                     let attributes = &tape.attributes[operation.start as usize..][..operation.length as usize];
                     for attribute in attributes {
                         text.push_str(&format!(
@@ -885,6 +1041,57 @@ mod tests {
     }
 
     #[test]
+    fn each_tag_gets_one_slot_per_fragment() {
+        let mut tape = RustHtmlFragmentTape::default();
+        let slots = |tape: &RustHtmlFragmentTape| {
+            tape.operations
+                .iter()
+                .filter(|operation| operation.kind == OpenElement || operation.kind == AppendVoidElement)
+                .map(|operation| operation.tag_slot)
+                .collect::<Vec<_>>()
+        };
+        assert!(scan(b"<div><b></b><br></div><div><b></b></div>".as_slice(), &mut tape));
+        assert_eq!(slots(&tape), [0, 1, 2, 0, 1]);
+        assert_eq!(
+            tape.tag_names,
+            [tag_id!("div").index(), tag_id!("b").index(), tag_id!("br").index()]
+        );
+        assert!(!scan(b"<span><i>".as_slice(), &mut tape));
+        assert!(scan(b"<i></i><div></div>".as_slice(), &mut tape));
+        assert_eq!(slots(&tape), [0, 1]);
+        assert_eq!(tape.tag_names, [tag_id!("i").index(), tag_id!("div").index()]);
+    }
+
+    #[test]
+    fn text_of_a_newline_then_spaces_is_marked() {
+        let marks = |input: &str| {
+            let mut tape = RustHtmlFragmentTape::default();
+            assert!(scan(input.as_bytes(), &mut tape), "{input:?}");
+            tape.operations
+                .iter()
+                .filter(|operation| operation.kind == AppendText)
+                .map(|operation| (operation.length, operation.is_newline_then_spaces))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marks("\n  <br>\n"), [(3, true), (1, true)]);
+        assert_eq!(marks("\n  x<br> \n<br>\n\n"), [(4, false), (2, false), (2, false)]);
+        assert_eq!(scan_str("\n  caf\u{E9}").unwrap(), "text \"\\n  caf\u{E9}\"~\n");
+        for spaces in [14, 15, 16, 17, 31, 32, 33, 40] {
+            let indent = format!("\n{}", " ".repeat(spaces));
+            let length = indent.len() as u32;
+            assert_eq!(
+                marks(&format!("{indent}<br>{indent}")),
+                [(length, true), (length, true)]
+            );
+            assert_eq!(marks(&format!("{indent}x<br>")), [(length + 1, false)]);
+            assert_eq!(
+                scan_str(&format!("<b>{indent}</b>")).unwrap(),
+                format!("open #{}\ntext {indent:?}\nclose\n", tag_id!("b").index())
+            );
+        }
+    }
+
+    #[test]
     fn markup_the_tree_builder_takes_as_written_is_accepted() {
         for input in [
             "<br>",
@@ -911,6 +1118,9 @@ mod tests {
             "<div>",
             "</div>",
             "<div></span>",
+            "<div></di>",
+            "<div></divx>",
+            "<div></div",
             "<div/>",
             "</br>",
             "<div",
@@ -934,6 +1144,24 @@ mod tests {
         let too_deep = "<div>".repeat(MAX_OPEN_ELEMENTS + 1) + &"</div>".repeat(MAX_OPEN_ELEMENTS + 1);
         assert!(!accepts(&too_deep));
         assert!(accepts(&too_deep["<div>".len()..too_deep.len() - "</div>".len()]));
+    }
+
+    #[test]
+    fn end_tags_match_their_start_tags_wherever_they_are() {
+        // NB: The names are compared a word at a time when there is a word of input after both, and otherwise one
+        //     code unit at a time, so each name is tried both with and without more input after it.
+        for name in ["b", "li", "nav", "span", "small", "strike", "section"] {
+            for padding in ["", "x", "xxxxxxxx"] {
+                assert!(accepts(&format!("<{name}></{name}>{padding}")), "{name:?} {padding:?}");
+                assert!(accepts(&format!("<{name}>x</{name}>{padding}")), "{name:?} {padding:?}");
+                for position in 0..name.len() {
+                    let mut other = name.as_bytes().to_vec();
+                    other[position] = if other[position] == b'x' { b'y' } else { b'x' };
+                    let other = String::from_utf8(other).unwrap();
+                    assert!(!accepts(&format!("<{name}></{other}>{padding}")), "{name:?} {other:?}");
+                }
+            }
+        }
     }
 
     #[test]

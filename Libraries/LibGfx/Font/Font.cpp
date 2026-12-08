@@ -41,7 +41,7 @@ namespace Gfx {
 
 static Atomic<u64> s_next_id { 1 };
 
-Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis)
+Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float point_height, FontVariationSettings const variations, ShapeFeatures const& features, FontSynthesis synthesis, FontMetricsOverrides metrics_overrides)
     : m_id(s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed))
     , m_typeface(move(typeface))
     , m_point_width(point_width)
@@ -49,6 +49,7 @@ Font::Font(NonnullRefPtr<Typeface const> typeface, float point_width, float poin
     , m_font_variation_settings(move(variations))
     , m_shape_features(features)
     , m_synthesis(synthesis)
+    , m_metrics_overrides(metrics_overrides)
 {
     m_pixel_size = m_point_height * (DEFAULT_DPI / POINTS_PER_INCH);
     m_style = m_typeface->style_for_variations(m_font_variation_settings.to_sorted_list());
@@ -111,6 +112,11 @@ FontPixelMetrics Font::compute_pixel_metrics() const
         metrics.cap_height = static_cast<float>(extents.y_bearing) * m_pixel_size / static_cast<float>(y_scale);
     }
 
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/base
+    hb_position_t alphabetic_baseline = 0;
+    if (hb_ot_layout_get_baseline(m_harfbuzz_font, HB_OT_LAYOUT_BASELINE_TAG_ROMAN, HB_DIRECTION_LTR, HB_OT_TAG_DEFAULT_SCRIPT, HB_OT_TAG_DEFAULT_LANGUAGE, &alphabetic_baseline))
+        metrics.alphabetic_baseline = static_cast<float>(alphabetic_baseline) / text_shaping_resolution;
+
     // https://drafts.csswg.org/css-values-4/#ch
     // The advance of the glyph that shaping uses for "0". In the cases where it is impossible or impractical to
     // determine the measure of the "0" glyph, it must be assumed to be 0.5em wide.
@@ -126,6 +132,13 @@ FontPixelMetrics Font::compute_pixel_metrics() const
     // https://learn.microsoft.com/en-us/typography/opentype/spec/hhea
     if (FontTable hhea { face, FourCC { "hhea" } }; hhea.contains(10, 2))
         metrics.maximum_character_advance = hhea.u16_at(10) * design_units_to_pixels;
+
+    if (m_metrics_overrides.ascent.has_value())
+        metrics.ascent = *m_metrics_overrides.ascent * m_pixel_size;
+    if (m_metrics_overrides.descent.has_value())
+        metrics.descent = *m_metrics_overrides.descent * m_pixel_size;
+    if (m_metrics_overrides.line_gap.has_value())
+        metrics.line_gap = *m_metrics_overrides.line_gap * m_pixel_size;
 
     return metrics;
 }
@@ -174,7 +187,7 @@ float Font::width(Utf16View const& view) const
 
 NonnullRefPtr<Font> Font::invisible_variant() const
 {
-    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis);
+    return m_typeface->invisible_font(m_point_height, m_font_variation_settings, m_shape_features, m_synthesis, m_metrics_overrides);
 }
 
 static bool aat_feature_has_selector(hb_face_t* face, hb_aat_layout_feature_type_t type, hb_aat_layout_feature_selector_t selector)
@@ -347,8 +360,8 @@ NonnullRefPtr<Font> Font::derived_variant(float point_size, ShapeFeatures const&
 {
     // NB: A variant of the invisible fallback of a face in its block period must draw nothing either.
     if (m_is_invisible)
-        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis);
-    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis);
+        return m_typeface->invisible_font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides);
+    return m_typeface->font(point_size, m_font_variation_settings, shape_features, synthesis, m_metrics_overrides);
 }
 
 float Font::pixel_size() const
@@ -417,7 +430,7 @@ bool Font::is_emoji_font() const
         //       AFAIK there is no definitive way to know this from the font data itself.
 
         // 1. If the family name contains "emoji", it's probably an emoji font.
-        bool name_contains_emoji = family().bytes_as_string_view().contains("emoji"sv);
+        bool name_contains_emoji = family().view().contains(u"emoji"sv);
 
         // 2. Check for color font tables and absence of regular text glyphs.
         auto* hb_font = harfbuzz_font();
@@ -466,6 +479,7 @@ extern "C" void ladybird_gfx_font_snapshot(void const* font, Gfx::FFI::FfiFontSn
         .line_gap = metrics.line_gap,
         .x_height = metrics.x_height,
         .cap_height = metrics.cap_height,
+        .alphabetic_baseline = metrics.alphabetic_baseline,
         .zero_advance = metrics.advance_of_ascii_zero,
         .average_character_advance = metrics.average_character_advance,
         .maximum_character_advance = metrics.maximum_character_advance,

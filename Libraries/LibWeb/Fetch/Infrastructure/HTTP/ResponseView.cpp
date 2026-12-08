@@ -9,6 +9,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/Streams/ReadableStream.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -23,6 +24,7 @@ bool web_fetch_response_get_header(ResponseView*, ReadonlyBytes name, void* byte
 void web_fetch_response_sort_and_combine(ResponseView*, void* headers, void (*on_header)(void*, ReadonlyBytes name, ReadonlyBytes value));
 bool web_fetch_response_extract_length(ResponseView*, u64* out_length);
 bool web_fetch_response_has_content_coding(ResponseView*);
+bool web_fetch_response_is_cors_same_origin(ResponseView*);
 FlatPtr web_fetch_response_extract_mime_type(ResponseView*);
 FlatPtr web_fetch_response_url(ResponseView*, bool exclude_fragment);
 bool web_fetch_response_has_body(ResponseView*);
@@ -37,12 +39,12 @@ GC::Ref<ResponseView> ResponseView::create(NonnullRefPtr<Response const> record,
     return GC::Heap::the().allocate<ResponseView>(move(record), body_view);
 }
 
-GC::Ref<ResponseView> ResponseView::create(JS::Realm& realm, NonnullRefPtr<Response const> record)
+GC::Ref<ResponseView> ResponseView::create(HTML::EnvironmentSettingsObject& settings_object, NonnullRefPtr<Response const> record)
 {
     auto body = record->unsafe_response()->body();
     if (!body.has_value())
         return create(record, nullptr);
-    return create(record, Body::create_over_bytes(realm, body->bytes().get<Core::ImmutableBytes>()));
+    return create(record, Body::create_over_bytes(Streams::ReadableStream::create(settings_object), body->bytes().get<Core::ImmutableBytes>()));
 }
 
 GC::Ref<ResponseView> ResponseView::network_error(String message)
@@ -94,9 +96,9 @@ GC::Ref<ResponseView> ResponseView::unsafe_response()
 }
 
 // https://fetch.spec.whatwg.org/#concept-response-clone
-GC::Ref<ResponseView> ResponseView::clone(JS::Realm& realm) const
+GC::Ref<ResponseView> ResponseView::clone(HTML::EnvironmentSettingsObject& settings_object) const
 {
-    auto body_view = m_body_view ? m_body_view->clone(realm) : GC::Ptr<Body> {};
+    auto body_view = m_body_view ? m_body_view->clone(settings_object) : GC::Ptr<Body> {};
     return create(m_record->clone(), body_view);
 }
 
@@ -156,6 +158,11 @@ bool web_fetch_response_has_content_coding(ResponseView* response)
             return true;
     }
     return false;
+}
+
+bool web_fetch_response_is_cors_same_origin(ResponseView* response)
+{
+    return response->is_cors_same_origin();
 }
 
 FlatPtr web_fetch_response_extract_mime_type(ResponseView* response)

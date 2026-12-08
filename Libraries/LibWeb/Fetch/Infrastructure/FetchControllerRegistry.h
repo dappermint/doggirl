@@ -12,14 +12,14 @@
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Infrastructure/FetchControllerToken.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Infrastructure/FetchControllerToken.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -30,6 +30,8 @@ class WEB_API FetchControllerRegistry : public Weakable<FetchControllerRegistry>
 
 public:
     FetchControllerRegistry();
+
+    [[nodiscard]] u64 id() const { return m_id; }
 
     [[nodiscard]] FetchControllerToken add(Badge<FetchController>, FetchController&);
     void remove(Badge<FetchController>, FetchControllerToken);

@@ -9,12 +9,12 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/Variant.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Engine/NetworkInterception.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibFetch/Fetch/Engine/StartFetchInput.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibIPC/TransportHandle.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Engine/NetworkInterception.h>
 
 namespace Web::Fetch::Engine::Command {
 
@@ -62,13 +62,17 @@ struct ResolveNetworkInterception {
     NetworkDecision decision;
 };
 
+// The response handle fetch returned for the request the engine offered the fetch's agent, or null.
+struct ResolveHandleFetch {
+    FetchId fetch_id;
+    ContinuationId continuation_id;
+    RefPtr<Infrastructure::Response> response;
+};
+
 struct TransportControl {
     struct StopTransport { };
     struct ReleaseNavigationHold { };
-    struct ReleaseNavigationHoldUpTo {
-        u64 byte_count { 0 };
-    };
-    using Operation = Variant<StopTransport, ReleaseNavigationHold, ReleaseNavigationHoldUpTo>;
+    using Operation = Variant<StopTransport, ReleaseNavigationHold>;
 
     TransportId transport_id;
     Operation operation;
@@ -97,6 +101,7 @@ using EngineCommand = Variant<
     Command::ResolveRedirect,
     Command::PreloadResponseResolved,
     Command::ResolveNetworkInterception,
+    Command::ResolveHandleFetch,
     Command::TransportControl,
     Command::NavigationBodyAdopted,
     Command::AdoptNetworkTransport>;

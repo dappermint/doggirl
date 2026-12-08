@@ -11,13 +11,13 @@
 #include <AK/HashMap.h>
 #include <AK/Noncopyable.h>
 #include <AK/OwnPtr.h>
-#include <AK/Queue.h>
 #include <AK/Time.h>
 #include <LibCore/Forward.h>
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
@@ -51,19 +51,38 @@ enum class CommittedFrameRecords : bool {
     Yes,
 };
 
-class WEB_API EventLoop : public JS::Cell {
-    GC_CELL(EventLoop, JS::Cell);
+// NB: What the microtask checkpoint of the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs,
+//     reads and writes of an event loop, where it finds them without a call. The layout is shared with Rust.
+struct MicrotaskCheckpointState {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#performing-a-microtask-checkpoint
+    bool performing_a_microtask_checkpoint { false };
+    bool has_rejected_promises_to_notify_about { false };
+    // Whether a microtask runs, which is then the currently running task.
+    bool running_a_microtask { false };
+    bool flushes_rendering_stats { false };
+    u32 execution_pause_depth { 0 };
+    // NB: Style and layout run no script. A temporary execution context they use ends with an empty stack, which would
+    //     otherwise perform a checkpoint in the middle of them, for microtasks queued outside any script.
+    u32 microtask_checkpoint_deferrals { 0 };
+    // How many microtasks have run so far, which tells one microtask from the next.
+    u64 microtasks_run { 0 };
+    // The size of the microtask queue, https://html.spec.whatwg.org/multipage/webappapis.html#microtask-queue
+    u64 microtask_queue_size { 0 };
+};
+
+class WEB_API EventLoop : public GC::Cell {
+    GC_CELL(EventLoop, GC::Cell);
     GC_DECLARE_ALLOCATOR(EventLoop);
 
     struct WEB_API PauseHandle {
-        PauseHandle(EventLoop&, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp);
+        PauseHandle(EventLoop&, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp);
         ~PauseHandle();
 
         AK_MAKE_NONCOPYABLE(PauseHandle);
         AK_MAKE_NONMOVABLE(PauseHandle);
 
         GC::Ref<EventLoop> event_loop;
-        GC::Ref<JS::Object const> global;
+        GC::Ref<EnvironmentSettingsObject const> global_settings_object;
         HighResolutionTime::DOMHighResTimeStamp const time_before_pause;
     };
 
@@ -112,8 +131,7 @@ public:
     TaskQueue& task_queue() { return *m_task_queue; }
     TaskQueue const& task_queue() const { return *m_task_queue; }
 
-    bool microtask_queue_empty() const { return m_microtask_queue.is_empty(); }
-    void enqueue_microtask(GC::Ref<HTML::Task> task) { m_microtask_queue.enqueue(task); }
+    bool microtask_queue_empty() const { return m_microtask_checkpoint_state.microtask_queue_size == 0; }
 
     void spin_until(GC::Ref<GC::Function<bool()>> goal_condition);
     void process();
@@ -136,7 +154,10 @@ public:
     void increment_termination_nesting_level() { ++m_termination_nesting_level; }
     void decrement_termination_nesting_level() { --m_termination_nesting_level; }
 
-    GC::Ptr<Task const> currently_running_task() const { return m_currently_running_task; }
+    // https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
+    Optional<TaskID> currently_running_task_id();
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+    u32 timer_nesting_level_of_currently_running_task() const;
 
     u64 task_generation() const { return m_task_generation; }
 
@@ -148,15 +169,14 @@ public:
     void set_on_destroyed(Function<void()> on_destroyed) { m_on_destroyed = move(on_destroyed); }
     void destroy_once_script_has_finished();
 
-    void perform_a_microtask_checkpoint();
+    MicrotaskCheckpointState& microtask_checkpoint_state() { return m_microtask_checkpoint_state; }
+    void notify_about_rejected_promises();
 
-    // NB: Style and layout run no script. A temporary execution context they use ends with an empty stack, which would
-    //     otherwise perform a checkpoint in the middle of them, for microtasks queued outside any script.
-    void defer_microtask_checkpoints() { ++m_microtask_checkpoint_deferrals; }
+    void defer_microtask_checkpoints() { ++m_microtask_checkpoint_state.microtask_checkpoint_deferrals; }
     void resume_microtask_checkpoints()
     {
-        VERIFY(m_microtask_checkpoint_deferrals > 0);
-        --m_microtask_checkpoint_deferrals;
+        VERIFY(m_microtask_checkpoint_state.microtask_checkpoint_deferrals > 0);
+        --m_microtask_checkpoint_state.microtask_checkpoint_deferrals;
     }
 
     void register_document(Badge<DOM::Document>, DOM::Document&);
@@ -168,25 +188,13 @@ public:
 
     Vector<GC::Root<HTML::Window>> same_loop_windows() const;
 
-    void push_onto_backup_incumbent_realm_stack(GC::Ref<EnvironmentSettingsObject>);
-    void pop_backup_incumbent_realm_stack();
-    EnvironmentSettingsObject& top_of_backup_incumbent_realm_stack();
-    bool is_backup_incumbent_realm_stack_empty() const { return m_backup_incumbent_realm_stack.is_empty(); }
-
-    // NB: The skip-when-determining-incumbent counter of an execution context is here, and only native code that runs
-    //     a callback above the context makes it nonzero, until the callback is done.
-    u32 skip_when_determining_incumbent_counter(JS::ExecutionContext const&) const;
-    void increment_skip_when_determining_incumbent_counter(JS::ExecutionContext const&);
-    void decrement_skip_when_determining_incumbent_counter(JS::ExecutionContext const&);
-
     void register_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     void unregister_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress) const;
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&) const;
+    void for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const&) const;
 
     double compute_deadline() const;
-
-    void did_reject_promise_without_handler() { m_has_rejected_promises_to_notify_about = true; }
 
     void did_run_idle_callback() { m_task_generation_of_last_idle_callback = m_task_generation; }
     void did_request_idle_callback();
@@ -197,8 +205,8 @@ public:
     };
 
     [[nodiscard]] PauseHandle pause(UpdateTheRendering = UpdateTheRendering::Yes);
-    void unpause(Badge<PauseHandle>, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp);
-    bool execution_paused() const { return m_execution_pause_depth > 0; }
+    void unpause(Badge<PauseHandle>, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp);
+    bool execution_paused() const { return m_microtask_checkpoint_state.execution_pause_depth > 0; }
 
     bool running_rendering_task() const { return m_running_rendering_task; }
 
@@ -219,6 +227,7 @@ public:
     void note_hover_may_be_stale(LocalNavigable&);
     // Whether a rendering update has let its frame fly and has not run its steps from its style and layout on yet.
     bool has_rendering_update_in_flight() const { return m_rendering_update_in_flight; }
+    bool has_rendering_update_in_flight_of(DOM::Document const&) const;
     // Whether the layout of the rendering update in flight runs, or ran, beside the event loop.
     bool lays_out_rendering_update_in_flight() const;
     // Runs the steps of the rendering update whose style update flies, which take the transaction in.
@@ -284,10 +293,17 @@ private:
     Vector<GC::Ref<GC::Function<void()>>> m_reached_step_1_tasks;
 
     GC::Ptr<TaskQueue> m_task_queue;
-    Queue<GC::Ref<HTML::Task>> m_microtask_queue;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
     GC::Ptr<Task> m_currently_running_task { nullptr };
+    // NB: A microtask that runs in the middle of a task sets the currently running task back to null after it, so the
+    //     task is only the currently running one while no microtask has run since it started.
+    u64 m_microtasks_run_when_task_started { 0 };
+    // NB: The id of the microtask that runs, which it gets when first asked.
+    u64 m_microtask_with_id { 0 };
+    TaskID m_microtask_id {};
+
+    MicrotaskCheckpointState m_microtask_checkpoint_state;
 
     u64 m_task_generation { 0 };
 
@@ -303,11 +319,6 @@ private:
     bool m_may_have_idle_callbacks { false };
     bool m_turn_requested_without_a_task { false };
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#performing-a-microtask-checkpoint
-    bool m_performing_a_microtask_checkpoint { false };
-    bool m_has_rejected_promises_to_notify_about { false };
-    u32 m_microtask_checkpoint_deferrals { 0 };
-
     mutable Vector<GC::Weak<DOM::Document>> m_documents;
     mutable bool m_documents_sort_dirty { false };
     void ensure_documents_sorted() const;
@@ -316,20 +327,8 @@ private:
     // NOTE: These are weak references! ESO registers and unregisters itself from the event loop manually.
     OrderedHashMap<EnvironmentSettingsObjectAddress, RawPtr<EnvironmentSettingsObject>> m_related_environment_settings_objects;
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack
-    Vector<GC::Ref<EnvironmentSettingsObject>> m_backup_incumbent_realm_stack;
-
-    struct SkipWhenDeterminingIncumbentCounter {
-        JS::ExecutionContext const* execution_context { nullptr };
-        u32 count { 0 };
-    };
-    // NB: Only the contexts whose counter is nonzero.
-    Vector<SkipWhenDeterminingIncumbentCounter, 4> m_skip_when_determining_incumbent_counters;
-
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#termination-nesting-level
     size_t m_termination_nesting_level { 0 };
-
-    size_t m_execution_pause_depth { 0 };
 
     bool m_running_rendering_task { false };
     bool m_running_synchronous_rendering_update { false };
@@ -386,8 +385,11 @@ void note_rendering_trace_event(StringView);
 
 WEB_API void run_when_event_loop_reaches_step_1(GC::Ref<GC::Function<void()>> steps);
 WEB_API TaskID queue_a_task(HTML::Task::Source, GC::Ptr<EventLoop>, GC::Ptr<DOM::Document>, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
-WEB_API TaskID queue_global_task(HTML::Task::Source, JS::Object&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
+// NB: This takes the relevant settings object of the global object.
+WEB_API TaskID queue_global_task(HTML::Task::Source, EnvironmentSettingsObject&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
 WEB_API void queue_a_microtask(GC::Ptr<DOM::Document const>, GC::Ref<GC::Function<void()>> steps);
 void perform_a_microtask_checkpoint();
+// NB: Whether the JavaScript execution context stack of the current agent is empty.
+WEB_API bool javascript_execution_context_stack_is_empty();
 
 }

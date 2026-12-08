@@ -350,9 +350,11 @@ impl SourceTextModule {
         self.executable.get()
     }
 
-    /// The shared data of the async function whose executable is the body of a module with top-level await.
-    pub fn top_level_await_shared_data(&self) -> Option<Gc<SharedFunctionInstanceData>> {
-        self.tla_shared_data
+    /// The source code that the module's top-level code was compiled from, or None for a module with top-level await,
+    /// whose body is compiled as an async function instead.
+    pub fn top_level_source_code(&self) -> Option<Rc<SourceCode>> {
+        self.cached_executable()
+            .and_then(|executable| executable.source_code.clone())
     }
 
     // 16.2.1.7.2.1 GetExportedNames ( [ exportStarSet ] ), https://tc39.es/ecma262/#sec-getexportednames

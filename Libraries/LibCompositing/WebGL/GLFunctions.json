@@ -856,6 +856,47 @@
         ]
     },
     {
+        "name": "glCopyTexSubImage3D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
         "name": "glCreateProgram",
         "return": "GLuint",
         "category": "gen"
@@ -1897,6 +1938,35 @@
         "category": "sync"
     },
     {
+        "name": "glGetInteger64i_vRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint64*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint64)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
         "name": "glGetIntegerv",
         "args": [
             {
@@ -2756,12 +2826,36 @@
         "category": "sync"
     },
     {
+        "name": "glIsQuery",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
         "name": "glIsRenderbuffer",
         "return": "GLboolean",
         "args": [
             {
                 "type": "GLuint",
                 "name": "renderbuffer",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsSampler",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "sampler",
                 "object": true
             }
         ],
@@ -2786,6 +2880,18 @@
             {
                 "type": "GLuint",
                 "name": "texture",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsTransformFeedback",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
                 "object": true
             }
         ],
@@ -4605,8 +4711,361 @@
         ]
     },
     {
+        "name": "TexImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexSubImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexSubImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
         "name": "TexImage2DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -4657,6 +5116,7 @@
     {
         "name": "TexSubImage2DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -4711,6 +5171,7 @@
     {
         "name": "TexImage3DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",
@@ -4765,6 +5226,7 @@
     {
         "name": "TexSubImage3DFromBitmap",
         "category": "builtin-command",
+        "carries_frame": true,
         "wire_command": [
             {
                 "type": "GLenum",

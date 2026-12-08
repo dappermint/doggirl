@@ -70,7 +70,7 @@ void RemoteImageCodecPlugin::disconnect_client()
 
 RemoteImageCodecPlugin::~RemoteImageCodecPlugin() = default;
 
-NonnullRefPtr<Core::Promise<DecodedImage>> RemoteImageCodecPlugin::decode_image(ReadonlyBytes bytes, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected)
+NonnullRefPtr<Core::Promise<DecodedImage>> RemoteImageCodecPlugin::decode_image(ReadonlyBytes bytes, Optional<Gfx::IntSize> ideal_size, Function<ErrorOr<void>(DecodedImage&)> on_resolved, Function<void(Error&)> on_rejected)
 {
     auto promise = Core::Promise<DecodedImage>::construct();
     if (on_resolved)
@@ -98,6 +98,9 @@ NonnullRefPtr<Core::Promise<DecodedImage>> RemoteImageCodecPlugin::decode_image(
                 decoded_image.frames.empend(move(frame.bitmap), frame.duration);
             }
             decoded_image.color_space = move(result.color_space);
+            decoded_image.gain_map = move(result.gain_map);
+            decoded_image.natural_size = result.natural_size;
+            decoded_image.can_decode_at_reduced_sizes = result.can_decode_at_reduced_sizes;
             promise->resolve(move(decoded_image));
             client_may_have_become_idle();
             return {};
@@ -105,20 +108,21 @@ NonnullRefPtr<Core::Promise<DecodedImage>> RemoteImageCodecPlugin::decode_image(
         [this, promise](auto& error) {
             promise->reject(Error::copy(error));
             client_may_have_become_idle();
-        });
+        },
+        ideal_size);
 
     return promise;
 }
 
-ErrorOr<DecodedFirstFrame> RemoteImageCodecPlugin::decode_first_frame_synchronously(ReadonlyBytes bytes)
+ErrorOr<DecodedFirstFrame> RemoteImageCodecPlugin::decode_first_frame_synchronously(ReadonlyBytes bytes, Optional<Gfx::IntSize> ideal_size)
 {
     auto* client = ensure_client();
     if (!client)
         return Error::from_string_literal("ImageDecoderClient is disconnected");
-    auto result = client->decode_first_frame_synchronously(bytes);
+    auto result = client->decode_first_frame_synchronously(bytes, ideal_size);
     client_may_have_become_idle();
     auto frame = TRY(move(result));
-    return DecodedFirstFrame { move(frame.bitmap), move(frame.color_space) };
+    return DecodedFirstFrame { move(frame.bitmap), move(frame.color_space), move(frame.gain_map) };
 }
 
 void RemoteImageCodecPlugin::stop_animation_decode(i64 session_id)

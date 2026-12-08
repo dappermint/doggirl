@@ -62,7 +62,7 @@ class ChromeHeaderButton;
 class LadybirdButton;
 
 class TabBarButton;
-class TabMicrophoneIndicator;
+class TabCaptureIndicator;
 class TabWidget;
 class WindowControlsReveal;
 
@@ -114,7 +114,8 @@ public:
     void set_tab_audio_button(int index, TabBarButton*);
 
     void update_loading_ring_animation();
-    void update_microphone_indicators();
+    void update_capture_indicators();
+    int horizontal_pinned_tabs_width() const;
     // How far the end of the horizontal tabs is from where it settles, while tabs open and close.
     int horizontal_tabs_end_offset() const;
     // A horizontal tab that closes shrinks away as the others close the gap.
@@ -165,7 +166,7 @@ private:
 
     Optional<int> dragged_tab_index() const;
     bool dragging_pinned_tab() const;
-    QRect incoming_drop_layout_rect(int position) const;
+    QRect incoming_drop_layout_rect(int position, int slot) const;
     int drop_slot_at(QPoint const&) const;
     void set_drop_slot(Optional<int>);
     void clear_drop_preview();
@@ -236,8 +237,11 @@ private:
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
     void update_tab_button_geometry();
-    TabMicrophoneIndicator* microphone_indicator(int index) const;
+    TabCaptureIndicator* microphone_indicator(int index) const;
+    TabCaptureIndicator* camera_indicator(int index) const;
+    int capture_indicator_count(int index) const;
     int horizontal_tab_min_width(int index) const;
+    int horizontal_pinned_tab_width(int index) const;
     int horizontal_tab_share() const;
 
     QPointer<TabWidget> m_tab_widget;
@@ -287,12 +291,14 @@ private:
     int m_settled_tab_count { 0 };
 
     QVariantAnimation* m_loading_ring_animation { nullptr };
-    HashMap<Tab const*, TabMicrophoneIndicator*> m_microphone_indicators;
+    HashMap<Tab const*, TabCaptureIndicator*> m_microphone_indicators;
+    HashMap<Tab const*, TabCaptureIndicator*> m_camera_indicators;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.
     HashTable<Tab const*> m_tabs_with_cut_titles;
     QFont m_tab_title_texts_font;
+    int m_tab_title_texts_dpi { 0 };
     QPointer<Tab> m_pressed_tab;
     QPoint m_position_in_selected_tab_while_dragging;
     QPoint m_drag_start_position;
@@ -365,6 +371,7 @@ public:
     void set_everything_in_sidebar(bool);
     void set_vertical_tabs_expanded(bool);
     void set_vertical_tabs_expand_on_hover(bool);
+    Function<void()> on_vertical_tabs_toggle_requested;
     // How strongly the vertical tabs' titles show, which they don't for long once the sidebar starts to collapse.
     qreal vertical_tab_title_opacity() const;
     bool vertical_tabs_are_toggling() const { return m_vertical_tabs_toggling; }
@@ -452,6 +459,7 @@ private:
     void update_tab_chrome_visibility();
     void recreate_icons();
     void update_vertical_tabs_toggle_icon();
+    void update_vertical_tabs_toggle_text();
     void update_chrome_style();
     void update_vertical_tabs_overlay_geometry();
     void update_vertical_tabs_content_overlay();
@@ -515,6 +523,7 @@ private:
     bool m_vertical_tabs_enabled { false };
     bool m_everything_in_sidebar { false };
     bool m_vertical_tabs_expanded { true };
+    bool m_vertical_tabs_toggle_shows_expanded { true };
     bool m_vertical_tabs_expand_on_hover { false };
     WebView::VerticalTabsPosition m_vertical_tabs_position { WebView::VerticalTabsPosition::Left };
     bool m_vertical_tabs_hover_expanded { false };
@@ -587,20 +596,27 @@ private:
     QVariantAnimation* m_reveal_animation { nullptr };
 };
 
-// Shows that a tab's page is using the microphone. It is not a control, so a press on it goes to the tab beneath.
+// Shows that a tab's page is using the microphone or the camera. It is not a control, so a press on it goes to the tab
+// beneath.
 // NB: It is a label so that assistive technology reads it as text.
-class TabMicrophoneIndicator final : public QLabel {
+class TabCaptureIndicator final : public QLabel {
     Q_OBJECT
 
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    explicit TabMicrophoneIndicator(QWidget* parent);
+    enum class Device : u8 {
+        Microphone,
+        Camera,
+    };
+
+    TabCaptureIndicator(Device, QWidget* parent);
     void set_placement(TabBarButton::Placement);
 
 private:
     virtual void paintEvent(QPaintEvent*) override;
 
+    Device m_device;
     TabBarButton::Placement m_placement { TabBarButton::Placement::Tab };
 };
 

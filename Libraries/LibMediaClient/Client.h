@@ -26,6 +26,9 @@
 
 namespace MediaClient {
 
+// What a request fails with once the connection to the media server is lost.
+Media::DecoderError media_server_gone_error();
+
 class Client final
     : public IPC::ConnectionToServer<MediaClientEndpoint, MediaServerEndpoint>
     , public MediaClientEndpoint {
@@ -99,10 +102,11 @@ private:
     virtual void media_stream_data_requested(u64 stream_id, Optional<u64> offset) override;
 
     virtual void playback_session_clock_changed(u64 session_id, Media::MediaTimeReader time_reader) override;
-    virtual void playback_session_media_source_added(u64 session_id, Optional<u64> stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState scan_state) override;
+    virtual void playback_session_media_source_added(u64 session_id, u64 stream_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position, Media::DemuxerScanState scan_state) override;
     virtual void playback_session_source_buffer_media_source_added(u64 session_id, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Optional<Media::Track> preferred_audio_track, Optional<Media::Track> preferred_video_track, Optional<UnixDateTime> start_time_realtime, AK::Duration earliest_possible_position) override;
     virtual void playback_session_media_stream_source_failed(u64 session_id, u64 stream_id, Media::DecoderError error) override;
     virtual void playback_session_duration_changed(u64 session_id, AK::Duration duration) override;
+    virtual void playback_session_debug_info_reported(u64 session_id, Media::PlaybackDebugInfo info) override;
     virtual void playback_session_seek_decided(u64 session_id, u64 seek_request_id, Media::SeekDecision decision) override;
     virtual void playback_session_state_changed(u64 session_id, u64 applied_seek_request_id, Media::PlaybackState state, bool is_playing, Media::AvailableData available_data, bool playback_state_is_settled, AK::Duration current_time) override;
     virtual void playback_session_media_stream_scan_state_changed(u64 session_id, u64 stream_id, Media::DemuxerScanState scan_state) override;
@@ -111,7 +115,7 @@ private:
 
     virtual void playback_session_live_source_added(u64 session_id, u64 source_id, Media::Track track) override;
     virtual void playback_session_live_source_failed(u64 session_id, u64 source_id, Media::DecoderError error) override;
-    virtual void playback_session_live_source_key_frame_needed(u64 session_id, u64 source_id) override;
+    virtual void playback_session_live_source_keyframe_needed(u64 session_id, u64 source_id) override;
 
     virtual void source_buffer_duration_received(u64 session_id, u64 source_buffer_id, double duration) override;
     virtual void source_buffer_first_initialization_segment_received(u64 session_id, u64 source_buffer_id, Vector<Media::Track> audio_tracks, Vector<Media::Track> video_tracks, Vector<Media::Track> text_tracks) override;

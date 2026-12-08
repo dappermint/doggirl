@@ -177,19 +177,8 @@ impl<T: Transport> Recorder<T> {
         });
     }
 
-    /// `path` is a serialized `libgfx_rust::path::Path`.
-    pub fn fill_path(&mut self, path: &[u8], paint: &Paint, winding_rule: WindingRule, compositing: &Compositing) {
+    pub fn fill_path(&mut self, path: &Path, paint: &Paint, winding_rule: WindingRule, compositing: &Compositing) {
         self.record(|tape| tape.fill_path(path, paint, winding_rule, compositing));
-    }
-
-    pub fn fill_path_geometry(
-        &mut self,
-        path: &Path,
-        paint: &Paint,
-        winding_rule: WindingRule,
-        compositing: &Compositing,
-    ) {
-        self.record(|tape| tape.fill_path_geometry(path, paint, winding_rule, compositing));
     }
 
     pub fn fill_rect(&mut self, rect: FloatRect, paint: &Paint, compositing: &Compositing) {
@@ -210,13 +199,8 @@ impl<T: Transport> Recorder<T> {
         self.record(|tape| tape.fill_rect_path(x, y, width, height, paint, winding_rule, compositing));
     }
 
-    /// `path` is a serialized `libgfx_rust::path::Path`.
-    pub fn stroke_path(&mut self, path: &[u8], paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
+    pub fn stroke_path(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
         self.record(|tape| tape.stroke_path(path, paint, stroke, compositing));
-    }
-
-    pub fn stroke_path_geometry(&mut self, path: &Path, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
-        self.record(|tape| tape.stroke_path_geometry(path, paint, stroke, compositing));
     }
 
     pub fn stroke_rect(&mut self, rect: FloatRect, paint: &Paint, stroke: &Stroke, compositing: &Compositing) {
@@ -355,13 +339,8 @@ impl<T: Transport> Recorder<T> {
         self.record(|tape| tape.restore());
     }
 
-    /// `path` is a serialized `libgfx_rust::path::Path`.
-    pub fn clip_path(&mut self, path: &[u8], winding_rule: WindingRule) {
+    pub fn clip_path(&mut self, path: &Path, winding_rule: WindingRule) {
         self.record(|tape| tape.clip_path(path, winding_rule));
-    }
-
-    pub fn clip_path_geometry(&mut self, path: &Path, winding_rule: WindingRule) {
-        self.record(|tape| tape.clip_path_geometry(path, winding_rule));
     }
 
     pub fn reset(&mut self) {
@@ -607,7 +586,7 @@ mod tests {
         while recorder.transport.pending_tape_bytes() < MAX_PENDING_TAPE_BYTES {
             recorder.prepare_to_record();
             assert!(!recorder.transport.events.borrow().contains(&Event::Flush));
-            recorder.fill_path_geometry(&path, &Paint::Color(Color(0xff00_0000)), WindingRule::Nonzero, &Compositing::default());
+            recorder.fill_path(&path, &Paint::Color(Color(0xff00_0000)), WindingRule::Nonzero, &Compositing::default());
         }
         recorder.prepare_to_record();
         assert_eq!(recorder.transport.events.borrow().last(), Some(&Event::Flush));

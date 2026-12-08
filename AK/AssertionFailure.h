@@ -15,6 +15,7 @@ enum class AssertionFailureKind : u8 {
     Verification,
     Assertion,
     RustPanic,
+    MainReturnedError,
 };
 
 using AssertionFailureCallback = void (*)(AssertionFailureKind, char const*);
@@ -22,6 +23,9 @@ using AssertionFailureCallback = void (*)(AssertionFailureKind, char const*);
 // Called for fatal assertions after the test handler, before formatting or
 // backtrace generation. The callback must not allocate or trigger assertions.
 void set_assertion_failure_callback(AssertionFailureCallback);
+
+// Passes the error that a program's main returned to the assertion failure callback, as it exits.
+void report_main_returned_error(char const* message);
 
 struct AssertionBacktraceFrame {
     FlatPtr address; // The enclosing physical frame's address for inline entries.
@@ -43,6 +47,10 @@ void set_assertion_backtrace_callback(AssertionBacktraceCallback);
 // Bounded, thread-local panic text. A recovered panic is not considered active.
 // Suitable for the native crash handler after the Rust panic hook has run.
 char const* current_rust_panic_message();
+
+using RustPanicCallback = void (*)(char const* message);
+
+void set_rust_panic_callback(RustPanicCallback);
 
 }
 

@@ -6,14 +6,10 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 
 namespace Web::HTML {
-
-#define ENUMERATE_SHARED_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(E) \
-    E(onconnect, HTML::EventNames::connect)
 
 class WEB_API SharedWorkerGlobalScope
     : public WorkerGlobalScope {
@@ -24,21 +20,13 @@ public:
     virtual ~SharedWorkerGlobalScope() override;
 
     void set_constructor_origin(URL::Origin origin) { m_constructor_origin = move(origin); }
-    URL::Origin const& constructor_origin() const { return m_constructor_origin.value(); }
 
     void set_constructor_url(URL::URL url) { m_constructor_url = move(url); }
-    URL::URL const& constructor_url() const { return m_constructor_url; }
 
     Fetch::Infrastructure::Request::CredentialsMode credentials() const { return m_credentials; }
     void set_credentials(Fetch::Infrastructure::Request::CredentialsMode credentials) { m_credentials = credentials; }
 
     void close();
-
-#define __ENUMERATE(attribute_name, event_name)       \
-    void set_##attribute_name(WebIDL::CallbackType*); \
-    WebIDL::CallbackType* attribute_name();
-    ENUMERATE_SHARED_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
 
 private:
     explicit SharedWorkerGlobalScope(GC::Ref<Web::Page>);

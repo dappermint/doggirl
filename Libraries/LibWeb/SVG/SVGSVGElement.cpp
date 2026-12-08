@@ -19,7 +19,6 @@
 #include <LibWeb/SVG/FragmentIdentifier.h>
 #include <LibWeb/SVG/SMILTimeContainer.h>
 #include <LibWeb/SVG/SVGAnimatedRect.h>
-#include <LibWeb/SVG/SVGNumber.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGViewElement.h>
 #include <LibWeb/Selection/Selection.h>
@@ -298,25 +297,25 @@ GC::Ref<Geometry::DOMPointReadOnly> SVGSVGElement::current_translate() const
     return *m_current_translate;
 }
 
-GC::Ref<DOM::NodeList> SVGSVGElement::get_intersection_list(GC::Ref<Geometry::DOMRectReadOnly>, GC::Ptr<SVGElement>) const
+GC::Ref<DOM::NodeList> SVGSVGElement::get_intersection_list() const
 {
     dbgln("(STUBBED) SVGSVGElement::get_intersection_list(). Called on: {}", debug_description());
     return DOM::StaticNodeList::create(ReadonlySpan<GC::Ref<DOM::Node>> {});
 }
 
-GC::Ref<DOM::NodeList> SVGSVGElement::get_enclosure_list(GC::Ref<Geometry::DOMRectReadOnly>, GC::Ptr<SVGElement>) const
+GC::Ref<DOM::NodeList> SVGSVGElement::get_enclosure_list() const
 {
     dbgln("(STUBBED) SVGSVGElement::get_enclosure_list(). Called on: {}", debug_description());
     return DOM::StaticNodeList::create(ReadonlySpan<GC::Ref<DOM::Node>> {});
 }
 
-bool SVGSVGElement::check_intersection(GC::Ref<SVGElement>, GC::Ref<Geometry::DOMRectReadOnly>) const
+bool SVGSVGElement::check_intersection() const
 {
     dbgln("(STUBBED) SVGSVGElement::check_intersection(). Called on: {}", debug_description());
     return false;
 }
 
-bool SVGSVGElement::check_enclosure(GC::Ref<SVGElement>, GC::Ref<Geometry::DOMRectReadOnly>) const
+bool SVGSVGElement::check_enclosure() const
 {
     dbgln("(STUBBED) SVGSVGElement::check_enclosure(). Called on: {}", debug_description());
     return false;
@@ -401,65 +400,6 @@ void SVGSVGElement::set_current_time(float seconds)
     m_time_container->record_time_to_seek_to_once_begun_in_milliseconds(milliseconds);
 }
 
-// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGNumber
-GC::Ref<SVGNumber> SVGSVGElement::create_svg_number() const
-{
-    return SVGNumber::create(0, SVGNumber::ReadOnly::No);
-}
-
-// https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGAngle
-GC::Ref<SVGAngle> SVGSVGElement::create_svg_angle() const
-{
-    // A new, detached SVGAngle object whose value is the unitless <number> 0.
-    return SVGAngle::create_detached({}, SVGAngle::ReadOnly::No);
-}
-
-GC::Ref<SVGLength> SVGSVGElement::create_svg_length() const
-{
-    // A new, detached SVGLength object whose value is the unitless <number> 0.
-    return SVGLength::create_detached(document().relevant_settings_object().realm(), SVGLengthValue::number(0), SVGLength::ReadOnly::No);
-}
-
-GC::Ref<Geometry::DOMPoint> SVGSVGElement::create_svg_point() const
-{
-    // A new, detached DOMPoint object whose coordinates are all 0.
-    return Geometry::DOMPoint::create();
-}
-
-GC::Ref<Geometry::DOMMatrix> SVGSVGElement::create_svg_matrix() const
-{
-    // A new, detached DOMMatrix object representing the identity matrix.
-    return Geometry::DOMMatrix::create();
-}
-
-GC::Ref<Geometry::DOMRect> SVGSVGElement::create_svg_rect() const
-{
-    // A new, DOMRect object whose x, y, width and height are all 0.
-    return Geometry::DOMRect::create(0, 0, 0, 0);
-}
-
-GC::Ref<SVGTransform> SVGSVGElement::create_svg_transform() const
-{
-    // A new, detached SVGTransform object whose value is matrix(1, 0, 0, 1, 0, 0).
-    return SVGTransform::create();
-}
-
-// https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransformFromMatrix
-WebIDL::ExceptionOr<GC::Ref<SVGTransform>> SVGSVGElement::create_svg_transform_from_matrix(Bindings::DOMMatrix2DInit const& matrix) const
-{
-    // Its behavior is the same as the createSVGTransformFromMatrix method on SVGTransformList.
-    // https://svgwg.org/svg2-draft/coords.html#__svg__SVGTransformList__createSVGTransformFromMatrix
-    // 1. Let transform be a newly created SVGTransform object that is detached.
-    auto transform = SVGTransform::create();
-
-    // 2. Follow the steps that would be run if the setMatrix method on transform were called, passing matrix as its
-    //    argument.
-    TRY(transform->set_matrix(matrix));
-
-    // 3. Return transform.
-    return transform;
-}
-
 // https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
 Optional<CSSPixelFraction> SVGSVGElement::view_box_natural_aspect_ratio(SVGSVGElement const& svg_root)
 {
@@ -491,6 +431,100 @@ Optional<CSSPixelFraction> SVGSVGElement::view_box_natural_aspect_ratio(SVGSVGEl
 
     // 4. return null
     return {};
+}
+
+}
+
+// NB: The exports for the Rust bindings of SVGSVGElement, declared on the Rust side in
+//     Libraries/LibWeb/Bindings/Rust/src/svg/svgsvg_element.rs.
+namespace Web::SVG {
+
+enum class SVGSVGElementNodeList : u8 {
+    Intersection,
+    Enclosure,
+};
+
+enum class SVGSVGElementBoolean : u8 {
+    CheckIntersection,
+    CheckEnclosure,
+    AnimationsPaused,
+};
+
+enum class SVGSVGElementNumber : u8 {
+    CurrentScale,
+    CurrentTime,
+};
+
+enum class SVGSVGElementSteps : u8 {
+    SetCurrentScale,
+    DeselectAll,
+    PauseAnimations,
+    UnpauseAnimations,
+    SetCurrentTime,
+};
+
+extern "C" {
+DOM::NodeList* web_svg_svg_element_node_list(SVGSVGElement*, SVGSVGElementNodeList);
+bool web_svg_svg_element_boolean(SVGSVGElement*, SVGSVGElementBoolean);
+float web_svg_svg_element_number(SVGSVGElement*, SVGSVGElementNumber);
+void web_svg_svg_element_steps(SVGSVGElement*, SVGSVGElementSteps, float value);
+}
+
+DOM::NodeList* web_svg_svg_element_node_list(SVGSVGElement* element, SVGSVGElementNodeList which)
+{
+    switch (which) {
+    case SVGSVGElementNodeList::Intersection:
+        return element->get_intersection_list().ptr();
+    case SVGSVGElementNodeList::Enclosure:
+        return element->get_enclosure_list().ptr();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+bool web_svg_svg_element_boolean(SVGSVGElement* element, SVGSVGElementBoolean which)
+{
+    switch (which) {
+    case SVGSVGElementBoolean::CheckIntersection:
+        return element->check_intersection();
+    case SVGSVGElementBoolean::CheckEnclosure:
+        return element->check_enclosure();
+    case SVGSVGElementBoolean::AnimationsPaused:
+        return element->animations_paused();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+float web_svg_svg_element_number(SVGSVGElement* element, SVGSVGElementNumber which)
+{
+    switch (which) {
+    case SVGSVGElementNumber::CurrentScale:
+        return element->current_scale();
+    case SVGSVGElementNumber::CurrentTime:
+        return element->get_current_time();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_svg_svg_element_steps(SVGSVGElement* element, SVGSVGElementSteps which, float value)
+{
+    switch (which) {
+    case SVGSVGElementSteps::SetCurrentScale:
+        element->set_current_scale(value);
+        return;
+    case SVGSVGElementSteps::DeselectAll:
+        element->deselect_all();
+        return;
+    case SVGSVGElementSteps::PauseAnimations:
+        element->pause_animations();
+        return;
+    case SVGSVGElementSteps::UnpauseAnimations:
+        element->unpause_animations();
+        return;
+    case SVGSVGElementSteps::SetCurrentTime:
+        element->set_current_time(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

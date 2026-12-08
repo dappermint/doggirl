@@ -432,7 +432,8 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     /// The tagged result of `Math.<op>(integer)` of a `Repr::Int32`
-    /// `integer`: itself for the functions that round, and the absolute
+    /// `integer`: itself for the functions that round, where it may stand
+    /// for the result (see `may_stand_for_result()`), and the absolute
     /// value but for the smallest int32, whose absolute value is no int32
     /// and goes to a slow path of `slow_paths`.
     fn build_int32_math_function(
@@ -442,7 +443,11 @@ impl<'a> GraphBuilder<'a, '_> {
         integer: NodeId,
     ) -> NodeId {
         match op {
-            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round => self.tagged(integer),
+            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round
+                if crate::passes::may_stand_for_result(&self.graph, integer) =>
+            {
+                self.tagged(integer)
+            }
             // NB: Negating the smallest int32 overflows, and exits.
             Float64UnaryOp::Abs if self.may_speculate(ExitKind::Overflow) => {
                 let zero = self.int32_constant(0);
@@ -461,7 +466,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 let result = self.emit(Op::Int32Abs, &[integer], Some(Repr::Int32));
                 self.tagged(result)
             }
-            Float64UnaryOp::Sqrt | Float64UnaryOp::Negate => {
+            Float64UnaryOp::Sqrt
+            | Float64UnaryOp::Negate
+            | Float64UnaryOp::Floor
+            | Float64UnaryOp::Ceil
+            | Float64UnaryOp::Round => {
                 let double = self.int32_to_float64(integer);
                 let result = self.emit(Op::Float64Unary { op }, &[double], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged))
@@ -535,7 +544,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ResolvedString, &[address], true);
-        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let length = self.string_length_bounding_indices(&mut slow_paths, address);
         let index = self.branch_to_slow_path(&mut slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         let code_unit = self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32));
         let mask = self.int32_constant(SURROGATE_MASK);
@@ -586,9 +595,24 @@ impl<'a> GraphBuilder<'a, '_> {
         let string = self.branch_to_slow_path(slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(slow_paths, BranchCondition::ResolvedString, &[address], true);
-        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let length = self.string_length_bounding_indices(slow_paths, address);
         let index = self.branch_to_slow_path(slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32))
+    }
+
+    /// The length of the string at `address`, taking a slow path of
+    /// `slow_paths` for a length of 2^31 or more: The bounds check compares
+    /// the index as unsigned, so a negative int32 index passes it only
+    /// against a length that large.
+    fn string_length_bounding_indices(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) -> NodeId {
+        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let zero = self.int32_constant(0);
+        self.branch_to_slow_path(
+            slow_paths,
+            BranchCondition::Int32(Comparison::GreaterThanEquals),
+            &[length, zero],
+            true,
+        )
     }
 
     /// The VM's string of `code_unit`, taking a slow path of `slow_paths`
@@ -812,6 +836,83 @@ impl<'a> GraphBuilder<'a, '_> {
         );
         let result = self.emit(Op::BoxInt32, &[product], Some(Repr::Tagged));
         self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Builds `Array.isArray(argument)`, a `Call` of the builtin, as a
+    /// boolean of whether the argument is an array, which branches on it can
+    /// test directly. The code exits for proxies, which the call checks (and
+    /// throws for if they are revoked). Returns `None`, having built nothing,
+    /// if the `Call` is no such call.
+    pub(super) fn try_build_array_is_array(
+        &mut self,
+        instruction: &Instruction,
+    ) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some(&argument) = arguments.first() else {
+            return Ok(None);
+        };
+        if self.holds_virtual_arguments(argument) {
+            return Ok(None);
+        }
+        let Some((target, Intrinsic::ArrayIsArray)) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        // NB: The slow path is the call, whose result is tagged, so the
+        //     boolean below never joins it.
+        if !self.may_speculate(ExitKind::BadCallTarget) || !self.may_speculate(ExitKind::SlowPath) {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let value = self.read(argument)?;
+        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        self.exit_instead_of_slow_path(&mut slow_paths);
+
+        // 23.1.2.2 Array.isArray ( arg ), https://tc39.es/ecma262/#sec-array.isarray
+        // 1. Return ? IsArray(arg).
+        // 7.2.2 IsArray ( arg ), https://tc39.es/ecma262/#sec-isarray
+        // 1. If arg is not an Object, return false.
+        let (object, not_object) = self.branch_both_ways(BranchCondition::Object, &[value]);
+        self.block = object;
+        let object = self.refine(BranchCondition::Object, true, &[value]);
+        let address = self.cell_address(object);
+
+        // 2. If arg is an Array exotic object, return true.
+        // NB: Only arrays have a magical length.
+        let (array, other) = self.branch_both_ways(BranchCondition::MagicalLength, &[address]);
+        self.block = array;
+        let truth = self.typed_constant(1, Repr::Bool);
+        self.end_hot_path(&mut slow_paths, &[truth]);
+
+        // 3. If arg is a Proxy exotic object, then
+        //    a. Perform ? ValidateNonRevokedProxy(arg).
+        //    b. Let proxyTarget be arg.[[ProxyTarget]].
+        //    c. Return ? IsArray(proxyTarget).
+        // NB: The call does this.
+        self.block = other;
+        self.branch_to_slow_path(&mut slow_paths, BranchCondition::ProxyObject, &[address], false);
+
+        // 4. Return false.
+        let not_proxy = self.block;
+        self.join_blocks(&[not_object, not_proxy]);
+        let falsity = self.typed_constant(0, Repr::Bool);
+        let result = self
+            .join_slow_paths(slow_paths, Some(falsity))
+            .expect("the instruction has a value");
+        let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
+        self.write(dst, boolean)?;
         Ok(Some(Flow::Continue))
     }
 

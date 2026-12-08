@@ -11,19 +11,14 @@
 use std::io;
 
 use crate::console::{Console, ConsoleClient, LogLevel};
-use crate::embedding::abi_types::{
-    JSByteSink, JSErrorData, JSRealm, JSUtf16View, cell_from_abi, error_data_from_abi, vm_from_abi,
-};
+use crate::embedding::abi_types::{JSByteSink, JSRealm, cell_from_abi, vm_from_abi};
 use crate::embedding::host::console_client::JSConsoleClient;
 use crate::gc::class::{GcCell, class_of};
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{JSObject, JSVM, JSValue};
 use crate::layout::value::Value;
 use crate::runtime::console_object::ConsoleObject;
-use crate::runtime::error_data::ErrorDataCell;
 use crate::runtime::print::{PrintContext, print};
-use crate::source_code::SourceCode;
-use crate::source_range::{Position, SourceRange};
 
 /// The Console of a realm's console object, which keeps its counters, timers and group stack and hands what it logs
 /// to its client.
@@ -67,28 +62,6 @@ pub fn log_level_into_abi(log_level: LogLevel) -> u8 {
         LogLevel::Table => JS_CONSOLE_LOG_LEVEL_TABLE,
         LogLevel::Trace => JS_CONSOLE_LOG_LEVEL_TRACE,
         LogLevel::Warn => JS_CONSOLE_LOG_LEVEL_WARN,
-    }
-}
-
-pub fn log_level_from_abi(log_level: u8) -> LogLevel {
-    match log_level {
-        JS_CONSOLE_LOG_LEVEL_ASSERT => LogLevel::Assert,
-        JS_CONSOLE_LOG_LEVEL_COUNT => LogLevel::Count,
-        JS_CONSOLE_LOG_LEVEL_COUNT_RESET => LogLevel::CountReset,
-        JS_CONSOLE_LOG_LEVEL_DEBUG => LogLevel::Debug,
-        JS_CONSOLE_LOG_LEVEL_DIR => LogLevel::Dir,
-        JS_CONSOLE_LOG_LEVEL_DIR_XML => LogLevel::DirXML,
-        JS_CONSOLE_LOG_LEVEL_ERROR => LogLevel::Error,
-        JS_CONSOLE_LOG_LEVEL_GROUP => LogLevel::Group,
-        JS_CONSOLE_LOG_LEVEL_GROUP_COLLAPSED => LogLevel::GroupCollapsed,
-        JS_CONSOLE_LOG_LEVEL_INFO => LogLevel::Info,
-        JS_CONSOLE_LOG_LEVEL_LOG => LogLevel::Log,
-        JS_CONSOLE_LOG_LEVEL_TIME_END => LogLevel::TimeEnd,
-        JS_CONSOLE_LOG_LEVEL_TIME_LOG => LogLevel::TimeLog,
-        JS_CONSOLE_LOG_LEVEL_TABLE => LogLevel::Table,
-        JS_CONSOLE_LOG_LEVEL_TRACE => LogLevel::Trace,
-        JS_CONSOLE_LOG_LEVEL_WARN => LogLevel::Warn,
-        _ => panic!("{log_level} is not a console log level"),
     }
 }
 
@@ -150,65 +123,6 @@ pub unsafe extern "C" fn js_console_set_client(console: *mut JSConsole, client: 
         "only a console client can be set as one"
     );
     console.set_client(client);
-}
-
-/// Console::report_exception(): has the console's client, if it has one, report an uncaught exception, given its
-/// name, message and error data and whether it was a promise's rejection. Everything stays the caller's. Only on the
-/// VM's thread.
-///
-/// # Safety
-///
-/// `console` must point to a live console, `error_data` to the ErrorData of a live object, and the views must be
-/// valid for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_console_report_exception(
-    console: *mut JSConsole,
-    name: JSUtf16View,
-    message: JSUtf16View,
-    error_data: *const JSErrorData,
-    in_promise: bool,
-) {
-    // SAFETY: The caller passes a live console.
-    let console = unsafe { console_from_abi(console) };
-    // SAFETY: The caller passes the ErrorData of a live object.
-    let error_data = unsafe { error_data_from_abi(error_data) };
-    // SAFETY: The caller guarantees that the views are valid for the call.
-    let (name, message) = unsafe { (name.as_view(), message.as_view()) };
-    console.report_exception(name, message, error_data, in_promise);
-}
-
-/// Reports an exception whose source location came from another agent. The location becomes its console stack frame.
-///
-/// # Safety
-///
-/// `vm` must point to a live VM, `console` to a live console, and the views must be valid for the call. Call on the
-/// VM's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_console_report_exception_with_location(
-    vm: *mut JSVM,
-    console: *mut JSConsole,
-    name: JSUtf16View,
-    message: JSUtf16View,
-    filename: JSUtf16View,
-    line: u32,
-    column: u32,
-    in_promise: bool,
-) {
-    // SAFETY: The caller passes a live VM.
-    let vm = unsafe { vm_from_abi(vm) };
-    // SAFETY: The caller passes a live console.
-    let console = unsafe { console_from_abi(console) };
-    // SAFETY: The caller guarantees that the views are valid for the call.
-    let (name, message, filename) = unsafe { (name.as_view(), message.as_view(), filename.as_view()) };
-    // Error data has to be in a cell, since error_data_into_abi finds its class through its block.
-    let error_data = ErrorDataCell::from_source_range(
-        vm,
-        SourceRange {
-            code: SourceCode::create(filename.to_utf16_string(), ak::Utf16String::default()),
-            start: Position { line, column },
-        },
-    );
-    console.report_exception(name, message, error_data.error_data(), in_promise);
 }
 
 /// The stream a PrintContext writes to, which hands the bytes to the embedder's sink.

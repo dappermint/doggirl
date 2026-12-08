@@ -12,7 +12,6 @@
 #include <AK/Types.h>
 #include <AK/Utf16View.h>
 #include <AK/Variant.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -25,11 +24,7 @@ struct JSONObject {
 };
 using JSONTopLevel = Variant<JSONValue, JSONObject>;
 
-WebIDL::ExceptionOr<JS::Value> parse_json_string_to_javascript_value(JS::Realm&, Utf16View);
-WebIDL::ExceptionOr<JS::Value> parse_json_bytes_to_javascript_value(JS::Realm&, ReadonlyBytes);
-WebIDL::ExceptionOr<String> serialize_javascript_value_to_json_string(JS::Realm&, JS::Value);
-WebIDL::ExceptionOr<ByteBuffer> serialize_javascript_value_to_json_bytes(JS::Realm&, JS::Value);
-String serialize_an_infra_value_to_a_json_string(JS::Realm&, JSONTopLevel const&);
-WEB_API ByteBuffer serialize_an_infra_value_to_json_bytes(JS::Realm&, JSONTopLevel const&);
+// NB: The value is serialized in the realm of the settings object.
+WEB_API ByteBuffer serialize_an_infra_value_to_json_bytes(HTML::EnvironmentSettingsObject&, JSONTopLevel const&);
 
 }

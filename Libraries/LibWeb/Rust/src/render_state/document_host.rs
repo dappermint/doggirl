@@ -163,6 +163,9 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    image_draw_scales_of_landed_recording: RefCell<Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]>>,
 }
 
 /// Selector-derived facts that only change when `ArenaChange::Rule` writes move the style engine's rules.
@@ -264,7 +267,32 @@ impl DocumentHost {
             lane_move: Cell::default(),
             lanes_taken_in: Cell::default(),
             lanes_planned: Cell::default(),
+            image_draw_scales_of_landed_recording: RefCell::default(),
         }
+    }
+
+    /// Takes in the output of a recording that the host published or that presented itself: queues it for the render
+    /// state, and keeps how large it draws images for the host.
+    pub(crate) fn take_in_recording(
+        &self,
+        output: Arc<crate::painting::record::RecordingOutput>,
+        publishes_recording: bool,
+    ) {
+        *self.image_draw_scales_of_landed_recording.borrow_mut() = Arc::clone(&output.image_draw_scales);
+        self.queue_change(ArenaChange::Paint(
+            crate::painting::paint_changes::PaintChange::TakeInRecording {
+                output,
+                publishes_recording,
+            },
+        ));
+    }
+
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    pub(crate) fn image_draw_scales_of_landed_recording(
+        &self,
+    ) -> Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]> {
+        Arc::clone(&self.image_draw_scales_of_landed_recording.borrow())
     }
 
     /// A host with a render state, for a unit test.
@@ -864,6 +892,14 @@ impl DocumentHost {
         self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
     }
 
+    /// The facts of the style engine as the host's last job or frame left it, ignoring unpublished writes in
+    /// `engine_memo` (which the caller inspects separately).
+    pub(crate) fn known_engine_facts_ignoring_unpublished_writes(&self) -> Option<EngineFacts> {
+        let facts = self.facts.get()?;
+        let moves = self.changes.moves();
+        (!self.in_job.get() && !moves.engine_facts).then_some(facts.engine)
+    }
+
     /// The facts of the arena, where the host knows them: it wrote nothing that may move them since its last job or
     /// frame left them, and none runs.
     pub(crate) fn known_arena_facts(&self) -> Option<ArenaFacts> {
@@ -1267,6 +1303,12 @@ impl DocumentHost {
         self.take_frame_in(wait);
         self.publish_element_writes();
         self.take_back_streams();
+        // A write of what a row is, or of the row a node is bound to, leaves no read of the rows the host holds, so the
+        // host lets go of them before the job applies it, which then writes the chunks in place rather than copying
+        // them for rows nobody reads again.
+        if self.changes.moves().rows == RowWrite::Identities {
+            self.let_go_of_rows();
+        }
         let job = Waited(job);
         let (answer, marks) = self.changes.drain(|changes| {
             let (document, seed, marks) = (self.document, self.seed.take(), self.lend_marks());
@@ -1511,13 +1553,26 @@ impl DocumentHost {
     /// and otherwise those the render state answers, spending `wait`, which are the ones the host has where they still
     /// read as the arena once the owner has applied the host's writes.
     fn rows_as_of_writes(&self, wait: impl RenderWait, overflow_to_measure: MeasuredOverflow) -> Rc<RowSnapshot> {
-        let held = self
-            .rows
-            .borrow()
-            .clone()
+        // NB: The host lets go of the rows it holds before it applies a write of what a row is, see `run`, and the
+        //     rows are published again after that write.
+        let held = (self.changes.moves().rows != RowWrite::Identities)
+            .then(|| self.rows.borrow().clone())
+            .flatten()
             .filter(|rows| rows.measured_overflow() >= overflow_to_measure);
         if let Some(rows) = held.as_ref().filter(|rows| self.knows_rows_read_as_arena(rows)) {
             return Rc::clone(rows);
+        }
+        // Where the owner publishes rows anew for certain, the host lets go of the ones it has first, so that the
+        // owner writes the chunks nothing else holds in place rather than copying them. Rows an outer call still
+        // reads stay with it.
+        let held = held.filter(|rows| {
+            !self
+                .facts
+                .get()
+                .is_some_and(|facts| facts.rows_version.is_past(rows.version()))
+        });
+        if held.is_none() {
+            self.let_go_of_rows();
         }
         let held_version = held.as_ref().map(|rows| rows.version());
         let published = self.ask(wait, |state| {
@@ -1530,7 +1585,11 @@ impl DocumentHost {
                 *self.rows.borrow_mut() = Some(Rc::clone(&rows));
                 rows
             }
-            None => held.expect("the owner keeps only rows the host holds"),
+            None => {
+                let rows = held.expect("the owner keeps only rows the host holds");
+                *self.rows.borrow_mut() = Some(Rc::clone(&rows));
+                rows
+            }
         }
     }
 

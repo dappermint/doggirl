@@ -11,7 +11,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Font/Font.h>
-#include <LibWeb/ARIA/AriaData.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -53,6 +52,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintableTypes.h>
 #include <LibWeb/Selection/Selection.h>
+#include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
 
 namespace Web::DOM {
@@ -72,6 +72,19 @@ static float glyph_advance(Gfx::Font const& font, u32 code_point)
 {
     auto string = Utf16String::from_code_point(code_point);
     return font.width(string.utf16_view());
+}
+
+static Optional<ARIA::AriaLive> parse_aria_live(Optional<Utf16String> const& value)
+{
+    if (!value.has_value())
+        return {};
+    if (value->utf16_view() == u"assertive"sv)
+        return ARIA::AriaLive::Assertive;
+    if (value->utf16_view() == u"off"sv)
+        return ARIA::AriaLive::Off;
+    if (value->utf16_view() == u"polite"sv)
+        return ARIA::AriaLive::Polite;
+    return {};
 }
 
 static String aria_live_name(ARIA::AriaLive live)
@@ -113,9 +126,10 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
         auto role = element->role_or_default();
         bool has_role = role.has_value() && !ARIA::is_abstract_role(*role);
 
-        auto name = MUST(element->accessible_name(document));
+        bool name_used_title = false;
+        auto name = MUST(element->accessible_name(document, ShouldComputeRole::Yes, &name_used_title));
         MUST(object.add("name"sv, name.utf16_view()));
-        auto description = MUST(element->accessible_description(document));
+        auto description = MUST(element->accessible_description(document, name_used_title));
         MUST(object.add("description"sv, description.utf16_view()));
 
         if (has_role)
@@ -240,6 +254,7 @@ static Optional<CSSPixelRect> text_bounding_client_rect(Document const& document
 Document::CachedAccessibleText AccessibilityTreeNode::compute_accessible_text(Element const& element, Document const& document)
 {
     Document::CachedAccessibleText text;
+    bool name_used_title = false;
     // aria-label and aria-labelledby win over an option's own label/text — and accessible_name() resolves them
     // even though the option has no layout node. For an option with neither, accessible_name() is unreliable
     // (the option renders only in a popup) — so fall back to its label attribute or text.
@@ -247,7 +262,7 @@ Document::CachedAccessibleText AccessibilityTreeNode::compute_accessible_text(El
         auto has_aria_name = element.get_attribute(ARIA::AttributeNames::aria_label).has_value()
             || element.get_attribute(ARIA::AttributeNames::aria_labelled_by).has_value();
         if (has_aria_name)
-            text.name = MUST(element.accessible_name(document)).to_utf8();
+            text.name = MUST(element.accessible_name(document, ShouldComputeRole::Yes, &name_used_title)).to_utf8();
         else if (auto label = HTML::option_idl_label(*option); !label.is_empty())
             text.name = label.to_utf8();
         else
@@ -257,15 +272,11 @@ Document::CachedAccessibleText AccessibilityTreeNode::compute_accessible_text(El
         if (auto label = group->attribute(HTML::AttributeNames::label); label.has_value())
             text.name = label->to_utf8();
     } else {
-        text.name = MUST(element.accessible_name(document)).to_utf8();
+        text.name = MUST(element.accessible_name(document, ShouldComputeRole::Yes, &name_used_title)).to_utf8();
     }
-    if (auto trimmed = text.name.bytes_as_string_view().trim_whitespace(); trimmed != text.name.bytes_as_string_view())
+    if (auto trimmed = text.name.bytes_as_string_view().trim(Infra::ASCII_WHITESPACE); trimmed != text.name.bytes_as_string_view())
         text.name = MUST(String::from_utf8(trimmed));
-    text.description = MUST(element.accessible_description(document)).to_utf8();
-    if (text.description.is_empty()) {
-        if (auto desc = element.get_attribute(ARIA::AttributeNames::aria_description); desc.has_value())
-            text.description = desc.release_value().to_utf8();
-    }
+    text.description = MUST(element.accessible_description(document, name_used_title)).to_utf8();
     return text;
 }
 
@@ -698,9 +709,9 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // element's own implicit role.
             auto role = element.role_or_default();
             if (role.has_value() && !ARIA::is_abstract_role(*role))
-                node_data.role = ARIA::role_name(*role).to_utf8();
+                node_data.role = ARIA::role_name(*role);
             else if (is_frame_element(element))
-                node_data.role = "iframe"_string;
+                node_data.role = "iframe"_utf16_fly_string;
 
             // While an assistive technology consumes the tree, it's rebuilt after every change to the page, so keep each
             // element's name and description from one build to the next until a change could alter them.
@@ -744,7 +755,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // Blink and Gecko instead pass an unknown value through as the platform's live attribute for the AT to judge
             // (AXObject::LiveRegionStatus(), nsAccUtils::SetLiveContainerAttributes()) — an attribute our bridges don't
             // expose. Here the value only decides whether a change is announced, and at which priority.
-            auto live = ARIA::AriaData::parse_aria_live(element.aria_live());
+            auto live = parse_aria_live(element.aria_live());
             if (!live.has_value() && role.has_value())
                 live = ARIA::implicit_aria_live_for_role(*role);
             if (live.has_value())
@@ -856,11 +867,11 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 auto type = input->type_state();
                 if (type == TAS::Text || type == TAS::Search || type == TAS::Email || type == TAS::Telephone
                     || type == TAS::URL) {
-                    if (auto value = input->value(); !value.is_empty())
+                    if (auto value = input->relevant_value(); !value.is_empty())
                         node_data.details.ensure().value = value.to_utf8();
                 } else if (type == TAS::Password) {
                     node_data.is_password = true;
-                    if (auto length = input->value().length_in_code_points(); length > 0)
+                    if (auto length = input->relevant_value().length_in_code_points(); length > 0)
                         node_data.details.ensure().value = MUST(String::repeated(0x25CF, length));
                 }
             } else if (auto const* text_area = as_if<HTML::HTMLTextAreaElement>(element)) {
@@ -880,7 +891,13 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 node_data.details.ensure().value_minimum = meter.minimum;
                 node_data.details.ensure().value_maximum = meter.maximum;
             } else if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
-                if (RustFFI::rust_html_input_value_as_number_applies(input)) {
+                if (input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Range) {
+                    auto& details = node_data.details.ensure();
+                    details.value_numeric = RustFFI::rust_html_input_value_as_number(input);
+                    details.value_minimum = input->min();
+                    details.value_maximum = input->max();
+                    details.value_step = input->allowed_value_step();
+                } else if (RustFFI::rust_html_input_value_as_number_applies(input)) {
                     // NB: An input whose value is not a number, such as an empty one, has a NaN valueAsNumber.
                     if (auto number = RustFFI::rust_html_input_value_as_number(input); !isnan(number))
                         node_data.details.ensure().value_numeric = number;
@@ -1036,7 +1053,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
         } else if (value()->is_text()) {
             auto const& text_node = static_cast<DOM::Text const&>(*value());
             node_data.id = static_cast<i64>(text_node.unique_id().value());
-            node_data.role = "text leaf"_string;
+            node_data.role = "text leaf"_utf16_fly_string;
             node_data.name = text_node.data().to_utf8();
 
             // A text leaf's box is the union of its rendered lines, set below once those are known. Until then — and for
@@ -1056,7 +1073,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                     Gfx::Font const* font = nullptr;
                     if (auto layout = parent->layout_node(read)) {
                         font = &layout->first_available_font();
-                        text_style.font_family = font->family().to_string();
+                        text_style.font_family = MUST(font->family().view().to_utf8());
                     }
                     text_style.font_size = MUST(String::formatted("{}", font_values->font_size.to_double()));
                     text_style.font_weight = MUST(String::formatted("{}", font_values->font_weight));
@@ -1126,9 +1143,19 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
     }
     node_data.parent_id = parent_id;
 
-    // Populate caret offset and selection range from the DOM Selection — for any node (element or text) that contains
-    // it. This is what AtkText::get_caret_offset and get_n_selections report.
-    if (auto selection = document.get_selection()) {
+    HTML::FormAssociatedTextControlElement const* focused_control = nullptr;
+    if (node_data.is_focused) {
+        if (auto const* input = as_if<HTML::HTMLInputElement>(value().ptr()); input && (input->selection_or_range_applies() || input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Email))
+            focused_control = input;
+        else
+            focused_control = as_if<HTML::HTMLTextAreaElement>(value().ptr());
+    }
+    if (focused_control) {
+        auto text = focused_control->relevant_value();
+        auto view = text.utf16_view();
+        auto offset = min(static_cast<size_t>(focused_control->selection_focus_offset()), view.length_in_code_units());
+        node_data.caret_offset = static_cast<i32>(view.code_point_offset_of(offset));
+    } else if (auto selection = document.get_selection()) {
         auto* focus_node = selection->focus_node().ptr();
         auto* anchor_node = selection->anchor_node().ptr();
         if (focus_node && focus_node == value().ptr()) {

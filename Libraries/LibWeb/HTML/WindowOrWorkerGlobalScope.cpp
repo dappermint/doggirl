@@ -23,10 +23,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
-#include <LibJS/Runtime/TypedArray.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/MessagePort.h>
 #include <LibWeb/Bindings/Wrappable.h>
@@ -36,19 +32,15 @@
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
-#include <LibWeb/Fetch/FetchMethod.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/ImageData.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
-#include <LibWeb/HTML/PromiseRejectionEvent.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
@@ -82,19 +74,6 @@
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
-namespace Web::Bindings {
-
-static void resolve_image_bitmap_promise(JS::Realm& realm, WebIDL::Promise& promise, GC::Ref<HTML::ImageBitmap> image_bitmap)
-{
-    // Force the wrapper through JS::Object here. Passing GC::Ref<JS::HostObject>
-    // directly can select JS::Value's generic Cell constructor and produce an
-    // untagged cell value instead of an object value.
-    auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, image_bitmap);
-    WebIDL::resolve_promise(promise, JS::Value { static_cast<JS::Object const*>(wrapper.ptr()) });
-}
-
-}
-
 namespace Web::HTML {
 
 WindowOrWorkerGlobalScopeMixin::~WindowOrWorkerGlobalScopeMixin() = default;
@@ -104,7 +83,7 @@ void WindowOrWorkerGlobalScopeMixin::register_permission_status(DOM::EventTarget
     m_permission_statuses.append(status);
 }
 
-void WindowOrWorkerGlobalScopeMixin::visit_edges(JS::Cell::Visitor& visitor)
+void WindowOrWorkerGlobalScopeMixin::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_timers);
     visitor.visit(m_indexed_db);
@@ -121,7 +100,6 @@ void WindowOrWorkerGlobalScopeMixin::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_crypto);
     visitor.visit(m_cache_storage);
     visitor.visit(m_trusted_type_policy_factory);
-    visitor.visit(m_about_to_be_notified_rejected_promises_list);
 }
 
 void WindowOrWorkerGlobalScopeMixin::finalize()
@@ -155,36 +133,31 @@ bool WindowOrWorkerGlobalScopeMixin::cross_origin_isolated() const
 // https://html.spec.whatwg.org/multipage/webappapis.html#dom-btoa
 WebIDL::ExceptionOr<Utf16String> WindowOrWorkerGlobalScopeMixin::btoa(Utf16View data) const
 {
-    auto& vm = this_impl().vm();
-
     // The btoa(data) method must throw an "InvalidCharacterError" DOMException if data contains any character whose code point is greater than U+00FF.
     Vector<u8> byte_string;
     byte_string.ensure_capacity(data.length_in_code_units());
     for (u32 code_point : data) {
         if (code_point > 0xff)
-            return WebIDL::InvalidCharacterError::create(*vm.current_realm(), "Data contains characters outside the range U+0000 and U+00FF"_utf16);
+            return WebIDL::InvalidCharacterError::create("Data contains characters outside the range U+0000 and U+00FF"_utf16);
         byte_string.append(code_point);
     }
 
     // Otherwise, the user agent must convert data to a byte sequence whose nth byte is the eight-bit representation of the nth code point of data,
     // and then must apply forgiving-base64 encode to that byte sequence and return the result.
-    return TRY_OR_THROW_OOM(vm, encode_base64_to_utf16(byte_string.span()));
+    return MUST(encode_base64_to_utf16(byte_string.span()));
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#dom-atob
 WebIDL::ExceptionOr<Utf16String> WindowOrWorkerGlobalScopeMixin::atob(Utf16View data) const
 {
-    auto& vm = this_impl().vm();
-    auto& realm = *vm.current_realm();
-
     // 1. Let decodedData be the result of running forgiving-base64 decode on data.
     ByteBuffer decoded_data;
-    TRY_OR_THROW_OOM(vm, decoded_data.try_resize(size_required_to_decode_base64(data)));
+    decoded_data.resize(size_required_to_decode_base64(data));
     auto decode_result = decode_base64_into(data, decoded_data);
 
     // 2. If decodedData is failure, then throw an "InvalidCharacterError" DOMException.
     if (decode_result.is_error())
-        return WebIDL::InvalidCharacterError::create(realm, "Input string is not valid base64 data"_utf16);
+        return WebIDL::InvalidCharacterError::create("Input string is not valid base64 data"_utf16);
 
     // 3. Return decodedData.
     Utf16StringBuilder builder { decoded_data.size() };
@@ -193,58 +166,36 @@ WebIDL::ExceptionOr<Utf16String> WindowOrWorkerGlobalScopeMixin::atob(Utf16View 
     return builder.to_string();
 }
 
-// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
-void WindowOrWorkerGlobalScopeMixin::queue_microtask(WebIDL::CallbackType& callback)
+// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
+void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
 {
-    GC::Ptr<DOM::Document> document;
-    if (is<Window>(this_impl()))
-        document = &static_cast<Window&>(this_impl()).associated_document();
-
-    // The queueMicrotask(callback) method must queue a microtask to invoke callback with « » and "report".
-    HTML::queue_a_microtask(document, GC::create_function(GC::Heap::the(), GC::captures(callback), [](auto& callback) {
-        (void)WebIDL::invoke_callback(callback, {}, WebIDL::ExceptionBehavior::Report, {});
-    }));
+    create_image_bitmap_impl(promise, image, {}, {}, {}, {}, move(options));
 }
 
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
-void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(JS::Realm& realm, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
+void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(ImageBitmapSource image, WebIDL::Long sx, WebIDL::Long sy, WebIDL::Long sw, WebIDL::Long sh, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
 {
-    create_image_bitmap_impl(realm, promise, image, {}, {}, {}, {}, move(options));
-}
-
-// https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
-void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(JS::Realm& realm, ImageBitmapSource image, WebIDL::Long sx, WebIDL::Long sy, WebIDL::Long sw, WebIDL::Long sh, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
-{
-    create_image_bitmap_impl(realm, promise, image, sx, sy, sw, sh, move(options));
+    create_image_bitmap_impl(promise, image, sx, sy, sw, sh, move(options));
 }
 
 extern "C" {
 // Defined in Bindings/Rust/src/canvas_2d/exports.rs.
-bool web_canvas_2d_read_back_video_frame(void* video_wrapper, Optional<Gfx::DecodedImageFrame>* out_frame);
+bool web_canvas_2d_read_back_video_frame(EnvironmentSettingsObject&, HTMLVideoElement* video, Optional<Gfx::DecodedImageFrame>* out_frame);
 // Defined in Bindings/Rust/src/html/exports.rs.
-void web_rust_event_source_forcibly_close_all(JSVM*, void* realm);
-JSCompletion web_rust_structured_clone(JSVM*, void* realm, JSValue, JSObject* const* transfer, size_t count);
+void web_rust_event_source_forcibly_close_all(EnvironmentSettingsObject&);
 // Defined in Bindings/Rust/src/performance_timeline/exports.rs.
-HighResolutionTime::Performance* web_rust_performance_timeline_performance(JSVM*, void* realm);
-void web_rust_performance_timeline_queue_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*);
-void web_rust_performance_timeline_add_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
+HighResolutionTime::Performance* web_rust_performance_timeline_performance(EnvironmentSettingsObject&);
+void web_rust_performance_timeline_queue_performance_entry(EnvironmentSettingsObject&, PerformanceTimeline::PerformanceEntry*);
+void web_rust_performance_timeline_add_performance_entry(EnvironmentSettingsObject&, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
 }
 
-// https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-WebIDL::ExceptionOr<JS::Value> WindowOrWorkerGlobalScopeMixin::structured_clone(JS::Realm& realm, JS::Value value, Bindings::StructuredSerializeOptions const& options)
-{
-    Vector<JSObject*> transfer;
-    for (auto const& object : options.transfer)
-        transfer.append(JS::HostABI::object_to_abi(object.ptr()));
-    return TRY(JS::HostABI::completion_from_abi<JS::Value>(web_rust_structured_clone(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::value_to_abi(value), transfer.data(), transfer.size())));
-}
-
-static Compositor::CompositorHost* compositor_host_for(JS::Object& global_object)
+static Compositor::CompositorHost* compositor_host_for(EnvironmentSettingsObject& settings_object)
 {
     Page* page = nullptr;
-    if (auto* window = window_from_global_object(global_object))
+    auto& global_scope = global_window_or_worker_global_scope(settings_object);
+    if (auto* window = as_if<Window>(global_scope.this_impl()))
         page = &window->page();
-    else if (auto* worker = Bindings::worker_global_scope_from_global_object(global_object))
+    else if (auto* worker = as_if<WorkerGlobalScope>(global_scope.this_impl()))
         page = worker->page();
     if (!page || !page->has_compositor_host())
         return nullptr;
@@ -499,13 +450,15 @@ static Optional<VectorImageRaster> rasterize_vector_image_for_resize(Layout::Ima
     };
 }
 
-void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, GC::Ref<WebIDL::Promise> p, ImageBitmapSource& image, Optional<WebIDL::Long> sx, Optional<WebIDL::Long> sy, Optional<WebIDL::Long> sw, Optional<WebIDL::Long> sh, ImageBitmapOptions options) const
+void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(GC::Ref<WebIDL::Promise> p, ImageBitmapSource& image, Optional<WebIDL::Long> sx, Optional<WebIDL::Long> sy, Optional<WebIDL::Long> sw, Optional<WebIDL::Long> sh, ImageBitmapOptions options) const
 {
+    // NB: The bindings create the promise in the realm of the call.
+    auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+
     // 1. If either sw or sh is given and is 0, then return a promise rejected with a RangeError.
     if (sw == 0 || sh == 0) {
         auto error_message = Utf16String::formatted("{} is an invalid value for {}", sw == 0 ? *sw : *sh, sw == 0 ? "sw"sv : "sh"sv);
-        auto error = JS::RangeError::create(realm, move(error_message));
-        WebIDL::reject_promise(p, move(error));
+        WebIDL::reject_promise(p, WebIDL::SimpleException { WebIDL::SimpleExceptionType::RangeError, move(error_message) });
         return;
     }
 
@@ -546,7 +499,7 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
         // -> Blob
         [&](GC::Ref<FileAPI::Blob> blob) {
             if (Core::StatsLog::the()) {
-                if (auto* window = window_from_global_object(realm.global_object()))
+                if (auto* window = as_if<HTML::Window>(settings_object.global_object_impl()))
                     begin_rendering_pending_operation(GC::as_cell(p.ptr()), window->associated_document(), RenderingPendingReason::ImageDecodes);
             }
             // Run these step in parallel:
@@ -568,10 +521,10 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     //    imageData is corrupted in some fatal way such that the image dimensions cannot be obtained
                     //    (e.g., a vector graphic with no natural size), then queue a global task, using the bitmap
                     //    task source, to reject promise with an "InvalidStateError" DOMException and abort these steps.
-                    auto& realm = WebIDL::promise_realm(*p);
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                    auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
                         WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image does not contain a supported image format"_utf16));
                     }));
                 };
@@ -586,32 +539,32 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     // If this is an animated image, imageBitmap's bitmap data must only be taken from the default image
                     // of the animation (the one that the format defines is to be used when animation is not supported
                     // or is disabled), or, if there is no such image, the first frame of the animation.
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(WebIDL::promise_realm(*p).global_object()), *result.frames.take_first().bitmap, result.color_space, sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(WebIDL::promise_relevant_settings_object(*p)), *result.frames.take_first().bitmap, result.color_space, sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
-                            auto& realm = WebIDL::promise_realm(*p);
-                            TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p), [](auto& p) {
+                            auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                            TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
                             WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image size is invalid"_utf16));
                         }));
                         return {};
                     }
                     auto image_bitmap = ImageBitmap::create(cropped_bitmap_or_error.release_value());
 
-                    auto& realm = WebIDL::promise_realm(*p);
+                    auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
 
                     // 5. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                        Bindings::resolve_image_bitmap_promise(realm, *p, GC::Ref { *image_bitmap });
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        WebIDL::resolve_promise(*p, GC::Ref { *image_bitmap });
                     }));
                     return {};
                 };
 
-                (void)Web::Platform::ImageCodecPlugin::the().decode_image(image_data, move(on_successful_decode), move(on_failed_decode));
+                (void)Web::Platform::ImageCodecPlugin::the().decode_image(image_data, {}, move(on_successful_decode), move(on_failed_decode));
             }));
         },
         // -> ImageData
@@ -636,7 +589,7 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
             }
 
             // 3. Set imageBitmap's bitmap data to image's image data, cropped to the source rectangle with formatting.
-            auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *bitmap_or_error.release_value(), Compositing::gfx_color_space_for(image_data->color_space()), sx, sy, sw, sh, options);
+            auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(settings_object), *bitmap_or_error.release_value(), Compositing::gfx_color_space_for(image_data->color_space()), sx, sy, sw, sh, options);
             // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
             // Spec issue: https://github.com/whatwg/html/issues/3323
             if (cropped_bitmap_or_error.is_error()) {
@@ -646,10 +599,10 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
             auto image_bitmap = ImageBitmap::create(cropped_bitmap_or_error.release_value());
 
             // 4. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-            queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                auto& realm = WebIDL::promise_realm(*p);
-                TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                Bindings::resolve_image_bitmap_promise(realm, *p, image_bitmap);
+            queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                WebIDL::resolve_promise(*p, image_bitmap);
             }));
         },
         [&](CanvasImageSource const& image_source) {
@@ -665,7 +618,7 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                         WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image size is invalid"_utf16));
                         return;
                     }
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *canvas_frame->bitmap_sharing_pixels(), canvas_frame->color_space(), sx, sy, sw, sh, options);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(settings_object), *canvas_frame->bitmap_sharing_pixels(), canvas_frame->color_space(), sx, sy, sw, sh, options);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
@@ -678,10 +631,10 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     image_bitmap->set_origin_clean(canvas->is_origin_clean());
 
                     // 3. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                        Bindings::resolve_image_bitmap_promise(realm, *p, image_bitmap);
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        WebIDL::resolve_promise(*p, image_bitmap);
                     }));
                 },
                 // -> ImageBitmap
@@ -694,7 +647,7 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     }
 
                     // 1. Set imageBitmap's bitmap data to a copy of image's bitmap data, cropped to the source rectangle with formatting.
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *source_image_bitmap->frame()->bitmap_sharing_pixels(), source_image_bitmap->frame()->color_space(), sx, sy, sw, sh, options);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(settings_object), *source_image_bitmap->frame()->bitmap_sharing_pixels(), source_image_bitmap->frame()->color_space(), sx, sy, sw, sh, options);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
@@ -707,10 +660,10 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     image_bitmap->set_origin_clean(source_image_bitmap->is_origin_clean());
 
                     // 3. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                        Bindings::resolve_image_bitmap_promise(realm, *p, image_bitmap);
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        WebIDL::resolve_promise(*p, image_bitmap);
                     }));
                 },
                 // -> video
@@ -726,13 +679,12 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                     //    media resource's natural width and natural height (i.e., after any aspect-ratio correction has
                     //    been applied), cropped to the source rectangle with formatting.
                     Optional<Gfx::DecodedImageFrame> video_frame;
-                    auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, video);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException if the video has no frame to copy.
-                    if (!web_canvas_2d_read_back_video_frame(wrapper.ptr(), &video_frame)) {
+                    if (!web_canvas_2d_read_back_video_frame(settings_object, video.ptr(), &video_frame)) {
                         WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Video has no frame"_utf16));
                         return;
                     }
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *video_frame->bitmap_sharing_pixels(), video_frame->color_space(), sx, sy, sw, sh, options);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(settings_object), *video_frame->bitmap_sharing_pixels(), video_frame->color_space(), sx, sy, sw, sh, options);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
@@ -746,10 +698,10 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                         image_bitmap->set_origin_clean(false);
 
                     // 4. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                        Bindings::resolve_image_bitmap_promise(realm, *p, image_bitmap);
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        WebIDL::resolve_promise(*p, image_bitmap);
                     }));
                 },
                 // -> img
@@ -793,7 +745,7 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                         WebIDL::reject_promise(*p, WebIDL::InvalidStateError::create("Image could not be rendered"_utf16));
                         return;
                     }
-                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(realm.global_object()), *decoded_frame->bitmap_sharing_pixels(), decoded_frame->color_space(), sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
+                    auto cropped_bitmap_or_error = crop_to_the_source_rectangle_with_formatting(compositor_host_for(settings_object), *decoded_frame->bitmap_sharing_pixels(), decoded_frame->color_space(), sx, sy, sw, sh, options, ImageIsImageElementOrBlob::Yes);
                     // AD-HOC: Reject promise with an "InvalidStateError" DOMException on allocation failure
                     // Spec issue: https://github.com/whatwg/html/issues/3323
                     if (cropped_bitmap_or_error.is_error()) {
@@ -807,25 +759,32 @@ void WindowOrWorkerGlobalScopeMixin::create_image_bitmap_impl(JS::Realm& realm, 
                         image_bitmap->set_origin_clean(false);
 
                     // 5. Queue a global task, using the bitmap task source, to resolve promise with imageBitmap.
-                    queue_global_task(Task::Source::BitmapTask, realm.global_object(), GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
-                        auto& realm = WebIDL::promise_realm(*p);
-                        TemporaryExecutionContext const context { realm, TemporaryExecutionContext::CallbacksEnabled::Yes };
-                        Bindings::resolve_image_bitmap_promise(realm, *p, image_bitmap);
+                    queue_global_task(Task::Source::BitmapTask, settings_object, GC::create_function(GC::Heap::the(), GC::captures(p, image_bitmap), [](auto& p, auto& image_bitmap) {
+                        auto& settings_object = WebIDL::promise_relevant_settings_object(*p);
+                        TemporaryExecutionContext const context { settings_object, TemporaryExecutionContext::CallbacksEnabled::Yes };
+                        WebIDL::resolve_promise(*p, image_bitmap);
                     }));
                 });
         });
 }
 
+// Invokes the handler of a timer, a Function, given the global scope, whether it is a Window, and the arguments that
+// the Rust bindings keep for the timer, or null for none. See Bindings/Rust/src/html/window_or_worker_global_scope.rs.
+// NB: The active script, which the Rust bindings find, in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs.
+extern "C" Script* web_html_active_script();
+
+extern "C" void web_html_invoke_timer_handler(WebIDL::CallbackType&, DOM::EventTarget& global_scope, bool is_window, GC::Cell* arguments);
+
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
-WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::set_timeout(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments)
+WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::set_timeout(TimerHandler handler, i32 timeout, GC::Ptr<GC::Cell> arguments)
 {
-    return run_timer_initialization_steps(move(handler), timeout, move(arguments), Repeat::No);
+    return run_timer_initialization_steps(move(handler), timeout, arguments, Repeat::No);
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-setinterval
-WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::set_interval(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments)
+WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::set_interval(TimerHandler handler, i32 timeout, GC::Ptr<GC::Cell> arguments)
 {
-    return run_timer_initialization_steps(move(handler), timeout, move(arguments), Repeat::Yes);
+    return run_timer_initialization_steps(move(handler), timeout, arguments, Repeat::Yes);
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-cleartimeout
@@ -860,7 +819,7 @@ void WindowOrWorkerGlobalScopeMixin::clear_map_of_active_timers()
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::RootVector<JS::Value> arguments, Repeat repeat, Optional<i32> previous_id)
+WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initialization_steps(TimerHandler handler, i32 timeout, GC::Ptr<GC::Cell> arguments, Repeat repeat, Optional<i32> previous_id)
 {
     // 1. If handler is not a Function and previousId was not given:
     if (!handler.has<GC::Ref<WebIDL::CallbackType>>() && !previous_id.has_value()) {
@@ -877,16 +836,17 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         //    global, handler, sink, and "script".
         handler = TRY(TrustedTypes::get_trusted_type_compliant_string(
             TrustedTypes::TrustedTypeName::TrustedScript,
-            relevant_global_object(*this),
+            relevant_settings_object(*this),
             move(handler).downcast<Utf16String, GC::Ref<TrustedTypes::TrustedScript>>(),
             sink,
             TrustedTypes::Script.view()));
 
         // 5. Perform EnsureCSPDoesNotBlockStringCompilation(global's relevant realm, « », handler, handler, timer, « »,
         //    handler). If this throws an exception, catch it and return 0.
+        // NB: For a timer, EnsureCSPDoesNotBlockStringCompilation skips the steps that check Trusted Types, and throws
+        //     if it returns "Blocked".
         auto const& source = handler.get<Utf16String>();
-        auto handler_primitive_string = JS::PrimitiveString::create(this_impl().vm(), source);
-        if (ContentSecurityPolicy::ensure_csp_does_not_block_string_compilation(relevant_realm(*this), {}, source, source, JS::CompilationType::Timer, {}, handler_primitive_string).is_throw_completion())
+        if (ContentSecurityPolicy::web_content_security_policy_ensure_does_not_block_string_compilation(relevant_settings_object(*this), source.raw_identity(), false) == ContentSecurityPolicy::StringCompilationResult::Blocked)
             return 0;
     }
     auto function_or_string = move(handler).downcast<GC::Ref<WebIDL::CallbackType>, Utf16String>();
@@ -894,15 +854,13 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
     // 3. If previousId was given, let id be previousId; otherwise, let id be an implementation-defined integer that is greater than zero and does not already exist in global's map of setTimeout and setInterval IDs.
-    auto id = previous_id.has_value() ? previous_id.value() : m_timer_id_allocator.allocate();
+    auto id = previous_id.has_value() ? previous_id.value() : allocate_timer_id();
 
     // 4. If the surrounding agent's event loop's currently running task is a task that was created by this algorithm,
     //    then let nesting level be the task's timer nesting level. Otherwise, let nesting level be 0.
     // NB: Only a task created by this algorithm, or a microtask run in such a task's checkpoint, carries a nonzero
     //     timer nesting level — so reading the level of whatever task is running covers both cases.
-    u32 nesting_level = 0;
-    if (auto currently_running_task = relevant_agent(relevant_global_object(*this)).event_loop->currently_running_task())
-        nesting_level = currently_running_task->timer_nesting_level();
+    u32 nesting_level = relevant_agent(*this).event_loop->timer_nesting_level_of_currently_running_task();
 
     // 5. If timeout is less than 0, then set timeout to 0.
     if (timeout < 0)
@@ -922,12 +880,12 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         throttling_class = TimerThrottlingClass::Immediate;
 
     // 7. Let initiating script be the active script.
-    auto const* initiating_script = Web::Bindings::active_script();
+    auto const* initiating_script = web_html_active_script();
 
     // FIXME: 8. Let uniqueHandle be null.
 
     // 9. Let task be a task that runs the following substeps:
-    auto task = GC::create_function(GC::Heap::the(), GC::captures(this_impl(), move(function_or_string), timeout, move(arguments), repeat, id, initiating_script), [](auto& this_object, auto& handler, auto& timeout, auto& arguments, auto& repeat, auto& id, auto& initiating_script) {
+    auto task = GC::create_function(GC::Heap::the(), GC::captures(this_impl(), move(function_or_string), timeout, arguments, repeat, id, initiating_script), [](auto& this_object, auto& handler, auto& timeout, auto& arguments, auto& repeat, auto& id, auto& initiating_script) {
         auto& self = as<WindowOrWorkerGlobalScopeMixin>(this_object);
 
         // FIXME: 1. Assert: uniqueHandle is a unique internal value, not null.
@@ -942,13 +900,8 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         handler.visit(
             // 5. If handler is a Function, then invoke handler given arguments and "report", and with callback this value set to thisArg.
             [&](GC::Root<WebIDL::CallbackType> const& callback) {
-                auto this_value = [&]() -> JS::Value {
-                    if (auto* window = as_if<Window>(self.this_impl()))
-                        return &window->window()->object();
-                    auto& realm = relevant_realm(self);
-                    return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { self.this_impl() });
-                }();
-                (void)WebIDL::invoke_callback(*callback, this_value, WebIDL::ExceptionBehavior::Report, arguments);
+                // NB: The Rust bindings find thisArg (step 2), and invoke the handler.
+                web_html_invoke_timer_handler(*callback, self.this_impl(), is<Window>(self.this_impl()), arguments.ptr());
             },
             // 6. Otherwise:
             [&](Utf16String const& source) {
@@ -1003,9 +956,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         switch (repeat) {
         // 9. If repeat is true, then perform the timer initialization steps again, given global, handler, timeout, arguments, true, and id.
         case Repeat::Yes:
-            // NB: The arguments are copied rather than moved, as this task may run again while its callback is on the
-            //     stack, e.g. from a nested event loop the callback spins.
-            MUST(self.run_timer_initialization_steps(handler, timeout, GC::RootVector<JS::Value> { arguments.span() }, repeat, id));
+            MUST(self.run_timer_initialization_steps(handler, timeout, arguments, repeat, id));
             break;
 
         // 10. Otherwise, remove global's map of active timers[id].
@@ -1033,9 +984,8 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
         if (!timer.has_value() || !(*timer)->claim_firing())
             return;
 
-        auto& global = relevant_global_object(self);
         GC::Ptr<DOM::Document const> document;
-        if (auto* window = window_from_global_object(global))
+        if (auto* window = as_if<Window>(self.this_impl()))
             document = &window->associated_document();
         auto queued_task = Task::create(Task::Source::TimerTask, document, GC::create_function(GC::Heap::the(), GC::captures(this_object, task, *timer), [](auto& this_object, auto& task, auto& timer) {
             auto& self = as<WindowOrWorkerGlobalScopeMixin>(this_object);
@@ -1044,7 +994,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
             task->function()();
         }));
         queued_task->set_timer_nesting_level(nesting_level);
-        relevant_agent(global).event_loop->task_queue().add(queued_task);
+        relevant_agent(self).event_loop->task_queue().add(queued_task);
     });
 
     // 14. Set uniqueHandle to the result of running steps after a timeout given global, "setTimeout/setInterval",
@@ -1060,20 +1010,17 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 
 void WindowOrWorkerGlobalScopeMixin::queue_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry)
 {
-    auto& realm = relevant_realm(*this);
-    web_rust_performance_timeline_queue_performance_entry(JS::HostABI::vm_to_abi(realm.vm()), &realm, new_entry.ptr());
+    web_rust_performance_timeline_queue_performance_entry(relevant_settings_object(*this), new_entry.ptr());
 }
 
 void WindowOrWorkerGlobalScopeMixin::add_performance_entry(GC::Ref<PerformanceTimeline::PerformanceEntry> new_entry, CheckIfPerformanceBufferIsFull check_if_performance_buffer_is_full)
 {
-    auto& realm = relevant_realm(*this);
-    web_rust_performance_timeline_add_performance_entry(JS::HostABI::vm_to_abi(realm.vm()), &realm, new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
+    web_rust_performance_timeline_add_performance_entry(relevant_settings_object(*this), new_entry.ptr(), check_if_performance_buffer_is_full == CheckIfPerformanceBufferIsFull::Yes);
 }
 
 void WindowOrWorkerGlobalScopeMixin::forcibly_close_all_event_sources()
 {
-    auto& realm = relevant_realm(*this);
-    web_rust_event_source_forcibly_close_all(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    web_rust_event_source_forcibly_close_all(relevant_settings_object(*this));
 }
 
 void WindowOrWorkerGlobalScopeMixin::add_strong_reference_to_broadcast_channel(GC::Ref<DOM::EventTarget> channel)
@@ -1088,17 +1035,7 @@ void WindowOrWorkerGlobalScopeMixin::remove_strong_reference_to_broadcast_channe
 
 void WindowOrWorkerGlobalScopeMixin::close_all_idb_connections()
 {
-    IndexedDB::close_all_database_connections(relevant_realm(*this));
-}
-
-void WindowOrWorkerGlobalScopeMixin::register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.append(web_socket);
-}
-
-void WindowOrWorkerGlobalScopeMixin::unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.remove(web_socket);
+    IndexedDB::close_all_database_connections(relevant_settings_object(*this));
 }
 
 void WindowOrWorkerGlobalScopeMixin::set_has_pending_activity(DOM::EventTarget& object, bool has_pending_activity)
@@ -1114,22 +1051,33 @@ bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const
     return m_objects_with_pending_activity.contains(const_cast<DOM::EventTarget&>(object));
 }
 
+// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
+extern "C" bool web_web_socket_make_disappear_all(EnvironmentSettingsObject&);
+
 WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
 {
-    auto affected_any_web_sockets = AffectedAnyWebSockets::No;
+    // NB: The WebSockets of the realm are in Rust, which makes them disappear.
+    if (web_web_socket_make_disappear_all(relevant_settings_object(*this)))
+        return AffectedAnyWebSockets::Yes;
+    return AffectedAnyWebSockets::No;
+}
 
-    for (auto& web_socket : m_registered_web_sockets) {
-        web_socket.make_disappear();
-        affected_any_web_sockets = AffectedAnyWebSockets::Yes;
+// Timer IDs count up from 1, wrapping at the largest i32 and skipping any still in use, since pages clear "every timer"
+// by counting down from the ID of a new one.
+i32 WindowOrWorkerGlobalScopeMixin::allocate_timer_id()
+{
+    for (;;) {
+        auto id = m_next_timer_id;
+        m_next_timer_id = id == NumericLimits<i32>::max() ? 1 : id + 1;
+        if (!m_timers.contains(id) && !m_internal_timer_ids.contains(id))
+            return id;
     }
-
-    return affected_any_web_sockets;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
 i32 WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout(u64 timeout, GC::Ref<GC::Function<void()>> completion_step)
 {
-    auto timer_key = m_timer_id_allocator.allocate();
+    auto timer_key = allocate_timer_id();
     m_internal_timer_ids.set(timer_key);
     run_internal_timer(timer_key, timeout, completion_step);
     return timer_key;
@@ -1205,7 +1153,7 @@ void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout,
         }
     } else {
         // 2. If timerKey is not given, then set it to a new unique non-numeric value.
-        timer_key = m_timer_id_allocator.allocate();
+        timer_key = allocate_timer_id();
     }
 
     // FIXME: 3. Let startTime be the current high resolution time given global.
@@ -1368,105 +1316,17 @@ void WindowOrWorkerGlobalScopeMixin::document_audio_play_state_changed(Badge<DOM
     realign_timers();
 }
 
-void WindowOrWorkerGlobalScopeMixin::push_onto_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    m_outstanding_rejected_promises_weak_set.append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    return m_outstanding_rejected_promises_weak_set.remove_first_matching([&](auto const& promise_in_set) {
-        return promise == promise_in_set.ptr();
-    });
-}
-
-void WindowOrWorkerGlobalScopeMixin::push_onto_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        m_about_to_be_notified_rejected_promises_list = GC::Heap::the().allocate<GC::HeapVector<GC::Ref<JS::Promise>>>();
-    m_about_to_be_notified_rejected_promises_list->elements().append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        return false;
-    return m_about_to_be_notified_rejected_promises_list->elements().remove_first_matching([&](auto& promise_in_list) {
-        return promise == promise_in_list;
-    });
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
-void WindowOrWorkerGlobalScopeMixin::notify_about_rejected_promises(Badge<EventLoop>)
-{
-    // 1. Let list be a copy of settings object's about-to-be-notified rejected promises list.
-    auto list = m_about_to_be_notified_rejected_promises_list;
-
-    // 2. If list is empty, return.
-    if (!list || list->elements().is_empty())
-        return;
-
-    // 3. Clear settings object's about-to-be-notified rejected promises list.
-    m_about_to_be_notified_rejected_promises_list = nullptr;
-
-    // 4. Let global be settings object's global object.
-    auto& global = this_impl();
-    auto& global_object = relevant_global_object(*this);
-
-    // 5. Queue a global task on the DOM manipulation task source given global to run the following substep:
-    queue_global_task(Task::Source::DOMManipulation, global_object, GC::create_function(GC::Heap::the(), GC::captures(global, move(list)), [](auto& global, auto& list) {
-        auto& self = as<WindowOrWorkerGlobalScopeMixin>(global);
-        auto& realm = relevant_realm(self);
-
-        // NB: The weak set drops the promises that died once here, rather than each time a promise is added to it.
-        self.m_outstanding_rejected_promises_weak_set.remove_all_matching([](auto const& promise_in_set) { return !promise_in_set; });
-
-        // 1. For each promise p in list:
-        for (auto const& promise : list->elements()) {
-
-            // 1. If p's [[PromiseIsHandled]] internal slot is true, continue to the next iteration of the loop.
-            if (promise->is_handled())
-                continue;
-
-            // 2. Let notHandled be the result of firing an event named unhandledrejection at global, using PromiseRejectionEvent, with the cancelable attribute initialized to true,
-            //    the promise attribute initialized to p, and the reason attribute initialized to the value of p's [[PromiseResult]] internal slot.
-            auto promise_rejection_event = create_promise_rejection_event(realm, HTML::EventNames::unhandledrejection, { .cancelable = true }, *promise, promise->result());
-
-            bool not_handled = global.dispatch_event(*promise_rejection_event);
-
-            // 3. If notHandled is false, then the promise rejection is handled. Otherwise, the promise rejection is not handled.
-
-            // 4. If p's [[PromiseIsHandled]] internal slot is false, add p to settings object's outstanding rejected promises weak set.
-            if (!promise->is_handled())
-                self.push_onto_outstanding_rejected_promises_weak_set(promise);
-
-            // This algorithm results in promise rejections being marked as handled or not handled. These concepts parallel handled and not handled script errors.
-            // If a rejection is still not handled after this, then the rejection may be reported to a developer console.
-            if (not_handled)
-                HTML::report_exception_to_console(promise->result(), realm, ErrorInPromise::Yes);
-        }
-    }));
-}
-
 // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
 GC::Ref<HighResolutionTime::Performance> WindowOrWorkerGlobalScopeMixin::performance()
 {
-    auto& realm = relevant_realm(*this);
-    return *web_rust_performance_timeline_performance(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    return *web_rust_performance_timeline_performance(relevant_settings_object(*this));
 }
 
 GC::Ref<IndexedDB::IDBFactory> WindowOrWorkerGlobalScopeMixin::indexed_db()
 {
     if (!m_indexed_db)
-        m_indexed_db = IndexedDB::IDBFactory::create(relevant_realm(*this));
+        m_indexed_db = IndexedDB::IDBFactory::create(relevant_settings_object(*this));
     return *m_indexed_db;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-void WindowOrWorkerGlobalScopeMixin::report_error(JS::Value e)
-{
-    // The reportError(e) method steps are to report an exception e for this.
-    report_an_exception(relevant_global_object(*this), e);
 }
 
 // https://w3c.github.io/webcrypto/#dom-windoworworkerglobalscope-crypto
@@ -1481,7 +1341,7 @@ GC::Ref<Crypto::Crypto> WindowOrWorkerGlobalScopeMixin::crypto()
 GC::Ref<ServiceWorker::CacheStorage> WindowOrWorkerGlobalScopeMixin::caches()
 {
     if (!m_cache_storage)
-        m_cache_storage = GC::Heap::the().allocate<ServiceWorker::CacheStorage>();
+        m_cache_storage = ServiceWorker::CacheStorage::create();
     return GC::Ref { *m_cache_storage };
 }
 
@@ -1489,18 +1349,18 @@ GC::Ref<ServiceWorker::CacheStorage> WindowOrWorkerGlobalScopeMixin::caches()
 GC::Ref<TrustedTypes::TrustedTypePolicyFactory> WindowOrWorkerGlobalScopeMixin::trusted_types()
 {
     if (!m_trusted_type_policy_factory)
-        m_trusted_type_policy_factory = TrustedTypes::TrustedTypePolicyFactory::create(relevant_realm(*this));
+        m_trusted_type_policy_factory = TrustedTypes::TrustedTypePolicyFactory::create(relevant_settings_object(*this));
     return *m_trusted_type_policy_factory;
 }
 
 extern "C" {
 
 // Called by Bindings/Rust/src/html/window_or_worker_global_scope.rs.
-TrustedTypes::TrustedTypePolicyFactory* web_html_window_or_worker_global_scope_trusted_types(JSObject* global_object);
+TrustedTypes::TrustedTypePolicyFactory* web_html_window_or_worker_global_scope_trusted_types(EnvironmentSettingsObject& global_settings_object);
 
-TrustedTypes::TrustedTypePolicyFactory* web_html_window_or_worker_global_scope_trusted_types(JSObject* global_object)
+TrustedTypes::TrustedTypePolicyFactory* web_html_window_or_worker_global_scope_trusted_types(EnvironmentSettingsObject& global_settings_object)
 {
-    auto* global = window_or_worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object));
+    auto* global = HTML::global_window_or_worker_global_scope_if_any(global_settings_object);
     VERIFY(global);
     return global->trusted_types().ptr();
 }
@@ -1547,35 +1407,48 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSe
 
 }
 
-namespace Web::Bindings {
-
-WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> fetch(JS::Realm& realm, HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Fetch::RequestInfo const& input, RequestInit const& init)
-{
-    (void)global_scope;
-    return Fetch::fetch(realm, input, init);
-}
-
-}
-
 namespace Web::HTML {
 
-extern "C" void web_html_window_or_worker_global_scope_register_permission_status(JSObject* global_object, DOM::EventTarget* status);
+extern "C" DOM::EventTarget* web_html_set_in_error_reporting_mode(Bindings::Wrappable* global, bool enter);
 
-void web_html_window_or_worker_global_scope_register_permission_status(JSObject* global_object, DOM::EventTarget* status)
+// Sets the in error reporting mode of the global, the wrappable of a global object, if it is a Window or a
+// WorkerGlobalScope. When entering the mode, returns its EventTarget if it was not in the mode already, and null
+// otherwise.
+DOM::EventTarget* web_html_set_in_error_reporting_mode(Bindings::Wrappable* global, bool enter)
 {
-    if (auto* global_scope = window_or_worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object)))
+    WindowOrWorkerGlobalScopeMixin* global_scope = nullptr;
+    if (auto* window = as_if<Window>(global))
+        global_scope = window;
+    else if (auto* worker_global_scope = as_if<WorkerGlobalScope>(global))
+        global_scope = worker_global_scope;
+    if (!global_scope)
+        return nullptr;
+    if (!enter) {
+        global_scope->set_in_error_reporting_mode(false);
+        return nullptr;
+    }
+    if (global_scope->is_in_error_reporting_mode())
+        return nullptr;
+    global_scope->set_in_error_reporting_mode(true);
+    return &global_scope->this_impl();
+}
+
+extern "C" void web_html_window_or_worker_global_scope_register_permission_status(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget* status);
+
+void web_html_window_or_worker_global_scope_register_permission_status(EnvironmentSettingsObject& global_settings_object, DOM::EventTarget* status)
+{
+    if (auto* global_scope = HTML::global_window_or_worker_global_scope_if_any(global_settings_object))
         global_scope->register_permission_status(*status);
 }
 
-extern "C" void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(JSVM*, void*));
+extern "C" void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(EnvironmentSettingsObject& global_settings_object, u64 milliseconds, void* cell, void (*steps)(void*));
 
-void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(JSObject* global_object, u64 milliseconds, void* cell, void (*steps)(JSVM*, void*))
+void web_html_window_or_worker_global_scope_run_steps_after_a_timeout(EnvironmentSettingsObject& global_settings_object, u64 milliseconds, void* cell, void (*steps)(void*))
 {
-    auto& global = *JS::HostABI::object_from_abi(global_object);
-    auto* scope = window_or_worker_global_scope_from_global_object(global);
+    auto* scope = HTML::global_window_or_worker_global_scope_if_any(global_settings_object);
     VERIFY(scope);
-    scope->run_steps_after_a_timeout(milliseconds, GC::create_function(GC::Heap::the(), GC::captures(global, GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& global, auto& cell, auto& steps) {
-        steps(JS::HostABI::vm_to_abi(global.vm()), cell.ptr());
+    scope->run_steps_after_a_timeout(milliseconds, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
     }));
 }
 

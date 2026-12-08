@@ -5,7 +5,6 @@
  */
 
 #include <AK/GenericShorthands.h>
-#include <LibWeb/ARIA/AriaData.h>
 #include <LibWeb/ARIA/Roles.h>
 
 namespace Web::ARIA {
@@ -22,16 +21,6 @@ Utf16String const& role_name(Role role)
     default:
         VERIFY_NOT_REACHED();
     }
-}
-
-Optional<Role> role_from_string(Utf16View input_role_name)
-{
-#define __ENUMERATE_ARIA_ROLE(name, attribute)                                          \
-    if (input_role_name.equals_ignoring_ascii_case(role_name(Role::name).utf16_view())) \
-        return Role::name;
-    ENUMERATE_ARIA_ROLES
-#undef __ENUMERATE_ARIA_ROLE
-    return {};
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#abstract_roles
@@ -70,31 +59,6 @@ Optional<AriaLive> implicit_aria_live_for_role(Role role)
     default:
         return {};
     }
-}
-
-// https://www.w3.org/TR/wai-aria-1.2/#namefromcontent
-bool allows_name_from_content(Role role)
-{
-    return first_is_one_of(role,
-        Role::button,
-        Role::cell,
-        Role::checkbox,
-        Role::columnheader,
-        Role::gridcell,
-        Role::heading,
-        Role::link,
-        Role::menuitem,
-        Role::menuitemcheckbox,
-        Role::menuitemradio,
-        Role::option,
-        Role::radio,
-        Role::row,
-        Role::rowheader,
-        Role::sectionhead,
-        Role::switch_,
-        Role::tab,
-        Role::tooltip,
-        Role::treeitem);
 }
 
 }

@@ -35,6 +35,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
+#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
@@ -45,11 +46,6 @@ GC_DEFINE_ALLOCATOR(Range);
 GC::Ref<Range> Range::create(Document& document)
 {
     return GC::Heap::the().allocate<Range>(document);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Range>> Range::create_for_constructor(JS::Object& relevant_global_object)
-{
-    return Range::create(HTML::relevant_window(relevant_global_object).associated_document());
 }
 
 GC::Ref<Range> Range::create(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset)
@@ -129,7 +125,7 @@ void RustRangeHooks::range_collapsed(AbstractRange* range)
     static_cast<Range&>(*range).boundary_points_collapsed();
 }
 
-void Range::set_associated_selection(Badge<Selection::Selection>, GC::Ptr<Selection::Selection> selection)
+void Range::set_associated_selection(GC::Ptr<Selection::Selection> selection)
 {
     auto had_selection = m_associated_selection != nullptr;
     m_associated_selection = selection;
@@ -190,8 +186,7 @@ Optional<RelativeBoundaryPointPosition> position_of_boundary_point_relative_to_o
     return position;
 }
 
-// The DOMException a range method throws, as libweb_rust answers it, given the argument that caused it.
-static WebIDL::ExceptionOr<void> throw_range_exception(RustFFI::RangeException exception, u32 argument)
+WebIDL::ExceptionOr<void> throw_range_exception(RustFFI::RangeException exception, u32 argument)
 {
     switch (exception) {
     case RustFFI::RangeException::None:
@@ -263,6 +258,16 @@ void Range::collapse(bool to_start)
 GC::Ref<Range> Range::clone_range() const
 {
     return Range::create(start_container(), start_offset(), end_container(), end_offset());
+}
+
+extern "C" {
+// NB: The Rust bindings of Range call this, see Bindings/Rust/src/dom/range.rs.
+WEB_API Range* web_dom_range_create(Node* start_container, u32 start_offset, Node* end_container, u32 end_offset);
+}
+
+Range* web_dom_range_create(Node* start_container, u32 start_offset, Node* end_container, u32 end_offset)
+{
+    return Range::create(*start_container, start_offset, *end_container, end_offset).ptr();
 }
 
 // https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer

@@ -303,10 +303,6 @@ pub fn completion_from_abi(completion: JSCompletion) -> ThrowCompletionOr<Value>
     }
 }
 
-pub fn value_into_abi(value: Value) -> JSValue {
-    value.0
-}
-
 pub fn value_from_abi(value: JSValue) -> Value {
     Value::from_bits(value)
 }
@@ -442,11 +438,6 @@ pub struct JSByteSink {
 /// A SourceCode, which the runtime shares through reference counting. Its address identifies it: every function that
 /// hands one out returns the same pointer for the same source code.
 pub struct JSSourceCode {
-    _opaque: [u8; 0],
-}
-
-/// A weak reference to a SourceCode, which tells whether anything still holds the source code without holding it.
-pub struct JSWeakSourceCode {
     _opaque: [u8; 0],
 }
 

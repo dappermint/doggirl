@@ -9,6 +9,7 @@
 #include <AK/HashFunctions.h>
 #include <AK/Optional.h>
 #include <AK/StdLibExtras.h>
+#include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Traits.h>
 #include <LibIPC/Forward.h>
@@ -107,7 +108,7 @@ public:
         }
         case CodecID::VP9: {
             auto const& parameters = m_parameters->vp9;
-            hash = combine_hashes(hash, parameters.profile, parameters.level, parameters.bit_depth);
+            hash = combine_hashes(hash, parameters.profile, parameters.level.has_value(), parameters.level.value_or(0), parameters.bit_depth);
             auto const& color_parameters = parameters.color_parameters;
             hash = combine_hashes(hash, color_parameters.subsampling.x(), color_parameters.subsampling.y());
             return combine_cicp_hash(hash, color_parameters.cicp);
@@ -116,6 +117,10 @@ public:
             return hash;
         }
     }
+
+    // Takes the values that the other description of the same codec specifies, such as one read from a bitstream that
+    // carries only some of them. A description of another codec replaces this one.
+    MEDIACODECS_API void adopt_specified_values(ParsedCodec const&);
 
     constexpr bool operator==(ParsedCodec const& other) const
     {
@@ -254,6 +259,8 @@ private:
 static_assert(IsTriviallyCopyable<ParsedCodec>);
 
 MEDIACODECS_API Optional<ParsedCodec> parse_codec_parameters_string(StringView);
+// Writes the codec back as a codecs parameter, in full where the parameters are known.
+MEDIACODECS_API String codec_parameters_string(ParsedCodec const&);
 MEDIACODECS_API Optional<ParsedCodec> parse_configuration_record(CodecID, ReadonlyBytes);
 
 MEDIACODECS_API ParsedCodec parsed_codec_for_coded_frame(CodedFrame const&, ParsedCodec const& container_codec);

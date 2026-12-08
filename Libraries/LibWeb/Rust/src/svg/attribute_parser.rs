@@ -194,6 +194,17 @@ fn parse_table_values(input: Input<'_>) -> Vec<f32> {
     values
 }
 
+/// The number after a comma-wsp, if one follows. A comma no number follows is an error.
+fn parse_optional_comma_whitespace_number(parser: &mut Parser<'_>) -> Result<Option<f32>, ()> {
+    parser.parse_whitespace();
+    if parser.current_ascii() == Some(b',') {
+        parser.consume();
+        parser.parse_whitespace();
+        return parser.parse_number().map(Some);
+    }
+    Ok(parser.parse_number().ok())
+}
+
 fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
     let mut parser = Parser::new(input);
     let mut transforms = Vec::new();
@@ -225,19 +236,23 @@ fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
         let mut values = defaults;
         values[0] = parser.parse_number().ok()?;
         match kind {
+            // translate: "translate" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
             TRANSFORM_TRANSLATE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(0.0);
+                values[1] = parse_optional_comma_whitespace_number(&mut parser).ok()?.unwrap_or(0.0);
             }
+            // scale: "scale" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
             TRANSFORM_SCALE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(values[0]);
+                values[1] = parse_optional_comma_whitespace_number(&mut parser)
+                    .ok()?
+                    .unwrap_or(values[0]);
             }
+            // rotate: "rotate" wsp* "(" wsp* number ( comma-wsp number comma-wsp number )? wsp* ")"
             TRANSFORM_ROTATE => {
-                parser.parse_optional_comma_whitespace();
-                values[1] = parser.parse_number().unwrap_or(0.0);
-                parser.parse_optional_comma_whitespace();
-                values[2] = parser.parse_number().unwrap_or(0.0);
+                if let Some(center_x) = parse_optional_comma_whitespace_number(&mut parser).ok()? {
+                    values[1] = center_x;
+                    parser.parse_optional_comma_whitespace();
+                    values[2] = parser.parse_number().ok()?;
+                }
             }
             TRANSFORM_SKEW_X | TRANSFORM_SKEW_Y => {}
             TRANSFORM_MATRIX => {
@@ -385,13 +400,9 @@ fn with_input<T>(input: FfiUtf16View<'_>, parse: impl FnOnce(Input<'_>) -> T) ->
     Some(parse(super::path_parser::svg_input(input)?))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_integer(input: FfiUtf16View<'_>, value: &mut i32) -> bool {
-    let Some(parsed_value) = with_input(input, parse_integer).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
+/// The value of an <integer>, as SVG parses it.
+pub fn parse_svg_integer(input: &[u16]) -> Option<i32> {
+    parse_integer(Input::Utf16(input))
 }
 
 #[unsafe(no_mangle)]
@@ -400,22 +411,6 @@ pub extern "C" fn rust_parse_svg_number(input: FfiUtf16View<'_>, value: &mut f32
         return false;
     };
     *value = parsed_value;
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_number_optional_number(
-    input: FfiUtf16View<'_>,
-    first: &mut f32,
-    second: &mut f32,
-    has_second: &mut bool,
-) -> bool {
-    let Some((parsed_first, parsed_second)) = with_input(input, parse_number_optional_number).flatten() else {
-        return false;
-    };
-    *first = parsed_first;
-    *second = parsed_second.unwrap_or(0.0);
-    *has_second = parsed_second.is_some();
     true
 }
 
@@ -472,6 +467,54 @@ pub unsafe extern "C" fn rust_parse_svg_transform(
         .collect();
     unsafe { set_transforms(context, transforms.as_ptr(), transforms.len()) };
     true
+}
+
+fn units_input(input: ak::Utf16StringUnits<'_>) -> Input<'_> {
+    match input {
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => Input::Latin1(units),
+        ak::Utf16StringUnits::Utf16(units) => Input::Utf16(units),
+    }
+}
+
+/// The indices of the alignment and of the meet-or-slice keywords of a ‘preserveAspectRatio’ value, as SVG parses it.
+pub fn parse_svg_preserve_aspect_ratio(input: ak::Utf16StringUnits<'_>) -> Option<(u8, u8)> {
+    parse_preserve_aspect_ratio(units_input(input))
+}
+
+/// The value of a <number>, as SVG parses it.
+pub fn parse_svg_number(input: ak::Utf16StringUnits<'_>) -> Option<f32> {
+    parse_number(units_input(input))
+}
+
+/// The first number of a <number-optional-number> and its second number, if it has one, as SVG parses them.
+pub fn parse_svg_number_optional_number(input: ak::Utf16StringUnits<'_>) -> Option<(f32, Option<f32>)> {
+    parse_number_optional_number(units_input(input))
+}
+
+/// The value of a <number> or <percentage>, and whether it is a percentage, as SVG parses it.
+pub fn parse_svg_number_percentage(input: ak::Utf16StringUnits<'_>) -> Option<(f32, bool)> {
+    parse_number_percentage(units_input(input)).map(|value| (value.value, value.is_percentage))
+}
+
+/// The points of a ‘points’ value, as SVG parses it.
+pub fn parse_svg_points(input: ak::Utf16StringUnits<'_>) -> Vec<[f32; 2]> {
+    parse_points(units_input(input))
+}
+
+/// The numbers of a list of numbers like ‘tableValues’, as SVG parses it.
+pub fn parse_svg_table_values(input: ak::Utf16StringUnits<'_>) -> Vec<f32> {
+    parse_table_values(units_input(input))
+}
+
+/// The transform functions of a ‘transform’ value, each as one of the TRANSFORM_* kinds and its arguments, as SVG parses
+/// it.
+pub fn parse_svg_transform(input: ak::Utf16StringUnits<'_>) -> Option<Vec<(u8, [f32; 6])>> {
+    parse_transform(units_input(input)).map(|transforms| {
+        transforms
+            .into_iter()
+            .map(|transform| (transform.kind, transform.values))
+            .collect()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -613,6 +656,18 @@ mod tests {
         assert_eq!(transforms[2].values[..3], [4.0, 5.0, 6.0]);
         assert_eq!(transforms[5].values, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(parse_transform(input("translate()")), None);
+        assert_eq!(parse_transform(input("rotate(90 20)")), None);
+        assert_eq!(parse_transform(input("rotate(90,)")), None);
+        assert_eq!(parse_transform(input("rotate(90, 20,)")), None);
+        assert_eq!(parse_transform(input("translate(1,)")), None);
+        assert_eq!(
+            parse_transform(input("rotate(90 )")).unwrap()[0].values[..3],
+            [90.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            parse_transform(input("translate(1-2)")).unwrap()[0].values[..2],
+            [1.0, -2.0]
+        );
     }
 
     #[test]

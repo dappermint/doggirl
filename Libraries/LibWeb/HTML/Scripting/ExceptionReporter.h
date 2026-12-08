@@ -6,36 +6,14 @@
 
 #pragma once
 
-#include <AK/Optional.h>
-#include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
-#include <LibWeb/Export.h>
-#include <LibWeb/HTML/ErrorInformation.h>
+#include <AK/Types.h>
+#include <LibWeb/Forward.h>
 
-namespace Web::HTML {
+// Reporting exceptions, which runs in Rust (Libraries/LibWeb/Bindings/Rust/src/html/exception_reporting.rs).
+extern "C" {
 
-class Script;
-
-enum class ErrorInPromise {
-    No,
-    Yes,
-};
-
-enum class OmitError {
-    No,
-    Yes,
-};
-
-void report_exception_to_console(JS::Value, JS::Realm&, ErrorInPromise);
-WEB_API void report_exception(JS::Completion const&, JS::Realm&);
-void report_an_exception(JS::Object& global, JS::Value exception, OmitError = OmitError::No, GC::Ptr<Script> = {});
-void report_an_exception(JS::Object& global, JS::Value exception, Optional<ErrorInformation>, OmitError = OmitError::No, GC::Ptr<Script> = {});
-
-template<typename T>
-inline void report_exception(JS::ThrowCompletionOr<T> const& result, JS::Realm& realm)
-{
-    VERIFY(result.is_throw_completion());
-    report_exception(result.throw_completion(), realm);
-}
-
+// Steps 2 and 3 of the task that report an exception queues for a dedicated worker's global object: fires an error
+// event at the Worker object, and reports the exception for its relevant global object if that is not handled. Lends
+// the strings for the call.
+void web_html_fire_worker_error_event(Web::HTML::EnvironmentSettingsObject* outside_settings, Web::DOM::EventTarget* worker, FlatPtr message, FlatPtr filename, u32 lineno, u32 colno);
 }

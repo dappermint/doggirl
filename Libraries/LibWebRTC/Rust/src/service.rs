@@ -30,6 +30,7 @@ use webrtc::ice::url::{ProtoType, SchemeType, Url};
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
@@ -265,6 +266,13 @@ pub async fn run(transport: Transport, network_access: NetworkAccess) -> Result<
                     }
                 }
             }
+            // Answer the synchronous request without waiting for pending connection creation.
+            Deferred::Message(Message::SetConfiguration(req)) => {
+                if let Err(error) = check_new_configuration(&state, req.configuration) {
+                    log::warn!("handler error: {error:?}");
+                }
+                continue;
+            }
             next => next,
         };
 
@@ -497,12 +505,32 @@ fn candidate_needs_name_resolution(candidate: &str) -> bool {
     address.parse::<IpAddr>().is_err() && !address.to_ascii_lowercase().ends_with(".local")
 }
 
-/// Drops the candidates in a remote description that only a DNS lookup could resolve.
-fn remove_candidates_needing_name_resolution(sdp: &str) -> String {
+fn should_ignore_remote_candidate(candidate: &str) -> bool {
+    if candidate_needs_name_resolution(candidate) {
+        return true;
+    }
+    let candidate = candidate.strip_prefix("a=").unwrap_or(candidate);
+    let candidate = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+    if !candidate
+        .split_ascii_whitespace()
+        .nth(2)
+        .is_some_and(|transport| transport.eq_ignore_ascii_case("ssltcp"))
+    {
+        return false;
+    }
+
+    // Legacy SSLTCP candidates have TCP syntax. Validate the fields without passing the address to the ICE agent.
+    let mut fields: Vec<_> = candidate.split_ascii_whitespace().collect();
+    fields[2] = "tcp";
+    fields.get(6) == Some(&"typ")
+        && webrtc::ice::candidate::candidate_base::unmarshal_candidate(&fields.join(" ")).is_ok()
+}
+
+/// Omits remote candidates that the ICE agent cannot use.
+fn remove_unusable_candidates(sdp: &str) -> String {
     let mut result = String::with_capacity(sdp.len());
     for line in sdp.split_inclusive('\n') {
-        if line.starts_with("a=candidate:") && candidate_needs_name_resolution(line.trim_end()) {
-            log::debug!("ignoring a remote candidate with a host name: {}", line.trim_end());
+        if line.starts_with("a=candidate:") && should_ignore_remote_candidate(line.trim_end()) {
             continue;
         }
         result.push_str(line);
@@ -541,6 +569,15 @@ async fn begin_peer_connection(
         &Server::CreatePeerConnectionResponse { error: error.into() },
     )?;
     Ok(parsed.ok())
+}
+
+/// Validate without applying: webrtc-rs cannot change an existing gatherer's ICE servers or transport policy.
+fn check_new_configuration(state: &State, configuration: libipc_rust::wire::Utf8String) -> Result<()> {
+    let error = match parse_configuration(&to_string(configuration), state.network_access) {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    };
+    send(&state.writer, &Server::SetConfigurationResponse { error: error.into() })
 }
 
 fn needs_host_lookups(configuration: &PeerConfiguration) -> bool {
@@ -608,6 +645,7 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
                 create_peer_connection(state, req.pc_id, configuration).await?;
             }
         }
+        Message::SetConfiguration(req) => check_new_configuration(state, req.configuration)?,
         Message::ClosePeerConnection(req) => {
             let pc = {
                 let mut registry = state.registry.lock().await;
@@ -671,13 +709,7 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
         }
         Message::CreateOffer(req) => {
             let event = match find_pc(state, req.pc_id).await {
-                Some(pc) => match pc
-                    .create_offer(Some(webrtc::peer_connection::offer_answer_options::RTCOfferOptions {
-                        ice_restart: req.ice_restart,
-                        ..Default::default()
-                    }))
-                    .await
-                {
+                Some(pc) => match create_offer(&pc, req.ice_restart).await {
                     Ok(d) => Client::OnCreateOfferResult {
                         pc_id: req.pc_id,
                         request_id: req.request_id,
@@ -744,8 +776,20 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
             send(&state.writer, &event)?;
         }
         Message::SetLocalDescription(req) => {
-            let (ok, error_kind, error_message) =
-                apply_description(state, req.pc_id, &to_string(req.sdp_type), to_string(req.sdp), true).await;
+            let sdp_type = to_string(req.sdp_type);
+            let sdp = to_string(req.sdp);
+            let (ok, error_kind, error_message) = if !req.is_modified {
+                apply_description(state, req.pc_id, &sdp_type, sdp, true).await
+            } else if parse_session_description(&sdp_type, sdp).is_none() {
+                (
+                    false,
+                    "InvalidAccessError".to_string(),
+                    "could not parse SDP".to_string(),
+                )
+            } else {
+                // A modified description has no effect beyond what the page reads back, so apply the one created last.
+                apply_description(state, req.pc_id, &sdp_type, String::new(), true).await
+            };
             send(
                 &state.writer,
                 &Client::OnSetLocalDescriptionResult {
@@ -775,8 +819,7 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
         }
         Message::AddIceCandidate(req) => {
             let candidate = to_string(req.candidate);
-            let event = if candidate_needs_name_resolution(&candidate) {
-                log::debug!("ignoring a remote candidate with a host name: {candidate}");
+            let event = if should_ignore_remote_candidate(&candidate) {
                 Client::OnAddIceCandidateResult {
                     pc_id: req.pc_id,
                     request_id: req.request_id,
@@ -893,6 +936,69 @@ async fn dispatch(state: &Arc<State>, message: Message) -> Result<()> {
                     _ => return Err(anyhow!("Invalid transceiver direction")),
                 };
                 transceiver.set_direction(direction).await;
+            }
+        }
+        Message::SetCodecPreferences(req) => {
+            let transceiver = state
+                .registry
+                .lock()
+                .await
+                .transceivers
+                .get(&req.transceiver_id)
+                .cloned();
+            if let Some((owner, transceiver)) = transceiver
+                && owner == req.pc_id
+            {
+                // Reset preferences to recover the default codecs with their payload types and RTCP feedback.
+                transceiver.set_codec_preferences(Vec::new()).await?;
+                let available = transceiver.sender().await.get_parameters().await.rtp_parameters.codecs;
+                // Expand the page's single RFC 4588 preference into an RTX entry beside each preferred codec.
+                let is_retransmission = |mime_type: &str| mime_type.to_ascii_lowercase().ends_with("/rtx");
+                let retransmission_for = |payload_type: u8| {
+                    let apt = format!("apt={payload_type}");
+                    available.iter().find(|candidate| {
+                        is_retransmission(&candidate.capability.mime_type)
+                            && same_format_parameters(&candidate.capability.sdp_fmtp_line, &apt)
+                    })
+                };
+                let codecs: Vec<_> = req
+                    .codecs
+                    .into_iter()
+                    .map(|codec| {
+                        (
+                            to_string(codec.mime_type),
+                            codec.clock_rate,
+                            codec.channels.unwrap_or(0),
+                            to_optional_string(codec.sdp_fmtp_line).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let with_retransmission = codecs.iter().any(|(mime_type, ..)| is_retransmission(mime_type));
+                let mut preferred = Vec::new();
+                for (mime_type, clock_rate, channels, sdp_fmtp_line) in &codecs {
+                    if is_retransmission(mime_type) {
+                        continue;
+                    }
+                    let found = available.iter().find(|candidate| {
+                        let capability = &candidate.capability;
+                        capability.mime_type.eq_ignore_ascii_case(mime_type)
+                            && capability.clock_rate == *clock_rate
+                            && capability.channels == *channels
+                            && same_format_parameters(&capability.sdp_fmtp_line, sdp_fmtp_line)
+                    });
+                    let Some(found) = found else {
+                        log::warn!("SetCodecPreferences: nothing offers {mime_type} {sdp_fmtp_line}");
+                        continue;
+                    };
+                    if preferred.contains(found) {
+                        continue;
+                    }
+                    preferred.push(found.clone());
+                    if with_retransmission && let Some(retransmission) = retransmission_for(found.payload_type) {
+                        preferred.push(retransmission.clone());
+                    }
+                }
+                transceiver.set_codec_preferences(preferred).await?;
             }
         }
         Message::StopTransceiver(req) => {
@@ -1355,6 +1461,35 @@ async fn write_encoded_frame(state: &Arc<State>, sender_id: u64, duration_micros
     }
 }
 
+/// Compare format parameters ("a=1;b=2") regardless of order.
+fn same_format_parameters(first: &str, second: &str) -> bool {
+    fn parameters(line: &str) -> Vec<String> {
+        let mut parameters: Vec<String> = line
+            .split(';')
+            .map(|parameter| parameter.trim().to_ascii_lowercase())
+            .filter(|parameter| !parameter.is_empty())
+            .collect();
+        parameters.sort();
+        parameters
+    }
+    parameters(first) == parameters(second)
+}
+
+async fn create_offer(pc: &RTCPeerConnection, ice_restart: bool) -> webrtc::error::Result<RTCSessionDescription> {
+    let options = |ice_restart| {
+        Some(RTCOfferOptions {
+            ice_restart,
+            ..Default::default()
+        })
+    };
+    match pc.create_offer(options(ice_restart)).await {
+        // A connection gets its ICE agent with its first offer or answer, and the agent starts out with new
+        // credentials, which is all that an ICE restart asks for.
+        Err(webrtc::Error::ErrICEAgentNotExist) if ice_restart => pc.create_offer(options(false)).await,
+        result => result,
+    }
+}
+
 async fn find_pc(state: &Arc<State>, pc_id: u64) -> Option<Arc<RTCPeerConnection>> {
     state.registry.lock().await.pcs.get(&pc_id).cloned()
 }
@@ -1501,7 +1636,7 @@ async fn apply_description(
     let sdp = if is_local {
         sdp
     } else {
-        remove_candidates_needing_name_resolution(&sdp)
+        remove_unusable_candidates(&sdp)
     };
     let extracted_candidates = if !is_local {
         extract_candidate_lines(&sdp)
@@ -1656,7 +1791,17 @@ fn extract_candidate_lines(sdp: &str) -> Vec<webrtc::ice_transport::ice_candidat
 }
 
 fn parse_session_description(sdp_type: &str, sdp: String) -> Option<RTCSessionDescription> {
+    use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
+    // A local description without SDP stands for the offer or answer that was created last (RFC 9429, section 5.4).
+    let last_created = |sdp_type| {
+        let mut description = RTCSessionDescription::default();
+        description.sdp_type = sdp_type;
+        Ok(description)
+    };
     let result = match sdp_type.to_ascii_lowercase().as_str() {
+        "offer" if sdp.is_empty() => last_created(RTCSdpType::Offer),
+        "answer" if sdp.is_empty() => last_created(RTCSdpType::Answer),
+        "pranswer" if sdp.is_empty() => last_created(RTCSdpType::Pranswer),
         "offer" => RTCSessionDescription::offer(sdp),
         "answer" => RTCSessionDescription::answer(sdp),
         "pranswer" => RTCSessionDescription::pranswer(sdp),
@@ -1832,6 +1977,10 @@ fn wire_pc_events(state: &Arc<State>, pc_id: u64, pc: &Arc<RTCPeerConnection>) {
             if kind == "audio" {
                 let writer = writer.clone();
                 tokio::spawn(async move {
+                    let parameters = track.params();
+                    let extension_id = |uri: &str| parameters.header_extensions.iter().find(|ext| ext.uri == uri).and_then(|ext| u8::try_from(ext.id).ok());
+                    let ssrc_level_id = extension_id("urn:ietf:params:rtp-hdrext:ssrc-audio-level");
+                    let csrc_level_id = extension_id("urn:ietf:params:rtp-hdrext:csrc-audio-level");
                     let mut pkt_count: u64 = 0;
                     let mut ssrcs_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
                     loop {
@@ -1865,6 +2014,9 @@ fn wire_pc_events(state: &Arc<State>, pc_id: u64, pc: &Arc<RTCPeerConnection>) {
                                         pc_id,
                                         receiver_id,
                                         ssrc,
+                                        csrcs: packet.header.csrc.clone(),
+                                        audio_level: ssrc_level_id.and_then(|id| packet.header.get_extension(id)).and_then(|data| data.first().map(|level| level & 0x7f)),
+                                        csrc_levels: csrc_level_id.and_then(|id| packet.header.get_extension(id)).filter(|data| data.len() == packet.header.csrc.len()).map_or_else(Vec::new, |data| data.iter().map(|level| level & 0x7f).collect()),
                                         rtp_timestamp: packet.header.timestamp,
                                         sequence_number: packet.header.sequence_number,
                                         payload_type: packet.header.payload_type,
@@ -1971,7 +2123,12 @@ async fn forward_video_track(
                 return;
             }
         };
+        // Padding shares the media payload type and consumes sequence numbers, so notify the assembler.
+        // Before the first media packet, there is no sequence gap to account for.
         if packet.payload.is_empty() {
+            if let Some((_, assembler)) = assembler.as_mut() {
+                assembler.push(packet);
+            }
             continue;
         }
 
@@ -2014,6 +2171,7 @@ async fn forward_video_track(
                     pc_id,
                     receiver_id,
                     ssrc,
+                    csrcs: frame.csrcs,
                     rtp_timestamp: frame.rtp_timestamp,
                     payload_type,
                     codec: assembler.codec().name().into(),
@@ -2128,6 +2286,17 @@ mod tests {
     }
 
     #[test]
+    fn remote_sdp_omits_only_usable_syntax_for_legacy_ssltcp() {
+        let udp = "a=candidate:1 1 udp 1 192.0.2.1 9 typ host\r\n";
+        let ssltcp = "a=candidate:2 1 ssltcp 1 192.0.2.2 443 typ host\r\n";
+        let malformed = "a=candidate:2 1 ssltcp 1 192.0.2.2 bad typ host\r\n";
+        assert_eq!(
+            remove_unusable_candidates(&format!("{udp}{ssltcp}{malformed}")),
+            format!("{udp}{malformed}")
+        );
+    }
+
+    #[test]
     fn candidates_with_host_names_are_dropped() {
         assert!(candidate_needs_name_resolution(
             "candidate:1 1 udp 2130706431 media.example.com 3478 typ host"
@@ -2140,7 +2309,7 @@ mod tests {
         ));
         let sdp = "v=0\r\na=candidate:1 1 udp 1 media.example.com 3478 typ host\r\na=candidate:2 1 udp 1 192.0.2.1 3478 typ host\r\n";
         assert_eq!(
-            remove_candidates_needing_name_resolution(sdp),
+            remove_unusable_candidates(sdp),
             "v=0\r\na=candidate:2 1 udp 1 192.0.2.1 3478 typ host\r\n"
         );
     }

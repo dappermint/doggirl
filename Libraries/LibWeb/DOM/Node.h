@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/GenericShorthands.h>
 #include <AK/HashMap.h>
+#include <AK/NumericLimits.h>
 #include <AK/RefPtr.h>
 #include <AK/TypeCasts.h>
 #include <AK/Utf16FlyString.h>
@@ -58,22 +59,7 @@ struct SetHTMLOptions;
 
 namespace Web::DOM {
 
-enum class NameOrDescription {
-    Name,
-    Description
-};
-
-enum class IsDescendant {
-    No,
-    Yes,
-};
-
 enum class ShouldComputeRole {
-    No,
-    Yes,
-};
-
-enum class RootNodeComposed {
     No,
     Yes,
 };
@@ -156,7 +142,11 @@ struct VtableProbe { };
 // layout class lays out, and C++ constructs the members that come after that, its payload, in place. The constructors
 // of the classes of the prefix leave what libweb_rust owns as it is, and give C++'s own members in the prefix the
 // values libweb_rust gave them.
-struct RustMadePrefix { };
+struct RustMadePrefix {
+    // The custom element state that libweb_rust gave the element, a DOM::CustomElementState, which the constructor of
+    // DOM::Element gives it again.
+    u8 custom_element_state { 0 };
+};
 
 // The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
 // their classes befriend.
@@ -178,6 +168,23 @@ void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
 
 // Takes the exception out of the slot, which holds one.
 WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
+
+// Whether the steps of a DOM algorithm completed normally. Otherwise, puts what they threw into the slot, for the Rust
+// bindings to throw in the current realm.
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>& result)
+{
+    if (!result.is_exception())
+        return true;
+    store_hook_exception(exception, result.release_error());
+    return false;
+}
+
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>&& result)
+{
+    return completed_normally(exception, result);
+}
 
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
@@ -217,7 +224,6 @@ public:
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
     bool is_svg_svg_element() const { return fast_is<SVG::SVGSVGElement>(); }
     bool is_svg_a_element() const { return fast_is<SVG::SVGAElement>(); }
-    bool is_svg_foreign_object_element() const { return fast_is<SVG::SVGForeignObjectElement>(); }
     bool is_svg_gradient_element() const { return fast_is<SVG::SVGGradientElement>(); }
     bool is_svg_pattern_element() const { return fast_is<SVG::SVGPatternElement>(); }
     bool is_svg_clip_path_element() const { return fast_is<SVG::SVGClipPathElement>(); }
@@ -258,8 +264,6 @@ public:
     bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_template_element() const { return fast_is<HTML::HTMLTemplateElement>(); }
-    bool is_html_details_element() const { return fast_is<HTML::HTMLDetailsElement>(); }
-    bool is_html_slot_element() const { return fast_is<HTML::HTMLSlotElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
     bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
     bool is_html_frameset_element() const { return fast_is<HTML::HTMLFrameSetElement>(); }
@@ -284,18 +288,6 @@ public:
     void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
     void parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child);
     void parser_append_child(GC::Ref<Node> node) { parser_insert_before(node, nullptr); }
-    // Links a node the parser has just created into a new subtree that is not yet in any tree. The caller must
-    // insert the subtree's root, which runs the insertion steps for every node of the subtree.
-    void parser_append_child_without_insertion_steps(GC::Ref<Node> node)
-    {
-        VERIFY(!is_connected() && &node->document() == &document());
-        append_child_impl(node);
-    }
-    void parser_append_fresh_child_without_insertion_steps(GC::Ref<Node> node, Node& subtree_root)
-    {
-        VERIFY(!is_connected() && &node->document() == &document());
-        RustFFI::rust_dom_parser_append_fresh_child(this, node.ptr(), &subtree_root);
-    }
     void remove(bool suppress_observers = false);
     void remove_all_children(bool suppress_observers = false);
 
@@ -328,8 +320,6 @@ public:
     //     Node with a call to its destructor (see DOM/NodeObjects.cpp), and a compiler may leave out the destructor
     //     that destroys a complete object of an abstract class.
     virtual Utf16FlyString node_name() const { VERIFY_NOT_REACHED(); }
-
-    Utf16String base_uri() const;
 
     virtual Optional<Utf16String> alternative_text() const;
 
@@ -469,8 +459,6 @@ public:
     // while the StyleNodeIDs they are found through are still current.
     void detach_remaining_layout_nodes_for_removal();
 
-    virtual bool is_child_allowed(Node const&) const { return true; }
-
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
@@ -548,8 +536,6 @@ public:
     void string_replace_all(Utf16View);
     void string_replace_all(Utf16String);
 
-    GC::Ref<Node> get_root_node(RootNodeComposed = RootNodeComposed::No);
-
     bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
@@ -568,19 +554,6 @@ public:
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
 
-    Slottable as_slottable();
-
-    template<typename U, typename Callback>
-    WebIDL::ExceptionOr<void> for_each_child_of_type_fallible(Callback callback)
-    {
-        for (auto* node = first_child(); node; node = node->next_sibling()) {
-            if (auto* maybe_node_of_type = as_if<U>(node)) {
-                if (TRY(callback(*maybe_node_of_type)) == IterationDecision::Break)
-                    return {};
-            }
-        }
-        return {};
-    }
     template<typename U>
     U const* first_flat_tree_ancestor_of_type() const
     {
@@ -601,8 +574,8 @@ public:
         return nullptr;
     }
 
-    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes) const;
-    ErrorOr<Utf16String> accessible_description(Document const&) const;
+    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes, bool* used_title = nullptr) const;
+    ErrorOr<Utf16String> accessible_description(Document const&, bool name_used_title) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     Optional<Utf16String> lookup_namespace_uri(Optional<Utf16View> prefix) const;
@@ -702,7 +675,6 @@ protected:
 
     void build_accessibility_tree(AccessibilityTreeNode& parent);
 
-    ErrorOr<Utf16String> name_or_description(Layout::BegunRead const& read, NameOrDescription, Document const&, HashTable<UniqueNodeID>&, IsDescendant = IsDescendant::No, ShouldComputeRole = ShouldComputeRole::Yes) const;
     // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
     static Optional<Utf16View> first_valid_id(Utf16View, Document const&);
 
@@ -722,7 +694,6 @@ private:
     bool schedule_list_item_renumber_for_removal();
     void report_removal_to_style_engine(Node& parent);
     void update_layout_tree_for_removal(Node& parent);
-    void append_child_impl(GC::Ref<Node>);
 
     void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
     void after_move_link(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
@@ -738,7 +709,7 @@ static_assert(sizeof(Bindings::Wrappable) == sizeof(RustFFI::WrappablePrefix));
 static_assert(GC::Cell::embedder_flags_offset() == offsetof(RustFFI::WrappablePrefix, preservation_flags));
 static_assert(GC::Cell::embedder_type_id_offset() == offsetof(RustFFI::WrappablePrefix, class_id));
 static_assert(Bindings::Wrappable::main_world_wrapper_offset() == offsetof(RustFFI::WrappablePrefix, main_world_wrapper));
-static_assert(Bindings::Wrappable::main_world_wrapper_offset() >= sizeof(JS::Cell));
+static_assert(Bindings::Wrappable::main_world_wrapper_offset() >= sizeof(GC::Cell));
 
 }
 
@@ -831,10 +802,39 @@ struct CellConstructionHook<T> {
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
         if constexpr (IsBaseOf<HTML::HTMLElement, T>) {
-            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::FormAssociatedElement::*)()>)
+            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::HTMLElement::*)()>)
                 steps |= NODE_CLASS_HAS_RESET_ALGORITHM;
         }
         return steps;
+    }
+
+    // The subtree name filter bits (see DOM::Element::name_filter_bit()) of the local names that the attribute change
+    // steps of T act on for an attribute without a namespace, beyond those of every element and every HTML element.
+    // libweb_rust runs the steps of T in C++ only for a name whose bit is set, see Rust/src/dom/attributes.rs. A class
+    // whose override of attribute_changed() acts on a few names lists all of them in its public
+    // own_attribute_change_step_names, next to the override. Every other class has all the bits, so its steps run for
+    // every name.
+    static constexpr u64 attribute_change_name_mask()
+    {
+        using namespace Web;
+        if constexpr (requires { T::own_attribute_change_step_names; }) {
+            using AttributeChanged = void (DOM::Element::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            using HTMLElementAttributeChanged = void (HTML::HTMLElement::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            using OwnAttributeChanged = void (T::*)(Utf16FlyString const&, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&);
+            // NB: The list holds the names of the override of T alone, so a class that inherits the list cannot use it,
+            //     and the override's base class must have no attribute change steps whose names the list leaves out.
+            static_assert(IsSame<decltype(&T::attribute_changed), OwnAttributeChanged>,
+                "Only a class that overrides attribute_changed() can list the names its attribute change steps act on");
+            static_assert(IsOneOf<decltype(&T::Base::attribute_changed), AttributeChanged, HTMLElementAttributeChanged>,
+                "Only a class whose base class has no attribute change steps of its own can list the names its own act on");
+            constexpr auto names = T::own_attribute_change_step_names;
+            u64 mask = 0;
+            for (size_t i = 0; i < names.size(); ++i)
+                mask |= 1ull << (names.data()[i].hash() % 64);
+            return mask;
+        } else {
+            return NumericLimits<u64>::max();
+        }
     }
 
     // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
@@ -856,7 +856,6 @@ struct CellConstructionHook<T> {
             && IsSame<decltype(&T::visit_edges), decltype(&L::visit_edges)>
             && IsSame<decltype(&T::finalize), decltype(&L::finalize)>
             && IsSame<decltype(&T::external_memory_size), decltype(&L::external_memory_size)>
-            && IsSame<decltype(&T::initialize), decltype(&L::initialize)>
             && keeps_initialize_element
             && IsSame<decltype(&T::cloned), decltype(&L::cloned)>;
     }
@@ -883,18 +882,26 @@ struct CellConstructionHook<T> {
     // Whether the constructor that makes a node of T over the prefix libweb_rust made is one C++ can call here.
     static constexpr bool constructs_over_rust_made_prefix = requires(void* storage) { ::new (storage) T(Web::DOM::RustMadePrefix {}); };
 
-    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made (see Web::DOM::RustMadePrefix),
-    // with the constructor that takes the prefix and `args`, as Heap::allocate() constructs a cell: with collections
-    // deferred until the constructor is done, so that none traces a payload half made.
+    // Constructs the payload of `node`, a new node of T whose prefix libweb_rust made as `prefix` describes (see
+    // Web::DOM::RustMadePrefix), with the constructor that takes `prefix` and `args`, as Heap::allocate() constructs a
+    // cell: with collections deferred until the constructor is done, so that none traces a payload half made.
     template<typename... Args>
-    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
+    static T& construct_payload_over(Web::DOM::Node& node, Web::DOM::RustMadePrefix prefix, Args&&... args)
     {
         static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
         // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeClassSteps.cpp
         //     checks that DOM/NodeClasses.json has T under the class it derives from.
         static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
         DeferGC defer_gc { node.heap() };
-        return *::new (static_cast<void*>(&node)) T(Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
+        return *::new (static_cast<void*>(&node)) T(prefix, forward<Args>(args)...);
+    }
+
+    // construct_payload_over() for a prefix that libweb_rust made as for every new node of T, which for an element
+    // includes the custom element state "undefined".
+    template<typename... Args>
+    static T& construct_payload(Web::DOM::Node& node, Args&&... args)
+    {
+        return construct_payload_over(node, Web::DOM::RustMadePrefix {}, forward<Args>(args)...);
     }
 
     // Gives `probe`, a probe of T that C++ constructed (see Web::DOM::VtableProbe), the id of its class, which

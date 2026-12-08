@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/GenericLexer.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/StringBuilder.h>
@@ -29,23 +30,6 @@ static ErrorOr<URL::Site> parse_site(StringView serialized_site)
     if (site.serialize() != serialized_site)
         return Error::from_string_literal("Site-compatibility rule sites must be serialized sites, such as https://example.com");
     return site;
-}
-
-static ErrorOr<Vector<String>> parse_sites(JsonObject const& object)
-{
-    auto sites = object.get_array("sites"sv);
-    if (!sites.has_value() || sites->is_empty())
-        return Error::from_string_literal("Site-compatibility rule must contain a non-empty 'sites' array");
-
-    Vector<String> result;
-    TRY(result.try_ensure_capacity(sites->size()));
-    for (size_t i = 0; i < sites->size(); ++i) {
-        auto const& site = sites->at(i);
-        if (!site.is_string())
-            return Error::from_string_literal("Site-compatibility rule sites must be strings");
-        TRY(result.try_append(site.as_string()));
-    }
-    return result;
 }
 
 static ErrorOr<Vector<UserAgentTransformation>> parse_user_agent_transformations(JsonObject const& object)
@@ -75,27 +59,22 @@ static ErrorOr<Vector<UserAgentTransformation>> parse_user_agent_transformations
     return result;
 }
 
-// The names are the ones the IDL bindings gate behind [Experimental]: an interface name for a constructor the global
-// would otherwise hide, or Interface.member for an attribute or operation. A name nothing gates simply never matches.
-static ErrorOr<Vector<String>> parse_exposed_interfaces(JsonObject const& object)
+static ErrorOr<Vector<String>> parse_string_array(JsonObject const& object, StringView key)
 {
-    if (!object.has("expose_experimental_interfaces"sv))
+    if (!object.has(key))
         return Vector<String> {};
 
-    auto names = object.get_array("expose_experimental_interfaces"sv);
-    if (!names.has_value() || names->is_empty())
-        return Error::from_string_literal("Site-compatibility rule 'expose_experimental_interfaces' must be a non-empty array");
+    auto entries = object.get_array(key);
+    if (!entries.has_value() || entries->is_empty())
+        return Error::from_string_literal("Site-compatibility rule must specify a non-empty array of strings");
 
     Vector<String> result;
-    TRY(result.try_ensure_capacity(names->size()));
-
-    for (size_t i = 0; i < names->size(); ++i) {
-        auto const& name = names->at(i);
-        if (!name.is_string() || name.as_string().is_empty())
-            return Error::from_string_literal("Site-compatibility rule 'expose_experimental_interfaces' entries must be non-empty strings");
-        TRY(result.try_append(name.as_string()));
+    TRY(result.try_ensure_capacity(entries->size()));
+    for (auto const& entry : entries->values()) {
+        if (!entry.is_string() || entry.as_string().is_empty())
+            return Error::from_string_literal("Site-compatibility array entries must be non-empty strings");
+        TRY(result.try_append(entry.as_string()));
     }
-
     return result;
 }
 
@@ -106,11 +85,44 @@ ErrorOr<SiteCompatibilityRule> SiteCompatibilityRule::from_json(JsonValue const&
 
     auto const& object = value.as_object();
     auto transformations = TRY(parse_user_agent_transformations(object));
-    auto exposed_interfaces = TRY(parse_exposed_interfaces(object));
-    if (transformations.is_empty() && exposed_interfaces.is_empty())
-        return Error::from_string_literal("Site-compatibility rule must contain a 'user_agent' or an 'expose_experimental_interfaces' array");
+    // The names are the ones the IDL bindings gate behind [Experimental]: an interface name for a constructor the global
+    // would otherwise hide, or Interface.member for an attribute or operation. A name nothing gates simply never matches.
+    auto exposed_interfaces = TRY(parse_string_array(object, "expose_experimental_interfaces"sv));
+    auto hide_selectors = TRY(parse_string_array(object, "hide_selectors"sv));
+    auto max_chromium_major_version = object.get_u32("max_chromium_major_version"sv);
+    if (object.has("max_chromium_major_version"sv) && max_chromium_major_version.value_or(0) == 0)
+        return Error::from_string_literal("Maximum Chromium major version must be a positive integer");
+    if (transformations.is_empty() && exposed_interfaces.is_empty() && !max_chromium_major_version.has_value() && hide_selectors.is_empty())
+        return Error::from_string_literal("Site-compatibility rule must specify a compatibility action");
 
-    return create(TRY(parse_sites(object)), move(transformations), move(exposed_interfaces));
+    bool match_origins = object.has("origins"sv);
+    if (match_origins == object.has("sites"sv))
+        return Error::from_string_literal("Site-compatibility rule must specify either 'sites' or 'origins'");
+
+    auto targets = object.get_array(match_origins ? "origins"sv : "sites"sv);
+    if (!targets.has_value() || targets->is_empty())
+        return Error::from_string_literal("Site-compatibility rule must have at least one match target");
+
+    SiteCompatibilityRule rule { {}, move(transformations), move(exposed_interfaces) };
+    rule.m_max_chromium_major_version = max_chromium_major_version;
+    rule.m_hide_selectors = move(hide_selectors);
+    for (auto const& target : targets->values()) {
+        if (!target.is_string())
+            return Error::from_string_literal("Site-compatibility rule match targets must be strings");
+        if (!match_origins) {
+            TRY(rule.m_sites.try_append(TRY(parse_site(target.as_string()))));
+            continue;
+        }
+
+        auto url = URL::Parser::basic_parse(target.as_string());
+        if (!url.has_value())
+            return Error::from_string_literal("Invalid site-compatibility origin");
+        auto origin = url->origin();
+        if (origin.is_opaque() || origin.serialize() != target.as_string())
+            return Error::from_string_literal("Site-compatibility origins must be serialized tuple origins");
+        TRY(rule.m_origins.try_append(move(origin)));
+    }
+    return rule;
 }
 
 ErrorOr<SiteCompatibilityRule> SiteCompatibilityRule::create(Vector<String> serialized_sites, Vector<UserAgentTransformation> transformations, Vector<String> exposed_interfaces)
@@ -155,6 +167,20 @@ static String remove_product(StringView user_agent, StringView name)
     return MUST(builder.to_string());
 }
 
+static String cap_chromium_version(String const& user_agent, u32 maximum)
+{
+    GenericLexer lexer { user_agent.bytes_as_string_view() };
+    while (!lexer.is_eof()) {
+        bool is_chromium = lexer.consume_specific("Chrome/"sv);
+        auto start = lexer.tell();
+        auto version = lexer.consume_until(' ');
+        if (is_chromium && version.find_first_split_view('.').to_number<u32>().value_or(0) > maximum)
+            return MUST(String::formatted("{}{}.0.0.0{}", lexer.input().substring_view(0, start), maximum, lexer.remaining()));
+        lexer.consume_specific(' ');
+    }
+    return user_agent;
+}
+
 String SiteCompatibilityRule::apply_user_agent_transformations(StringView user_agent) const
 {
     auto transformed_user_agent = MUST(String::from_utf8(user_agent));
@@ -169,12 +195,27 @@ String SiteCompatibilityRule::apply_user_agent_transformations(StringView user_a
             break;
         }
     }
+    if (m_max_chromium_major_version.has_value())
+        return cap_chromium_version(transformed_user_agent, *m_max_chromium_major_version);
     return transformed_user_agent;
 }
 
-static bool rule_applies(SiteCompatibilityRule const& rule, URL::Site const& top_level_site, URL::Site const& site)
+bool SiteCompatibilityRule::applies_to(URL::Site const& top_level_site, URL::Site const& site, URL::Origin const& origin) const
 {
-    return rule.matches(top_level_site) || rule.matches(site);
+    return matches(top_level_site) || matches(site) || m_origins.contains_slow(origin);
+}
+
+Vector<String> SiteCompatibilityData::selectors_to_hide(URL::Origin const& top_level_origin, URL::Origin const& origin) const
+{
+    auto top_level_site = URL::Site::obtain(top_level_origin);
+    auto site = URL::Site::obtain(origin);
+
+    Vector<String> selectors;
+    for (auto const& rule : m_rules) {
+        if (!rule.hide_selectors().is_empty() && rule.applies_to(top_level_site, site, origin))
+            selectors.extend(rule.hide_selectors());
+    }
+    return selectors;
 }
 
 String SiteCompatibilityData::user_agent_for(URL::Origin const& top_level_origin, URL::Origin const& origin, StringView default_user_agent) const
@@ -184,7 +225,7 @@ String SiteCompatibilityData::user_agent_for(URL::Origin const& top_level_origin
 
     auto user_agent = MUST(String::from_utf8(default_user_agent));
     for (auto const& rule : m_rules) {
-        if (rule_applies(rule, top_level_site, site))
+        if (rule.applies_to(top_level_site, site, origin))
             user_agent = rule.apply_user_agent_transformations(user_agent);
     }
     return user_agent;
@@ -196,7 +237,7 @@ bool SiteCompatibilityData::exposes_experimental_interface(URL::Origin const& to
     auto site = URL::Site::obtain(origin);
 
     for (auto const& rule : m_rules) {
-        if (rule.exposes_experimental_interface(name) && rule_applies(rule, top_level_site, site))
+        if (rule.exposes_experimental_interface(name) && rule.applies_to(top_level_site, site, origin))
             return true;
     }
     return false;

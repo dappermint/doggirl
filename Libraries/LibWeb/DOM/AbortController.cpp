@@ -5,22 +5,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/AbortController.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/StructuredSerializeTypes.h>
 
 namespace Web::DOM {
 
 extern "C" {
-void* web_rust_abort_controller_create(JSVM*);
+void* web_rust_abort_controller_create();
 AbortSignal* web_rust_abort_controller_signal(AbortController const*);
-void web_rust_abort_controller_abort(JSVM*, void* realm, AbortController*, JSValue reason);
+void web_rust_abort_controller_abort_with_serialized_reason(HTML::EnvironmentSettingsObject&, AbortController*, HTML::IPCSerializationRecord const* abort_reason);
 }
 
 GC::Ref<AbortController> AbortController::create()
 {
-    return *static_cast<AbortController*>(web_rust_abort_controller_create(JS::HostABI::vm_to_abi(JS::VM::the())));
+    return *static_cast<AbortController*>(web_rust_abort_controller_create());
 }
 
 GC::Ref<AbortSignal> AbortController::signal() const
@@ -28,9 +27,14 @@ GC::Ref<AbortSignal> AbortController::signal() const
     return *web_rust_abort_controller_signal(this);
 }
 
-void AbortController::abort(JS::Realm& realm, Optional<JS::Value> reason)
+void AbortController::abort_with_serialized_reason(HTML::EnvironmentSettingsObject& settings, Optional<ByteBuffer> const& serialized_abort_reason)
 {
-    web_rust_abort_controller_abort(JS::HostABI::vm_to_abi(realm.vm()), &realm, this, JS::HostABI::value_to_abi(reason.value_or(JS::js_undefined())));
+    Optional<HTML::IPCSerializationRecord> record;
+    if (serialized_abort_reason.has_value()) {
+        record = HTML::IPCSerializationRecord {};
+        record->data.append(serialized_abort_reason->data(), serialized_abort_reason->size());
+    }
+    web_rust_abort_controller_abort_with_serialized_reason(settings, this, record.has_value() ? &*record : nullptr);
 }
 
 }

@@ -34,10 +34,6 @@ public:
 
     CSS::StyleSheetState* sheet();
     CSS::StyleSheetState const* sheet() const;
-    CSS::CSSStyleSheet* cssom_sheet() const;
-
-    bool disabled();
-    void set_disabled(bool disabled);
 
     enum class AnyFailed : u8 {
         No,
@@ -45,7 +41,7 @@ public:
     };
     void finished_loading_critical_subresources(AnyFailed);
 
-    void visit_style_element_edges(JS::Cell::Visitor&);
+    void visit_style_element_edges(GC::Cell::Visitor&);
 
     void retarget_style_load_event_delayer(Document& new_document)
     {

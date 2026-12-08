@@ -12,9 +12,6 @@
 #include <LibWeb/SVG/SVGAnimatedLengthList.h>
 #include <LibWeb/SVG/SVGAnimatedNumberList.h>
 #include <LibWeb/SVG/SVGLength.h>
-#include <LibWeb/SVG/SVGLengthList.h>
-#include <LibWeb/SVG/SVGNumber.h>
-#include <LibWeb/SVG/SVGNumberList.h>
 #include <LibWeb/SVG/SVGTextPositioningElement.h>
 
 namespace Web::SVG {
@@ -63,13 +60,13 @@ SVGTextPositioningElement::ParsedTextPositioning SVGTextPositioningElement::pars
     if (!has_attributes())
         return result;
     if (auto x = get_attribute_ns({}, AttributeNames::x); x.has_value() && !x->is_empty())
-        result.x = SVGLengthList::parse(*x);
+        result.x = SVGLength::parse_list(*x);
     if (auto y = get_attribute_ns({}, AttributeNames::y); y.has_value() && !y->is_empty())
-        result.y = SVGLengthList::parse(*y);
+        result.y = SVGLength::parse_list(*y);
     if (auto dx = get_attribute_ns({}, AttributeNames::dx); dx.has_value() && !dx->is_empty())
-        result.dx = SVGLengthList::parse(*dx);
+        result.dx = SVGLength::parse_list(*dx);
     if (auto dy = get_attribute_ns({}, AttributeNames::dy); dy.has_value() && !dy->is_empty())
-        result.dy = SVGLengthList::parse(*dy);
+        result.dy = SVGLength::parse_list(*dy);
     return result;
 }
 

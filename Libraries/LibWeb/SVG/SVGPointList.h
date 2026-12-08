@@ -7,39 +7,20 @@
 #pragma once
 
 #include <AK/Utf16FlyString.h>
-#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Bindings/SVGPointList.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/SVG/SVGList.h>
 
 namespace Web::SVG {
 
 // https://svgwg.org/svg2-draft/shapes.html#InterfaceSVGPointList
-class SVGPointList final
-    : public Bindings::GCAllocatedWrappable
-    , public SVGList<GC::Ref<Geometry::DOMPoint>> {
-    WEB_WRAPPABLE(SVGPointList, Bindings::GCAllocatedWrappable);
-    GC_DECLARE_ALLOCATOR(SVGPointList);
+// SVGPointList is implemented in Bindings/Rust/src/svg/svg_point_list.rs.
+class SVGPointList final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(SVGPointList, svg_point_list)
 
 public:
-    [[nodiscard]] static GC::Ref<SVGPointList> create(GC::Ref<SVGElement>, Utf16FlyString reflected_attribute, ReadOnlyList);
-    virtual ~SVGPointList() override = default;
-
     // https://svgwg.org/svg2-draft/types.html#TermSynchronizeList
     void synchronize();
-
-    // https://svgwg.org/svg2-draft/types.html#TermReserialize
-    virtual void reserialize_reflected_attribute() override;
-
-private:
-    SVGPointList(GC::Ref<SVGElement>, Utf16FlyString reflected_attribute, ReadOnlyList);
-
-    virtual void visit_edges(Visitor&) override;
-
-    virtual GC::Ref<Geometry::DOMPoint> copy_if_not_detached(GC::Ref<Geometry::DOMPoint>) override;
-
-    GC::Ref<SVGElement> m_element;
-    Utf16FlyString m_reflected_attribute;
-    bool m_is_reserializing { false };
 };
 
 // https://svgwg.org/svg2-draft/shapes.html#InterfaceSVGAnimatedPoints
@@ -47,14 +28,18 @@ class SVGAnimatedPoints {
 public:
     virtual ~SVGAnimatedPoints() = default;
 
-    GC::Ref<SVGPointList> points_for_bindings();
-    GC::Ref<SVGPointList> animated_points();
+    enum class PointsList : u8 {
+        Points,
+        AnimatedPoints,
+    };
+
+    // Returns the list that the element keeps, after it keeps the given list if it has none. The points and
+    // animatedPoints attributes in Bindings/Rust/src/svg/svg_animated_points.rs create the lists.
+    GC::Ptr<SVGPointList> points_list(PointsList, GC::Ptr<SVGPointList> list_to_keep);
 
 protected:
     void visit_edges(GC::Cell::Visitor&);
     void attribute_changed(Utf16FlyString const& name, Optional<Utf16FlyString> const& namespace_);
-
-    virtual SVGElement& svg_animated_points_element() = 0;
 
 private:
     GC::Ptr<SVGPointList> m_points_list;

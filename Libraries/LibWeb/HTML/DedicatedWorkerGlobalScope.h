@@ -9,15 +9,7 @@
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 
-namespace Web::Bindings {
-
-struct StructuredSerializeOptions;
-
-}
-
 namespace Web::HTML {
-
-struct StructuredSerializeOptions;
 
 class WEB_API DedicatedWorkerGlobalScope
     : public WorkerGlobalScope {
@@ -27,9 +19,7 @@ class WEB_API DedicatedWorkerGlobalScope
 public:
     virtual ~DedicatedWorkerGlobalScope() override;
 
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, StructuredSerializeOptions const&);
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, Bindings::StructuredSerializeOptions const&);
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, GC::RootVector<GC::Ref<JS::Object>> const& transfer);
+    GC::Ref<MessagePort> internal_port() const { return *m_internal_port; }
 
     void close();
 
@@ -43,14 +33,7 @@ public:
     // run pending animation frame callbacks and commit OffscreenCanvas frames.
     void schedule_rendering_update();
 
-    WebIDL::CallbackType* onmessage();
     void set_onmessage(WebIDL::CallbackType* callback);
-
-    WebIDL::CallbackType* onmessageerror();
-    void set_onmessageerror(WebIDL::CallbackType* callback);
-
-    WebIDL::CallbackType* onrtctransform();
-    void set_onrtctransform(WebIDL::CallbackType* callback);
 
     virtual void finalize() override;
 

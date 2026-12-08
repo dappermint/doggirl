@@ -7,17 +7,17 @@ if (LINUX AND NOT ANDROID)
     pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
     # Without the Wayland client library, a tab dragged out of a window does not take a window along with it.
     pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
-    # The Wayland scanner is used for external activation and direct page presentation.
+    # The Wayland scanner is used for external activation, direct page presentation and pointer lock.
     pkg_check_modules(WAYLAND_SCANNER wayland-scanner)
     pkg_check_modules(XCB_ICCCM REQUIRED IMPORTED_TARGET xcb-icccm)
 endif()
 
 add_library(ladybird_impl STATIC
     AllTabsPopover.cpp
-    Actions.cpp
     Application.cpp
     ApplicationActions.cpp
     Autocomplete.cpp
+    BackgroundTabLoader.cpp
     BookmarkDialog.cpp
     BookmarkStore.cpp
     BookmarkPopover.cpp
@@ -73,8 +73,10 @@ add_library(ladybird_impl STATIC
     TabBar.cpp
     Theme.cpp
     VersionPage.cpp
+    WaylandPointerLock.cpp
     WebCompatReportReview.cpp
     WebContentView.cpp
+    WheelInput.cpp
     WebUIPage.cpp
     WindowCloseCoordinator.cpp
     WindowControlButton.cpp
@@ -111,7 +113,10 @@ if (LINUX AND NOT ANDROID)
 
         # xdg-activation-v1.xml comes from the wayland-protocols:
         # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/staging/xdg-activation/xdg-activation-v1.xml
-        set(wayland_protocols xdg-activation-v1)
+        # pointer-constraints-unstable-v1.xml and relative-pointer-unstable-v1.xml come from the wayland-protocols:
+        # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+        # https://github.com/wayland-mirror/wayland-protocols/blob/1.41/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+        set(wayland_protocols xdg-activation-v1 pointer-constraints-unstable-v1 relative-pointer-unstable-v1)
         if (USE_VULKAN_DMABUF_IMAGES)
             list(APPEND wayland_protocols linux-dmabuf-v1 viewporter)
         endif()
@@ -158,6 +163,7 @@ endif()
 if (APPLE)
     target_sources(ladybird_impl PRIVATE
         ApplicationIcon.mm
+        CaptureAuthorizerMacOS.mm
         Conversions.mm
         DefaultBrowserMacOS.mm
         DictionaryLookup.mm
@@ -166,10 +172,10 @@ if (APPLE)
         LadybirdAccessibilityElement.mm
         MacWindow.mm
         MacWindowFocus.mm
-        MicrophoneAuthorizerMacOS.mm
         NativeTextEditingBindings.mm
         Menu.mm
         PlatformColorsMac.mm
+        PlaybackSpeedMenuItemMac.mm
         ScrollbarPreferencesMac.mm
         SpellCheckerMac.mm
         SystemAppearanceMac.mm
@@ -179,10 +185,11 @@ if (APPLE)
     )
     target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate "-framework ApplicationServices" "-framework AVFoundation" "-framework Carbon" "-framework Cocoa" "-framework CoreServices" "-framework IOSurface" "-framework QuartzCore")
     set_source_files_properties(
+        CaptureAuthorizerMacOS.mm
         DefaultBrowserMacOS.mm
         LadybirdAccessibilityElement.mm
-        MicrophoneAuthorizerMacOS.mm
         PlatformColorsMac.mm
+        PlaybackSpeedMenuItemMac.mm
         SoftwareUpdaterMac.mm
         SpellCheckerMac.mm
         TranslateIconMac.mm
@@ -281,8 +288,12 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(ladybird_impl PRIVATE WebContentViewWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate d3d11)
+    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp WebContentViewWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE d3d11 dcomp dxgi)
+endif()
+
+if (WIN32)
+    target_link_libraries(ladybird_impl PRIVATE dwmapi)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
@@ -300,7 +311,7 @@ endif()
 create_ladybird_bundle(ladybird)
 
 if (WIN32)
-    ladybird_windows_bin(ladybird CONSOLE)
+    ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")
     qt_generate_deploy_script(
         TARGET ladybird
         OUTPUT_SCRIPT ladybird_deploy_script

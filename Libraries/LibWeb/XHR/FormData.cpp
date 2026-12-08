@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/XHR/FormData.h>
 
@@ -14,10 +12,9 @@ namespace Web::XHR {
 extern "C" {
 
 // Defined in Bindings/Rust/src/xhr/exports.rs.
-void* web_form_data_create(JSVM*, ReadonlySpan<FormDataEntryABI> entries);
+void* web_form_data_create(ReadonlySpan<FormDataEntryABI> entries);
 size_t web_form_data_entry_count(void* form_data);
 FormDataEntryABI web_form_data_entry(void* form_data, size_t index);
-bool web_form_data_value_named(void* form_data, FlatPtr name, FormDataEntryValueABI* out_value);
 }
 
 void FormDataEntry::visit_edges(GC::Cell::Visitor& visitor) const
@@ -52,29 +49,7 @@ GC::Ref<FormData> FormData::create(GC::RootVector<FormDataEntry> const& entry_li
     entries.ensure_capacity(entry_list.size());
     for (auto const& entry : entry_list)
         entries.unchecked_append(form_data_entry_to_abi(entry));
-    return GC::Ref { *static_cast<FormData*>(web_form_data_create(JS::HostABI::vm_to_abi(JS::VM::the()), entries)) };
-}
-
-GC::Ref<FormData> FormData::create(Vector<DOMURL::QueryParam> const& entry_list)
-{
-    GC::RootVector<FormDataEntry> list;
-    list.ensure_capacity(entry_list.size());
-    for (auto const& entry : entry_list)
-        list.unchecked_append({ .name = entry.name, .value = entry.value });
-    return create(list);
-}
-
-Variant<GC::Ref<FileAPI::File>, Utf16String, Empty> FormData::get(Utf16String const& name) const
-{
-    FormDataEntryValueABI value {};
-    if (!web_form_data_value_named(const_cast<FormData*>(this), Utf16String { name }.into_raw(), &value))
-        return Empty {};
-    return form_data_entry_value_from_abi(value).visit([](auto value) -> Variant<GC::Ref<FileAPI::File>, Utf16String, Empty> { return value; });
-}
-
-bool FormData::has(Utf16String const& name) const
-{
-    return !get(name).has<Empty>();
+    return GC::Ref { *static_cast<FormData*>(web_form_data_create(entries)) };
 }
 
 GC::RootVector<FormDataEntry> FormData::entry_list() const

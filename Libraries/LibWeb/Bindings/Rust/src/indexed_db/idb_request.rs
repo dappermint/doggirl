@@ -21,6 +21,7 @@ use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, Realm, Trace, Value, 
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::world_value::value_for_world_of_call;
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::indexed_db::cpp::DomException;
 use crate::indexed_db::idb_cursor::AnyIDBCursor;
@@ -80,6 +81,9 @@ pub(crate) struct IDBRequest {
 
     // AD-HOC: Set to true to prevent queued operations and result events from executing.
     aborted: Cell<bool>,
+
+    // NB: The cursor whose iteration this request reports, which takes on what it found when the success event fires.
+    iterated_cursor: Cell<Option<AnyIDBCursor>>,
 }
 
 impl Wrappable for IDBRequest {
@@ -110,6 +114,7 @@ impl IDBRequest {
             realm,
             transaction: Cell::new(None),
             aborted: Cell::new(false),
+            iterated_cursor: Cell::new(None),
         }
     }
 
@@ -141,6 +146,14 @@ impl IDBRequest {
 
     pub(crate) fn set_done(&self, done: bool) {
         self.done.set(done);
+    }
+
+    pub(crate) fn set_iterated_cursor(&self, cursor: Option<AnyIDBCursor>) {
+        self.iterated_cursor.set(cursor);
+    }
+
+    pub(crate) fn take_iterated_cursor(&self) -> Option<AnyIDBCursor> {
+        self.iterated_cursor.take()
     }
 
     pub(crate) fn set_result(&self, result: Value) {
@@ -177,7 +190,7 @@ impl IDBRequest {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbrequest-result
-    pub(crate) fn result(&self, _: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn result(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done() {
             return Err(Exception::Dom(
@@ -191,7 +204,10 @@ impl IDBRequest {
             return Ok(Value::UNDEFINED);
         }
 
-        Ok(self.result.get())
+        // NB: The result of an open request is the wrapper of the connection in the realm of the database, which script
+        //     of another world sees through its own wrapper. Any other result is of the realm of the call that made the
+        //     request.
+        Ok(value_for_world_of_call(cx, self.result.get()))
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbrequest-error

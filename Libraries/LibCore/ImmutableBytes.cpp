@@ -30,9 +30,16 @@ ImmutableBytes ImmutableBytes::adopt_anonymous_buffer(AnonymousBuffer buffer)
     return ImmutableBytes { adopt_ref(*new Impl(move(buffer))) };
 }
 
+#if !defined(AK_OS_WINDOWS)
 ErrorOr<ImmutableBytes> ImmutableBytes::map_from_fd_range_and_close(int fd, StringView path, off_t offset, size_t size)
 {
     return adopt_mapped_file(TRY(MappedFile::map_from_fd_range_and_close(fd, path, offset, size)));
+}
+#endif
+
+ErrorOr<ImmutableBytes> ImmutableBytes::map_from_handle_range(Handle handle, StringView path, off_t offset, size_t size)
+{
+    return adopt_mapped_file(TRY(MappedFile::map_from_handle_range(move(handle), path, offset, size)));
 }
 
 bool ImmutableBytes::is_file_backed() const

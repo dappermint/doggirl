@@ -1,10 +1,8 @@
 add_library(LibTestMain OBJECT TestMain.cpp AssertionHandler.cpp)
 target_link_libraries(LibTestMain PUBLIC GenericClangPlugin)
 
-add_library(JavaScriptTestRunnerMain OBJECT JavaScriptTestRunnerMain.cpp)
-target_link_libraries(JavaScriptTestRunnerMain PRIVATE LibJSStandalone LibGC)
-
 set(SOURCES
+    SocketPair.cpp
     TemporaryDirectory.cpp
     TestSuite.cpp
 )

@@ -13,6 +13,8 @@
 
 use core::cell::Cell;
 
+use libwebcommon_rust::infra::strings::normalize_newlines;
+
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
@@ -36,6 +38,10 @@ use crate::html::text_area;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
+
+/// The offset of the target element of an ElementInternals into its cell, which ElementInternals.cpp asserts.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#internals-target
+pub const ELEMENT_INTERNALS_TARGET_ELEMENT_OFFSET: usize = 24;
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-being-missing
 pub const VALIDITY_VALUE_MISSING: u16 = 1 << 0;
@@ -157,7 +163,6 @@ pub(crate) fn set_face_validation_message(
 /// satisfy.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 pub(crate) fn validity_flags(main_thread: &mut MainThread<'_>, element: NodeRef, wanted: u16) -> u16 {
-    const HOOK_FLAGS_BEFORE_RANGE: u16 = VALIDITY_VALUE_MISSING | VALIDITY_TYPE_MISMATCH | VALIDITY_PATTERN_MISMATCH;
     const RANGE_AND_STEP_FLAGS: u16 = VALIDITY_RANGE_UNDERFLOW | VALIDITY_RANGE_OVERFLOW | VALIDITY_STEP_MISMATCH;
 
     let stop_at_first = wanted & VALIDITY_STOP_AT_FIRST != 0;
@@ -167,14 +172,26 @@ pub(crate) fn validity_flags(main_thread: &mut MainThread<'_>, element: NodeRef,
             // NB: libweb_rust works out the constraints of the value and checkedness of the element, which are cheap,
             //     before C++ works out the rest.
             let mut flags = input_state::validity_flags(main_thread, element, wanted);
-            if !(stop_at_first && flags != 0) && wanted & HOOK_FLAGS_BEFORE_RANGE != 0 {
-                flags |= hooks::constraint_flags(main_thread, element, wanted & !VALIDITY_BAD_INPUT);
+            if !(stop_at_first && flags != 0) && wanted & VALIDITY_VALUE_MISSING != 0 {
+                flags |= hooks::constraint_flags(main_thread, element, VALIDITY_VALUE_MISSING);
+            }
+            if !(stop_at_first && flags != 0)
+                && wanted & VALIDITY_TYPE_MISMATCH != 0
+                && input::suffering_from_a_type_mismatch(main_thread, element)
+            {
+                flags |= VALIDITY_TYPE_MISMATCH;
+            }
+            if !(stop_at_first && flags != 0) && wanted & VALIDITY_PATTERN_MISMATCH != 0 {
+                flags |= hooks::constraint_flags(main_thread, element, VALIDITY_PATTERN_MISMATCH);
             }
             if !(stop_at_first && flags != 0) && wanted & RANGE_AND_STEP_FLAGS != 0 {
                 flags |= input::range_and_step_validity_flags(main_thread, element, wanted);
             }
-            if !(stop_at_first && flags != 0) && wanted & VALIDITY_BAD_INPUT != 0 {
-                flags |= hooks::constraint_flags(main_thread, element, VALIDITY_BAD_INPUT);
+            if !(stop_at_first && flags != 0)
+                && wanted & VALIDITY_BAD_INPUT != 0
+                && input::suffering_from_bad_input(main_thread, element)
+            {
+                flags |= VALIDITY_BAD_INPUT;
             }
             flags
         }
@@ -256,7 +273,7 @@ pub(crate) fn is_candidate_for_constraint_validation(main_thread: &MainThread<'_
 
             // https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute%3Abarred-from-constraint-validation
             // If the readonly attribute is specified on an input element, the element is barred from constraint
-            // validation.
+            // validation. This is the case even if the attribute does not apply to the element.
             if has_attribute(read, "readonly") {
                 return false;
             }
@@ -370,30 +387,6 @@ pub(crate) fn set_custom_validity(main_thread: &mut MainThread<'_>, element: Nod
     hooks::invalidate_style_after_validity_change(main_thread, element);
 }
 
-/// https://infra.spec.whatwg.org/#normalize-newlines
-pub(crate) fn normalize_newlines(input: &[u16]) -> ak::Utf16String {
-    const CR: u16 = b'\r' as u16;
-    const LF: u16 = b'\n' as u16;
-    if !input.contains(&CR) {
-        return ak::Utf16String::from_utf16(input);
-    }
-    // To normalize newlines in a string, replace every U+000D CR U+000A LF code point pair with a single U+000A LF code
-    // point, and then replace every remaining U+000D CR code point with a U+000A LF code point.
-    let mut output = Vec::with_capacity(input.len());
-    let mut units = input.iter().copied().peekable();
-    while let Some(unit) = units.next() {
-        if unit == CR {
-            if units.peek() == Some(&LF) {
-                units.next();
-            }
-            output.push(LF);
-        } else {
-            output.push(unit);
-        }
-    }
-    ak::Utf16String::from_utf16(&output)
-}
-
 /// Whether `element`, a form-associated element, is a candidate for constraint validation, for C++.
 ///
 /// # Safety
@@ -439,81 +432,33 @@ pub unsafe extern "C" fn rust_html_validation_message_to_show(element: &NodeCell
     validation_message(&mut main_thread, element).into_raw()
 }
 
-/// Runs the check validity steps on `element`, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_check_validity_steps(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    check_validity_steps(&mut main_thread, element)
-}
+/// Steps 6 to 8 of the setValidity() method of ElementInternals, for `element`, a form-associated custom element, with
+/// the VALIDITY_* bits of the flags that are true.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setvalidity
+pub(crate) fn set_face_validity(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    flags: u16,
+    message: ak::Utf16String,
+) {
+    // 6. For each entry flag → value of flags, set element's validity flag with the name flag to value.
+    set_face_validity_flags(main_thread, element, flags);
 
-/// Runs the report validity steps on `element`, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_report_validity_steps(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    report_validity_steps(&mut main_thread, element)
-}
+    // 7. Set element's validation message to the empty string if all of element's validity flags are false; otherwise
+    //    to message.
+    let message = if flags == 0 {
+        ak::Utf16String::from_ascii(b"")
+    } else {
+        message
+    };
+    set_face_validation_message(main_thread, element, message.clone());
 
-/// Sets the validity flags of `element`, a form-associated custom element, to `flags`, its validation message to the
-/// string whose raw reference `message` passes in, and its custom validity error message to that string where `flags`
-/// has VALIDITY_CUSTOM_ERROR and to the empty string otherwise, for steps 4 to 6 of the setValidity() method of
-/// ElementInternals.
-///
-/// # Safety
-///
-/// The element must be live, `message` must be a raw reference to a string, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_set_face_validity(element: &NodeCell, flags: u16, message: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    // SAFETY: The caller passes one reference to the string.
-    let message = unsafe { ak::Utf16String::from_raw_owned(message) };
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setvalidity
-    // 4. For each entry flag → value of flags, set element's validity flag with the name flag to value.
-    set_face_validity_flags(&mut main_thread, element, flags);
-
-    // 5. Set element's validation message to the empty string if message is not given or all of element's validity
-    //    flags are false, or to message otherwise.
-    // NB: C++ passes the empty string in those cases.
-    set_face_validation_message(&mut main_thread, element, message.clone());
-
-    // 6. If element's customError validity flag is true, then set element's custom validity error message to element's
+    // 8. If element's customError validity flag is true, then set element's custom validity error message to element's
     //    validation message. Otherwise, set element's custom validity error message to the empty string.
     let custom_validity_error_message = if flags & VALIDITY_CUSTOM_ERROR != 0 {
         message
     } else {
         ak::Utf16String::from_ascii(b"")
     };
-    set_custom_validity_error_message(&mut main_thread, element, custom_validity_error_message);
-}
-
-/// The validation message of `element`, a form-associated custom element, which passes to the caller as a raw
-/// reference.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_face_validation_message(element: &NodeCell) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    face_validation_message(element).into_raw()
+    set_custom_validity_error_message(main_thread, element, custom_validity_error_message);
 }

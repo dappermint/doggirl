@@ -9,9 +9,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibWeb/Bindings/RustSerialization.h>
+#include <LibWeb/DOM/Node.h>
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/WebIDL/DOMException.h>
@@ -35,7 +33,7 @@ static constexpr size_t shared_pixels_alignment = 64;
     return {};
 }
 
-[[nodiscard]] static WebIDL::ExceptionOr<NonnullRefPtr<Gfx::Bitmap const>> bitmap_borrowing_bitmap_data(JS::VM& vm, Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height, size_t const pitch, ReadonlyBytes data)
+[[nodiscard]] static WebIDL::ExceptionOr<NonnullRefPtr<Gfx::Bitmap const>> bitmap_borrowing_bitmap_data(Gfx::BitmapFormat const format, Gfx::AlphaType const alpha_type, int const width, int const height, size_t const pitch, ReadonlyBytes data)
 {
     TRY(validate_bitmap_layout(format, alpha_type, width, height));
     auto required_size = Checked<size_t> { pitch };
@@ -43,7 +41,8 @@ static constexpr size_t shared_pixels_alignment = 64;
     if (pitch < Gfx::Bitmap::minimum_pitch(width, format) || required_size.has_overflow() || required_size.value() > data.size())
         return WebIDL::DataCloneError::create("Invalid ImageBitmap pixel buffer"_utf16);
 
-    NonnullRefPtr<Gfx::Bitmap const> bitmap = TRY_OR_THROW_OOM(vm, Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, const_cast<u8*>(data.data())));
+    // NB: The layout is validated above, so the wrapper is created.
+    NonnullRefPtr<Gfx::Bitmap const> bitmap = MUST(Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, const_cast<u8*>(data.data())));
     return bitmap;
 }
 
@@ -114,7 +113,7 @@ static Gfx::DecodedImageFrame* frame_to_hand_over(Optional<Gfx::DecodedImageFram
 extern "C" {
 
 // Defined in Bindings/Rust/src/html/exports.rs.
-void* web_image_bitmap_create(JSVM*, Gfx::DecodedImageFrame const* frame);
+void* web_image_bitmap_create(Gfx::DecodedImageFrame const* frame);
 u32 web_image_bitmap_width(void const* image_bitmap);
 u32 web_image_bitmap_height(void const* image_bitmap);
 bool web_image_bitmap_is_detached(void const* image_bitmap);
@@ -149,9 +148,9 @@ struct FramePixels {
 // What Bindings/Rust/src/html/image_bitmap.rs asks of C++, which owns the encoding of the pixels of a transferred
 // frame: a frame that it is handed over is a Gfx::DecodedImageFrame allocated with new, or null for none.
 void web_image_bitmap_frame_color_space(Gfx::DecodedImageFrame const*, FrameColorSpace*);
-JSCompletion web_image_bitmap_create_frame(void* realm, FramePixels const*, Gfx::DecodedImageFrame** out_frame);
+bool web_image_bitmap_create_frame(DOM::RustFFI::HookException*, FramePixels const*, Gfx::DecodedImageFrame** out_frame);
 bool web_image_bitmap_copy_to_shared_pixels(ImageBitmapSharedPixels*, Gfx::DecodedImageFrame const*, u32* buffer_index, u64* offset);
-JSCompletion web_image_bitmap_create_frame_from_shared_pixels(void* realm, ReceivedImageBitmapSharedPixels*, u32 buffer_index, u64 offset, FramePixels const*, Gfx::DecodedImageFrame** out_frame);
+bool web_image_bitmap_create_frame_from_shared_pixels(DOM::RustFFI::HookException*, ReceivedImageBitmapSharedPixels*, u32 buffer_index, u64 offset, FramePixels const*, Gfx::DecodedImageFrame** out_frame);
 
 // NB: The Rust side names these values by their underlying values.
 static_assert(to_underlying(Gfx::BitmapFormat::BGRx8888) == 1);
@@ -200,23 +199,22 @@ void web_image_bitmap_frame_color_space(Gfx::DecodedImageFrame const* frame, Fra
     return Error::from_string_literal("Invalid ImageBitmap color space");
 }
 
-JSCompletion web_image_bitmap_create_frame(void* realm, FramePixels const* pixels, Gfx::DecodedImageFrame** out_frame)
+bool web_image_bitmap_create_frame(DOM::RustFFI::HookException* exception, FramePixels const* pixels, Gfx::DecodedImageFrame** out_frame)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto frame = [&]() -> WebIDL::ExceptionOr<Gfx::DecodedImageFrame> {
-        auto bitmap = TRY(bitmap_borrowing_bitmap_data(js_realm.vm(), static_cast<Gfx::BitmapFormat>(pixels->format), static_cast<Gfx::AlphaType>(pixels->alpha_type), pixels->width, pixels->height, pixels->pitch, { pixels->data, pixels->data_size }));
+        auto bitmap = TRY(bitmap_borrowing_bitmap_data(static_cast<Gfx::BitmapFormat>(pixels->format), static_cast<Gfx::AlphaType>(pixels->alpha_type), pixels->width, pixels->height, pixels->pitch, { pixels->data, pixels->data_size }));
         auto color_space = color_space_from(pixels->color_space);
         if (color_space.is_error())
-            return data_clone_error_from_serialization_error(js_realm, color_space.release_error());
+            return data_clone_error_from_serialization_error(color_space.release_error());
         auto frame = Gfx::DecodedImageFrame::create(*bitmap, color_space.release_value());
         if (frame.is_error())
-            return data_clone_error_from_serialization_error(js_realm, frame.release_error());
+            return data_clone_error_from_serialization_error(frame.release_error());
         return frame.release_value();
     }();
-    if (frame.is_exception())
-        return Bindings::completion_to_abi(js_realm, frame.release_error());
+    if (!DOM::completed_normally(*exception, frame))
+        return false;
     *out_frame = frame_to_hand_over(frame.release_value());
-    return Bindings::completion_to_abi(js_realm, JS::js_undefined());
+    return true;
 }
 
 // AD-HOC: Copies the pixels of the frame to the shared memory of a transfer, if there is room for them there, and
@@ -240,25 +238,24 @@ bool web_image_bitmap_copy_to_shared_pixels(ImageBitmapSharedPixels* shared_pixe
 // AD-HOC: A frame over the pixels at the offset of the shared memory of a transfer, as the transfer steps of
 //         Bindings/Rust/src/html/image_bitmap.rs place them there. The values of the bitmap and the color space are in
 //         the pixels, whose bytes are unused.
-JSCompletion web_image_bitmap_create_frame_from_shared_pixels(void* realm, ReceivedImageBitmapSharedPixels* received_shared_pixels, u32 buffer_index, u64 offset, FramePixels const* pixels, Gfx::DecodedImageFrame** out_frame)
+bool web_image_bitmap_create_frame_from_shared_pixels(DOM::RustFFI::HookException* exception, ReceivedImageBitmapSharedPixels* received_shared_pixels, u32 buffer_index, u64 offset, FramePixels const* pixels, Gfx::DecodedImageFrame** out_frame)
 {
-    auto& js_realm = *static_cast<JS::Realm*>(realm);
     auto frame = [&]() -> WebIDL::ExceptionOr<Gfx::DecodedImageFrame> {
         auto format = static_cast<Gfx::BitmapFormat>(pixels->format);
         auto alpha_type = static_cast<Gfx::AlphaType>(pixels->alpha_type);
         auto shared_pixels = TRY(shared_pixels_of_frame(received_shared_pixels, buffer_index, offset, format, alpha_type, pixels->width, pixels->height));
         auto color_space = color_space_from(pixels->color_space);
         if (color_space.is_error())
-            return data_clone_error_from_serialization_error(js_realm, color_space.release_error());
+            return data_clone_error_from_serialization_error(color_space.release_error());
         auto frame = Gfx::DecodedImageFrame::create_over_shared_memory(move(shared_pixels.shared_memory), shared_pixels.offset_of_pixels, { pixels->width, pixels->height }, format, alpha_type, color_space.release_value());
         if (frame.is_error())
-            return data_clone_error_from_serialization_error(js_realm, frame.release_error());
+            return data_clone_error_from_serialization_error(frame.release_error());
         return frame.release_value();
     }();
-    if (frame.is_exception())
-        return Bindings::completion_to_abi(js_realm, frame.release_error());
+    if (!DOM::completed_normally(*exception, frame))
+        return false;
     *out_frame = frame_to_hand_over(frame.release_value());
-    return Bindings::completion_to_abi(js_realm, JS::js_undefined());
+    return true;
 }
 }
 
@@ -274,7 +271,7 @@ GC::Ref<ImageBitmap> ImageBitmap::create(RefPtr<Gfx::Bitmap const> bitmap)
 
 GC::Ref<ImageBitmap> ImageBitmap::create(Optional<Gfx::DecodedImageFrame> frame)
 {
-    auto* image_bitmap = web_image_bitmap_create(JS::HostABI::vm_to_abi(JS::VM::the()), frame.has_value() ? &frame.value() : nullptr);
+    auto* image_bitmap = web_image_bitmap_create(frame.has_value() ? &frame.value() : nullptr);
     return GC::Ref { *static_cast<ImageBitmap*>(image_bitmap) };
 }
 

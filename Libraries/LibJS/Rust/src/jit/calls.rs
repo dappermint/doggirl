@@ -22,8 +22,8 @@ use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::bytecode::property_access::{
-    cached_property_slot_and_getter_validated, lookup_vm_keyed_cache_and_remember, record_validated_direct_getter,
-    remember_vm_cache_get,
+    cached_property_slot_and_getter_validated, get_cached_property_value, lookup_vm_keyed_cache_and_remember,
+    record_validated_direct_getter, remember_vm_cache_get,
 };
 use crate::gc::class::cast_ref;
 use crate::gc::root::MarkedVec;
@@ -1794,7 +1794,7 @@ fn try_read_direct_getter_inline(getter: &DirectGetterFunction, receiver: Gc<Obj
         if result_wrapper.is_null() {
             return None;
         }
-        if (&*result_wrapper).is_global_object() {
+        if (&*result_wrapper).has_global_object_flag() {
             return None;
         }
         Some(Value::from_object(Gc::from_non_null(NonNull::new_unchecked(
@@ -1935,7 +1935,8 @@ pub fn get_by_value_proxy_from_jit(
 
 /// The GetById slow path of JIT code, before the full one. Generic GetById nodes have no inline cache check, so this
 /// tries the property lookup cache first, like the interpreter's GetById does. Getters found there are called the way
-/// calls from JIT code call their callees. Returns nothing if the full slow path should run.
+/// calls from JIT code call their callees where they can be, and called as the full slow path calls them otherwise.
+/// Returns nothing if the full slow path should run.
 pub fn get_by_id_from_jit(
     vm: &Vm,
     pc: u32,
@@ -1993,8 +1994,19 @@ pub fn get_by_id_from_jit(
             Err(throw) => handle_asm_exception(vm, pc, throw.value()),
         });
     }
-    let function = as_ecmascript_function_object(getter)
-        .filter(|function| function.can_inline_call() && ecmascript_function_is_in_current_realm(vm, *function))?;
+    let Some(function) = as_ecmascript_function_object(getter)
+        .filter(|function| function.can_inline_call() && ecmascript_function_is_in_current_realm(vm, *function))
+    else {
+        // OPTIMIZATION: Other getters, like capturing native or cross-realm ones, are called here as well, rather than
+        //               by the full slow path after it has found the same accessor through the same cache again.
+        return Some(match get_cached_property_value(vm, value, values.base) {
+            Ok(result) => {
+                values.dst = result;
+                SlowPathControl::continue_at(pc + op::GetById::LENGTH)
+            }
+            Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        });
+    };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {
         frame,

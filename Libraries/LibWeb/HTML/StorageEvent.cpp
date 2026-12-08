@@ -5,8 +5,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/StorageEvent.h>
 
@@ -14,12 +12,12 @@ namespace Web::HTML {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/exports.rs.
-DOM::Event* web_rust_html_create_storage_event(JSVM*, void* realm);
+DOM::Event* web_rust_html_create_storage_event(HighResolutionTime::DOMHighResTimeStamp time_stamp);
 }
 
-GC::Ref<DOM::Event> create_storage_event(JS::Realm& realm)
+GC::Ref<DOM::Event> create_storage_event(HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
-    return *web_rust_html_create_storage_event(JS::HostABI::vm_to_abi(realm.vm()), &realm);
+    return *web_rust_html_create_storage_event(time_stamp);
 }
 
 }

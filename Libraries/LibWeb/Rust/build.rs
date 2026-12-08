@@ -9,6 +9,8 @@ use std::error::Error;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
+use ladybird_build_support::{generate_ffi_header, generate_ffi_header_strict};
+
 // Mirrors title_casify() in Meta/Utils/utils.py.
 fn title_casify(dashy_name: &str) -> String {
     dashy_name
@@ -83,7 +85,17 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
          }\n\n\
          pub(crate) const MEDIA_FEATURES: &[MediaFeatureMetadata] = &[\n",
     );
-    for (name, feature) in features {
+    let mut ids = String::from(
+        "\n/// The ID of each media feature, the index of its metadata in MEDIA_FEATURES.\n\
+         #[allow(dead_code, reason = \"a media feature may have no value in Rust yet\")]\n\
+         pub(crate) mod media_feature_id {\n",
+    );
+    for (id, (name, feature)) in features.iter().enumerate() {
+        writeln!(
+            ids,
+            "    pub(crate) const {}: usize = {id};",
+            name.trim_start_matches('-').replace('-', "_").to_ascii_uppercase()
+        )?;
         let allows_range = match feature["type"].as_str() {
             Some("discrete") => false,
             Some("range") => true,
@@ -158,6 +170,8 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
         )?;
     }
     output.push_str("];\n");
+    output.push_str(&ids);
+    output.push_str("}\n");
     std::fs::write(out_dir.join("media_features_generated.rs"), output)?;
     Ok(())
 }
@@ -186,6 +200,9 @@ fn generate_named_colors(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<
         };
         let (rgb, name) = entry.split_once(", \"").ok_or("malformed web_colors entry")?;
         let name = name.strip_suffix("\"sv },").ok_or("malformed web_colors name")?;
+        if !rgb.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("malformed web_colors color".into());
+        }
         let rgb = u32::from_str_radix(rgb, 16)?;
         colors.push((name, rgb));
     }
@@ -254,7 +271,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) enum DescriptorSyntax { Keyword(&'static str), Property(u16), ValueType(DescriptorValueType) }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub(crate) enum DescriptorValueType { CounterStyleSystem, CounterStyleAdditiveSymbols, CounterStyleName, CounterStyleNegative, CounterStylePad, CounterStyleRange, CropOrCross, FamilyName, FontSrcList, FontWeightAbsolutePair, Length, OptionalDeclarationValue, PageSize, PositivePercentage, String, Symbol, Symbols, UnicodeRangeTokens }\n\n\
+         pub(crate) enum DescriptorValueType { CounterStyleSystem, CounterStyleAdditiveSymbols, CounterStyleName, CounterStyleNegative, CounterStylePad, CounterStyleRange, CropOrCross, FamilyName, FontSrcList, FontWeightAbsolutePair, FontWidthPair, Length, OptionalDeclarationValue, PageSize, PositivePercentage, String, Symbol, Symbols, UnicodeRangeTokens }\n\n\
          pub(crate) struct DescriptorMetadata { pub id: u8, pub syntax: &'static [DescriptorSyntax], pub allow_arbitrary_substitution_functions: bool, pub allow_css_wide_keywords: bool }\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) struct DescriptorLonghand { pub descriptor_id: u8, pub property_id: u16, pub name: &'static str }\n\n\
@@ -290,6 +307,7 @@ fn generate_descriptor_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(
                         "<family-name>" => "FamilyName",
                         "<font-src-list>" => "FontSrcList",
                         "<font-weight-absolute>{1,2}" => "FontWeightAbsolutePair",
+                        "<'font-width'>{1,2}" => "FontWidthPair",
                         "<declaration-value>?" => "OptionalDeclarationValue",
                         "<length>" => "Length",
                         "<page-size>" => "PageSize",
@@ -2283,107 +2301,6 @@ fn generate_css_enums(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn
     Ok(())
 }
 
-// AK::Optional is not trivial for calls under every C++ ABI: Apple clang returns it through memory, where Rust
-// returns the matching #[repr(C)] struct in registers. Keep it out of extern "C" signatures; pass a plain
-// #[repr(C)] struct and convert it to an Optional on the C++ side.
-fn reject_optional_in_extern_c_signatures(header: &Path) {
-    let text = std::fs::read_to_string(header).unwrap_or_default();
-    for block in text.split("extern \"C\" {").skip(1) {
-        let (signatures, _) = block.split_once("}  // extern \"C\"").unwrap_or((block, ""));
-        if let Some(line) = signatures.lines().find(|line| line.contains("Optional<")) {
-            panic!(
-                "{}: AK::Optional in an extern \"C\" signature: {line}",
-                header.display()
-            );
-        }
-    }
-}
-
-/// Rejects a cell handle (GC::Ref, GC::Ptr or GC::Member) that a function signature or a callback takes or returns
-/// by value. These are classes, which MSVC returns through a hidden pointer and C does not, so only a raw pointer to a
-/// cell crosses between Rust and C++. A span of handles, a pointer to one and a field of a struct are only laid out.
-fn reject_cell_handles_in_signatures(header: &Path) {
-    let text = std::fs::read_to_string(header).unwrap_or_default();
-    for line in text.lines() {
-        let code = line.trim();
-        if code.starts_with("//") || (code.ends_with(';') && !code.contains(['(', ')'])) {
-            continue;
-        }
-        let mut rest = code;
-        while let Some(start) = ["GC::Ref<", "GC::Ptr<", "GC::Member<", "Span<"]
-            .iter()
-            .filter_map(|handle| rest.find(handle).map(|index| (index, handle.len())))
-            .min()
-        {
-            let (index, length) = start;
-            let is_span = rest[index..].starts_with("Span<");
-            let mut depth = 1;
-            let mut end = index + length;
-            for (offset, character) in rest[end..].char_indices() {
-                match character {
-                    '<' => depth += 1,
-                    '>' => depth -= 1,
-                    _ => {}
-                }
-                if depth == 0 {
-                    end += offset + 1;
-                    break;
-                }
-            }
-            assert!(
-                is_span || rest[end..].trim_start().starts_with('*'),
-                "{}: a cell handle by value in a signature: {line}",
-                header.display()
-            );
-            rest = &rest[end..];
-        }
-    }
-}
-
-/// Whether a header's sources failing to parse fails the build here, or is left for rustc to report.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SyntaxErrors {
-    LeaveToRustc,
-    Fail,
-}
-
-fn generate_ffi_header(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    write_ffi_header(config, sources, out_dir, header, SyntaxErrors::LeaveToRustc);
-}
-
-fn generate_ffi_header_strict(config: cbindgen::Config, sources: &[PathBuf], out_dir: &Path, header: &Path) {
-    write_ffi_header(config, sources, out_dir, header, SyntaxErrors::Fail);
-}
-
-fn write_ffi_header(
-    config: cbindgen::Config,
-    sources: &[PathBuf],
-    out_dir: &Path,
-    header: &Path,
-    syntax_errors: SyntaxErrors,
-) {
-    let builder = sources
-        .iter()
-        .fold(cbindgen::Builder::new().with_config(config), |builder, source| {
-            builder.with_src(source)
-        });
-    builder.generate().map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } if syntax_errors == SyntaxErrors::LeaveToRustc => {
-                // Do nothing, the build will fail later with a nicer error message when compiling with rustc
-            }
-            other => panic!("{other:?}"),
-        },
-        |bindings| {
-            let output_header = out_dir.join(header);
-            std::fs::create_dir_all(output_header.parent().unwrap()).unwrap();
-            bindings.write_to_file(&output_header);
-            reject_optional_in_extern_c_signatures(&output_header);
-            reject_cell_handles_in_signatures(&output_header);
-        },
-    );
-}
-
 fn expose_css_pixel_types_as_web_types(config: &mut cbindgen::Config) {
     for (rust_name, cpp_name) in [
         ("CssPixels", "Web::CSSPixels"),
@@ -3131,7 +3048,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "LibGC/Member.h".to_string(),
         "LibGC/Ptr.h".to_string(),
         "LibWeb/CSS/StyleEngineIdentifiers.h".to_string(),
-        "LibWeb/DOM/AttributeList.h".to_string(),
+        "LibWeb/DOM/ElementData.h".to_string(),
         "LibWeb/DOM/ClassNames.h".to_string(),
         "LibWeb/DOM/CppNodeFlags.h".to_string(),
         "LibWeb/DOM/NodeClassId.h".to_string(),
@@ -3141,7 +3058,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     dom_config.export.include = vec![
         "NodeCore".to_string(),
-        "ParentNodeCore".to_string(),
+        "TreeVersions".to_string(),
         "CharacterDataCore".to_string(),
         "TextCore".to_string(),
         "ProcessingInstructionCore".to_string(),
@@ -3184,11 +3101,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "EventListenerList".to_string(),
         "EventCore".to_string(),
         "EventHooks".to_string(),
-        "ConnectedInsertionFacts".to_string(),
         "InsertionKind".to_string(),
         "RangeCore".to_string(),
-        "NodeIteratorCore".to_string(),
-        "TreeWalkerCore".to_string(),
         "CollectionCore".to_string(),
         "CollectionNames".to_string(),
         "RootedNodeListCore".to_string(),
@@ -3248,21 +3162,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("QualifiedNameImpl", "Web::DOM::QualifiedName::Impl"),
         ("OptionalFlyStringField", "AK::Optional<AK::Utf16FlyString>"),
         ("ClassNamesField", "Web::DOM::ClassNames"),
-        ("AttributeListField", "Web::DOM::AttributeList"),
+        ("ElementDataField", "Web::DOM::ElementData"),
         ("StringField", "AK::Utf16String"),
         ("FlyStringField", "AK::Utf16FlyString"),
         ("MoveScope", "Web::DOM::MoveScope"),
         // NB: Rust hands the registry back to C++, which alone names it.
         ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
-        ("NodeIteratorCell", "Web::DOM::NodeIterator"),
-        ("TreeWalkerCell", "Web::DOM::TreeWalker"),
-        // NB: A struct C++ gets by value holds no GC::Ptr, and the GC plugin rejects a raw cell pointer field.
-        ("TraversedNode", "void*"),
         // NB: HTMLCollection and LiveNodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
         ("GCVisitor", "::GCVisitor"),
+        // NB: The declarations of an element's style attribute, which its data keeps, as the value parser header
+        //     declares them.
+        ("DeclarationBlock", "Web::CSS::Parser::ValueParserFFI::DeclarationBlock"),
     ] {
         dom_config.export.exclude.push(rust_name.to_string());
         dom_config
@@ -3280,13 +3193,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     //     the table above.
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
+        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }\nnamespace Web::CSS::Parser::ValueParserFFI { struct DeclarationBlock; }",
     );
     generate_ffi_header_strict(
         dom_config,
         &[
             manifest_dir.join("src/dom/element_core.rs"),
             manifest_dir.join("src/dom/element_objects.rs"),
+            manifest_dir.join("src/dom/element_interface.rs"),
+            manifest_dir.join("src/dom/html_serialization.rs"),
             manifest_dir.join("src/dom/element_kind_facts.rs"),
             manifest_dir.join("src/dom/element_steps.rs"),
             manifest_dir.join("src/dom/attr.rs"),
@@ -3327,11 +3242,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/id_map.rs"),
             manifest_dir.join("src/dom/adopt.rs"),
             manifest_dir.join("src/dom/collection.rs"),
-            manifest_dir.join("src/dom/traversal.rs"),
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
+            manifest_dir.join("src/dom/xpath.rs"),
+            manifest_dir.join("src/html/accessible_name.rs"),
+            manifest_dir.join("src/html/all_collection.rs"),
+            manifest_dir.join("src/html/location.rs"),
+            manifest_dir.join("src/html/named_properties.rs"),
             manifest_dir.join("src/html/aria_role.rs"),
+            manifest_dir.join("src/html/directionality.rs"),
+            manifest_dir.join("src/html/scroll_into_view.rs"),
+            manifest_dir.join("src/html/tokenized_features.rs"),
             manifest_dir.join("src/html/attr_associated.rs"),
             manifest_dir.join("src/html/button.rs"),
             manifest_dir.join("src/html/close_watcher.rs"),
@@ -3342,6 +3264,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/microsyntaxes.rs"),
             manifest_dir.join("src/html/text_directive.rs"),
             manifest_dir.join("src/html/data_list.rs"),
+            manifest_dir.join("src/html/details.rs"),
             manifest_dir.join("src/html/dialog.rs"),
             manifest_dir.join("src/html/focus.rs"),
             manifest_dir.join("src/html/form_controls.rs"),
@@ -3353,7 +3276,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/input_state.rs"),
             manifest_dir.join("src/html/hyperlink.rs"),
             manifest_dir.join("src/html/label.rs"),
+            manifest_dir.join("src/html/marquee.rs"),
             manifest_dir.join("src/html/media.rs"),
+            manifest_dir.join("src/html/media_data.rs"),
+            manifest_dir.join("src/html/script.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
@@ -3563,6 +3489,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/style_rule.rs"),
             manifest_dir.join("src/css/scope_selectors.rs"),
             manifest_dir.join("src/css/media_list.rs"),
+            manifest_dir.join("src/css/media_features.rs"),
             manifest_dir.join("src/css/inline_style_blocks.rs"),
             manifest_dir.join("src/css/counter_representation.rs"),
             manifest_dir.join("src/css/counter_style.rs"),
@@ -3890,10 +3817,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         Path::new("ComputedValuesRustFFI.h"),
     );
 
-    // Encoding-detection header - namespace Web::HTML::Parser, rust_detect_encoding only.
+    // Encoding-detection header - namespace Web::HTML::Parser.
     let mut html_config = base_config.clone();
     html_config.namespaces = Some(vec!["Web".to_string(), "HTML".to_string(), "Parser".to_string()]);
-    html_config.export.include = vec!["rust_detect_encoding".to_string()];
+    html_config.export.include = [
+        "rust_detect_encoding",
+        "rust_html_extract_character_encoding_from_meta_element",
+        "rust_html_get_an_xml_encoding",
+        "rust_html_prescan_for_utf16_xml_declaration",
+        "rust_html_run_prescan_byte_stream_algorithm",
+        "rust_html_run_bom_sniff",
+    ]
+    .map(String::from)
+    .to_vec();
 
     generate_ffi_header(
         html_config,

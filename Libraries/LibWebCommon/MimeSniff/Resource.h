@@ -30,10 +30,15 @@ struct SniffingConfiguration {
     bool no_sniff { false };
 };
 
+// https://mimesniff.spec.whatwg.org/#reading-the-resource-header
+static constexpr size_t MAXIMUM_RESOURCE_HEADER_SIZE = 1445;
+
 // https://mimesniff.spec.whatwg.org/#resource
 class WEBCOMMON_API Resource {
 public:
     static MimeType sniff(ReadonlyBytes data, SniffingConfiguration configuration = {});
+    // Returns nothing if the computed MIME type depends on the resource header.
+    static Optional<MimeType> sniff_without_resource_header(SniffingConfiguration);
 };
 
 }

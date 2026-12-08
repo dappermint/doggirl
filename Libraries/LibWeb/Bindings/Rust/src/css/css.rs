@@ -16,11 +16,11 @@ use libweb_rust::typed_om::{self, RegisteredSyntax, RetainedStyleValue};
 use super::css_rule::RuleText;
 use super::css_unit_value::CSSUnitValue;
 use super::highlight_registry::HighlightRegistry;
+use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{Ref, cell_from_abi};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 
 unsafe extern "C" {
-    fn web_css_realm_document(realm: *mut c_void) -> *mut c_void;
     fn web_css_namespace_highlight_registry(document: *mut c_void) -> *mut c_void;
     fn web_css_namespace_is_registered(document: *mut c_void, name: usize) -> bool;
     fn web_css_namespace_parse_initial_value_descriptor(document: *mut c_void, value: usize) -> *const c_void;
@@ -55,14 +55,69 @@ fn optional_style_value(pointer: *const c_void) -> Option<RetainedStyleValue> {
     (!pointer.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(pointer) })
 }
 
+/// https://drafts.csswg.org/cssom-view/#enumdef-scrollbehavior
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum ScrollBehavior {
+    Auto = 0,
+    Instant = 1,
+    Smooth = 2,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dictdef-scrolloptions
+pub(crate) struct ScrollOptions {
+    pub(crate) behavior: ScrollBehavior,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dictdef-scrolltooptions
+pub(crate) struct ScrollToOptions {
+    pub(crate) parent: ScrollOptions,
+    pub(crate) left: Option<f64>,
+    pub(crate) top: Option<f64>,
+}
+
+/// https://drafts.csswg.org/cssom-view/#enumdef-scrolllogicalposition
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum ScrollLogicalPosition {
+    Start = 0,
+    Center = 1,
+    End = 2,
+    Nearest = 3,
+}
+
+/// https://drafts.csswg.org/cssom-view/#enumdef-scrollintoviewcontainer
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum ScrollIntoViewContainer {
+    All = 0,
+    Nearest = 1,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dictdef-scrollintoviewoptions
+pub(crate) struct ScrollIntoViewOptions {
+    pub(crate) parent: ScrollOptions,
+    pub(crate) block: ScrollLogicalPosition,
+    pub(crate) container: ScrollIntoViewContainer,
+    pub(crate) inline: ScrollLogicalPosition,
+}
+
+/// https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
+pub(crate) struct CheckVisibilityOptions {
+    pub(crate) check_opacity: bool,
+    pub(crate) check_visibility_css: bool,
+    pub(crate) content_visibility_auto: bool,
+    pub(crate) opacity_property: bool,
+    pub(crate) visibility_property: bool,
+}
+
 // https://www.w3.org/TR/cssom-1/#namespacedef-css
 #[allow(clippy::upper_case_acronyms)]
 pub(crate) struct CSS;
 
 impl CSS {
     fn document(cx: &CallContext) -> *mut c_void {
-        // SAFETY: The realm is live.
-        unsafe { web_css_realm_document(cx.realm().as_ptr().cast()) }
+        realm_window_associated_document(cx.realm())
     }
 
     // https://www.w3.org/TR/cssom-1/#dom-css-escape

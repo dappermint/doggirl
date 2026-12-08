@@ -493,20 +493,13 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// The entries of the instruction's property cache if they all call the
     /// `part` of the same accessor property (at one offset of the receiver,
     /// or of one prototype) with the same raw native function, with the
-    /// target through which JIT code calls it (see `try_build_native_getter()`)
-    /// and any inlined frame bytes to reserve below the native frame.
+    /// target through which JIT code calls it (see `try_build_native_getter()`).
     fn native_accessor_entries(
         &self,
         cache: u32,
         base: Operand,
         part: AccessorPart,
-        inputs: &[Operand],
-    ) -> Option<(&'a [CacheEntry], NativeCallTarget, u32)> {
-        let inlined_frame_bytes = if self.function.is_virtual() {
-            self.inlined_frame_bytes_of_call(inputs)?
-        } else {
-            0
-        };
+    ) -> Option<(&'a [CacheEntry], NativeCallTarget)> {
         let entries = self
             .cache_entries(cache)
             .or_else(|| self.megamorphic_entries_for_known_shape(cache, base))?;
@@ -533,19 +526,48 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if !entries.iter().all(validated) {
             target.direct_getter = None;
         }
-        Some((entries, target, inlined_frame_bytes))
+        Some((entries, target))
+    }
+
+    /// For a native accessor call of the instruction being built, whose
+    /// operands `operands` are its `this` value and argument: 0 in the
+    /// compiled function, and in an inlined callee, the bytes of the frames
+    /// of the inlined calls it is in, which it runs without (see
+    /// `Op::CallDirect`). `None` if it cannot run without them.
+    ///
+    /// Those frames must all run in the compiled function's script (see
+    /// `inlined_frames_run_in_compiled_function_script()`). The legacy
+    /// `arguments` of those that have them come from their frame states, so
+    /// the operands must all be values.
+    fn native_accessor_inlined_frame_bytes(&self, operands: &[Operand]) -> Option<u32> {
+        let Some(call) = self.function.inline.as_ref() else {
+            return Some(0);
+        };
+        // NB: The runtime links the frames of the inlined calls to the
+        //     accessor's frame at a `GetById`, `GetLength` or `PutById` only.
+        let instruction = &self.function.instructions[self.function.instruction_index].instruction;
+        if !matches!(
+            instruction,
+            Instruction::GetById { .. } | Instruction::GetLength { .. } | Instruction::PutById { .. }
+        ) || operands.iter().any(|operand| self.holds_virtual_arguments(*operand))
+            || !self.inlined_frames_run_in_compiled_function_script()
+        {
+            return None;
+        }
+        u32::try_from(call.frame_bytes).ok().filter(|bytes| *bytes != 0)
     }
 
     /// A `CallNativeAccessor` node calling the `part` of an accessor, the
     /// raw native function `target`, with `inputs`, whose frame state resumes
-    /// after the instruction with its result in `dst`.
+    /// after the instruction with its result in `dst`, without the frames of
+    /// `inlined_frame_bytes` of the inlined calls it is in.
     fn emit_native_accessor_call(
         &mut self,
         part: AccessorPart,
         target: NativeCallTarget,
-        inlined_frame_bytes: u32,
         inputs: &[NodeId],
         dst: u32,
+        inlined_frame_bytes: u32,
     ) -> NodeId {
         let argument_count = inputs.len() as u64 - 1;
         let slots_offset = u64::from(self.runtime.offsets.execution_context_slots);
@@ -578,15 +600,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         base: Operand,
         cache: u32,
     ) -> Result<bool, CompileFailure> {
-        let Some((entries, target, inlined_frame_bytes)) =
-            self.native_accessor_entries(cache, base, AccessorPart::Getter, &[base])
-        else {
+        let Some((entries, target)) = self.native_accessor_entries(cache, base, AccessorPart::Getter) else {
+            return Ok(false);
+        };
+        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base]) else {
             return Ok(false);
         };
         let (object, getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
         debug_assert!(getter.is_none(), "all entries have the same checked getter");
         let value =
-            self.emit_native_accessor_call(AccessorPart::Getter, target, inlined_frame_bytes, &[object], dst.raw());
+            self.emit_native_accessor_call(AccessorPart::Getter, target, &[object], dst.raw(), inlined_frame_bytes);
         self.write(dst, value)?;
         Ok(true)
     }
@@ -600,9 +623,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         src: Operand,
         cache: u32,
     ) -> Result<bool, CompileFailure> {
-        let Some((entries, target, inlined_frame_bytes)) =
-            self.native_accessor_entries(cache, base, AccessorPart::Setter, &[base, src])
-        else {
+        let Some((entries, target)) = self.native_accessor_entries(cache, base, AccessorPart::Setter) else {
+            return Ok(false);
+        };
+        let Some(inlined_frame_bytes) = self.native_accessor_inlined_frame_bytes(&[base, src]) else {
             return Ok(false);
         };
         let value = self.read(src)?;
@@ -611,9 +635,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.emit_native_accessor_call(
             AccessorPart::Setter,
             target,
-            inlined_frame_bytes,
             &[object, value],
             Operand::INVALID,
+            inlined_frame_bytes,
         );
         Ok(true)
     }

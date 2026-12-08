@@ -12,6 +12,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Stream.h>
 #include <LibCore/Export.h>
+#include <LibCore/Handle.h>
 #include <sys/stat.h>
 
 #ifdef AK_OS_WINDOWS
@@ -50,14 +51,16 @@ public:
     };
 
     static ErrorOr<NonnullOwnPtr<File>> open(StringView filename, OpenMode, mode_t = 0644);
-    static ErrorOr<NonnullOwnPtr<File>> adopt_fd(int fd, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
+    static ErrorOr<NonnullOwnPtr<File>> adopt_handle(Handle, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
 
 #if !defined(AK_OS_WINDOWS)
+    static ErrorOr<NonnullOwnPtr<File>> adopt_fd(int fd, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
     static ErrorOr<NonnullOwnPtr<File>> open_regular_file_or_directory(StringView canonical_path);
 #endif
 
     static ErrorOr<NonnullOwnPtr<File>> standard_input();
     static ErrorOr<NonnullOwnPtr<File>> standard_output();
+    static ErrorOr<NonnullOwnPtr<File>> standard_error();
     File(File&& other) { operator=(move(other)); }
 
     File& operator=(File&& other)
@@ -66,7 +69,8 @@ public:
             return *this;
 
         m_mode = exchange(other.m_mode, OpenMode::NotOpen);
-        m_fd = exchange(other.m_fd, -1);
+        (void)m_handle.release();
+        m_handle = move(other.m_handle);
         m_last_read_was_eof = exchange(other.m_last_read_was_eof, false);
         return *this;
     }
@@ -83,10 +87,14 @@ public:
 
     ErrorOr<struct stat> stat() const;
 
+    ErrorOr<bool> try_lock_until_closed();
+
     static ErrorOr<struct stat> stat(StringView path);
-    static ErrorOr<struct stat> fstat(int fd);
+    static ErrorOr<struct stat> fstat(Handle const&);
 
 #if !defined(AK_OS_WINDOWS)
+    static ErrorOr<struct stat> fstat(int fd);
+
     // Sets the blocking mode of the file. If blocking mode is disabled, reads
     // will fail with EAGAIN when there's no data available to read, and writes
     // will fail with EAGAIN when the data cannot be written without blocking
@@ -95,21 +103,25 @@ public:
     ErrorOr<void> set_blocking(bool enabled);
 #endif
 
+    Handle const& handle() const { return m_handle; }
+    [[nodiscard]] Handle leak_handle() { return move(m_handle); }
+
+#if !defined(AK_OS_WINDOWS)
     int leak_fd()
     {
         m_should_close_file_descriptor = ShouldCloseFileDescriptor::No;
-        return m_fd;
+        return fd();
     }
 
-    int fd() const
-    {
-        return m_fd;
-    }
+    int fd() const;
+#endif
 
     virtual ~File() override
     {
         if (m_should_close_file_descriptor == ShouldCloseFileDescriptor::Yes)
             close();
+        else
+            (void)m_handle.release();
     }
 
 #if !defined(AK_OS_WINDOWS)
@@ -127,7 +139,10 @@ private:
     ErrorOr<void> open_path(StringView filename, mode_t);
 
     OpenMode m_mode { OpenMode::NotOpen };
-    int m_fd { -1 };
+    Handle m_handle;
+#if defined(AK_OS_WINDOWS)
+    Handle m_overlapped_read_event;
+#endif
     bool m_last_read_was_eof { false };
     ShouldCloseFileDescriptor m_should_close_file_descriptor { ShouldCloseFileDescriptor::Yes };
 

@@ -16,7 +16,79 @@ namespace IPC {
 
 File File::adopt_file(NonnullOwnPtr<Core::File> file)
 {
-    return File(file->leak_fd());
+    return adopt_handle(file->leak_handle());
+}
+
+#if defined(AK_OS_WINDOWS)
+
+File File::adopt_handle(Core::Handle handle)
+{
+    return File(Attachment::from_handle(move(handle)));
+}
+
+File File::adopt_socket(Core::SocketHandle socket)
+{
+    return File(Attachment::from_socket(move(socket)));
+}
+
+File File::adopt_attachment(Attachment attachment)
+{
+    return File(move(attachment));
+}
+
+File::File(Attachment attachment)
+    : m_attachment(move(attachment))
+{
+}
+
+File::File(File&& other)
+    : m_attachment(move(other.m_attachment))
+{
+}
+
+File& File::operator=(File&& other)
+{
+    if (this != &other)
+        m_attachment = move(other.m_attachment);
+    return *this;
+}
+
+File::~File() = default;
+
+ErrorOr<File> File::clone() const
+{
+    return File(TRY(m_attachment.duplicate()));
+}
+
+Core::Handle File::take_handle() const
+{
+    return m_attachment.release_handle();
+}
+
+Attachment File::take_attachment() const
+{
+    return move(m_attachment);
+}
+
+template<>
+ErrorOr<File> decode(Decoder& decoder)
+{
+    auto attachment = TRY(decoder.attachments().try_dequeue());
+    if (!attachment.is_valid())
+        return Error::from_string_literal("Failed to obtain a handle from attachment");
+    return File::adopt_attachment(move(attachment));
+}
+
+#else
+
+File File::adopt_handle(Core::Handle handle)
+{
+    return File(handle.release());
+}
+
+File File::adopt_socket(Core::SocketHandle socket)
+{
+    return File(socket.release());
 }
 
 File File::adopt_fd(int fd)
@@ -56,6 +128,26 @@ File::~File()
         (void)Core::System::close(m_fd);
 }
 
+ErrorOr<File> File::clone() const
+{
+    return clone_fd(m_fd);
+}
+
+int File::fd() const
+{
+    return m_fd;
+}
+
+int File::take_fd() const
+{
+    return exchange(m_fd, -1);
+}
+
+Core::Handle File::take_handle() const
+{
+    return Core::Handle::adopt(take_fd());
+}
+
 template<>
 ErrorOr<File> decode(Decoder& decoder)
 {
@@ -63,10 +155,10 @@ ErrorOr<File> decode(Decoder& decoder)
     int fd = attachment.to_fd();
     if (fd < 0)
         return Error::from_string_literal("Failed to obtain fd from attachment");
-#ifndef AK_OS_WINDOWS
     TRY(Core::System::set_close_on_exec(fd, true));
-#endif
     return File::adopt_fd(fd);
 }
+
+#endif
 
 }

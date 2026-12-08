@@ -27,26 +27,6 @@ CanonicalDocumentState::CanonicalDocumentState(Web::HTML::CrossProcessId id)
 
 CanonicalDocumentState::~CanonicalDocumentState() = default;
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
-void CanonicalDocumentState::save_the_state_of_the_populated_document()
-{
-    // 7. If entry's document state's document is not null, then:
-    if (!populated_document.has_value())
-        return;
-    auto const& document = *populated_document->document;
-
-    // 1. Set entry's document state's ever populated to true.
-    ever_populated = true;
-
-    // 2. If saveExtraDocumentState is true:
-    // NB: It is false for a document created for inline content in place of the response.
-    if (populated_document->inline_content_origin.has_value() && document.origin().is_same_origin(*populated_document->inline_content_origin))
-        return;
-
-    // 1. Set entry's document state's origin to document's origin.
-    origin = document.origin();
-}
-
 Web::HTML::SessionHistoryDocumentStateDescriptor CanonicalDocumentState::descriptor() const
 {
     Vector<Web::HTML::SessionHistoryNestedHistoryDescriptor> nested_history_descriptors;
@@ -180,18 +160,6 @@ ErrorOr<NonnullRefPtr<CanonicalSessionHistoryEntry>> CanonicalSessionHistoryEntr
     auto entry = create_entry_from_descriptor(descriptor, document_states, update_document_state);
     TRY(reject_document_state_cycle(*entry->document_state, document_states));
     return entry;
-}
-
-// The entry's document state is updated when the descriptor names it, and replaced otherwise.
-ErrorOr<void> CanonicalSessionHistoryEntry::update_from_descriptor(Web::HTML::SessionHistoryEntryDescriptor const& descriptor)
-{
-    DocumentStates document_states;
-    document_states.set(document_state->id, document_state);
-    auto updated_document_state = document_state_from_descriptor(descriptor.document_state, document_states, UpdateDocumentState::Yes);
-    TRY(reject_document_state_cycle(*updated_document_state, document_states));
-    document_state = move(updated_document_state);
-    set_entry_fields_from_descriptor(*this, descriptor);
-    return {};
 }
 
 NonnullRefPtr<CanonicalSessionHistoryEntry> CanonicalSessionHistoryEntry::create(NonnullRefPtr<CanonicalDocumentState> document_state)

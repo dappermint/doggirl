@@ -53,17 +53,12 @@ void RTCRtpSender::set_ssrc(u32 ssrc)
 
 RTCRtpSender::~RTCRtpSender() = default;
 
-JS::Realm& RTCRtpSender::relevant_realm() const
-{
-    return m_connection->relevant_realm();
-}
-
-void RTCRtpSender::visit_edges(JS::Cell::Visitor& visitor)
+void RTCRtpSender::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_connection);
     visitor.visit(m_track);
-    visitor.visit(m_transform);
+    m_transform.visit([](Empty) { }, [&](auto const& transform) { visitor.visit(transform); });
 }
 
 void RTCRtpSender::set_track(GC::Ptr<MediaCapture::MediaStreamTrack> track)
@@ -74,13 +69,7 @@ void RTCRtpSender::set_track(GC::Ptr<MediaCapture::MediaStreamTrack> track)
 
 RTCRtpSenderTransform RTCRtpSender::transform() const
 {
-    if (!m_transform)
-        return Empty {};
-    if (auto* script_transform = as_if<RTCRtpScriptTransform>(*m_transform))
-        return GC::Ref { *script_transform };
-    if (auto* sframe_transform = as_if<RTCSFrameSenderTransform>(*m_transform))
-        return GC::Ref { *sframe_transform };
-    return Empty {};
+    return m_transform;
 }
 
 // https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-getcapabilities
@@ -91,9 +80,9 @@ Optional<RTCRtpCapabilities> RTCRtpSender::get_capabilities(Utf16View kind)
 
 GC::Ptr<RTCRtpScriptTransform> RTCRtpSender::script_transform()
 {
-    if (!m_transform)
-        return nullptr;
-    return as_if<RTCRtpScriptTransform>(*m_transform);
+    if (auto* script_transform = m_transform.get_pointer<GC::Ref<RTCRtpScriptTransform>>())
+        return *script_transform;
+    return nullptr;
 }
 
 // https://w3c.github.io/webrtc-encoded-transform/#dom-rtcrtpsender-transform
@@ -106,39 +95,35 @@ WebIDL::ExceptionOr<void> RTCRtpSender::set_transform(RTCRtpSenderTransform valu
     if (new_script_transform)
         (*new_script_transform)->set_has_owner();
 
-    if (auto* old_script_transform = m_transform ? as_if<RTCRtpScriptTransform>(*m_transform) : nullptr)
-        old_script_transform->detach();
-    m_transform = value.visit(
-        [](Empty) -> GC::Ptr<Bindings::Wrappable> { return nullptr; },
-        [](GC::Ref<RTCSFrameSenderTransform> const& t) -> GC::Ptr<Bindings::Wrappable> { return t.ptr(); },
-        [](GC::Ref<RTCRtpScriptTransform> const& t) -> GC::Ptr<Bindings::Wrappable> { return t.ptr(); });
-    dbgln_if(WEBRTC_DEBUG, "RTCRtpSender::set_transform: transform set={}", m_transform != nullptr);
+    if (auto* old_script_transform = m_transform.get_pointer<GC::Ref<RTCRtpScriptTransform>>())
+        (*old_script_transform)->detach();
+    m_transform = move(value);
+    dbgln_if(WEBRTC_DEBUG, "RTCRtpSender::set_transform: transform set={}", !m_transform.has<Empty>());
     m_connection->on_sender_transform_changed(*this);
     return {};
 }
 
 GC::Ref<WebIDL::Promise> RTCRtpSender::replace_track(GC::Ptr<MediaCapture::MediaStreamTrack> with_track)
 {
-    auto& realm = relevant_realm();
-    auto promise = WebIDL::create_promise(realm);
+    auto promise = WebIDL::create_promise_for(m_connection->relevant_settings_object());
     if (m_connection->is_closed()) {
-        WebIDL::reject_promise(realm, promise, WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16));
+        WebIDL::reject_promise(m_connection->relevant_settings_object(), promise, WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16));
         return promise;
     }
     for (auto const& transceiver : m_connection->get_transceivers()) {
         if (transceiver->sender().ptr() != this)
             continue;
         if (transceiver->is_stopping() || transceiver->is_stopped()) {
-            WebIDL::reject_promise(realm, promise, WebIDL::InvalidStateError::create("Transceiver is stopped"_utf16));
+            WebIDL::reject_promise(m_connection->relevant_settings_object(), promise, WebIDL::InvalidStateError::create("Transceiver is stopped"_utf16));
             return promise;
         }
         if (with_track && with_track->track_kind() != transceiver->receiver()->track()->track_kind()) {
-            WebIDL::reject_promise_with_exception(realm, promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Replacement track has a different kind"_utf16 });
+            WebIDL::reject_promise_with_exception(m_connection->relevant_settings_object(), promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Replacement track has a different kind"_utf16 });
             return promise;
         }
     }
     set_track(with_track);
-    WebIDL::resolve_promise(realm, promise, JS::js_undefined());
+    WebIDL::resolve_promise(promise);
     return promise;
 }
 
@@ -159,22 +144,21 @@ GC::Ref<WebIDL::Promise> RTCRtpSender::set_parameters(RTCRtpSendParameters const
     // FIXME: 6. Validate parameters by running the setParameters validation steps.
 
     // 7. Let p be a new promise.
-    auto p = WebIDL::create_promise(relevant_realm());
+    auto p = WebIDL::create_promise_for(m_connection->relevant_settings_object());
 
     // 8. In parallel, configure the media stack to use parameters to transmit sender.[[SenderTrack]].
     //    FIXME: actually wire `parameters` into the media stack (bitrate caps, encoding rid, etc).
     HTML::queue_a_task(HTML::Task::Source::Networking, nullptr, nullptr, GC::create_function(heap(), GC::captures(*this, p, parameters), [](auto& self, auto& p, auto& parameters) {
         // Promise resolution calls into JS and needs a running execution context on the VM stack; tasks don't
         // come with one by default.
-        auto& realm = self.relevant_realm();
-        HTML::TemporaryExecutionContext context(realm);
+        HTML::TemporaryExecutionContext context(self.m_connection->relevant_settings_object());
         // 8.1. If the media stack is successfully configured with parameters, queue a task to run the following steps:
         //   8.1.1. Set sender.[[LastReturnedParameters]] to null.
         self.m_last_returned_parameters = {};
         //   8.1.2. Set sender.[[SendEncodings]] to parameters.encodings.
         self.m_send_encodings = parameters.encodings;
         //   8.1.3. Resolve p with undefined.
-        WebIDL::resolve_promise(realm, p, JS::js_undefined());
+        WebIDL::resolve_promise(p);
         // 8.2. If any error occurred while configuring the media stack, queue a task to run the following steps:
         //   8.2.1. If an error occurred due to hardware resources not being available, reject p with a newly
         //          created RTCError whose errorDetail is set to "hardware-encoder-not-available" and abort
@@ -231,6 +215,17 @@ RTCRtpSendParameters RTCRtpSender::get_parameters()
 
     // 6. Return result.
     return result;
+}
+
+extern "C" {
+
+// Called by the Rust bindings of RTCRtpSender, see Bindings/Rust/src/web_rtc/rtc_rtp_sender.rs.
+WEB_API MediaCapture::MediaStreamTrack* web_rtc_rtp_sender_track(RTCRtpSender const*);
+
+MediaCapture::MediaStreamTrack* web_rtc_rtp_sender_track(RTCRtpSender const* sender)
+{
+    return sender->track().ptr();
+}
 }
 
 }

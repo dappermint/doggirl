@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <LibJS/Forward.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/Export.h>
@@ -22,7 +21,6 @@ class WEB_API DocumentFragment
 
 public:
     [[nodiscard]] static GC::Ref<DocumentFragment> create(Document&);
-    [[nodiscard]] static GC::Ref<DocumentFragment> create_for_constructor(JS::Object&);
 
     virtual Utf16FlyString node_name() const override { return "#document-fragment"_utf16_fly_string; }
 
@@ -31,12 +29,20 @@ public:
 
     void set_host(Element*);
 
+    // The version counters of the tree the fragment heads, see Node::dom_tree_version().
+    RustFFI::TreeVersions const& tree_versions() const { return m_tree_versions; }
+
 protected:
     explicit DocumentFragment(VtableProbe);
     explicit DocumentFragment(RustMadePrefix);
     virtual ~DocumentFragment() override = default;
 
-    // NB: In a union, so that DocumentFragment(RustMadePrefix) can leave it as libweb_rust made it.
+    // NB: In unions, so that DocumentFragment(RustMadePrefix) can leave them as libweb_rust made them.
+    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the tree rooted here, whose
+    // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
+    union {
+        RustFFI::TreeVersions m_tree_versions;
+    };
     union {
         RustFFI::DocumentFragmentCore m_document_fragment_core;
     };

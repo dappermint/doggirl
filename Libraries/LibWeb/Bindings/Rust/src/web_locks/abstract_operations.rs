@@ -10,22 +10,18 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::callback::PromiseCallbackFunction;
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::storage_api::storage_key::obtain_a_storage_key;
 use crate::web_locks::agent;
 use crate::web_locks::lock_table::{self, LockManagerKey};
 
 unsafe extern "C" {
-    fn web_locks_queue_task(
-        realm: *mut c_void,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    );
+    fn web_locks_queue_task(settings_object: *mut c_void, cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
     fn web_locks_queue_callback_task(
         callback: *mut c_void,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        steps: unsafe extern "C" fn(*mut c_void),
     );
 }
 
@@ -51,8 +47,9 @@ pub(crate) fn queue_web_locks_task<C: Trace + Clone + 'static>(
     steps: fn(&Vm, C),
 ) {
     let cell = pending_steps(vm, captures, steps);
-    // SAFETY: LibWeb retains the realm and the traced captures until the task runs.
-    unsafe { web_locks_queue_task(realm.as_ptr().cast(), cell, run_pending_steps) };
+    let settings_object = settings_object_of_realm(vm, realm);
+    // SAFETY: LibWeb retains the settings object and the traced captures until the task runs.
+    unsafe { web_locks_queue_task(settings_object.as_ptr(), cell, run_pending_steps) };
 }
 
 pub(crate) fn queue_web_locks_callback_task<C: Trace + Clone + 'static>(
@@ -84,10 +81,8 @@ pub extern "C" fn web_rust_web_locks_terminate_remaining_locks_and_requests_of_a
 ///
 /// `environment` must be a live environment settings object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(
-    vm: &Vm,
-    environment: *mut c_void,
-) {
+pub unsafe extern "C" fn web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(environment: *mut c_void) {
+    let vm = Vm::of_this_thread();
     // NB: An agent that never used Web Locks has nothing in the lock table.
     if !agent::has_agent_id() {
         return;

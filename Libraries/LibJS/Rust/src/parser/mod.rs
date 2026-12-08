@@ -49,6 +49,7 @@ use columns::FunctionIndexBuilder;
 use columns::function_flag;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
 pub(crate) use enclosing::EnclosingCode;
@@ -143,6 +144,9 @@ pub struct ScriptData {
     is_builtin_script: AtomicBool,
     /// The bytes of the code kept so far, for [`ScriptData::memory_size()`].
     retained_code_size: AtomicUsize,
+    /// What the JIT hints of the functions of this source are found by (see `jit_hints::script_key()`), or 0 if the
+    /// embedder gave the source no partition and content to key them by, and its functions have no hints.
+    jit_hint_key: AtomicU64,
 }
 
 /// Checks a regular expression literal with the regex engine of the runtime, for the parser (see `ValidateRegex`).
@@ -190,6 +194,16 @@ impl ScriptData {
     pub(crate) fn set_retains_compiled_functions(&self, retains_compiled_functions: bool) {
         self.retains_compiled_functions
             .store(retains_compiled_functions, Ordering::Relaxed);
+    }
+
+    /// What the JIT hints of the functions of this source are found by (see `jit_hints::function_key()`), or 0 if they
+    /// have none.
+    pub fn jit_hint_key(&self) -> u64 {
+        self.jit_hint_key.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_jit_hint_key(&self, key: u64) {
+        self.jit_hint_key.store(key, Ordering::Relaxed);
     }
 
     /// The bytes of this source and of the tables that compile jobs read, and of the code kept for its functions so far.
@@ -666,6 +680,7 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         retains_compiled_functions: AtomicBool::new(false),
         is_builtin_script: AtomicBool::new(false),
         retained_code_size: AtomicUsize::new(0),
+        jit_hint_key: AtomicU64::new(0),
     });
     let view = TreeView {
         ast: parser.ast.into_columns(),

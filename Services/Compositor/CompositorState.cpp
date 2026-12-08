@@ -65,6 +65,17 @@ CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_co
     : m_skia_backend_context(move(skia_backend_context))
     , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, gpu_backend(m_skia_backend_context)))
 {
+#ifdef USE_DIRECTX
+    if (m_skia_backend_context) {
+        auto fence = Direct3DCompletionFence::create(m_skia_backend_context->direct3d_context(), [this] {
+            check_gpu_completions();
+        });
+        if (fence.is_error())
+            dbgln("Compositor: Polling for finished GPU work, as there is no fence to tell of it: {}", fence.error());
+        else
+            m_gpu_completion_fence = fence.release_value();
+    }
+#endif
 }
 
 RustFFI::GpuBackend CompositorState::gpu_backend([[maybe_unused]] RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
@@ -118,6 +129,9 @@ CompositorState::PresentedContext::PresentedContext(ConnectionFromWebContent& we
 
 CompositorState::~CompositorState()
 {
+#ifdef USE_DIRECTX
+    m_gpu_completion_fence = nullptr;
+#endif
     if (m_gpu_completion_timer) {
         m_gpu_completion_timer->on_timeout = {};
         m_gpu_completion_timer->stop();
@@ -928,7 +942,7 @@ CompositorState::PresentedContext& CompositorState::presented_context(Web::Compo
     return *context;
 }
 
-Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text)
+Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
 {
     auto& context = presented_context(context_id);
     auto& raster_targets = context.raster_targets;
@@ -937,7 +951,7 @@ Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::Comp
     auto& player = *m_display_list_players[m_painting_depth++];
     switch (resources) {
     case RustFFI::PaintingResources::Page:
-        return player.begin_painting(surface, raster_targets.fonts(), &raster_targets.image_frames(), raster_targets.raster_cache(), &raster_targets.canvas_surfaces(), [this, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); }, allows_lcd_text);
+        return player.begin_painting(surface, raster_targets.fonts(), &raster_targets.image_frames(), raster_targets.raster_cache(), &raster_targets.canvas_surfaces(), [this, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); }, allows_lcd_text, gain_map_headroom);
     case RustFFI::PaintingResources::Overlays:
         return player.begin_painting(surface, raster_targets.overlay_fonts(), nullptr, raster_targets.overlay_raster_cache(), nullptr, nullptr);
     }
@@ -1224,30 +1238,44 @@ void CompositorState::report_live_content(Web::CompositorContextId context_id, R
         RustFFI::FfiCppObject frame_object {};
         void* frame_surface = nullptr;
         RustFFI::FfiVideoColorMetadata frame_color {};
+        Optional<Gfx::AlphaType> frame_alpha_type;
+        // The window server shows one surface, so it cannot show a frame whose alpha is in another.
+        auto frame_has_surface = frame && frame->surface() && !frame->attached_alpha().has_value();
         if (frame) {
             frame_object.object = make<VideoFrameForRust>(*frame).leak_ptr();
             frame_object.destroy = [](void* object) { delete static_cast<VideoFrameForRust*>(object); };
 #ifdef AK_OS_MACOS
             // The frame holds its surface, so the IOSurface lives as long as the frame.
-            if (auto surface = frame->surface())
-                frame_surface = surface->io_surface().core_foundation_pointer();
+            if (frame_has_surface)
+                frame_surface = frame->surface()->io_surface().core_foundation_pointer();
 #endif
             frame_color = ffi_video_color_metadata_of(frame->color_metadata());
+            frame_alpha_type = frame->alpha_type();
         }
         video_sinks.unchecked_append({
             .handle = handle.value(),
             .frame_id = frame ? frame->id() : 0,
-            .frame_has_surface = frame && frame->surface(),
+            .frame_has_surface = frame_has_surface,
             .frame = frame_object,
             .frame_surface = frame_surface,
             .frame_visible_size = frame ? frame->size().to_type<int>() : Gfx::IntSize {},
             .frame_color = frame_color,
+            .frame_has_alpha = frame_alpha_type.has_value(),
+            .frame_alpha_is_premultiplied = frame_alpha_type == Gfx::AlphaType::Premultiplied,
         });
     }
     Vector<RustFFI::FfiImageFrameContent> image_frames;
     raster_targets.image_frames().for_each([&](auto id, auto const& image_frame) {
-        if (auto pixel_generation = image_frame.generation_of_replaced_pixels(); pixel_generation.has_value())
-            image_frames.append({ .id = id.value(), .pixel_generation = *pixel_generation });
+        auto pixel_generation = image_frame.generation_of_replaced_pixels();
+        auto const* gain_map = image_frame.frame().gain_map();
+        bool has_gain_map = gain_map && gain_map->metadata.base_hdr_headroom < gain_map->metadata.alternate_hdr_headroom;
+        if (pixel_generation.has_value() || has_gain_map) {
+            image_frames.append({
+                .id = id.value(),
+                .pixel_generation = pixel_generation.value_or(NumericLimits<u64>::max()),
+                .gain_map_headroom = has_gain_map ? AK::exp2(gain_map->metadata.alternate_hdr_headroom) : 1.f,
+            });
+        }
     });
 
     RustFFI::FfiLiveContent content {
@@ -1327,7 +1355,8 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     else
         did_finish();
     m_frame_being_submitted = {};
-    schedule_gpu_completion_check();
+    if (m_frame_submitted_with_no_gpu_work_in_flight != token)
+        schedule_gpu_completion_check();
     return token;
 }
 
@@ -1388,6 +1417,12 @@ void CompositorState::schedule_gpu_completion_check()
 {
     if (!m_skia_backend_context || m_gpu_work_in_flight.is_empty())
         return;
+#ifdef USE_DIRECTX
+    if (m_gpu_completion_fence) {
+        m_gpu_completion_fence->signal_once_submitted_work_completes();
+        return;
+    }
+#endif
     if (!m_gpu_completion_timer) {
         m_gpu_completion_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(gpu_completion_check_interval_ms), [this] {
             check_gpu_completions();
@@ -1437,8 +1472,9 @@ struct ConvertedPixelsForRust {
 
 // NB: `ExportFormat` of libcompositing_rust lists the formats in this order.
 static_assert(to_underlying(Gfx::ExportFormat::Luminance8) == 0);
-static_assert(to_underlying(Gfx::ExportFormat::RGBA8888) == 7);
-static_assert(to_underlying(Gfx::ExportFormat::RGBA32F) == 12);
+static_assert(to_underlying(Gfx::ExportFormat::Red8) == 3);
+static_assert(to_underlying(Gfx::ExportFormat::RGBA8888) == 9);
+static_assert(to_underlying(Gfx::ExportFormat::RGBA32F) == 16);
 
 struct SharedMemoryMapping {
     AK_ALLOC_WITH_KMALLOC;
@@ -1531,12 +1567,12 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
     using Context = Web::CompositorContextId;
     return {
         .host = &state,
-        .create_surface = [](void* host, Gfx::IntSize size, Gfx::PaintingSurface const* like, bool inherits_lcd_text) -> Gfx::PaintingSurface const* {
+        .create_surface = [](void* host, Gfx::IntSize size, Gfx::PaintingSurface const* like, bool inherits_lcd_text, RustFFI::PixelRange pixel_range) -> Gfx::PaintingSurface const* {
             auto skia_backend_context = like ? like->skia_backend_context() : state_of(host).m_skia_backend_context;
             auto text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::Grayscale;
             if (inherits_lcd_text && like && canvas_of(like).getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry)
                 text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::LCD;
-            auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing);
+            auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing, static_cast<Gfx::PixelRange>(pixel_range));
             if (surface.is_error())
                 return nullptr;
             return &surface.release_value().leak_ref();
@@ -1557,16 +1593,21 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             Gfx::draw_tile_image_rect(canvas_of(target), *image, Gfx::to_skia_rect(source_rect), Gfx::to_skia_rect(target_rect), sampling == RustFFI::SurfaceSampling::Linear, paint);
             return true; },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
-        .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text); },
+        .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* host) { state_of(host).end_painting(); },
         .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
         .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
         .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },
-        .create_presentable_surface = [](void*, Gfx::IntSize size, Gfx::PaintingSurface const* like) -> PresentableSurface const* {
-            auto surface = PresentableSurfacePool::create_surface(size, like->skia_backend_context());
+        .create_presentable_surface = [](void*, Gfx::IntSize size, Gfx::PaintingSurface const* like, RustFFI::PixelRange pixel_range) -> PresentableSurface const* {
+            auto surface = PresentableSurfacePool::create_surface(size, like->skia_backend_context(), static_cast<Gfx::PixelRange>(pixel_range));
             if (surface.is_error())
                 return nullptr;
             return &surface.release_value().leak_ref();
+        },
+        .set_iosurface_content_headroom = []([[maybe_unused]] void* iosurface, [[maybe_unused]] float headroom) {
+#ifdef AK_OS_MACOS
+            Core::IOSurfaceHandle::from_ref(iosurface).set_content_headroom(headroom);
+#endif
         },
         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
         .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
@@ -1594,8 +1635,8 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             receive(receiver, contexts_with_new_video_frames.span()); },
         .context_video_sinks_require_updates = [](void* host, u64 context_id) { return state_of(host).context_video_sinks_require_updates(Context { context_id }); },
         .set_maximum_display_refresh_rate = [](void* host, double refresh_rate) { state_of(host).set_maximum_display_refresh_rate(refresh_rate); },
-        .map_shared_memory = [](void*, i32 descriptor, u64 size, u8** data, size_t* data_size) -> void* {
-            auto buffer = Core::AnonymousBuffer::create_from_anon_fd(descriptor, size);
+        .map_shared_memory = [](void*, Core::Handle::NativeType descriptor, u64 size, u8** data, size_t* data_size) -> void* {
+            auto buffer = Core::AnonymousBuffer::create_from_handle(Core::Handle::adopt(descriptor), size);
             if (buffer.is_error()) {
                 dbgln("Compositor: Could not map shared memory from WebContent: {}", buffer.error());
                 return nullptr;

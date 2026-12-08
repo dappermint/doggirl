@@ -8,13 +8,14 @@
 
 use ak::Utf16String;
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, BoundaryPointBesideNode, HookException, RangeContentsMethod, RangeException,
+    self as dom_bindings, BoundaryPointBesideNode, HookException, RangeCell, RangeContentsMethod, RangeException,
     SetBoundaryPoints,
 };
 use libweb_rust::dom::node::NodeCell;
 
-use crate::bindings::dom_node::{DomNode, hook_exception};
+use crate::bindings::dom_node::{DomNode, current_global_object_associated_document, hook_exception};
 use crate::bindings::dom_range::{DomRange, check_range_exception, range_outcome_exception};
+use crate::bindings::interface::ConstructedCppCell;
 use crate::bindings::{CallContext, WebIdlResult};
 
 /// The node that the cell is, which the DOM keeps alive for as long as it keeps `this` alive.
@@ -22,6 +23,32 @@ use crate::bindings::{CallContext, WebIdlResult};
 fn node_of(cell: &NodeCell) -> DomNode {
     // SAFETY: The entry points of libweb_rust return live nodes.
     unsafe { DomNode::from_cell(cell) }
+}
+
+unsafe extern "C" {
+    fn web_dom_range_create(
+        start_container: *const NodeCell,
+        start_offset: u32,
+        end_container: *const NodeCell,
+        end_offset: u32,
+    ) -> *mut RangeCell;
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-clonerange
+pub(crate) fn clone_range(this: &DomRange, _: &mut CallContext) -> WebIdlResult<DomRange> {
+    // The cloneRange() method steps are to return a new Range object with the same start and end as this.
+    let range = this.cell();
+    // SAFETY: The range is live and keeps its boundary points alive, which LibWeb makes a new live Range with, and the
+    //         bindings run on the main thread.
+    unsafe {
+        let new_range = web_dom_range_create(
+            dom_bindings::range_start_container(range),
+            dom_bindings::range_start_offset(range),
+            dom_bindings::range_end_container(range),
+            dom_bindings::range_end_offset(range),
+        );
+        Ok(DomRange::from_cell(&*new_range))
+    }
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-commonancestorcontainer
@@ -231,4 +258,16 @@ pub(crate) fn intersects_node(this: &DomRange, _: &mut CallContext, node: DomNod
 pub(crate) fn to_string(this: &DomRange, _: &mut CallContext) -> WebIdlResult<Utf16String> {
     // SAFETY: The range is live, and the bindings run on the main thread.
     Ok(unsafe { dom_bindings::range_stringify(this.cell()) })
+}
+
+/// https://dom.spec.whatwg.org/#dom-range-range
+pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<ConstructedCppCell> {
+    // The new Range() constructor steps are to set this’s start and end to (current global object’s associated
+    // Document, 0).
+    let document = current_global_object_associated_document(cx);
+    // SAFETY: The document is live, and LibWeb makes a new live Range with it.
+    let range = unsafe { web_dom_range_create(document.cell(), 0, document.cell(), 0) };
+    Ok(ConstructedCppCell(
+        core::ptr::NonNull::new(range.cast()).expect("LibWeb creates the range"),
+    ))
 }

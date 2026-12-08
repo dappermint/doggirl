@@ -250,9 +250,8 @@ TEST_CASE(a_transport_control_reaches_only_the_transport_with_its_id)
     records.add_network_transport(*second.handle, *second.delivery_gate);
     records.add_network_transport(*first.handle, *first.delivery_gate);
 
-    records.control_network_transport(control_of(*second.handle, Command::TransportControl::ReleaseNavigationHoldUpTo { .byte_count = 10 }));
-    EXPECT(second.delivery_gate->did_deliver(10) == FetchBodyDeliveryGate::DeliveryResult::Accepted);
-    EXPECT(second.delivery_gate->did_deliver(1) == FetchBodyDeliveryGate::DeliveryResult::Rejected);
+    records.control_network_transport(control_of(*second.handle, Command::TransportControl::ReleaseNavigationHold {}));
+    EXPECT(second.delivery_gate->did_deliver(100) == FetchBodyDeliveryGate::DeliveryResult::Accepted);
     EXPECT(first.delivery_gate->did_deliver(1) == FetchBodyDeliveryGate::DeliveryResult::Rejected);
 
     records.control_network_transport(control_of(*first.handle, Command::TransportControl::ReleaseNavigationHold {}));
@@ -290,6 +289,20 @@ TEST_CASE(a_transport_control_of_a_network_transport_that_is_gone_does_nothing)
     EXPECT_EQ(delivery_gate->ref_count(), 1u);
     records.control_network_transport(*release_hold);
     EXPECT(delivery_gate->did_deliver(1) == FetchBodyDeliveryGate::DeliveryResult::Rejected);
+}
+
+TEST_CASE(a_network_transport_that_outlives_its_records_is_stopped)
+{
+    Core::EventLoop event_loop;
+
+    auto connected = connect_client();
+    auto transport = start_network_transport(*connected.client, Requests::RequestClient::TransferLease::Yes);
+    {
+        FetchEngineRecords records { make<FetchEngineRecords::Agent>() };
+        records.add_network_transport(*transport.handle, *transport.delivery_gate);
+    }
+
+    EXPECT(transport.teardowns->reasons == (Vector<Requests::Request::TeardownReason> { Requests::Request::TeardownReason::Stopped }));
 }
 
 TEST_CASE(a_transport_control_of_a_request_the_engine_never_had_dies)
@@ -1016,6 +1029,7 @@ static Event::FetchNetworkActivity network_phase_activity(NetworkPhase phase)
         .navigable_id = {},
         .navigation_id = {},
         .time_origin = {},
+        .time_origin_timestamp = {},
         .timing_seed = {},
         .network_phases = {},
     };

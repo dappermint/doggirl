@@ -26,11 +26,26 @@ target_include_directories(cameraserverservice PRIVATE ${CMAKE_CURRENT_BINARY_DI
 target_include_directories(cameraserverservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
 target_link_libraries(CameraServer PRIVATE cameraserverservice LibCamera LibCore LibMain LibSandbox LibThreading)
-find_package(libyuv CONFIG REQUIRED)
+
+find_package(libyuv CONFIG)
+if (NOT libyuv_FOUND)
+    find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
+    find_library(LIBYUV_LIBRARY yuv REQUIRED)
+    add_library(yuv UNKNOWN IMPORTED)
+    set_target_properties(yuv PROPERTIES
+        IMPORTED_LOCATION "${LIBYUV_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${LIBYUV_INCLUDE_DIR}"
+    )
+endif()
 target_link_libraries(cameraserverservice PRIVATE LibCamera LibCore LibIPC LibThreading yuv)
 
 # The platform backends: the only code in the tree that opens a camera.
-if (NOT APPLE AND NOT WIN32)
+if (APPLE)
+    target_sources(cameraserverservice PRIVATE AVFoundationCameraBackend.mm)
+    set_source_files_properties(AVFoundationCameraBackend.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_compile_definitions(cameraserverservice PRIVATE CAMERASERVER_PLATFORM_BACKEND=1)
+    target_link_libraries(cameraserverservice PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
+elseif (NOT WIN32)
     if (LINUX AND NOT ANDROID)
         pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
     else()
@@ -51,4 +66,4 @@ if (WIN32)
 endif()
 
 set_target_properties(CameraServer PROPERTIES OUTPUT_NAME ladybird-camera)
-ladybird_sign_helper_process(CameraServer)
+ladybird_sign_helper_process(CameraServer ENTITLEMENTS com.apple.security.device.camera)

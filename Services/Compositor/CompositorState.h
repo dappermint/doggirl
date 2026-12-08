@@ -17,6 +17,7 @@
 #include <Compositor/CanvasSurfaceRegistry.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
+#include <Compositor/Direct3DCompletionFence.h>
 #include <Compositor/DisplayListPlayerSkia.h>
 #include <Compositor/Forward.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -138,7 +139,7 @@ private:
     static RustFFI::FfiCompositorCoreHost core_host(CompositorState&);
     static RustFFI::FfiRasterHost raster_host(CompositorState&);
     static RustFFI::GpuBackend gpu_backend(RefPtr<Gfx::SkiaBackendContext> const&);
-    Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::PaintingResources, bool allows_lcd_text);
+    Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::PaintingResources, bool allows_lcd_text, float gain_map_headroom);
     void end_painting();
     bool create_store(Web::CompositorContextId, RustFFI::StoreKind, Gfx::IntSize, RustFFI::FfiNewStore&);
     void publish_stores(PresentationId, Web::CompositorContextId, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images);
@@ -228,6 +229,9 @@ private:
     Optional<u64> m_frame_being_submitted;
     Optional<u64> m_frame_submitted_with_no_gpu_work_in_flight;
     RefPtr<Core::Timer> m_gpu_completion_timer;
+#ifdef USE_DIRECTX
+    OwnPtr<Direct3DCompletionFence> m_gpu_completion_fence;
+#endif
     // The contexts that draw a video sink with a new frame, while the video sinks are updated for a display tick.
     Vector<u64>* m_contexts_with_new_video_frames { nullptr };
 

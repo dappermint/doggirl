@@ -20,6 +20,14 @@ from harness import supports_interface  # noqa: E402
 class TableCellInterfaceTests(AccessibilityBridgeTestCase):
     FIXTURE = "tables.html"
 
+    def test_table_dimensions_and_spanning_cell(self):
+        (table,) = find_all_by_role(self.doc, "table")
+        self.assertTrue(supports_interface(table, "table"))
+        self.assertEqual((Atspi.Table.get_n_rows(table), Atspi.Table.get_n_columns(table)), (4, 2))
+        self.assertEqual(Atspi.Table.get_column_description(table, 1), "Age")
+        for col in (0, 1):
+            self.assertEqual(Atspi.Table.get_accessible_at(table, 3, col).get_name(), "Spans both columns")
+
     def test_table_cells_advertise_tablecell_interface(self):
         """<td>/<th> advertise TableCell interface."""
         cells = find_all_by_role(self.doc, "table cell")
@@ -66,13 +74,6 @@ class TableHeaderTests(AccessibilityBridgeTestCase):
 
 
 class AriaGridTests(AccessibilityBridgeTestCase):
-    """An ARIA grid or treegrid is a table to the AT (is_table_container_role() in AccessibilityInterface.cpp), so a
-    gridcell's TableCell interface counts its row index within them.
-
-    Atspi.TableCell.get_table() isn't checked: Qt's adaptor answers GetTable with a null reference unless the table
-    implements QAccessibleTableInterface (AtSpiAdaptor::tableCellInterface()), which the bridge doesn't — for a table
-    element either. Orca finds a cell's table by walking up to the table-role ancestor instead."""
-
     FIXTURE = "grid.html"
 
     def _cell(self, name):
@@ -82,9 +83,15 @@ class AriaGridTests(AccessibilityBridgeTestCase):
 
     def test_grid_and_treegrid_are_tables(self):
         """role=grid and role=treegrid both map to "table", like a table element."""
-        names = [table.get_name() for table in find_all_by_role(self.doc, "table")]
-        self.assertIn("Scores", names)
-        self.assertIn("Files", names)
+        tables = {table.get_name(): table for table in find_all_by_role(self.doc, "table")}
+        for name, rows, last_cell in (("Scores", 3, "25"), ("Files", 2, "file")):
+            with self.subTest(name=name):
+                table = tables[name]
+                self.assertTrue(supports_interface(table, "table"))
+                self.assertEqual((Atspi.Table.get_n_rows(table), Atspi.Table.get_n_columns(table)), (rows, 2))
+                cell = Atspi.Table.get_accessible_at(table, rows - 1, 1)
+                self.assertEqual(cell.get_name(), last_cell)
+                self.assertEqual(Atspi.TableCell.get_table(cell).get_name(), name)
 
     def test_gridcell_position_counts_rows_across_rowgroups(self):
         """A gridcell's row index is its row's index within the grid — the header row, in its own rowgroup, is row 0."""
@@ -113,6 +120,21 @@ class TableHeaderCellTests(AccessibilityBridgeTestCase):
         column = [header.get_name() for header in Atspi.TableCell.get_column_header_cells(cell)]
         row = [header.get_name() for header in Atspi.TableCell.get_row_header_cells(cell)]
         return column, row
+
+    def test_native_tables_with_grid_roles(self):
+        tables = {table.get_name(): table for table in find_all_by_role(self.doc, "table")}
+        for name in ("Native grid", "Native treegrid"):
+            with self.subTest(name=name):
+                table = tables[name]
+                self.assertTrue(supports_interface(table, "table"))
+                self.assertEqual((Atspi.Table.get_n_rows(table), Atspi.Table.get_n_columns(table)), (1, 2))
+                self.assertEqual(Atspi.Table.get_accessible_at(table, 0, 1).get_name(), "Second")
+
+    def test_table_dimensions_skip_hidden_rows(self):
+        table = next(t for t in find_all_by_role(self.doc, "table") if t.get_name() == "Hidden row")
+        self.assertEqual((Atspi.Table.get_n_rows(table), Atspi.Table.get_n_columns(table)), (2, 2))
+        self.assertEqual(Atspi.Table.get_accessible_at(table, 1, 1).get_name(), "Second value")
+        self.assertEqual(Atspi.Table.get_row_description(table, 1), "Shown second")
 
     def test_scoped_headers(self):
         self.assertEqual(self._header_names("7"), (["Count"], ["Pens"]))

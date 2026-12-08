@@ -15,10 +15,10 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
-#include <LibGC/HoldsNoCellEdges.h>
 #include <LibHTTP/Cache/CacheMode.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/Forward.h>
+#include <LibIPC/TransportHandle.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Bindings/PerformanceNavigationTiming.h>
@@ -37,30 +37,9 @@
 #include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/ServiceWorker/ServiceWorkerDescriptor.h>
 
 namespace Web::HTML {
-
-// Process-safe representations of the records produced by creating navigation params. The
-// selected WebContent process materializes the GC-backed Request, Response, and Environment from
-// these records when it runs the navigation-and-traversal task queued by population step 5.
-struct NavigationRequestDescriptor {
-    Vector<URL::URL> url_list;
-    ByteString method;
-
-    // https://fetch.spec.whatwg.org/#concept-request-client
-    // Preserve whether the request's client is null for the redirect count exposure check performed after a process swap.
-    bool client_is_null { false };
-
-    Fetch::Infrastructure::RequestReferrerType referrer;
-    ReferrerPolicy::ReferrerPolicy referrer_policy { ReferrerPolicy::DEFAULT_REFERRER_POLICY };
-    SerializedPolicyContainer policy_container;
-    u8 redirect_count { 0 };
-    bool text_directive_user_activation { false };
-    bool browsing_context_group_has_multiple_contexts { false };
-
-    // Whether the navigation bypassed the HTTP cache, which the new Document's own fetches then do while it loads.
-    HTTP::CacheMode cache_mode { HTTP::CacheMode::Default };
-};
 
 // The DevTools ids of the requests the UI process fetches start here, above those of RequestServer clients' requests.
 constexpr u64 first_ui_process_network_request_id = 1ull << 62;
@@ -79,7 +58,26 @@ struct NavigationResponseBodyHandle {
 
 using NavigationResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer>;
 
+// The body of a response that a service worker gave the navigation's fetch event.
+struct NavigationResponseBodyStream {
+    // The bytes of the body that the Hub read from the channel.
+    ByteBuffer bytes_read;
+    // The channel the rest of the body arrives through.
+    IPC::TransportHandle channel;
+};
+
+// The body of the response that the process creating a navigation's document gets, which can be a stream.
+using NavigationDocumentResponseBody = Variant<Empty, NavigationResponseBodyHandle, ByteBuffer, NavigationResponseBodyStream>;
+
 struct NavigationResponseDescriptor {
+    // https://fetch.spec.whatwg.org/#concept-response-url
+    Optional<URL::URL const&> url() const
+    {
+        if (url_list.is_empty())
+            return {};
+        return url_list.last();
+    }
+
     Vector<URL::URL> url_list;
     u16 status { 200 };
     ByteString status_message;
@@ -89,15 +87,10 @@ struct NavigationResponseDescriptor {
     // https://fetch.spec.whatwg.org/#concept-response-cache-state
     Optional<Fetch::Infrastructure::ResponseCacheState> cache_state;
 
-    // https://fetch.spec.whatwg.org/#response-navigation-timing-allow-values-list
-    // Preserve the redirect chain's TAO values for the navigation TAO check performed after a process swap.
-    Vector<Vector<String>> navigation_timing_allow_values_list;
-
     // https://fetch.spec.whatwg.org/#response-redirect-taint
-    // Preserve the response's redirect taint for the `redirect taint is "same-origin"` check performed after a process swap.
     Fetch::Infrastructure::RedirectTaint redirect_taint { Fetch::Infrastructure::RedirectTaint::SameOrigin };
 
-    NavigationResponseBody body;
+    NavigationDocumentResponseBody body;
 
     // https://fetch.spec.whatwg.org/#concept-response-body-info
     // The sizes of a body held here, which the process creating the document cannot count itself.
@@ -127,49 +120,56 @@ struct NavigationEnvironmentDescriptor {
     URL::URL creation_url;
     Optional<URL::URL> top_level_creation_url;
     Optional<URL::Origin> top_level_origin;
+    bool is_secure_context { false };
 };
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-params
-struct NavigationParamsDescriptor {
-    Optional<Utf16String> id;
-    CrossProcessId navigable_id;
-    Optional<NavigationRequestDescriptor> request;
-    NavigationResponseDescriptor response;
-    Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
-    OpenerPolicyEnforcementResult coop_enforcement_result;
-    Optional<NavigationEnvironmentDescriptor> reserved_environment;
-    // The id of the new Document's window, if there is no reserved environment.
-    Optional<EnvironmentId> environment_id {};
-    URL::Origin origin;
-    SerializedPolicyContainer policy_container;
-    SandboxingFlagSet final_sandboxing_flag_set {};
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
-    OpenerPolicy opener_policy;
-    Bindings::NavigationTimingType navigation_timing_type { Bindings::NavigationTimingType::Navigate };
-    Optional<URL::URL> about_base_url;
-    UserNavigationInvolvement user_involvement { UserNavigationInvolvement::None };
+// The window of the initial about:blank document with this ID, which the new document reuses.
+struct ReusedWindow {
+    CrossProcessId document_id;
+};
+
+// The values that set up a new window's environment settings object.
+struct NewWindow {
+    bool has_reserved_environment { false };
+    URL::URL top_level_creation_url;
+    URL::Origin top_level_origin;
     Optional<u64> agent_cluster_id;
+    CrossOriginIsolationMode cross_origin_isolation_mode { CrossOriginIsolationMode::None };
+};
+
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
+// The results of the steps that initialize the canonical document, used by the agent creating its DOM.
+struct DocumentInitialization {
+    CrossProcessId document_id;
+    URL::URL creation_url;
+    URL::Origin origin;
+    SandboxingFlagSet sandboxing_flags {};
+    OpenerPolicy opener_policy;
+    PermissionsPolicy::PermissionsPolicy permissions_policy;
+
+    Variant<ReusedWindow, NewWindow> window;
+    EnvironmentId environment_id;
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-active-service-worker
+    Optional<ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
     bool agent_cluster_is_origin_keyed { false };
-    CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode { CrossOriginIsolationMode::None };
     Optional<u64> new_browsing_context_group_id;
-    // The permissions policy the UI process created for the new Document.
-    Optional<PermissionsPolicy::PermissionsPolicy> permissions_policy {};
+
+    Optional<URL::URL> referrer;
+    Optional<HTTP::CacheMode> navigation_cache_mode;
+    bool text_directive_user_activation { false };
+    bool browsing_context_group_has_multiple_contexts { false };
+    u16 redirect_count { 0 };
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#non-fetch-scheme-navigation-params
-struct NonFetchSchemeNavigationParamsDescriptor {
-    Optional<Utf16String> id;
-    CrossProcessId navigable_id;
+// The other inputs are in the population request and the navigable.
+struct NonFetchSchemeNavigationParams {
     URL::URL url;
-    SandboxingFlagSet target_snapshot_sandboxing_flags {};
-    bool source_snapshot_has_transient_activation { false };
     URL::Origin initiator_origin;
-    Bindings::NavigationTimingType navigation_timing_type { Bindings::NavigationTimingType::Navigate };
-    UserNavigationInvolvement user_involvement { UserNavigationInvolvement::None };
 };
 
 using NavigationParamsNullOrError = Optional<Utf16String>;
-using NavigationParamsVariantDescriptor = Variant<NavigationParamsNullOrError, NavigationParamsDescriptor, NonFetchSchemeNavigationParamsDescriptor>;
 
 }
 
@@ -182,22 +182,16 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::OpenerPolicy> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::OpenerPolicyEnforcementResult const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::OpenerPolicyEnforcementResult> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationRequestDescriptor const&);
-
-template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationRequestDescriptor> decode(Decoder&);
-
-template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyHandle const&);
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyHandle> decode(Decoder&);
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseBodyStream const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::NavigationResponseBodyStream> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationResponseDescriptor const&);
@@ -218,23 +212,21 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::NavigationFetchTimingInfoDescriptor> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationEnvironmentDescriptor const&);
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::ReusedWindow const&);
 
 template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationEnvironmentDescriptor> decode(Decoder&);
+WEBCOMMON_API ErrorOr<Web::HTML::ReusedWindow> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NonFetchSchemeNavigationParamsDescriptor const&);
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NewWindow const&);
 
 template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NonFetchSchemeNavigationParamsDescriptor> decode(Decoder&);
+WEBCOMMON_API ErrorOr<Web::HTML::NewWindow> decode(Decoder&);
 
 template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::NavigationParamsDescriptor const&);
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::DocumentInitialization const&);
 
 template<>
-WEBCOMMON_API ErrorOr<Web::HTML::NavigationParamsDescriptor> decode(Decoder&);
+WEBCOMMON_API ErrorOr<Web::HTML::DocumentInitialization> decode(Decoder&);
 
 }
-
-GC_UNTRACED_CAPTURE(Web::HTML::NavigationParamsDescriptor);

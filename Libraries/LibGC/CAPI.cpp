@@ -302,11 +302,6 @@ void gc_heap_set_moves_everything_for_testing(GCHeap* heap, bool moves_everythin
     as_heap(heap).set_moves_everything_for_testing(moves_everything);
 }
 
-bool gc_heap_is_collecting_everything(GCHeap const* heap)
-{
-    return as_heap(heap).is_collecting_everything();
-}
-
 bool gc_heap_is_marking_for_collection(GCHeap const* heap)
 {
     return as_heap(heap).is_marking_for_collection();
@@ -576,13 +571,6 @@ void gc_visitor_visit_cell(GCVisitor* visitor, GCCell* cell)
     as_visitor(visitor).visit(from_gc_cell(cell));
 }
 
-void gc_visitor_visit_cells(GCVisitor* visitor, GCCell* const* cells, size_t count)
-{
-    auto& cell_visitor = as_visitor(visitor);
-    for (size_t i = 0; i < count; ++i)
-        cell_visitor.visit(from_gc_cell(cells[i]));
-}
-
 void gc_visitor_visit_values(GCVisitor* visitor, uint64_t const* values, size_t count)
 {
     as_visitor(visitor).visit(ReadonlySpan<NanBoxedValue> { reinterpret_cast<NanBoxedValue const*>(values), count });
@@ -591,6 +579,11 @@ void gc_visitor_visit_values(GCVisitor* visitor, uint64_t const* values, size_t 
 void gc_visitor_visit_ephemeron(GCVisitor* visitor, GCCell* key, uint64_t const* value)
 {
     as_visitor(visitor).visit_ephemeron(*from_gc_cell(key), *reinterpret_cast<NanBoxedValue const*>(value));
+}
+
+void gc_visitor_visit_conservatively(GCVisitor* visitor, GCHeap const* heap, uintptr_t const* words, size_t count)
+{
+    as_visitor(visitor).visit_conservatively(as_heap(heap), ReadonlySpan<FlatPtr> { reinterpret_cast<FlatPtr const*>(words), count });
 }
 
 void gc_marker_visit_cell(GCMarker* marker, GCCell* cell)
@@ -669,13 +662,6 @@ bool gc_primitive_storage_reserve_capacity(GCPrimitiveStorageHandle handle, size
     return store_resized_primitive_storage(storage, storage.try_reserve(decoded_handle, new_capacity), decoded_handle, out_layout);
 }
 
-bool gc_primitive_storage_resize_and_reserve(GCPrimitiveStorageHandle handle, size_t new_size, size_t new_capacity, bool zero_fill, GCPrimitiveStorageLayout* out_layout)
-{
-    auto& storage = PrimitiveStorage::the();
-    auto decoded_handle = decode_primitive_storage_handle(handle);
-    return store_resized_primitive_storage(storage, storage.try_resize_and_reserve(decoded_handle, new_size, new_capacity, as_zero_fill_new_bytes(zero_fill)), decoded_handle, out_layout);
-}
-
 void gc_primitive_storage_free(GCPrimitiveStorageHandle handle)
 {
     PrimitiveStorage::the().free(decode_primitive_storage_handle(handle));
@@ -699,11 +685,6 @@ size_t gc_primitive_storage_size(GCPrimitiveStorageHandle handle)
 size_t gc_primitive_storage_capacity(GCPrimitiveStorageHandle handle)
 {
     return PrimitiveStorage::the().capacity(decode_primitive_storage_handle(handle));
-}
-
-size_t gc_primitive_storage_committed_size(GCPrimitiveStorageHandle handle)
-{
-    return PrimitiveStorage::the().committed_size(decode_primitive_storage_handle(handle));
 }
 
 uint8_t* gc_primitive_storage_data(GCPrimitiveStorageHandle handle)

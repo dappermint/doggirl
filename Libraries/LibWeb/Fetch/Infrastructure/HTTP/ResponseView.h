@@ -7,23 +7,23 @@
 #pragma once
 
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Fetch::Infrastructure {
 
 // A response as code outside the fetch algorithms reads it.
-class WEB_API ResponseView final : public JS::Cell {
-    GC_CELL(ResponseView, JS::Cell);
+class WEB_API ResponseView final : public GC::Cell {
+    GC_CELL(ResponseView, GC::Cell);
     GC_DECLARE_ALLOCATOR(ResponseView);
 
 public:
     // body_view is the view of the body of record's unsafe response.
     [[nodiscard]] static GC::Ref<ResponseView> create(NonnullRefPtr<Response const> record, GC::Ptr<Body> body_view);
     // The body of record's unsafe response is null or bytes.
-    [[nodiscard]] static GC::Ref<ResponseView> create(JS::Realm&, NonnullRefPtr<Response const> record);
+    [[nodiscard]] static GC::Ref<ResponseView> create(HTML::EnvironmentSettingsObject&, NonnullRefPtr<Response const> record);
     [[nodiscard]] static GC::Ref<ResponseView> network_error(String message);
     [[nodiscard]] static GC::Ref<ResponseView> aborted_network_error();
 
@@ -55,12 +55,10 @@ public:
     [[nodiscard]] Optional<Response::NetworkTransport> const& network_transport() const { return m_record->network_transport(); }
 
     [[nodiscard]] GC::Ref<ResponseView> unsafe_response();
-    [[nodiscard]] GC::Ref<ResponseView> clone(JS::Realm&) const;
+    [[nodiscard]] GC::Ref<ResponseView> clone(HTML::EnvironmentSettingsObject&) const;
 
     void release_request_transfer_lease() const { m_record->release_request_transfer_lease(); }
     void resume_body_delivery() const { m_record->resume_body_delivery(); }
-    void release_navigation_hold_up_to(size_t byte_count) const { m_record->release_navigation_hold_up_to(byte_count); }
-    [[nodiscard]] Vector<Core::ImmutableBytes> release_body_for_transfer() const { return m_record->release_body_for_transfer(); }
 
 private:
     ResponseView(NonnullRefPtr<Response const>, GC::Ptr<Body>);
