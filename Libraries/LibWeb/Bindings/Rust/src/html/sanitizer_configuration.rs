@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use ak::Utf16String;
@@ -16,7 +15,7 @@ use super::sanitizer::{
     SanitizerElementNamespace, SanitizerElementNamespaceWithAttributes, SanitizerPI, SanitizerPresets,
     SanitizerProcessingInstruction,
 };
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::interface::Ref;
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::trusted_types::trusted_html_parser_options::TrustedHTMLParserOptions;
@@ -959,37 +958,6 @@ pub(crate) fn sanitizer_config_allows_comments(configuration: &SanitizerConfigur
     configuration.comments == Some(true)
 }
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-config-allows-processing-instruction-target
-pub(crate) fn sanitizer_config_allows_processing_instruction_target(
-    pi_target: Utf16View<'_>,
-    configuration: &SanitizerConfiguration,
-) -> bool {
-    // 1. Let pi be «[ "target" → piTarget ]».
-    let contains = |list: &[Utf16String]| {
-        list.iter()
-            .any(|target| Utf16View::of_string(target).code_units().eq(pi_target.code_units()))
-    };
-
-    // 2. If configuration["processingInstructions"] exists, then return whether
-    //    configuration["processingInstructions"] contains pi.
-    if let Some(list) = &configuration.processing_instructions {
-        return contains(list);
-    }
-
-    // 3. If configuration["removeProcessingInstructions"] exists and configuration["removeProcessingInstructions"]
-    //    contains pi, then return false.
-    if configuration
-        .remove_processing_instructions
-        .as_ref()
-        .is_some_and(|list| contains(list))
-    {
-        return false;
-    }
-
-    // 4. Return true.
-    true
-}
-
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#get-the-sanitizer-action-for-an-element-name
 pub(crate) fn sanitizer_action_for_element_name(
     local_name: &Utf16String,
@@ -1556,188 +1524,6 @@ pub(crate) fn get_a_sanitizer_from_sanitizer_input(
     Ok(Sanitizer::create_with_configuration(vm, canonical_configuration))
 }
 
-// NB: SanitizerInputKind in SanitizerConfiguration.h matches this.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-#[allow(dead_code, reason = "C++ constructs the variants")]
-pub(crate) enum SanitizerInputKind {
-    None,
-    DefaultPreset,
-    Config,
-    Sanitizer,
-    TrustedOptions,
-}
-
-// NB: SanitizerConfigurationStatus in SanitizerConfiguration.cpp matches this.
-#[repr(u8)]
-pub(crate) enum SanitizerConfigurationStatus {
-    Null,
-    Configuration,
-    Invalid,
-}
-
-// NB: SanitizerOptionalBoolean in SanitizerConfiguration.cpp matches this.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-#[allow(dead_code, reason = "C++ constructs the variants")]
-pub(crate) enum OptionalBooleanAbi {
-    Absent,
-    False,
-    True,
-}
-
-impl From<OptionalBooleanAbi> for Option<bool> {
-    fn from(value: OptionalBooleanAbi) -> Self {
-        match value {
-            OptionalBooleanAbi::Absent => None,
-            OptionalBooleanAbi::False => Some(false),
-            OptionalBooleanAbi::True => Some(true),
-        }
-    }
-}
-
-#[repr(C)]
-pub(crate) struct NameInputAbi {
-    is_string: bool,
-    name: usize,
-    namespace_: usize,
-}
-
-#[repr(C)]
-pub(crate) struct ListInputAbi<'a, T> {
-    present: bool,
-    values: ak::Span<'a, T>,
-}
-
-#[repr(C)]
-pub(crate) struct ElementInputAbi<'a> {
-    name: NameInputAbi,
-    attributes: ListInputAbi<'a, NameInputAbi>,
-    remove_attributes: ListInputAbi<'a, NameInputAbi>,
-}
-
-#[repr(C)]
-pub(crate) struct ConfigInputAbi<'a> {
-    elements: ListInputAbi<'a, ElementInputAbi<'a>>,
-    remove_elements: ListInputAbi<'a, NameInputAbi>,
-    replace_with_children_elements: ListInputAbi<'a, NameInputAbi>,
-    processing_instructions: ListInputAbi<'a, NameInputAbi>,
-    remove_processing_instructions: ListInputAbi<'a, NameInputAbi>,
-    attributes: ListInputAbi<'a, NameInputAbi>,
-    remove_attributes: ListInputAbi<'a, NameInputAbi>,
-    comments: OptionalBooleanAbi,
-    data_attributes: OptionalBooleanAbi,
-    javascript_urls: OptionalBooleanAbi,
-}
-
-impl NameInputAbi {
-    unsafe fn name(&self) -> Utf16String {
-        // SAFETY: C++ lends a live string for the conversion.
-        unsafe { Utf16String::from_raw_borrowed(self.name) }
-    }
-    unsafe fn namespace(&self) -> Option<Utf16String> {
-        // SAFETY: A nonzero namespace is a live string lent by C++.
-        (self.namespace_ != 0).then(|| unsafe { Utf16String::from_raw_borrowed(self.namespace_) })
-    }
-    unsafe fn element(&self) -> SanitizerElement {
-        // SAFETY: C++ lends the strings for the conversion.
-        let name = unsafe { self.name() };
-        if self.is_string {
-            SanitizerElement::DOMString(name)
-        } else {
-            SanitizerElement::SanitizerElementNamespace(SanitizerElementNamespace {
-                name,
-                // SAFETY: C++ lends the namespace for the conversion.
-                namespace: unsafe { self.namespace() },
-            })
-        }
-    }
-    unsafe fn attribute(&self) -> SanitizerAttribute {
-        // SAFETY: C++ lends the strings for the conversion.
-        let name = unsafe { self.name() };
-        if self.is_string {
-            SanitizerAttribute::DOMString(name)
-        } else {
-            SanitizerAttribute::SanitizerAttributeNamespace(SanitizerAttributeNamespace {
-                name,
-                // SAFETY: C++ lends the namespace for the conversion.
-                namespace: unsafe { self.namespace() },
-            })
-        }
-    }
-    unsafe fn pi(&self) -> SanitizerPI {
-        // SAFETY: C++ lends the target for the conversion.
-        let target = unsafe { self.name() };
-        if self.is_string {
-            SanitizerPI::DOMString(target)
-        } else {
-            SanitizerPI::SanitizerProcessingInstruction(SanitizerProcessingInstruction { target })
-        }
-    }
-}
-
-impl<T> ListInputAbi<'_, T> {
-    fn convert<R>(&self, convert: impl FnMut(&T) -> R) -> Option<Vec<R>> {
-        self.present
-            .then(|| self.values.as_slice().iter().map(convert).collect())
-    }
-}
-
-impl ConfigInputAbi<'_> {
-    /// Copies the lent view into the Rust dictionary.
-    ///
-    /// # Safety
-    ///
-    /// Every list buffer and string of the view must be live for the call.
-    unsafe fn config(&self) -> SanitizerConfig {
-        // SAFETY: C++ lends all list buffers and strings until conversion completes.
-        unsafe {
-            SanitizerConfig {
-                elements: self.elements.convert(|element| {
-                    if element.name.is_string {
-                        sanitizer::SanitizerElementWithAttributes::DOMString(element.name.name())
-                    } else {
-                        sanitizer::SanitizerElementWithAttributes::SanitizerElementNamespaceWithAttributes(
-                            SanitizerElementNamespaceWithAttributes {
-                                parent: SanitizerElementNamespace {
-                                    name: element.name.name(),
-                                    namespace: element.name.namespace(),
-                                },
-                                attributes: element.attributes.convert(|name| name.attribute()),
-                                remove_attributes: element.remove_attributes.convert(|name| name.attribute()),
-                            },
-                        )
-                    }
-                }),
-                remove_elements: self.remove_elements.convert(|name| name.element()),
-                replace_with_children_elements: self.replace_with_children_elements.convert(|name| name.element()),
-                processing_instructions: self.processing_instructions.convert(|name| name.pi()),
-                remove_processing_instructions: self.remove_processing_instructions.convert(|name| name.pi()),
-                attributes: self.attributes.convert(|name| name.attribute()),
-                remove_attributes: self.remove_attributes.convert(|name| name.attribute()),
-                comments: self.comments.into(),
-                data_attributes: self.data_attributes.into(),
-                javascript_ur_ls: self.javascript_urls.into(),
-            }
-        }
-    }
-}
-
-pub(crate) unsafe fn input_from_abi(kind: SanitizerInputKind, input: *const c_void) -> SanitizerInput {
-    match kind {
-        SanitizerInputKind::DefaultPreset => SanitizerInput::SanitizerPresets(SanitizerPresets::Default),
-        // SAFETY: C++ passes a live view whose buffers and strings outlive this conversion.
-        SanitizerInputKind::Config => {
-            SanitizerInput::SanitizerConfig(unsafe { (&*input.cast::<ConfigInputAbi<'_>>()).config() })
-        }
-        // SAFETY: C++ passes a live Sanitizer cell.
-        SanitizerInputKind::Sanitizer => SanitizerInput::Sanitizer(unsafe { cell_from_abi(input.cast_mut()) }),
-        SanitizerInputKind::None | SanitizerInputKind::TrustedOptions => {
-            unreachable!("C++ passes a sanitizer input kind")
-        }
-    }
-}
-
 /// Retains an immutable configuration snapshot.
 ///
 /// # Safety
@@ -1759,35 +1545,6 @@ pub unsafe extern "C" fn web_rust_sanitizer_configuration_release(configuration:
     if !configuration.is_null() {
         // SAFETY: C++ hands back its owned Arc reference.
         drop(unsafe { Arc::from_raw(configuration) });
-    }
-}
-
-/// Obtains a configuration from converted HTML options.
-///
-/// # Safety
-///
-/// `input` must be the live configuration view, Sanitizer cell, or TrustedHTMLParserOptions cell identified by `kind`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_get_a_sanitizer_config_from_options(
-    kind: SanitizerInputKind,
-    input: *const c_void,
-    safe: bool,
-    out_configuration: &mut *const SanitizerConfiguration,
-) -> SanitizerConfigurationStatus {
-    let options = match kind {
-        // SAFETY: C++ passes a live TrustedHTMLParserOptions cell.
-        SanitizerInputKind::TrustedOptions => SanitizerOptions::Trusted(unsafe { cell_from_abi(input.cast_mut()) }),
-        SanitizerInputKind::None => SanitizerOptions::Dictionary(None),
-        // SAFETY: The caller lends the indicated input until this function returns.
-        _ => SanitizerOptions::Dictionary(Some(unsafe { input_from_abi(kind, input) })),
-    };
-    match get_a_sanitizer_config_from_options(&options, safe) {
-        Ok(Some(configuration)) => {
-            *out_configuration = Arc::into_raw(Arc::new(configuration));
-            SanitizerConfigurationStatus::Configuration
-        }
-        Ok(None) => SanitizerConfigurationStatus::Null,
-        Err(_) => SanitizerConfigurationStatus::Invalid,
     }
 }
 
@@ -1822,15 +1579,6 @@ fn event_handler_content_attributes() -> &'static [usize] {
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_sanitizer_config_allows_comments(configuration: &SanitizerConfiguration) -> bool {
     sanitizer_config_allows_comments(configuration)
-}
-
-/// Checks whether the configuration allows a processing-instruction target.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_sanitizer_config_allows_processing_instruction_target(
-    configuration: &SanitizerConfiguration,
-    target: StringViewAbi<'_>,
-) -> bool {
-    sanitizer_config_allows_processing_instruction_target(target.view(), configuration)
 }
 
 /// Returns the sanitizer action for the element name.

@@ -12,12 +12,10 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/Geometry/DOMRectList.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/ElementInternals.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/MathML/MathMLElement.h>
-#include <LibWeb/SVG/SVGAnimatedString.h>
 #include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -29,19 +27,9 @@ namespace Web::DOM {
 
 // The metrics of an element that web_dom_element_metric() reads.
 enum class ElementMetric : u8 {
-    ScrollTop,
-    ScrollLeft,
-    ScrollWidth,
-    ScrollHeight,
     ClientTop,
     ClientLeft,
-    ClientWidth,
-    ClientHeight,
     CurrentCSSZoom,
-    OffsetTop,
-    OffsetLeft,
-    OffsetWidth,
-    OffsetHeight,
 };
 
 // The objects of an element that web_dom_element_object() reads or makes.
@@ -49,8 +37,6 @@ enum class ElementObject : u8 {
     ClassList,
     Part,
     ComputedStyleMap,
-    BoundingClientRect,
-    ClientRects,
 };
 
 // The steps with a pointer ID that web_dom_element_pointer_capture() runs.
@@ -58,12 +44,6 @@ enum class PointerCapture : u8 {
     Set,
     Release,
     Has,
-};
-
-// The scrolling methods of an element that web_dom_element_scroll() and web_dom_element_scroll_to_coordinates() run.
-enum class ElementScroll : u8 {
-    Scroll,
-    ScrollBy,
 };
 
 // The members of CheckVisibilityOptions as the bits that web_dom_element_check_visibility() takes.
@@ -80,7 +60,6 @@ enum class HTMLOrSVGObject : u8 {
     Dataset,
     Style,
     AttributeStyleMap,
-    SVGClassName,
     OwnerSVGElement,
     ViewportElement,
 };
@@ -106,16 +85,13 @@ extern "C" {
 
 // Called by Bindings/Rust/src/css/css.rs and Bindings/Rust/src/html/html_element.rs.
 double web_dom_element_metric(Element*, ElementMetric);
-void web_dom_element_set_scroll_position(Element*, bool is_left, double);
-Element* web_html_element_layout_parent(HTML::HTMLElement*, bool is_scroll_parent);
+Element* web_html_element_scroll_parent(HTML::HTMLElement*);
 FlatPtr web_html_element_get_the_text(HTML::HTMLElement*);
 void* web_dom_element_object(Element*, ElementObject);
 bool web_dom_element_matches(RustFFI::HookException*, Element*, FlatPtr selectors, bool* result);
 bool web_dom_element_closest(RustFFI::HookException*, Element*, FlatPtr selectors, Element** result);
 bool web_dom_element_insert_adjacent(RustFFI::HookException*, Element*, FlatPtr where, Element* element, FlatPtr data, Element** result);
 bool web_dom_element_check_visibility(Element*, u8 flags);
-void web_dom_element_scroll(Element*, ElementScroll, u8 behavior, bool has_left, double left, bool has_top, double top, WebIDL::Promise*);
-void web_dom_element_scroll_to_coordinates(Element*, ElementScroll, double x, double y, WebIDL::Promise*);
 void web_dom_element_scroll_into_view(Element*, u8 behavior, u8 block, u8 inline_, u8 container, WebIDL::Promise*);
 bool web_dom_element_attach_shadow(RustFFI::HookException*, Element*, u8 mode, bool delegates_focus, u8 slot_assignment, bool clonable, bool serializable, bool has_registry, HTML::CustomElementRegistry* registry, ShadowRoot** result);
 bool web_dom_element_pointer_capture(RustFFI::HookException*, Element*, PointerCapture, i32 pointer_id, bool* result);
@@ -131,47 +107,19 @@ bool web_html_element_attach_internals(RustFFI::HookException*, HTML::HTMLElemen
 double web_dom_element_metric(Element* element, ElementMetric metric)
 {
     switch (metric) {
-    case ElementMetric::ScrollTop:
-        return element->scroll_top();
-    case ElementMetric::ScrollLeft:
-        return element->scroll_left();
-    case ElementMetric::ScrollWidth:
-        return element->scroll_width();
-    case ElementMetric::ScrollHeight:
-        return element->scroll_height();
     case ElementMetric::ClientTop:
         return element->client_top();
     case ElementMetric::ClientLeft:
         return element->client_left();
-    case ElementMetric::ClientWidth:
-        return element->client_width();
-    case ElementMetric::ClientHeight:
-        return element->client_height();
     case ElementMetric::CurrentCSSZoom:
         return element->current_css_zoom();
-    case ElementMetric::OffsetTop:
-        return as<HTML::HTMLElement>(*element).offset_top();
-    case ElementMetric::OffsetLeft:
-        return as<HTML::HTMLElement>(*element).offset_left();
-    case ElementMetric::OffsetWidth:
-        return as<HTML::HTMLElement>(*element).offset_width();
-    case ElementMetric::OffsetHeight:
-        return as<HTML::HTMLElement>(*element).offset_height();
     }
     VERIFY_NOT_REACHED();
 }
 
-void web_dom_element_set_scroll_position(Element* element, bool is_left, double value)
+Element* web_html_element_scroll_parent(HTML::HTMLElement* element)
 {
-    if (is_left)
-        element->set_scroll_left(value);
-    else
-        element->set_scroll_top(value);
-}
-
-Element* web_html_element_layout_parent(HTML::HTMLElement* element, bool is_scroll_parent)
-{
-    return (is_scroll_parent ? element->scroll_parent() : element->offset_parent()).ptr();
+    return element->scroll_parent().ptr();
 }
 
 FlatPtr web_html_element_get_the_text(HTML::HTMLElement* element)
@@ -188,16 +136,6 @@ void* web_dom_element_object(Element* element, ElementObject which)
         return element->part_list().ptr();
     case ElementObject::ComputedStyleMap:
         return element->computed_style_map().ptr();
-    case ElementObject::BoundingClientRect: {
-        auto rect = element->get_bounding_client_rect();
-        return Geometry::DOMRect::create(static_cast<double>(rect.x()), static_cast<double>(rect.y()), static_cast<double>(rect.width()), static_cast<double>(rect.height())).ptr();
-    }
-    case ElementObject::ClientRects: {
-        Vector<Gfx::DoubleRect> rects;
-        for (auto const& rect : element->get_client_rects())
-            rects.append(rect.to_type<double>());
-        return Geometry::DOMRectList::create(rects).ptr();
-    }
     }
     VERIFY_NOT_REACHED();
 }
@@ -247,26 +185,6 @@ bool web_dom_element_check_visibility(Element* element, u8 flags)
         .opacity_property = has(CheckVisibilityFlag::OpacityProperty),
         .visibility_property = has(CheckVisibilityFlag::VisibilityProperty),
     });
-}
-
-void web_dom_element_scroll(Element* element, ElementScroll kind, u8 behavior, bool has_left, double left, bool has_top, double top, WebIDL::Promise* promise)
-{
-    HTML::ScrollToOptions options;
-    options.behavior = static_cast<Bindings::ScrollBehavior>(behavior);
-    if (has_left)
-        options.left = left;
-    if (has_top)
-        options.top = top;
-    if (kind == ElementScroll::Scroll)
-        return element->scroll(options, promise);
-    element->scroll_by(options, promise);
-}
-
-void web_dom_element_scroll_to_coordinates(Element* element, ElementScroll kind, double x, double y, WebIDL::Promise* promise)
-{
-    if (kind == ElementScroll::Scroll)
-        return element->scroll(x, y, promise);
-    element->scroll_by(x, y, promise);
 }
 
 void web_dom_element_scroll_into_view(Element* element, u8 behavior, u8 block, u8 inline_, u8 container, WebIDL::Promise* promise)
@@ -334,8 +252,6 @@ void* web_html_or_svg_element_object(Element* element, HTMLOrSVGObject which)
         return &element->style()->ensure_owner();
     case HTMLOrSVGObject::AttributeStyleMap:
         return element->attribute_style_map().ptr();
-    case HTMLOrSVGObject::SVGClassName:
-        return as<SVG::SVGElement>(*element).class_name().ptr();
     case HTMLOrSVGObject::OwnerSVGElement:
         return static_cast<Element*>(as<SVG::SVGElement>(*element).owner_svg_element().ptr());
     case HTMLOrSVGObject::ViewportElement:

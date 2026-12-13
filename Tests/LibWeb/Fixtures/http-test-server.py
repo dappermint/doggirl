@@ -34,6 +34,7 @@ Description:
 Endpoints:
     - POST /echo <json body>, Creates an echo response for later use. See "Echo" class below for body properties.
       With "replace": true, the echo replaces one that exists for its method and path.
+      With "not_modified_headers": {...}, the echo adds those headers to a 304 that it answers a revalidation with.
     - Echo responses accept chunks=<byte-counts> and chunk_unblock_tokens=<tokens> query parameters.
     - Echo responses accept request_body_read_size=<bytes> and request_body_read_delay_ms=<ms> query parameters,
       which read the request's body that many bytes at a time, waiting that long before each read.
@@ -76,6 +77,7 @@ class Echo:
     close_connection: bool
     ignore_range: bool
     wait_for_unblock: Optional[str]
+    not_modified_headers: Dict[str, str]
 
     def __eq__(self, other):
         if not isinstance(other, Echo):
@@ -94,6 +96,7 @@ class Echo:
             and self.close_connection == other.close_connection
             and self.ignore_range == other.ignore_range
             and self.wait_for_unblock == other.wait_for_unblock
+            and self.not_modified_headers == other.not_modified_headers
         )
 
 
@@ -156,12 +159,17 @@ def name_of_download_in_progress(filename: str) -> Optional[str]:
 
 
 def test_web_host_for(hostname):
-    # A test's subdomains and its -alt host belong to the test-web-*.localhost or test-web-*.test host of the test.
+    # A test's subdomains and its -alt host belong to the test-web-*.localhost or test-web-*.test host of the test, or
+    # to its test-web-*.shared.localhost or test-web-*.shared.test host if it is loaded under the shared domain.
     rest, _, top_level_domain = hostname.rpartition(".")
+    domain = top_level_domain
+    if rest.endswith(".shared"):
+        rest = rest.removesuffix(".shared")
+        domain = f"shared.{top_level_domain}"
     host = rest.rpartition(".")[2].removesuffix("-alt")
     if top_level_domain not in ("localhost", "test") or not host.startswith("test-web-"):
         return None
-    return f"{host}.{top_level_domain}"
+    return f"{host}.{domain}"
 
 
 class WPTContext:
@@ -253,7 +261,8 @@ class WPTContext:
             return config
 
     def apply_config_for_request(self, request):
-        # test-web uses unique test-web-*.localhost hosts, or test-web-*.test for insecure-origin tests.
+        # test-web uses unique test-web-*.localhost hosts, or test-web-*.test for insecure-origin tests, under the
+        # shared domain for some tests.
         # Substitutions like {{host}} and {{domains[www1]}} must name that test host and its subdomains.
         hostname = request.url_parts.hostname or ""
         test_host = test_web_host_for(hostname)
@@ -269,7 +278,8 @@ class WPTContext:
                 if len(self.configs_by_host) >= 64:
                     self.configs_by_host.pop(next(iter(self.configs_by_host)))
                 if is_https:
-                    config = self._build_config(test_host, test_host.removesuffix(".localhost") + "-alt.localhost")
+                    label, _, domain = test_host.partition(".")
+                    config = self._build_config(test_host, f"{label}-alt.{domain}")
                 else:
                     config = self._build_config(test_host)
                 self.configs_by_host[key] = config
@@ -557,6 +567,7 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         echo.close_connection = data.get("close_connection", False)
         echo.ignore_range = data.get("ignore_range", False)
         echo.wait_for_unblock = data.get("wait_for_unblock", None)
+        echo.not_modified_headers = data.get("not_modified_headers", {})
 
         is_invalid_echo_path = echo.path is None or not echo.path.startswith("/echo/")
 
@@ -791,6 +802,7 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if send_not_modified:
             self.send_response(304)
+            response_headers.update(echo.not_modified_headers)
         else:
             self.send_response_only(response_status, response_reason_phrase)
 

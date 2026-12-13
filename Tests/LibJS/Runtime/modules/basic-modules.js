@@ -181,6 +181,12 @@ describe("in- and exports", () => {
         const result = expectModulePassed("./module-with-default.mjs");
         expect(result).toHaveProperty("defaultValue");
         expect(result.default).toBe(result.defaultValue);
+        expect(result.liveValue).toBe("updated");
+    });
+
+    test("an import or re-export can have an empty module specifier", () => {
+        const result = expectModulePassed("./empty-specifier/index.mjs");
+        expect(result.reexported).toBe(42);
     });
 
     test("can re-export an imported binding as default", () => {
@@ -190,6 +196,10 @@ describe("in- and exports", () => {
 
     test("declaration exports which can be used in the module it self", () => {
         expectModulePassed("./declarations-tests.mjs");
+    });
+
+    test("functions called by the name of an import or declaration get undefined as this", () => {
+        expectModulePassed("./call-imported-function.mjs");
     });
 
     test("var declarations can repeat a name", () => {

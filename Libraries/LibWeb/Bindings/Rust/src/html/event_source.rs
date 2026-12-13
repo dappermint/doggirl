@@ -23,7 +23,8 @@ use crate::bindings::environment_settings_object::{relevant_settings_object, set
 use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, queue_a_task};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::domurl::url_input;
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::requests::CppRequest;
@@ -193,7 +194,7 @@ fn for_each_line(string: &str, last_was_cr: &mut bool, mut callback: impl FnMut(
 impl EventSource {
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         url: UsvString,
         event_source_init_dict: EventSourceInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -377,18 +378,18 @@ impl EventSource {
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource-url
-    pub(crate) fn url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         let url = self.url.get().expect("The constructor sets the URL");
         Ok(UsvString::from_utf8(url.serialize(ExcludeFragment::No)))
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource-withcredentials
-    pub(crate) fn with_credentials(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn with_credentials(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.with_credentials.get())
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource-readystate
-    pub(crate) fn ready_state(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn ready_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         Ok(self.ready_state.get() as u16)
     }
 
@@ -412,7 +413,7 @@ impl EventSource {
     }
 
     // https://html.spec.whatwg.org/multipage/server-sent-events.html#dom-eventsource-close
-    pub(crate) fn close(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // The close() method must abort any instances of the fetch algorithm started for this EventSource object, and must
         // set the readyState attribute to CLOSED.
         self.abort_the_fetch();
@@ -678,7 +679,7 @@ impl EventSource {
             .as_ref()
             .expect("Interpreting the event stream follows its response");
         let mut event_init = MessageEventInit::new(vm);
-        event_init.data = Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(data_buffer)));
+        event_init.data = Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(data_buffer))).into();
         event_init.last_event_id = Utf16String::from_utf8(&last_event_id);
         let event = MessageEvent::create(
             vm,

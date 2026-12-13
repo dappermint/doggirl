@@ -13,11 +13,12 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/DOMEventListener.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
+#include <LibWeb/HTML/MessageEvent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/UIEvents/FocusEvent.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 // NB: What script sees of the wrappers of objects that script reaches in several worlds is covered by
@@ -33,7 +34,7 @@ class TwoWorlds {
 public:
     TwoWorlds()
         : m_window(Web::Bindings::create_a_window_for_testing())
-        , m_extension_realm_execution_context(Web::Bindings::create_a_realm_of_wrapper_world_for_window(*m_window, GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension)))
+        , m_extension_realm_execution_context(Web::Bindings::realm_execution_context_of_wrapper_world_for_window(*m_window, GC::Heap::the().allocate<Web::Bindings::WrapperWorld>(Web::Bindings::WrapperWorld::Type::Extension)))
     {
         // NB: The named properties of the window, which script looks up as it sets a global, come from a document.
         auto& settings = principal_settings();
@@ -203,8 +204,8 @@ TEST_CASE(wrappers_with_expandos_are_preserved)
 TEST_CASE(wrappers_of_objects_of_rust_interfaces_with_expandos_are_preserved)
 {
     TwoWorlds worlds;
-    // FocusEvent is implemented in Rust, and its object owns the C++ event that it wraps.
-    auto event = GC::make_root(Web::UIEvents::create_focus_event("focus"_utf16_fly_string, {}, nullptr, 0));
+    // MessageEvent is implemented in Rust, and its object owns the C++ event that it wraps.
+    auto event = GC::make_root(Web::HTML::create_message_event(0, "message"_utf16_fly_string, {}));
     expect_wrappers_with_expandos_are_preserved(worlds, *event);
 }
 
@@ -224,7 +225,8 @@ TEST_CASE(extension_world_event_listener_has_principal_settings_object_as_callba
 
     // The callback of a listener that script of a world other than the main one adds has the settings object of the
     // principal realm as its callback context.
-    auto listeners = event_target->event_listener_list_matching("world-callback-test"_utf16_fly_string);
-    EXPECT_EQ(listeners.size(), 1u);
-    EXPECT(listeners[0]->callback->callback().callback_context.ptr() == &worlds.principal_settings());
+    EXPECT_EQ(event_target->event_listener_count(), 1u);
+    auto& listener = event_target->event_listener_at(0);
+    EXPECT(listener.type == "world-callback-test"_utf16_fly_string);
+    EXPECT(&listener.callback->callback().callback_context() == &worlds.principal_settings());
 }

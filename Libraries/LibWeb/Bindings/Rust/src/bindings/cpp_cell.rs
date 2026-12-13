@@ -32,7 +32,7 @@ pub(crate) mod cpp_class {
     pub(crate) enum BodyStreamPullSource {}
     /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
     pub(crate) enum BytesSteps {}
-    /// A WebIDL::CallbackType.
+    /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}
     /// A CSS::CSSRule.
     pub(crate) enum CSSRule {}
@@ -131,6 +131,10 @@ impl CppCell {
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn non_null(&self) -> NonNull<c_void> {
+        self.0.get().expect("a CppCell holds a cell")
     }
 }
 

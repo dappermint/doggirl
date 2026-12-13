@@ -51,12 +51,15 @@ impl SharedMemory for SharedBuffer {
 pub(crate) enum Frame {
     Image(ImageFrameHandle),
     Video(CapturedVideoFrame),
+    /// The canvas of a 2D context, by its canvas id.
+    Canvas2D(u64),
 }
 
 pub(crate) struct ContextCreation {
     pub(crate) webgl2: bool,
     pub(crate) size: IntSize,
     pub(crate) alpha: bool,
+    pub(crate) premultiplied_alpha: bool,
     pub(crate) depth: bool,
     pub(crate) stencil: bool,
     pub(crate) antialias: bool,
@@ -87,6 +90,7 @@ impl RemoteContext {
             },
             size: creation.size,
             alpha: creation.alpha,
+            premultiplied_alpha: creation.premultiplied_alpha,
             depth: creation.depth,
             stencil: creation.stencil,
             antialias: creation.antialias,
@@ -108,7 +112,7 @@ impl RemoteContext {
             .iter()
             .filter_map(|frame| match frame {
                 Frame::Image(image_frame) => Some(image_frame),
-                Frame::Video(_) => None,
+                Frame::Video(_) | Frame::Canvas2D(_) => None,
             })
             .collect();
         if !image_frames.is_empty() && !self.connection.register_image_frames(&image_frames) {
@@ -126,6 +130,7 @@ impl RemoteContext {
                         sink_handle: VideoSinkHandle(video_frame.sink_handle),
                         generation: video_frame.generation,
                     },
+                    Frame::Canvas2D(canvas_id) => ImageSource::Canvas2D(CanvasId(*canvas_id)),
                 })
                 .collect(),
         )
@@ -170,6 +175,10 @@ impl Transport for RemoteContext {
     type SharedMemory = SharedBuffer;
     type Frame = Frame;
     type DrawingBufferPixels = ImageFrameHandle;
+
+    fn frame_shows_live_content(frame: &Frame) -> bool {
+        matches!(frame, Frame::Canvas2D(_))
+    }
 
     fn create_shared_memory(&self, size: usize) -> Option<SharedBuffer> {
         SharedBuffer::create(size)

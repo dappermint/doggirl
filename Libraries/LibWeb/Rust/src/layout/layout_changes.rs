@@ -8,7 +8,7 @@
 //! a node by its slot or its identity and queues the change on the document's host; it does not reach the arena.
 
 use super::LayoutNodeArena;
-use super::math_formatting_context::FfiMathAttributeFacts;
+use super::math_formatting_context::MathAttributeFacts;
 use super::node_data::{NodeFlag, NodeSlotId};
 use super::svg_formatting_context::{FfiFloatPoint, FfiSvgAttributeFacts, FfiSvgTextPosition};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
@@ -41,6 +41,8 @@ pub(crate) enum LayoutChange {
     RelayoutUsersOfFontLists {
         font_lists: Box<[u64]>,
     },
+    /// See [`LayoutNodeArena::mark_boxes_with_position_options_for_layout`].
+    RelayoutBoxesWithPositionOptions,
     /// The box takes `marks`.
     MarkBox {
         target: super::tree_update_marks::MarkedBox,
@@ -102,7 +104,7 @@ pub(crate) enum LayoutChange {
     /// The parsed MathML attributes a MathML element published, which its layout reads.
     MathAttributeFacts {
         element: StyleNodeID,
-        facts: Box<FfiMathAttributeFacts>,
+        facts: Box<MathAttributeFacts>,
     },
     /// The resources an SVG graphics element's style names: its mask, clip path, fill and stroke.
     SvgStyleReferences {
@@ -203,6 +205,7 @@ impl LayoutChange {
             | Self::RelayoutElementAfterStyleChange { .. }
             | Self::SetNeedsFullLayoutTreeUpdate
             | Self::RelayoutUsersOfFontLists { .. }
+            | Self::RelayoutBoxesWithPositionOptions
             | Self::MarkBox { .. }
             | Self::ApplyLayoutTreeUpdateMark { .. }
             | Self::RecordPartialRelayoutEscape
@@ -278,6 +281,7 @@ impl LayoutChange {
             Self::ForceParallelLayout => arena.force_parallel_layout(),
             Self::VerifyReusedLayouts => arena.verify_reused_layouts(),
             Self::RelayoutUsersOfFontLists { font_lists } => arena.relayout_users_of_font_lists(&font_lists),
+            Self::RelayoutBoxesWithPositionOptions => arena.mark_boxes_with_position_options_for_layout(),
             Self::MarkBox { target, marks } => marks.apply(arena, target),
             Self::ApplyLayoutTreeUpdateMark { node, mark } => arena.apply_layout_tree_update_mark(node, mark),
             Self::RecordPartialRelayoutEscape => arena.record_partial_relayout_escape(),
@@ -418,9 +422,6 @@ pub(crate) enum LayoutWrite<'a> {
     PropagateRootStylesToViewport,
     /// Prepares every row of the subtree the row heads for leaving the layout tree.
     PrepareSubtreeForDetach { root: NodeSlotId },
-    /// Prepares every row of the subtree `root` heads for leaving the layout tree, detaches it
-    /// from its parent, and frees it in a single render-owner turn.
-    PrepareAndDropSubtree { root: NodeSlotId },
     /// Prepares the rows of the subtree `root` heads for leaving the layout tree, detaches it and frees it.
     RetireSubtree { root: NodeSlotId },
 }
@@ -489,16 +490,6 @@ impl LayoutWrite<'_> {
                 super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
                 false
             }
-            Self::PrepareAndDropSubtree { root } => {
-                if arena.slot_is_live(root) {
-                    super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
-                    let was_attached = arena.detach_from_parent(root);
-                    host_calls.free_subtree(arena, root);
-                    was_attached
-                } else {
-                    false
-                }
-            }
             Self::RetireSubtree { root } => {
                 if arena.slot_is_live(root) {
                     super::layout_node_arena::prepare_subtree_for_detach(host_calls, arena, root);
@@ -526,8 +517,7 @@ pub(crate) fn queue(host: &DocumentHost, change: LayoutChange) {
     host.queue_change(ArenaChange::Layout(change));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
+pub(crate) fn render_state_set_needs_layout_update(host: &DocumentHost, node: NodeSlotId) {
     queue(host, LayoutChange::SetNeedsLayoutUpdate { node });
 }
 
@@ -579,20 +569,33 @@ pub extern "C" fn render_state_set_needs_full_layout_tree_update(host: &Document
 }
 
 /// See [`LayoutNodeArena::forces_parallel_layout`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_force_parallel_layout(host: &DocumentHost) {
+pub(crate) fn force_parallel_layout(host: &DocumentHost) {
     queue(host, LayoutChange::ForceParallelLayout);
 }
 
 /// See [`LayoutNodeArena::verifies_reused_layouts`].
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_verify_reused_layouts(host: &DocumentHost) {
+pub(crate) fn verify_reused_layouts(host: &DocumentHost) {
     queue(host, LayoutChange::VerifyReusedLayouts);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHost) {
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
+}
+
+/// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
+/// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
+/// scroll offsets after the layout they read.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    if !host.take_scrolled_since_layout_update()
+        || host
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+    {
+        return;
+    }
+    queue(host, LayoutChange::RelayoutBoxesWithPositionOptions);
 }
 
 #[unsafe(no_mangle)]
@@ -667,22 +670,17 @@ pub extern "C" fn render_state_set_element_scroll_offset(host: &DocumentHost, el
         return;
     };
     let offset = offset.into();
+    host.note_scrolled_since_layout_update();
     queue(host, LayoutChange::SetElementScrollOffset { element, offset });
 }
 
 /// Publishes the writing suggestion showing after the caret: `remainder` is what it would add at `offset` in the text
-/// node `text`. A zero `text` publishes that none shows.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_writing_suggestion(
-    host: &DocumentHost,
-    text: u32,
-    offset: usize,
-    remainder: ak::Span<'_, u16>,
-) {
-    let suggestion = StyleNodeID::from_raw(text).map(|text| super::layout_node_arena::PublishedWritingSuggestion {
+/// node `text`. No `text` publishes that none shows.
+pub(crate) fn set_writing_suggestion(host: &DocumentHost, text: Option<StyleNodeID>, offset: usize, remainder: &[u16]) {
+    let suggestion = text.map(|text| super::layout_node_arena::PublishedWritingSuggestion {
         text,
         offset,
-        remainder: remainder.as_slice().to_vec(),
+        remainder: remainder.to_vec(),
     });
     queue(host, LayoutChange::SetWritingSuggestion(suggestion));
 }
@@ -702,35 +700,29 @@ pub extern "C" fn render_state_set_pseudo_element_scroll_offset(
         generated_for,
         offset: offset.into(),
     };
+    host.note_scrolled_since_layout_update();
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_identity_in_focused_text_control(host: &DocumentHost, node: u32, value: bool) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
+/// Publishes whether the rows built for the node `node` sit in the user agent shadow tree of the focused text control.
+pub(crate) fn set_identity_in_focused_text_control(host: &DocumentHost, node: StyleNodeID, value: bool) {
     queue(host, LayoutChange::SetIdentityInFocusedTextControl { node, value });
 }
 
-/// Publishes what the SVG element `element` names parses to. A `<polyline>` or `<polygon>` passes its `points` list
-/// beside the facts, and a text positioning element passes its length lists.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_svg_attribute_facts(
+/// Publishes what the attributes of the SVG element `element` parse to, with the points of a `<polyline>` or
+/// `<polygon>` and the length lists of a text positioning element beside them.
+pub(crate) fn set_svg_attribute_facts(
     host: &DocumentHost,
-    element: u32,
+    element: StyleNodeID,
     facts: FfiSvgAttributeFacts,
-    points: ak::Span<'_, FfiFloatPoint>,
-    text_positions: ak::Span<'_, FfiSvgTextPosition>,
+    points: Box<[FfiFloatPoint]>,
+    text_positions: Box<[FfiSvgTextPosition]>,
 ) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
     let change = LayoutChange::SvgAttributeFacts {
         element,
         facts: Box::new(facts),
-        points: points.as_slice().into(),
-        text_positions: text_positions.as_slice().into(),
+        points,
+        text_positions,
     };
     queue(host, change);
 }
@@ -750,11 +742,12 @@ pub extern "C" fn render_state_set_svg_style_references(
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
     };
-    let change = LayoutChange::SvgStyleReferences {
-        element,
-        references: [mask, clip_path, fill, stroke],
-    };
-    queue(host, change);
+    set_svg_style_references(host, element, [mask, clip_path, fill, stroke]);
+}
+
+/// Publishes the resources the `mask`, `clip-path`, `fill` and `stroke` of the style of the element `element` name.
+pub(crate) fn set_svg_style_references(host: &DocumentHost, element: StyleNodeID, references: [u32; 4]) {
+    queue(host, LayoutChange::SvgStyleReferences { element, references });
 }
 
 /// Publishes the clip paths the styles of an element's `::before` and `::after` name.
@@ -775,16 +768,8 @@ pub extern "C" fn render_state_set_pseudo_element_clip_path_references(
     queue(host, change);
 }
 
-/// Publishes the MathML attributes an element parsed, which the layout of its box reads.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_math_attribute_facts(
-    host: &DocumentHost,
-    element: u32,
-    facts: FfiMathAttributeFacts,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
+/// Publishes the MathML attributes of `element`, which the layout of its box reads.
+pub(crate) fn set_math_attribute_facts(host: &DocumentHost, element: StyleNodeID, facts: MathAttributeFacts) {
     queue(
         host,
         LayoutChange::MathAttributeFacts {
@@ -804,12 +789,8 @@ pub extern "C" fn render_state_set_node_flag(host: &DocumentHost, node: NodeSlot
     queue(host, LayoutChange::SetNodeFlag { node, flag, value });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_owned_image_natural_size(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    natural_size: FfiNaturalSize,
-) {
+/// The image box `node` shows an image of generated content of the natural size `natural_size`.
+pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId, natural_size: FfiNaturalSize) {
     let change = LayoutChange::SetOwnedImageNaturalSize {
         node,
         natural_size: natural_size.into(),

@@ -105,7 +105,7 @@ fn argument_or_empty(vm: &Vm, index: usize) -> ThrowCompletionOr<Option<f64>> {
 
 impl DatePrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DatePrototype> {
-        realm.create_object(vm, |_| DatePrototype {
+        realm.create_prototype_object(vm, |_| DatePrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -1028,15 +1028,19 @@ impl DatePrototype {
 
     // 21.4.4.37 Date.prototype.toJSON ( key ), https://tc39.es/ecma262/#sec-date.prototype.tojson
     fn to_json(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let this_value = vm.this_value();
+        // 1. Let obj be ? ToObject(this value).
+        let object = Value::from_object(vm.this_value().to_object(vm)?);
 
-        let time_value = this_value.to_primitive(vm, PreferredType::Number)?;
+        // 2. Let tv be ? ToPrimitive(obj, number).
+        let time_value = object.to_primitive(vm, PreferredType::Number)?;
 
+        // 3. If tv is a Number and tv is not a finite Number, return null.
         if time_value.is_number() && !time_value.is_finite_number() {
             return Ok(Value::NULL);
         }
 
-        this_value.invoke(vm, &vm.names.toISOString, &[])
+        // 4. Return ? Invoke(obj, "toISOString").
+        object.invoke(vm, &vm.names.toISOString, &[])
     }
 
     // 21.4.4.38 Date.prototype.toLocaleDateString ( [ reserved1 [ , reserved2 ] ] ), https://tc39.es/ecma262/#sec-date.prototype.tolocaledatestring

@@ -16,6 +16,7 @@
 
 use std::fmt::Write;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -34,6 +35,8 @@ use crate::dom::hooks;
 use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
+use crate::editing::algorithms::string;
+use crate::html::date_time_fields;
 use crate::html::dates;
 use crate::html::dates::MAX_TIME_VALUE;
 use crate::html::dates::MS_PER_DAY;
@@ -41,6 +44,7 @@ use crate::html::dates::MS_PER_HOUR;
 use crate::html::dates::MS_PER_MINUTE;
 use crate::html::dates::MS_PER_SECOND;
 use crate::html::input_state;
+use crate::html::input_state::type_state;
 use crate::html::microsyntaxes::CodeUnits;
 use crate::html::microsyntaxes::code_units;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
@@ -56,28 +60,14 @@ use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespa
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The type attribute state of `input`, an input element.
-fn type_state(input: NodeRef) -> u8 {
-    input
-        .element_core()
-        .expect("an input element is an element")
-        .class_state()
-}
-
 /// The value of the attribute of `input` whose name is `name`, as code units, if it has one.
 fn attribute_units(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> Option<CodeUnits> {
-    let element = input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element");
+    let element = as_element(main_thread, input);
     attribute(element, name).map(|value| code_units(value.units()))
 }
 
 fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str) -> bool {
-    let element = input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element");
+    let element = as_element(main_thread, input);
     has_attribute(element, name)
 }
 
@@ -85,10 +75,6 @@ fn input_has_attribute(main_thread: &MainThread<'_>, input: NodeRef, name: &str)
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 fn value(input: NodeRef) -> ak::Utf16String {
     text_control_core(&input).value()
-}
-
-fn ascii_string(string: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(string.as_bytes())
 }
 
 /// `value` with the minimum number of digits `width`, as AK formats an integer with "{:0N}": the sign does not count
@@ -790,8 +776,8 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         | INPUT_TYPE_STATE_WEEK
         | INPUT_TYPE_STATE_TIME
         | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
-            if hooks::input_step(main_thread, input, InputStep::HasDateTimeFields, false) {
-                return hooks::input_step(main_thread, input, InputStep::DateTimeFieldsDescribeBadInput, false);
+            if date_time_fields::has_fields(input) {
+                return date_time_fields::describe_bad_input(input);
             }
             let relevant_value = text_control::relevant_value(main_thread, input);
             !relevant_value.is_empty() && !is_valid_value_string(type_state, &relevant_value.to_utf16())
@@ -1023,7 +1009,7 @@ pub enum InputException {
 
 /// Sets the value of `input` to `value`, as the value IDL attribute's setter does.
 fn set_value(main_thread: &mut MainThread<'_>, input: NodeRef, value: &str) -> Result<(), InputException> {
-    input_state::set_value(main_thread, input, ascii_string(value))
+    input_state::set_value(main_thread, input, string(value))
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-valueasnumber
@@ -1107,18 +1093,6 @@ pub(crate) fn set_value_as_date(
     // otherwise, run the algorithm to convert a Date object to a string, as defined for that state, on the new value,
     // and set the value of the element to the resulting string.
     set_value(main_thread, input, &convert_date_to_string(type_state, value))
-}
-
-/// What stepping the value of an input element did.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepOutcome {
-    /// The value of the element is as it was.
-    NotStepped,
-    /// The value of the element changed.
-    Stepped,
-    /// A step threw.
-    Threw,
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
@@ -1235,9 +1209,7 @@ pub(crate) fn step_up_or_down(
     //          value, and leave the value alone if that event is canceled or makes the element's node document no
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
-    if user_interaction
-        && !hooks::before_stepping_by_user_interaction(main_thread, input, ascii_string(&value_as_string))
-    {
+    if user_interaction && !hooks::before_stepping_by_user_interaction(main_thread, input, string(&value_as_string)) {
         return Ok(false);
     }
 
@@ -1360,9 +1332,7 @@ fn number_input_size_in_characters(main_thread: &MainThread<'_>, input: NodeRef)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeCell) -> u32 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     number_input_size_in_characters(&main_thread, input).unwrap_or(0)
 }
 
@@ -1374,9 +1344,7 @@ pub unsafe extern "C" fn rust_html_input_number_size_in_characters(input: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     minimum(&main_thread, input).into()
 }
 
@@ -1402,9 +1370,7 @@ pub unsafe extern "C" fn rust_html_input_range_state(input: &NodeCell) -> InputR
     use crate::html::constraint_validation::{VALIDITY_RANGE_OVERFLOW, VALIDITY_RANGE_UNDERFLOW};
 
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // If an element has a minimum or a maximum, it has range limitations.
     if !value_as_number_applies(type_state(input))
         || (minimum(&main_thread, input).is_none() && maximum(&main_thread, input).is_none())
@@ -1431,9 +1397,7 @@ pub unsafe extern "C" fn rust_html_input_range_state(input: &NodeCell) -> InputR
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     maximum(&main_thread, input).into()
 }
 
@@ -1445,9 +1409,7 @@ pub unsafe extern "C" fn rust_html_input_maximum(input: &NodeCell) -> InputNumbe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     allowed_value_step(&main_thread, input).into()
 }
 
@@ -1461,27 +1423,10 @@ pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_convert_string_to_number(input: &NodeCell, string: usize) -> InputNumber {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (_, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: The caller passes one reference to the string.
     let string = unsafe { ak::Utf16String::from_raw_owned(string) };
     convert_string_to_number(type_state(input), &string.to_utf16()).into()
-}
-
-/// The result of the algorithm to convert a number to a string of `input`, an input element, on `number`, which passes
-/// to the caller as a raw reference, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_convert_number_to_string(input: &NodeCell, number: f64) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    ascii_string(&convert_number_to_string(type_state(input), number)).into_raw()
 }
 
 /// Whether the valueAsNumber attribute applies to `input`, an input element, for C++.
@@ -1492,9 +1437,7 @@ pub unsafe extern "C" fn rust_html_input_convert_number_to_string(input: &NodeCe
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_value_as_number_applies(input: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (_, input) = unsafe { main_thread_and_node(input) };
     value_as_number_applies(type_state(input))
 }
 
@@ -1506,32 +1449,6 @@ pub unsafe extern "C" fn rust_html_input_value_as_number_applies(input: &NodeCel
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_value_as_number(input: &NodeCell) -> f64 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (_, input) = unsafe { main_thread_and_node(input) };
     value_as_number(input)
-}
-
-/// Steps the value of `input`, an input element, down where `is_down` and up otherwise, `n` times, as the stepUp() and
-/// stepDown() methods do, with `user_interaction` as [`step_up_or_down`] has it, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_step_up_or_down(
-    input: &NodeCell,
-    is_down: bool,
-    n: i32,
-    user_interaction: bool,
-) -> StepOutcome {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    match step_up_or_down(&mut main_thread, input, is_down, n, user_interaction) {
-        Ok(true) => StepOutcome::Stepped,
-        Ok(false) => StepOutcome::NotStepped,
-        Err(_) => StepOutcome::Threw,
-    }
 }

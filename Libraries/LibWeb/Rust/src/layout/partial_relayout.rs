@@ -162,6 +162,12 @@ impl LayoutNodeArena {
             return false;
         }
 
+        // NB: The same goes for anchor-size() functions in its sizes and margins, which the saved inputs only hold
+        //     resolved where the last full layout pass resolved them.
+        if style.is_some_and(node_facts::style_sizes_use_anchor_functions) {
+            return false;
+        }
+
         // NOTE: Content-dependent sizing (shrink-to-fit, intrinsic constraints, aspect-ratio) does
         //       not disqualify a boundary: replay re-solves the boundary's own size, and a resized
         //       boundary triggers ancestor scrollable overflow recomputation after commit.
@@ -638,7 +644,7 @@ impl LayoutNodeArena {
                 },
                 inline_placement: placed_by_insets,
                 block_placement: placed_by_insets,
-                is_position_area: false,
+                position_area_original_rect: None,
             },
             resolved_anchor_insets: None,
             resolved_anchor_sizes: Default::default(),

@@ -19,6 +19,7 @@
 use crate::ast::BinaryOp;
 use crate::ast::DeclarationKind;
 use crate::ast::LocalType;
+use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::UnaryOp;
 use crate::ast::UpdateOp;
@@ -51,10 +52,10 @@ use super::context::Generator;
 use super::context::changes_environment_state;
 use super::emitter::AssembledBytecode;
 use super::emitter::BlockEncoder;
-use super::emitter::BlockPosition;
 use super::emitter::FIRST_WIDE_SLOT;
 use super::emitter::FrameLayout;
 use super::emitter::OperandPosition;
+use super::environment::location_for_instructions;
 use super::generators::CompletionRegisters;
 use super::generators::DisposalKind;
 use super::generators::emit_dispose_resources;
@@ -150,8 +151,11 @@ pub enum ValKind {
 pub(super) enum TargetBinding {
     /// Code that can make one runs in between, as for `x = value`.
     MightAppear,
-    /// It is read or declared first, as for `x += value` and `var x = value`.
-    Known,
+    /// It is read first, which resolves it, as for `x += value`.
+    Read,
+    /// It is declared, as for `var x = value`. In strict mode code, a global that was already a configurable property
+    /// of the global object can be missing all the same, and must not be written if the value makes it appear.
+    Declared,
 }
 
 /// An entry of the stack of evaluated expressions.
@@ -231,13 +235,7 @@ impl Stream {
             ..*position
         }));
         noted.sort_unstable_by_key(|position| position.offset);
-        let slot_of = |field: &SpilledField, temporaries: u32| match field.operand_type {
-            OperandType::Register if field.index < Register::RESERVED_COUNT => field.index,
-            OperandType::Register => field.index + temporaries,
-            operand_type => frame.start_of(operand_type) + temporaries + field.index,
-        };
-
-        let (instructions, fields) = spilled_instructions(&bytes, &noted, new_constant_indices);
+        let (instructions, fields) = spilled_instructions(&bytes, &noted, frame, new_constant_indices);
         let fields_of = |instruction: &SpilledInstruction| &fields[instruction.fields.clone()];
 
         // NB: More temporaries push more slots out of reach, which can take more temporaries. This ends, because an
@@ -249,7 +247,7 @@ impl Stream {
                 .map(|instruction| {
                     let wide = fields_of(instruction)
                         .iter()
-                        .filter(|field| slot_of(field, temporaries) >= FIRST_WIDE_SLOT);
+                        .filter(|field| field.slot_with_temporaries(temporaries) >= FIRST_WIDE_SLOT);
                     u32_from_usize(wide.count())
                 })
                 .max()
@@ -270,7 +268,7 @@ impl Stream {
             let mut next_temporary = Register::RESERVED_COUNT;
             slots.clear();
             for field in fields {
-                let slot = slot_of(field, temporaries);
+                let slot = field.slot_with_temporaries(temporaries);
                 if slot < FIRST_WIDE_SLOT {
                     slots.push(slot);
                     continue;
@@ -315,8 +313,8 @@ impl Stream {
             None => offset,
         };
         for position in &mut self.current.label_positions {
-            let offset = position.offset + head_size;
-            position.offset = match edit_of(offset) {
+            let offset = *position + head_size;
+            *position = match edit_of(offset) {
                 Some(edit) if offset < edit.at + edit.length => offset + edit.copy,
                 Some(edit) => offset + edit.after,
                 None => offset,
@@ -386,8 +384,17 @@ struct SpilledField {
     at: u32,
     reads: bool,
     writes: bool,
-    operand_type: OperandType,
-    index: u32,
+    slot: u32,
+}
+
+impl SpilledField {
+    fn slot_with_temporaries(&self, temporaries: u32) -> u32 {
+        if self.slot < Register::RESERVED_COUNT {
+            self.slot
+        } else {
+            self.slot + temporaries
+        }
+    }
 }
 
 /// An instruction that got moves around it, and how far the code moved.
@@ -413,6 +420,7 @@ struct SpilledInstruction {
 fn spilled_instructions(
     bytes: &[u8],
     noted: &[OperandPosition],
+    frame: FrameLayout,
     new_constant_indices: &[u32],
 ) -> (Vec<SpilledInstruction>, Vec<SpilledField>) {
     let mut instructions = Vec::new();
@@ -435,25 +443,21 @@ fn spilled_instructions(
             while noted.get(next_noted).is_some_and(|position| position.offset < field_at) {
                 next_noted += 1;
             }
-            let (operand_type, index) = match noted.get(next_noted).filter(|position| position.offset == field_at) {
-                Some(position) if position.operand_type == OperandType::Constant => {
-                    (OperandType::Constant, new_constant_indices[position.index as usize])
-                }
-                Some(position) => (position.operand_type, position.index),
+            let slot = match noted.get(next_noted).filter(|position| position.offset == field_at) {
+                Some(position) => frame.slot_of(position.operand, new_constant_indices),
                 None => {
-                    let raw = read_slot(bytes, field_at);
-                    if optional && raw == FIRST_WIDE_SLOT {
+                    let slot = read_slot(bytes, field_at);
+                    if optional && slot == FIRST_WIDE_SLOT {
                         return;
                     }
-                    (OperandType::Register, raw)
+                    slot
                 }
             };
             fields.push(SpilledField {
                 at: field_at,
                 reads,
                 writes,
-                operand_type,
-                index,
+                slot,
             });
         });
         let start = wide_name_indices_at.take().unwrap_or(at);
@@ -631,7 +635,7 @@ struct BodyStart {
 pub(super) struct Segment {
     bytes: Vec<u8>,
     operand_positions: Vec<OperandPosition>,
-    label_positions: Vec<BlockPosition>,
+    label_positions: Vec<u32>,
     /// Where a class body makes the code strict in a function that is not.
     strict_ranges: Vec<StrictRange>,
     /// (offset of the first instruction from there on, where in the source that came from)
@@ -732,6 +736,12 @@ pub struct Stream {
     labels: Vec<u32>,
     label_is_referenced: Vec<bool>,
     number_of_arguments: u32,
+    /// The index of the rest parameter, if it is a name that lives in its argument slot.
+    pub(super) rest_parameter: Option<u32>,
+    /// How many CallWithRestArguments instructions there are.
+    calls_with_rest_arguments: u32,
+    /// Whether a jump goes back to code that came before it, which can run that code again.
+    has_backward_jump: bool,
     values: Vec<Val>,
     controls: Vec<Control>,
     first_temporary: u32,
@@ -782,6 +792,9 @@ impl Stream {
         self.labels.clear();
         self.label_is_referenced.clear();
         self.number_of_arguments = 0;
+        self.rest_parameter = None;
+        self.calls_with_rest_arguments = 0;
+        self.has_backward_jump = false;
         self.values.clear();
         self.controls.clear();
         self.last_jump = None;
@@ -893,6 +906,8 @@ impl Generator<'_> {
             return;
         };
         let head = std::mem::take(&mut stream.body_head);
+        // NB: Only the labels of the body get relocated.
+        debug_assert!(head.label_positions.is_empty());
         let size = u32_from_usize(head.bytes.len());
         if size == 0 {
             stream.body_head = head;
@@ -906,7 +921,7 @@ impl Generator<'_> {
             position.offset += size;
         }
         for position in &mut current.label_positions[start.label_positions..] {
-            position.offset += size;
+            *position += size;
         }
         for range in &mut current.strict_ranges[start.strict_ranges..] {
             *range = range.shifted(size);
@@ -918,8 +933,7 @@ impl Generator<'_> {
             .operand_positions
             .extend(head.operand_positions.iter().map(|position| OperandPosition {
                 offset: position.offset + start.offset,
-                operand_type: position.operand_type,
-                index: position.index,
+                ..*position
             }));
         current.strict_ranges.splice(
             start.strict_ranges..start.strict_ranges,
@@ -1133,6 +1147,10 @@ impl Generator<'_> {
 
     /// Takes control out of whatever is going on around the code.
     pub(super) fn emit_exit(&mut self, exit: Exit, value: Operand) {
+        // NB: Code that can't be reached has no exit for a `finally` clause around it to dispatch to.
+        if self.is_stream_dead() {
+            return;
+        }
         let handler = self.handler();
         let stop = match exit {
             Exit::Jump { depth, .. } => depth as usize,
@@ -1145,8 +1163,11 @@ impl Generator<'_> {
                 Control::Block {
                     environment: Some(environment),
                 } => {
-                    let parent = environment.parent;
-                    self.restore_lexical_environment(parent);
+                    // Leaving the enclosing block next restores its parent directly.
+                    let outer = self.context.stream.controls[stop..index].last();
+                    if !matches!(outer, Some(Control::Block { environment: Some(_) })) {
+                        self.restore_lexical_environment(environment.parent);
+                    }
                 }
                 Control::Iterator(iterator) => {
                     self.set_handler(iterator.outer_handler);
@@ -1264,44 +1285,51 @@ impl Generator<'_> {
         body
     }
 
-    /// Goes on from the end of a `finally` clause with whatever got to it.
-    pub(super) fn finally_dispatch(&mut self, index: usize, end_label: Label) {
+    /// Goes on from the end of a `finally` clause with whatever got to it. `may_be_throw` is false where a throw has
+    /// already gone to the exception handler, so the completion is one of the others.
+    pub(super) fn finally_dispatch(&mut self, index: usize, end_label: Label, may_be_throw: bool) {
         if self.is_stream_dead() {
             return;
         }
         let finally = &mut self.context.stream.finallies[index];
         let (completion_type, completion_value) = (finally.completion_type, finally.completion_value);
-        let exits = std::mem::take(&mut finally.exits);
+        let normal = finally.has_normal_completion.then_some((Finally::NORMAL, None));
+        let exits = std::mem::take(&mut finally.exits)
+            .into_iter()
+            .enumerate()
+            .map(|(position, exit)| {
+                let kind = Finally::FIRST_EXIT + i32::try_from(position).expect("a function has few exits");
+                (kind, Some(exit))
+            });
+        let mut arms = normal.into_iter().chain(exits);
+        // NB: Without a throw, the last completion is whichever is left, so it needs no comparison.
+        let last = if may_be_throw { None } else { arms.next_back() };
 
-        let compare_and_branch = |generator: &mut Self, kind: i32, target: Label, next: Label| {
-            let kind = generator.add_constant_i32(kind);
-            let arith_feedback = generator.next_arith_feedback();
-            generator.reference_label(target);
-            generator.reference_label(next);
-            generator.put(op::JumpStrictlyEquals {
+        for (kind, exit) in arms {
+            let target = if exit.is_some() { self.new_label() } else { end_label };
+            let next = self.new_label();
+            let kind = self.add_constant_i32(kind);
+            let arith_feedback = self.next_arith_feedback();
+            self.reference_label(target);
+            self.reference_label(next);
+            self.put(op::JumpStrictlyEquals {
                 arith_feedback,
                 lhs: completion_type,
                 rhs: kind,
                 true_target: target,
                 false_target: next,
             });
-        };
-
-        if finally.has_normal_completion {
-            let next = self.new_label();
-            compare_and_branch(self, Finally::NORMAL, end_label, next);
+            if let Some(exit) = exit {
+                self.bind_label(target);
+                self.emit_exit(exit, completion_value);
+            }
             self.bind_label(next);
         }
-        for (position, &exit) in exits.iter().enumerate() {
-            let this_exit = self.new_label();
-            let next = self.new_label();
-            let kind = Finally::FIRST_EXIT + i32::try_from(position).expect("a function has few exits");
-            compare_and_branch(self, kind, this_exit, next);
-            self.bind_label(this_exit);
-            self.emit_exit(exit, completion_value);
-            self.bind_label(next);
+        match last {
+            Some((_, Some(exit))) => self.emit_exit(exit, completion_value),
+            Some((_, None)) => self.jump(end_label),
+            None => self.put(op::Throw { src: completion_value }),
         }
-        self.put(op::Throw { src: completion_value });
     }
 
     /// A `using` or `await using` declaration comes up, whose resource goes when control leaves the code it is directly
@@ -1386,7 +1414,8 @@ impl Generator<'_> {
         );
         self.release_held_registers(disposal_registers);
         let end_label = self.new_label();
-        self.finally_dispatch(finally as usize, end_label);
+        // NB: Disposing of the resources throws a pending throw itself, and only goes on once it is done.
+        self.finally_dispatch(finally as usize, end_label, false);
         self.bind_label(end_label);
         self.release_held_registers(disposal.held);
     }
@@ -1633,8 +1662,7 @@ impl Generator<'_> {
             if !dst.is_register() || dst.index() >= FIRST_WIDE_SLOT {
                 stream.current.operand_positions.push(OperandPosition {
                     offset: last.position,
-                    operand_type: dst.operand_type(),
-                    index: dst.index(),
+                    operand: dst,
                 });
             }
             if dst.is_argument() {
@@ -1661,6 +1689,7 @@ impl Generator<'_> {
         let stream = &mut self.context.stream;
         if !stream.current.dead {
             stream.label_is_referenced[label.0 as usize] = true;
+            stream.has_backward_jump |= stream.labels[label.0 as usize] != UNBOUND;
         }
         stream.note_control_flow();
     }
@@ -2026,7 +2055,6 @@ impl Generator<'_> {
 
     pub(super) fn put_get_by_key(&mut self, dst: Operand, base: Operand, key: PropertyKeyTableIndex) {
         if self.context.names.is_length_property_key(key) {
-            self.length_identifier = Some(key);
             let cache = self.next_property_lookup_cache();
             let keyed_feedback = self.next_keyed_feedback();
             self.put_with_destination(
@@ -2271,9 +2299,17 @@ impl Generator<'_> {
         if !ident.is_local() && !ident.is_global {
             self.current_source_offset = position;
             let callee = self.temporary();
-            let this_value = self.temporary();
             let identifier = self.intern_identifier(ident.name);
-            emit_get_callee_and_this_from_environment(self, callee, this_value, identifier);
+            let location = location_for_instructions(self.binding_location_for_identifier(identifier));
+            if location.is_some() {
+                emit_get_binding_at(self, callee, identifier, location, ident.is_known_initialized());
+                let undefined = self.context.constants.add_undefined();
+                self.push_callee(callee, undefined, first_temporary);
+                return;
+            }
+            // NB: Inside `with`, the object that the binding is found in is the this value.
+            let this_value = self.temporary();
+            emit_dynamic_get_callee_and_this_from_environment(self, callee, this_value, identifier);
             self.push_callee(callee, this_value, first_temporary);
             return;
         }
@@ -2526,19 +2562,43 @@ impl Generator<'_> {
         self.push_value(dst, callee.first_temporary);
     }
 
+    /// A call of what is on top of the stack with what the rest parameter `rest`, the argument `rest_index`, iterates
+    /// over: `f(...rest)`.
+    pub(super) fn call_with_rest_arguments(&mut self, rest: Operand, rest_index: u32) {
+        let callee = self.pop_value();
+        let (callee_operand, this_value) = self.callee_and_this_value(callee);
+        self.release_temporaries_from(callee.first_temporary);
+        let dst = self.temporary();
+        let call_feedback = self.next_call_feedback();
+        // NB: Only a call that is emitted counts, as only its operands count as uses of the rest parameter.
+        if !self.is_stream_dead() {
+            self.context.stream.calls_with_rest_arguments += 1;
+        }
+        self.put_with_destination(
+            op::CallWithRestArguments {
+                call_feedback,
+                dst,
+                callee: callee_operand,
+                this_value,
+                rest,
+                rest_index,
+            },
+            dst,
+        );
+        self.push_value(dst, callee.first_temporary);
+    }
+
     pub(super) fn construct_with_array(&mut self) {
         let (arguments, _) = self.pop_operand();
         let (callee, first_temporary) = self.pop_operand();
         self.release_temporaries_from(first_temporary);
         let dst = self.temporary();
-        let this_value = self.context.constants.add_undefined();
         let call_feedback = self.next_call_feedback();
         self.put_with_destination(
             op::CallConstructWithArgumentArray {
                 call_feedback,
                 dst,
                 callee,
-                this_value,
                 arguments,
             },
             dst,
@@ -2711,7 +2771,7 @@ impl Generator<'_> {
         let stream = &self.context.stream;
         let start = u32_from_usize(stream.current.bytes.len());
         let operand_position_count = u32_from_usize(stream.current.operand_positions.len());
-        let arith_feedback_before = self.next_arith_feedback;
+        let arith_feedback_before = self.cache_counts.arith_feedback;
         emit_binary_op(self, operator, dst, lhs, rhs);
         let stream = &mut self.context.stream;
         let end = u32_from_usize(stream.current.bytes.len());
@@ -2972,15 +3032,37 @@ impl Generator<'_> {
 
     // --- Branches inside expressions ---
 
-    /// The value on top of the stack is the test of a conditional expression.
-    pub(super) fn conditional_after_test(&mut self) {
+    /// When a test ends in `&&` or `||`, its left operand already branched. Send that
+    /// branch directly to its arm and test only the right operand here.
+    fn branch_on_test(&mut self, logical: Option<LogicalOp>, expression: bool) -> (Label, u32) {
         let (test, first_temporary) = self.pop_operand();
-        self.copy_locals_on_stack();
+        let (else_label, then_label, first_temporary) = if let Some(operator) = logical {
+            // logical_after_left already copied the locals on the stack.
+            let (_, end_label, first_temporary) = self.pop_logical();
+            match operator {
+                LogicalOp::And => (end_label, None, first_temporary),
+                LogicalOp::Or => (self.new_label(), Some(end_label), first_temporary),
+                LogicalOp::NullishCoalescing => unreachable!("a nullish test does not decide truthiness"),
+            }
+        } else {
+            if expression {
+                self.copy_locals_on_stack();
+            }
+            (self.new_label(), None, first_temporary)
+        };
+        self.jump_unless(test, else_label);
+        if let Some(then_label) = then_label {
+            self.bind_label(then_label);
+        }
+        (else_label, first_temporary)
+    }
+
+    /// The value on top of the stack is the test of a conditional expression.
+    pub(super) fn conditional_after_test(&mut self, logical: Option<LogicalOp>) {
+        let (else_label, first_temporary) = self.branch_on_test(logical, true);
         self.release_temporaries_from(first_temporary);
         let dst = self.temporary();
-        let else_label = self.new_label();
         let end_label = self.new_label();
-        self.jump_unless(test, else_label);
         self.context.stream.controls.push(Control::Conditional {
             dst,
             else_label,
@@ -3024,14 +3106,17 @@ impl Generator<'_> {
     }
 
     /// The value on top of the stack is the left side of `&&`, `||` or `??`.
-    pub(super) fn logical_after_left(&mut self, operator: crate::ast::LogicalOp) {
-        use crate::ast::LogicalOp;
+    pub(super) fn logical_after_left(&mut self, operator: LogicalOp, continuing: bool) {
         let (left, first_temporary) = self.pop_operand();
-        self.copy_locals_on_stack();
-        self.release_temporaries_from(first_temporary);
-        let dst = self.temporary();
-        let end_label = self.new_label();
+        let (dst, end_label, first_temporary) = if continuing {
+            self.pop_logical()
+        } else {
+            self.copy_locals_on_stack();
+            self.release_temporaries_from(first_temporary);
+            (self.temporary(), self.new_label(), first_temporary)
+        };
         self.move_value_to(dst, left);
+        self.release_temporaries_from(dst.index() + 1);
         // NB: The value of a comparison is what the expression gives if it short-circuits.
         self.context.stream.last_comparison = None;
         match operator {
@@ -3062,7 +3147,7 @@ impl Generator<'_> {
         });
     }
 
-    pub(super) fn logical_end(&mut self) {
+    fn pop_logical(&mut self) -> (Operand, Label, u32) {
         let Some(Control::Logical {
             dst,
             end_label,
@@ -3071,6 +3156,11 @@ impl Generator<'_> {
         else {
             unreachable!("a logical expression is what is going on")
         };
+        (dst, end_label, first_temporary)
+    }
+
+    pub(super) fn logical_end(&mut self) {
+        let (dst, end_label, first_temporary) = self.pop_logical();
         let (value, _) = self.pop_operand();
         self.move_value_to(dst, value);
         self.release_temporaries_from(dst.index() + 1);
@@ -3114,9 +3204,14 @@ impl Generator<'_> {
             return;
         }
         // NB: Unless it is known where the binding is, the reference is what it is before the value gets evaluated.
+        //     A global that is read first is resolved by that read, which throws if it is unresolvable, so SetGlobal
+        //     finds it, or throws in strict mode code if it went away since.
         let mut resolved = Operand::invalid();
         let mut cache = u32::MAX;
-        if !ident.is_global || self.strict || binding == TargetBinding::MightAppear {
+        if !ident.is_global
+            || binding == TargetBinding::MightAppear
+            || (self.strict && binding == TargetBinding::Declared)
+        {
             let identifier = self.intern_identifier(ident.name);
             if self.environment_coordinate_for_identifier(identifier).is_none() {
                 resolved = self.temporary();
@@ -3780,12 +3875,7 @@ impl Generator<'_> {
     }
 
     /// A function object for the function at index `shared_function_data_index`.
-    pub(super) fn value_of_function(
-        &mut self,
-        shared_function_data_index: u32,
-        lhs_name: Option<IdentifierTableIndex>,
-        home_object: Option<Operand>,
-    ) {
+    pub(super) fn value_of_function(&mut self, shared_function_data_index: u32, home_object: Option<Operand>) {
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
         if let Ok(index) = u16::try_from(shared_function_data_index) {
@@ -3793,7 +3883,6 @@ impl Generator<'_> {
                 op::NewFunction {
                     dst,
                     shared_function_data_index: index,
-                    lhs_name,
                     home_object,
                 },
                 dst,
@@ -3803,7 +3892,6 @@ impl Generator<'_> {
                 op::NewFunctionWide {
                     dst,
                     shared_function_data_index,
-                    lhs_name,
                     home_object,
                 },
                 dst,
@@ -3818,14 +3906,12 @@ impl Generator<'_> {
             self.put(op::NewFunction {
                 dst,
                 shared_function_data_index: index,
-                lhs_name: None,
                 home_object: None,
             });
         } else {
             self.put(op::NewFunctionWide {
                 dst,
                 shared_function_data_index,
-                lhs_name: None,
                 home_object: None,
             });
         }
@@ -3911,11 +3997,9 @@ impl Generator<'_> {
         self.end_of_statement();
     }
 
-    pub(super) fn if_after_test(&mut self) {
-        let (test, _) = self.pop_operand();
+    pub(super) fn if_after_test(&mut self, logical: Option<LogicalOp>) {
+        let (else_label, _) = self.branch_on_test(logical, false);
         self.end_of_statement();
-        let else_label = self.new_label();
-        self.jump_unless(test, else_label);
         self.context.stream.controls.push(Control::If {
             else_label,
             end_label: None,
@@ -4152,14 +4236,14 @@ impl Generator<'_> {
                     is_global: false,
                     ..ident
                 },
-                TargetBinding::Known,
+                TargetBinding::Declared,
             );
             return;
         }
         // NB: What a `var` of a program is, is as open as for any other reference.
         if self.context.scope.is_program() && ident.declaration_kind == Some(DeclarationKind::Var) && !ident.is_local()
         {
-            self.target_of_identifier(ident, TargetBinding::Known);
+            self.target_of_identifier(ident, TargetBinding::Declared);
             return;
         }
         let first_temporary = self.next_temporary();
@@ -4252,16 +4336,26 @@ impl Generator<'_> {
         // NB: Folding leaves constants that nothing uses, and they would take up slots in every frame.
         let mut constant_uses = vec![0u32; self.context.constants.values.len()];
         let stream = &self.context.stream;
+        let mut rest_parameter_uses = 0;
         for position in stream
             .head
             .operand_positions
             .iter()
             .chain(&stream.current.operand_positions)
         {
-            if position.operand_type == OperandType::Constant {
-                constant_uses[position.index as usize] += 1;
+            if position.operand.is_constant() {
+                constant_uses[position.operand.index() as usize] += 1;
+            } else if position.operand.is_argument() && Some(position.operand.index()) == stream.rest_parameter {
+                rest_parameter_uses += 1;
             }
         }
+        // OPTIMIZATION: A rest parameter that the code only spreads into one call needs no array: the call passes on
+        //               the arguments of the frame, which nothing else writes. Every instruction that refers to the
+        //               parameter has an operand for it, and CreateRestParams is one of them.
+        // NB: The call makes the array after all if something can observe the spread. It is the same array for all
+        //     that the function does with it only if the call runs once, which it does without a jump back.
+        let rest_parameter_is_only_forwarded =
+            stream.calls_with_rest_arguments == 1 && rest_parameter_uses == 2 && !stream.has_backward_jump;
         let mut used_constant_count = 0;
         let mut new_constant_indices: Vec<u32> = constant_uses
             .iter()
@@ -4290,6 +4384,8 @@ impl Generator<'_> {
         }
         let stream = &mut self.context.stream;
         let head = &stream.head;
+        // NB: Only the labels of the segment get relocated.
+        debug_assert!(head.label_positions.is_empty());
         let segment = &mut stream.current;
         let head_size = u32_from_usize(head.bytes.len());
         let mut exception_handlers = Vec::new();
@@ -4346,15 +4442,11 @@ impl Generator<'_> {
             .iter()
             .map(|position| (position.offset + head_size, *position));
         for (offset, position) in head_positions.chain(positions) {
-            let index = match position.operand_type {
-                OperandType::Constant => new_constant_indices[position.index as usize],
-                _ => position.index,
-            };
-            let slot = index + frame.start_of(position.operand_type);
+            let slot = frame.slot_of(position.operand, &new_constant_indices);
             bytecode[offset as usize] = u8::try_from(slot).expect("frame slots that instructions name fit in 8 bits");
         }
         for position in &segment.label_positions {
-            let at = (position.offset + head_size) as usize;
+            let at = (position + head_size) as usize;
             let bytes = &mut bytecode[at..at + 4];
             let label = u32::from_ne_bytes((&*bytes).try_into().expect("a label is four bytes"));
             bytes.copy_from_slice(&(stream.labels[label as usize] + head_size).to_ne_bytes());
@@ -4373,6 +4465,7 @@ impl Generator<'_> {
             exception_handlers: exception_handlers.into_boxed_slice(),
             number_of_registers: frame.register_count,
             number_of_arguments: stream.number_of_arguments,
+            rest_parameter_is_only_forwarded,
         };
         (assembled, block)
     }

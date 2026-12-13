@@ -108,18 +108,13 @@ struct LocalSlot {
     block_range: Option<(u32, u32)>,
 }
 
-/// The name that a function nested in the one being generated gets from around it.
-enum NestedFunctionName {
-    None,
-    Identifier(IdentifierTableIndex),
-    /// The initializer of a field, with what the field is called if that is known and whether that is a private name.
-    Field(Option<ak::Utf16String>, bool),
-}
-
 /// A function nested in the one being generated.
 struct NestedFunction {
     row: u32,
-    name: NestedFunctionName,
+    /// The name that the function gets from around it.
+    name: Option<ak::Utf16FlyString>,
+    /// If the function is the initializer of a field, what the field is called and whether that is a private name.
+    class_field_initializer_name: Option<Box<(ak::Utf16String, bool)>>,
     /// What the function sees of environments if it is in the environment of a scope, which only it sees.
     environment: Option<Arc<EnclosingEnvironmentScope>>,
     /// Whether the function gets compiled along with the code around it.
@@ -1671,7 +1666,7 @@ impl Generator<'_> {
             return;
         }
         let ident = self.declare_binding(name, DeclarationKind::Var);
-        let index = self.register_nested_function(row, NestedFunctionName::None);
+        let index = self.register_nested_function(row, None);
         self.in_head(|generator| {
             if ident.local_type == Some(LocalType::Variable) {
                 generator.put_new_function(Operand::local(ident.local_index), index);
@@ -1686,7 +1681,7 @@ impl Generator<'_> {
         });
     }
 
-    fn register_nested_function(&mut self, row: u32, name: NestedFunctionName) -> u32 {
+    fn register_nested_function(&mut self, row: u32, name: Option<ak::Utf16FlyString>) -> u32 {
         let is_in_block = self.context.scope.is_in_block();
         let scope = &mut self.context.scope;
         scope.has_function_in_parameters |= scope.is_in_parameters;
@@ -1708,6 +1703,7 @@ impl Generator<'_> {
         nested_functions.push(NestedFunction {
             row,
             name,
+            class_field_initializer_name: None,
             environment,
             is_eager,
         });
@@ -1827,14 +1823,11 @@ impl Generator<'_> {
     pub(super) fn value_of_function_with_text_name(
         &mut self,
         row: u32,
-        name: Option<IdentifierTableIndex>,
+        name: Option<ak::Utf16FlyString>,
         home_object: Option<Operand>,
     ) {
-        let index = self.register_nested_function(
-            row,
-            name.map_or(NestedFunctionName::None, NestedFunctionName::Identifier),
-        );
-        self.value_of_function(index, name, home_object);
+        let index = self.register_nested_function(row, name);
+        self.value_of_function(index, home_object);
     }
 
     /// The function expression at `row`, which sees `name` as a binding of its own, in an environment only it sees.
@@ -1863,7 +1856,7 @@ impl Generator<'_> {
             is_global: false,
             is_strict: false,
         });
-        let shared_function_data_index = self.register_nested_function(row, NestedFunctionName::None);
+        let shared_function_data_index = self.register_nested_function(row, None);
         self.put_new_function(dst, shared_function_data_index);
         emit_initialize_lexical_binding(self, identifier, dst);
         self.leave_scope_environment(ScopeEnvironment { register, parent, held });
@@ -1909,7 +1902,7 @@ impl Generator<'_> {
             }
         };
         let ident = self.identifier_of_binding(binding);
-        let index = self.register_nested_function(row, NestedFunctionName::None);
+        let index = self.register_nested_function(row, None);
         if ident.is_local() {
             self.put_new_function(Operand::local(ident.local_index), index);
             self.mark_local_initialized(ident.local_index);
@@ -2003,12 +1996,15 @@ impl Generator<'_> {
         name: Option<ak::Utf16String>,
         is_private: bool,
     ) -> u32 {
-        self.register_nested_function(row, NestedFunctionName::Field(name, is_private))
+        let index = self.register_nested_function(row, Some(ak::Utf16FlyString::from_utf8("field")));
+        self.context.scope.nested_functions[index as usize].class_field_initializer_name =
+            name.map(|name| Box::new((name, is_private)));
+        index
     }
 
     /// The function at `row` of a class, which `NewClass` makes from its index.
     pub(super) fn register_function_of_class(&mut self, row: u32) -> u32 {
-        self.register_nested_function(row, NestedFunctionName::None)
+        self.register_nested_function(row, None)
     }
 
     /// The scope of a class starts, whose name is a binding of its own that everything in the class sees.
@@ -2072,21 +2068,21 @@ impl Generator<'_> {
         self.restore_lexical_environment(parent);
     }
 
-    /// Finishes the function: what the functions nested in it need, what the function object needs, and the code.
-    pub(super) fn finish_function(&mut self) -> PrecompiledFunction {
+    /// Assembles the bytecode and the tables used to link it, including the functions nested in this code.
+    pub(super) fn finish_executable(&mut self) -> ExecutableData {
         let tree: &SyntaxTree<'_> = self.tree;
         let script = &tree.script;
         let index = &script.index;
         let row = self.context.scope.row;
-        let flags = self.context.scope.flags;
         let is_program = self.context.scope.program.is_some();
         let has_direct_eval = self.has_direct_eval();
-        let contains_eval = flags & function_flag::CONTAINS_EVAL != 0;
 
-        // NB: All bindings are known by now, so that all nested functions share what they see of this function.
-        let enclosing_environment_scope = self.capture_environment_coordinate_scopes();
-        self.end_environment_coordinate_scopes();
         let nested_count = self.context.scope.nested_functions.len();
+        // NB: All bindings are known by now, so the nested functions can share the enclosing scope.
+        let enclosing_environment_scope = (nested_count != 0)
+            .then(|| self.capture_environment_coordinate_scopes())
+            .flatten();
+        self.end_environment_coordinate_scopes();
         let enclosing_code = if nested_count == 0 || is_program {
             self.enclosing_code.clone()
         } else {
@@ -2119,26 +2115,24 @@ impl Generator<'_> {
             let nested_function = &mut self.context.scope.nested_functions[nested];
             let row = nested_function.row;
             let is_eager = nested_function.is_eager;
-            let name = std::mem::replace(&mut nested_function.name, NestedFunctionName::None);
+            let name_override = nested_function.name.take();
+            let field_name = nested_function.class_field_initializer_name.take();
             let environment = nested_function
                 .environment
                 .take()
                 .or_else(|| enclosing_environment_scope.clone());
-            let mut field_name = None;
-            let name_override = match name {
-                NestedFunctionName::None => None,
-                NestedFunctionName::Identifier(name) => Some(self.context.names.identifier_fly_string(tree, name)),
-                NestedFunctionName::Field(name, is_private) => {
-                    field_name = name.map(|name| Box::new((name, is_private)));
-                    Some(ak::Utf16FlyString::from_utf8("field"))
-                }
-            };
             let own_name = index.name[row as usize];
             let is_method = index.flags[row as usize] & function_flag::METHOD != 0;
             let name = name_override.or_else(|| {
                 (own_name != NONE && !is_method).then(|| self.context.names.fly_string_of(tree, Name(own_name)))
             });
-            let mut pending = crate::compile::pending_function_of_row(script, row, name, environment, &enclosing_code);
+            let mut pending = PendingSharedFunctionData::new(
+                script,
+                FunctionRow(row),
+                name.unwrap_or_default(),
+                environment,
+                &enclosing_code,
+            );
             pending.class_field_initializer_name = field_name;
             pending.should_eager_compile = is_eager;
             pending
@@ -2172,24 +2166,8 @@ impl Generator<'_> {
                     }
                 }),
         );
-        let environment_binding_count = scope.environment_binding_count;
-        let function_environment_binding_count = scope
-            .function_environment_binding_count
-            .unwrap_or(environment_binding_count);
-        let has_mapped_parameters = scope.has_mapped_parameters;
-        let has_function_environment = scope.has_function_environment;
-        assert!(has_function_environment || environment_binding_count == 0 || is_program);
-        let parameter_names: Box<[ak::Utf16FlyString]> = if has_mapped_parameters {
-            let names = &context.scope.simple_parameters;
-            names
-                .iter()
-                .map(|parameter| context.names.fly_string_of(tree, parameter.name))
-                .collect()
-        } else {
-            Box::default()
-        };
         let class_blueprints = link_block.slice(std::mem::take(&mut self.class_blueprints).into_iter());
-        let executable = ExecutableData::new(
+        let mut executable = ExecutableData::new(
             assembled.bytecode,
             assembled.source_map,
             assembled.exception_handlers,
@@ -2197,12 +2175,11 @@ impl Generator<'_> {
             assembled.number_of_registers,
             assembled.number_of_arguments,
             self.strict,
-            self.cache_counts(),
+            self.cache_counts,
             identifier_table,
             string_table,
             variable_names,
             local_variable_metadata,
-            self.length_identifier,
             property_key_table,
             constants,
             shared_function_data,
@@ -2211,25 +2188,42 @@ impl Generator<'_> {
             block.finish(),
             link_block.finish(),
         );
+        executable.rest_parameter_is_only_forwarded = assembled.rest_parameter_is_only_forwarded;
+        executable
+    }
+
+    pub(super) fn finish_function(&mut self) -> PrecompiledFunction {
+        let executable = Arc::new(self.finish_executable());
+        let context = &mut *self.context;
+        let scope = &context.scope;
+        let flags = scope.flags;
+        let environment_binding_count = scope.environment_binding_count;
+        let function_environment_binding_count = scope
+            .function_environment_binding_count
+            .unwrap_or(environment_binding_count);
+        assert!(scope.has_function_environment || environment_binding_count == 0);
+        let parameter_names: Box<[ak::Utf16FlyString]> = if scope.has_mapped_parameters {
+            scope
+                .simple_parameters
+                .iter()
+                .map(|parameter| context.names.fly_string_of(self.tree, parameter.name))
+                .collect()
+        } else {
+            Box::default()
+        };
         let this_from_environment = this_comes_from_environment(flags);
         PrecompiledFunction {
-            executable: Arc::new(executable),
+            executable,
             metadata: FunctionSfdMetadata {
-                parameter_names: if has_mapped_parameters {
-                    parameter_names
-                } else {
-                    Box::default()
-                },
+                parameter_names,
                 uses_this: this_from_environment
                     || flags & (function_flag::SCOPE_USES_THIS | function_flag::INSIGHT_USES_THIS) != 0,
                 this_value_needs_environment_resolution: this_from_environment,
-                function_environment_needed: has_function_environment,
-                creates_environment: self.creates_environment,
-                function_environment_bindings_count: function_environment_binding_count as usize,
-                var_environment_bindings_count: (environment_binding_count - function_environment_binding_count)
-                    as usize,
+                function_environment_needed: scope.has_function_environment,
+                function_environment_bindings_count: function_environment_binding_count,
+                var_environment_bindings_count: environment_binding_count - function_environment_binding_count,
                 might_need_arguments: flags & function_flag::MIGHT_NEED_ARGUMENTS != 0,
-                contains_eval,
+                contains_eval: flags & function_flag::CONTAINS_EVAL != 0,
             },
         }
     }

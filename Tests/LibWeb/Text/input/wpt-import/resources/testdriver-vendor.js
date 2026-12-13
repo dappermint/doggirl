@@ -6,10 +6,42 @@ function elementCenter(element) {
     };
 }
 
-window.test_driver_internal.click = function(element) {
+// The WPT runner only handles test driver messages once the test page has loaded.
+// NB: This script runs before the page's own, so no listener the page adds can stop the load event before this one.
+const pageLoaded = new Promise(resolve => {
+    if (document.readyState === "complete")
+        resolve();
+    else
+        window.addEventListener("load", resolve, { once: true, capture: true });
+});
+
+// And it stops handling them once the test is complete, so they cannot reach the test that comes after.
+let testsComplete = false;
+let completionHooked = false;
+function hookTestCompletion() {
+    if (completionHooked || !window.add_completion_callback)
+        return;
+    completionHooked = true;
+    window.add_completion_callback(() => { testsComplete = true; });
+}
+// NB: The harness loads after this script, so hook it once the document is parsed, before it can complete in the
+//     usual case, and again when a click is asked for earlier.
+document.addEventListener("DOMContentLoaded", hookTestCompletion, { once: true, capture: true });
+
+// WebDriver delivers a click after the task that asked for it, so a test that asks for a click before it adds its
+// listeners still sees it. A click asked for during the load lands after it.
+window.test_driver_internal.click = async function(element) {
+    hookTestCompletion();
+    await pageLoaded;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (testsComplete)
+        return;
+    // What the click lands on can have changed while it waited, as test_driver.click() checked it before.
     const centerPoint = elementCenter(element);
+    const target = element.getRootNode().elementFromPoint(centerPoint.x, centerPoint.y);
+    if (!target || !element.contains(target))
+        throw new Error("element click intercepted error");
     window.internals.click(centerPoint.x, centerPoint.y);
-    return Promise.resolve();
 };
 
 window.test_driver_internal.send_keys = function(element, keys) {
@@ -30,16 +62,33 @@ window.test_driver_internal.delete_all_cookies = function(context) {
 };
 
 // A WebDriver session performs one action sequence at a time, so a sequence sent while another runs waits for it. And
-// like the WPT runner, release what a pointer sequence left pressed before the next sequence.
+// like the WPT runner, release what a pointer sequence left pressed before the next sequence. But a key-only sequence
+// skips the release unless a key may still be pressed — the WPT runner's release takes a WebDriver round trip, but this
+// one takes about 1ms, so its pointerup would come sooner than in the browsers the tests target.
 let lastActionSequence = null;
 let pendingActionSequences = 0;
 let actionsMayBePressed = false;
+let keysMayBePressed = false;
 
 async function releaseActionsIfPressed() {
     if (!actionsMayBePressed)
         return;
     actionsMayBePressed = false;
+    keysMayBePressed = false;
     await window.internals.releaseActions();
+}
+
+function leavesKeyPressed(source) {
+    if (source.type !== "key" || !source.actions)
+        return false;
+    const pressedKeys = new Set();
+    for (const action of source.actions) {
+        if (action.type === "keyDown")
+            pressedKeys.add(action.value);
+        else if (action.type === "keyUp")
+            pressedKeys.delete(action.value);
+    }
+    return pressedKeys.size > 0;
 }
 
 function queueActionSequence(perform) {
@@ -113,7 +162,8 @@ window.test_driver_internal.action_sequence = async function(actions, context) {
         if (pendingActionSequences === 0 && !actionsMayBePressed)
             return sendKeyActions(actions);
         return queueActionSequence(async () => {
-            await releaseActionsIfPressed();
+            if (keysMayBePressed)
+                await releaseActionsIfPressed();
             return sendKeyActions(actions);
         });
     }
@@ -121,13 +171,17 @@ window.test_driver_internal.action_sequence = async function(actions, context) {
     return queueActionSequence(async () => {
         await releaseActionsIfPressed();
         actionsMayBePressed = true;
+        // A sequence that fails partway may leave any key it presses pressed.
+        keysMayBePressed = actions.some(source => source.type === "key" && source.actions?.some(action => action.type === "keyDown"));
         // An element origin goes as a web element reference, so that its position is taken when its action runs.
         const converted = actions.map(source => ({ ...source, actions: source.actions.map(action => {
             if (!(action.origin instanceof Element))
                 return action;
             return { ...action, origin: { "element-6066-11e4-a52e-4f735466cecf": window.internals.webElementReference(action.origin) } };
         }) }));
-        return window.internals.performActions(JSON.stringify({ actions: converted }));
+        const result = await window.internals.performActions(JSON.stringify({ actions: converted }));
+        keysMayBePressed = actions.some(leavesKeyPressed);
+        return result;
     });
 };
 

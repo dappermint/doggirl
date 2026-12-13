@@ -17,7 +17,7 @@ impl ListBeingPlaced<'_> {
         let mut swept = vec![None; spaces.len()];
         let mut runs_of_space = vec![Vec::new(); spaces.len()];
         if self.some_space_is_animated {
-            for (index, &(run, _)) in self.runs.iter().enumerate() {
+            for (index, run) in self.list.runs().enumerate() {
                 let space = self.tables.deepest_space_of(run.context.spatial);
                 if is_animated_space(&spaces[space.0]) {
                     runs_of_space[space.0].push(index);
@@ -40,12 +40,8 @@ impl ListBeingPlaced<'_> {
         space: RasterSpaceIndex,
         run_indices: impl Iterator<Item = usize>,
     ) -> Reach<IntRect> {
-        let geometry = &self.geometries[space.0];
         run_indices.fold(Reach::Nothing, |reach, run_index| {
-            reach.united(geometry.reach_of_content_within_clips_fixed_in_space(
-                &self.filters_and_clips,
-                self.run(run_index).context,
-            ))
+            reach.united(self.reach_within_fixed_clips(space, self.list.run(run_index).context))
         })
     }
 
@@ -70,10 +66,10 @@ impl ListBeingPlaced<'_> {
         space: RasterSpaceIndex,
         run_indices_of_space: &[usize],
     ) -> Result<IntRect, WhyAnimationHasNoLayer> {
-        let tables = &self.tables;
+        let (list, tables) = (self.list, &self.tables);
         let raster_space = tables.spaces()[space.0];
         let content_reach_in_space = run_indices_of_space.iter().fold(Reach::Nothing, |reach, &run_index| {
-            let run = self.run(run_index);
+            let run = list.run(run_index);
             if run.ink_bounds.is_empty() {
                 return reach;
             }

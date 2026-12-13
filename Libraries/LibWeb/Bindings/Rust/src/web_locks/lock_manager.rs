@@ -17,11 +17,9 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi, wrap};
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_rejected_promise, create_rejected_promise_from_exception, promise_realm,
-    react_to_promise, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::indexed_db::internal::function::NoCells;
 use crate::web_locks::abstract_operations::{obtain_lock_manager, queue_web_locks_callback_task, queue_web_locks_task};
@@ -51,7 +49,7 @@ pub(crate) struct LockManagerSnapshot {
 }
 
 impl LockManagerSnapshot {
-    fn into_js(self, cx: &CallContext) -> Value {
+    fn into_js(self, cx: &BrandedCallContext<'_>) -> Value {
         // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
         #[cfg(web_idl_bindings)]
         return ToJs::to_js(self, cx).expect("a lock manager snapshot converts to a JS value");
@@ -92,13 +90,13 @@ impl LockManager {
     }
 
     // https://w3c.github.io/web-locks/#dom-lockmanager-request
-    pub(crate) fn request(
+    pub(crate) fn request<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         name: Utf16String,
         options: Option<LockOptions>,
         callback: PromiseCallbackFunction,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         // NB: The promises, the lock and the call of the callback are of the realm of the call, which is that of the
         //     world of the caller, where this's relevant realm is that of the main world.
@@ -116,9 +114,8 @@ impl LockManager {
         if let Some(window) = window_from_global_object(environment.global_object())
             && !window.associated_document().is_fully_active()
         {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "InvalidStateError",
                     Utf16String::from_utf8("Document is not fully active"),
@@ -129,9 +126,8 @@ impl LockManager {
         // 4. Let manager be the result of obtaining a lock manager given environment. If that returned failure, then
         //    return a promise rejected with a "SecurityError" DOMException.
         let Some(manager) = obtain_lock_manager(environment) else {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "SecurityError",
                     Utf16String::from_utf8("This environment has no storage key for locks"),
@@ -146,9 +142,8 @@ impl LockManager {
             Utf16StringUnits::Utf16(units) => units.first() == Some(&u16::from(b'-')),
         };
         if starts_with_hyphen {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "NotSupportedError",
                     Utf16String::from_utf8("Lock names starting with '-' are reserved"),
@@ -159,9 +154,8 @@ impl LockManager {
         // 6. If both options["steal"] and options["ifAvailable"] are true, then return a promise rejected with a
         //    "NotSupportedError" DOMException.
         if options.steal && options.if_available {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "NotSupportedError",
                     Utf16String::from_utf8("Lock options 'steal' and 'ifAvailable' cannot both be true"),
@@ -172,9 +166,8 @@ impl LockManager {
         // 7. If options["steal"] is true and options["mode"] is not "exclusive", then return a promise rejected with a
         //    "NotSupportedError" DOMException.
         if options.steal && options.mode != LockMode::Exclusive {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "NotSupportedError",
                     Utf16String::from_utf8("Lock option 'steal' can only be used with exclusive locks"),
@@ -185,9 +178,8 @@ impl LockManager {
         // 8. If options["signal"] exists, and either of options["steal"] or options["ifAvailable"] is true, then return
         //    a promise rejected with a "NotSupportedError" DOMException.
         if signal.is_some() && (options.steal || options.if_available) {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "NotSupportedError",
                     Utf16String::from_utf8("Lock option 'signal' cannot be combined with 'steal' or 'ifAvailable'"),
@@ -200,11 +192,13 @@ impl LockManager {
         if let Some(signal) = &signal
             && signal.aborted()
         {
-            return Ok(create_rejected_promise(vm, realm, signal.reason()));
+            let promise = StoredPromise::create(vm, realm);
+            promise.reject(vm, signal.reason());
+            return Ok(promise.load(cx));
         }
 
         // 10. Let promise be a new promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 11. Request a lock with promise, the current agent, environment’s id, manager, callback, name,
         //     options["mode"], options["ifAvailable"], options["steal"], and options["signal"].
@@ -224,11 +218,11 @@ impl LockManager {
         );
 
         // 12. Return promise.
-        Ok(promise)
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/web-locks/#dom-lockmanager-query
-    pub(crate) fn query(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn query<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         // NB: The promise and its result are of the realm of the call, as those of request() are.
         let realm = cx.realm();
@@ -241,9 +235,8 @@ impl LockManager {
         if let Some(window) = window_from_global_object(environment.global_object())
             && !window.associated_document().is_fully_active()
         {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "InvalidStateError",
                     Utf16String::from_utf8("Document is not fully active"),
@@ -254,9 +247,8 @@ impl LockManager {
         // 3. Let manager be the result of obtaining a lock manager given environment. If that returned failure, then
         //    return a promise rejected with a "SecurityError" DOMException.
         let Some(manager) = obtain_lock_manager(environment) else {
-            return Ok(create_rejected_promise_from_exception(
-                vm,
-                realm,
+            return Ok(promise_rejected_with_exception(
+                cx,
                 Exception::Dom(
                     "SecurityError",
                     Utf16String::from_utf8("This environment has no storage key for locks"),
@@ -265,7 +257,7 @@ impl LockManager {
         };
 
         // 4. Let promise be a new promise.
-        let promise = create_promise(vm, realm);
+        let promise = StoredPromise::create(vm, realm);
 
         // 5. Enqueue the steps to snapshot the lock state for manager with promise to the lock task queue.
         queue_web_locks_task(vm, realm, (NoCells(manager), promise), |vm, (manager, promise)| {
@@ -273,7 +265,7 @@ impl LockManager {
         });
 
         // 6. Return promise.
-        Ok(promise)
+        Ok(promise.load(cx))
     }
 
     // https://w3c.github.io/web-locks/#request-a-lock
@@ -284,7 +276,7 @@ impl LockManager {
     fn request_lock(
         vm: &Vm,
         realm: Gc<Realm>,
-        promise: WebIdlPromise,
+        promise: StoredPromise,
         agent: AgentId,
         client_id: Utf16String,
         manager: LockManagerKey,
@@ -352,10 +344,10 @@ impl LockManager {
                         take_request(vm, request.id);
                         queue_web_locks_callback_task(vm, &request.callback, request, |vm, request| {
                             // 1. Let r be the result of invoking callback with null as the only argument.
-                            let r = request.callback.invoke(vm, None, &[Value::NULL]);
+                            let r = request.callback.invoke(vm, (), (Value::NULL,));
 
                             // 2. Resolve promise with r and abort these steps.
-                            resolve_promise(vm, request.promise, Value::from_object(r.promise()));
+                            request.promise.resolve(vm, r);
                         });
 
                         // AD-HOC: Abort the enclosing queue steps so an unavailable request is not also granted later.
@@ -404,7 +396,7 @@ impl LockManager {
 
         // 11. Let waiting be a new promise.
         let realm = request.realm;
-        let waiting = create_promise(vm, realm);
+        let waiting = StoredPromise::create(vm, realm);
 
         // 12. Let lock be a new lock with agent agent, clientId clientId, manager manager, mode mode, name name,
         //     released promise p, and waiting promise waiting.
@@ -451,17 +443,18 @@ impl LockManager {
 
                 // 2. Let r be the result of invoking callback with a new Lock object associated with lock as the only
                 //    argument.
-                let cx = CallContext::new(vm, lock.realm);
-                let r = callback.invoke(vm, None, &[Value::from_object(wrap(&cx, Lock::create(vm, lock)))]);
+                // NB: The Lock object is of the realm of the request.
+                with_call_context(vm, lock.realm, |cx| {
+                    let r = callback.invoke(vm, (), (Value::from_object(wrap(cx, Lock::create(vm, lock))),));
 
-                // 3. Resolve waiting with r.
-                resolve_promise(vm, waiting, Value::from_object(r.promise()));
+                    // 3. Resolve waiting with r.
+                    waiting.resolve(vm, r);
+                });
             },
         );
 
-        react_to_promise(
+        waiting.react(
             vm,
-            waiting,
             lock,
             Some(LockData::waiting_promise_settled),
             Some(LockData::waiting_promise_settled),
@@ -469,7 +462,7 @@ impl LockManager {
     }
 
     // https://w3c.github.io/web-locks/#snapshot-the-lock-state
-    fn snapshot_lock_state(vm: &Vm, manager: &LockManagerKey, promise: WebIdlPromise) {
+    fn snapshot_lock_state(vm: &Vm, manager: &LockManagerKey, promise: StoredPromise) {
         // 1. Assert: these steps are running on the lock task queue.
 
         // 2. to 5.
@@ -480,9 +473,17 @@ impl LockManager {
             held: Some(held),
             pending: Some(pending),
         };
-        let cx = CallContext::new(vm, promise_realm(promise));
-        resolve_promise(vm, promise, snapshot.into_js(&cx));
+        with_call_context(vm, promise.realm(), |cx| {
+            promise.resolve(vm, snapshot.into_js(cx));
+        });
     }
+}
+
+/// A promise of the realm of the call rejected with the exception, https://webidl.spec.whatwg.org/#a-promise-rejected-with
+fn promise_rejected_with_exception<'w>(cx: &BrandedCallContext<'w>, exception: Exception) -> world::Promise<'w> {
+    let promise = StoredPromise::create(cx.vm(), cx.realm());
+    promise.reject_with_exception(cx.vm(), exception);
+    promise.load(cx)
 }
 
 #[unsafe(no_mangle)]

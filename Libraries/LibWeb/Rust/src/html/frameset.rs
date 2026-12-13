@@ -23,7 +23,8 @@ use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::FfiFrameSetBorder;
 use crate::css::style::bridge::FfiFrameSetDimension;
 use crate::css::style::bridge::FfiFrameSetDimensionUnit;
-use crate::dom::hooks;
+use crate::dom::element_steps::ChildrenChangeKind;
+use crate::dom::event_handlers;
 use crate::dom::node::Node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -38,7 +39,7 @@ use ak::character_types::is_ascii_space;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// `input` without the ASCII whitespace at its start and end, as AK's trim_ascii_whitespace() has it.
-fn trim_ascii_space(input: &[u16]) -> &[u16] {
+pub(crate) fn trim_ascii_space(input: &[u16]) -> &[u16] {
     let start = input
         .iter()
         .position(|&unit| !is_ascii_space(unit))
@@ -374,7 +375,14 @@ pub(crate) fn attribute_change_steps(
     // NB: These match the local name of the attribute, whatever its namespace.
     if body::WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = body::changed_attribute_value(main_thread, element, name, |value| value.raw());
-        hooks::event_handler_content_attribute_changed(main_thread, element, name, value);
+        let local_name = BorrowedString::of(name.local_name());
+        event_handlers::element_event_handler_attribute_changed(
+            main_thread,
+            element,
+            event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
+            &local_name,
+            value,
+        );
         return;
     }
     if name.namespace().is_some() {
@@ -396,18 +404,15 @@ pub(crate) fn attribute_change_steps(
 }
 
 /// The children changed steps of a frameset element.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef, _: Option<NodeRef>) {
-    own_layout_data_changed(main_thread, element);
-
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     // NB: A frameset that just arrived can have inherited something else. The steps do not say which child arrived, so
     //     this publishes the layout data of every nested frameset again, which gives the same result.
-    let mut next = element.first_child();
-    while let Some(child) = next {
-        next = child.next_sibling();
-        if child.class_id().is_a(NodeClassId::HTMLFrameSetElement) {
-            layout_data_changed(main_thread, child);
-        }
-    }
+    layout_data_changed(main_thread, element);
 }
 
 /// Publishes the layout data of `element`, a frameset element, as the style engine identifies it.
@@ -418,9 +423,7 @@ pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_frameset_element_publish_layout_data(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     publish_layout_data(&main_thread, element);
 }
 
@@ -433,8 +436,6 @@ pub unsafe extern "C" fn rust_html_frameset_element_publish_layout_data(element:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_frameset_element_layout_data_changed(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     layout_data_changed(&main_thread, element);
 }

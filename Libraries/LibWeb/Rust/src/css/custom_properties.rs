@@ -46,7 +46,8 @@ use crate::css::parser::value_parser::{
 };
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{
-    normalized_component_values_equal, serialize_component_values_to_utf16, serialize_resolved_style_value_to_utf16,
+    component_values_text_equal, normalized_component_values_equal, serialize_component_values_to_utf16,
+    serialize_resolved_style_value_to_utf16,
 };
 use crate::css::style_value::RetainedString;
 use crate::css::style_value::RetainedStyleValueData;
@@ -922,7 +923,7 @@ fn random_base_values_for_registered_value(
 
 impl CustomPropertyStore {
     /// An element's animated custom property values laid over its own environment, `base`.
-    fn animation_overlay(
+    pub(crate) fn animation_overlay(
         animated: impl ExactSizeIterator<Item = (usize, CustomPropertyEntry)>,
         base: Option<Arc<Self>>,
     ) -> Self {
@@ -2189,7 +2190,13 @@ fn replace_var_function(
     };
     // 4. If result contains the guaranteed-invalid value, and second arg was provided, set result to the result of
     //    substitute arbitrary substitution functions on second arg.
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_inherit_function(
@@ -2242,7 +2249,13 @@ fn replace_inherit_function(
     let Some(comma) = comma else {
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_env_function(
@@ -2303,7 +2316,13 @@ fn replace_env_function(
     let Some(comma) = comma else {
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2543,12 +2562,12 @@ impl StyleRangeValue {
 
     // https://drafts.csswg.org/css-conditional-5/#style-container
     fn compare(self, comparison: FeatureComparison, other: Self) -> bool {
-        // A unitless zero compares with any dimension.
-        let is_dimension = |kind| !matches!(kind, CanonicalNumericType::Number | CanonicalNumericType::Percentage);
+        // https://drafts.csswg.org/css-values-4/#zero-value
+        // A unitless zero compares with a length, as it parses as one, but not with other dimensions.
         let is_unitless_zero = |value: Self| value.kind == CanonicalNumericType::Number && value.value == 0.0;
         if self.kind != other.kind
-            && !(is_unitless_zero(self) && is_dimension(other.kind))
-            && !(is_unitless_zero(other) && is_dimension(self.kind))
+            && !(is_unitless_zero(self) && other.kind == CanonicalNumericType::Length)
+            && !(is_unitless_zero(other) && self.kind == CanonicalNumericType::Length)
         {
             return false;
         }
@@ -2820,11 +2839,21 @@ fn evaluate_named_style_feature(
             registry, syntax, &computed, query, context,
         ));
     }
-    ConditionEvaluation::Match(normalized_component_values_equal(trim_whitespace(&computed), query))
+    // https://drafts.csswg.org/css-conditional-5/#style-container
+    // NB: The computed value of an unregistered custom property is its text as written, so a query value matches only
+    //     the same text, its numbers spelled and its whitespace kept as they are.
+    ConditionEvaluation::Match(component_values_text_equal(trim_whitespace(&computed), query))
+}
+
+/// The attributes of a query container, which an `attr()` in a style query value reads.
+pub(crate) struct ContainerAttributes {
+    pub(crate) attributes: HashMap<Vec<u16>, Vec<u16>>,
+    pub(crate) names_are_ascii_case_insensitive: bool,
 }
 
 /// Evaluate a container query's style feature against a container's retained style: its
-/// custom-property environment, and lengths and colors as its record computes them.
+/// custom-property environment, and lengths and colors as its record computes them, and its attributes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_retained_container_style_feature(
     store: Option<&CustomPropertyStore>,
     registry: &CustomPropertyRegistry,
@@ -2832,10 +2861,14 @@ pub(crate) fn evaluate_retained_container_style_feature(
     length_resolution_context: &crate::css::style_compute::FfiLengthResolutionContext,
     color_resolution_input: crate::css::color_resolution::ColorResolutionInput<'_>,
     tree_counting: Option<(u64, u64)>,
+    attributes: Option<&ContainerAttributes>,
     read_sibling_position: &mut bool,
 ) -> MatchResult {
     let mut dependencies = None;
     let mut context = ASFResolutionContext {
+        attributes: attributes.map(|attributes| &attributes.attributes),
+        attribute_names_are_ascii_case_insensitive: attributes
+            .is_some_and(|attributes| attributes.names_are_ascii_case_insensitive),
         inheritance_store: store.and_then(|store| store.inheritance_parent.as_deref()),
         style_query_length_resolution_context: Some(length_resolution_context),
         style_query_color_resolution_input: Some(color_resolution_input),
@@ -3344,7 +3377,14 @@ fn replace_if_function(
         };
         match evaluate_if_condition(store, registry, &condition, context, recursion_depth + 1) {
             ConditionEvaluation::Match(true) => {
-                return substitute_tokens(store, registry, &branch[colon + 1..], context, recursion_depth + 1);
+                // NB: The value starts after the whitespace that follows the colon, but keeps any it ends with, as in
+                //     other engines.
+                let value = &branch[colon + 1..];
+                let start = value
+                    .iter()
+                    .position(|value| !value.is_whitespace())
+                    .unwrap_or(value.len());
+                return substitute_tokens(store, registry, &value[start..], context, recursion_depth + 1);
             }
             ConditionEvaluation::Match(false) | ConditionEvaluation::Invalid => {}
             ConditionEvaluation::Cyclic => return TokenResolution::Cyclic,
@@ -3380,6 +3420,9 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
     if rest.is_empty() {
         return Ok(AttrSyntax::Omitted);
     }
+    // https://drafts.csswg.org/css-values-5/#replace-an-attr-function
+    // NB: A type that is written but invalid is not omitted, so with no fallback the attr() is invalid rather than an
+    //     empty string.
     if let Some(syntax) = rest[0].ident() {
         let syntax = if syntax.eq_ignore_ascii_case("raw-string") {
             AttrSyntax::RawString
@@ -3388,7 +3431,7 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
         } else if crate::css::parser::value_parser::is_dimension_unit(syntax) {
             AttrSyntax::Unit(syntax.to_vec())
         } else {
-            return Err(AttrSyntaxParseFailure::SyntaxOmitted);
+            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         };
         if rest.len() != 1 {
             return Err(AttrSyntaxParseFailure::SyntaxSpecified);
@@ -3405,14 +3448,14 @@ fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxPars
         && function.eq_ignore_ascii_case("type")
     {
         let Some(syntax) = parse_syntax_values(values, false) else {
-            return Err(AttrSyntaxParseFailure::SyntaxOmitted);
+            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         };
         if rest.len() != 1 {
             return Err(AttrSyntaxParseFailure::SyntaxSpecified);
         }
         return Ok(AttrSyntax::Syntax(syntax));
     }
-    Err(AttrSyntaxParseFailure::SyntaxOmitted)
+    Err(AttrSyntaxParseFailure::SyntaxSpecified)
 }
 
 pub(crate) fn literal_attr_arguments_are_valid(values: &[ComponentValue]) -> bool {
@@ -3479,7 +3522,13 @@ fn attr_fallback(
         }
         return TokenResolution::Invalid;
     };
-    substitute_tokens(store, registry, &arguments[comma + 1..], context, recursion_depth + 1)
+    substitute_tokens(
+        store,
+        registry,
+        trim_whitespace(&arguments[comma + 1..]),
+        context,
+        recursion_depth + 1,
+    )
 }
 
 fn replace_attr_function(
@@ -3514,6 +3563,15 @@ fn replace_attr_function(
         }
     };
     let syntax_was_omitted = matches!(syntax, AttrSyntax::Omitted);
+    // https://drafts.csswg.org/css-values-5/#guarded
+    // NB: An attr() of an attribute whose value is being substituted is a cycle whatever its type, also where its value
+    //     would only become a string, as in other engines.
+    if context
+        .guarded_contexts
+        .mark_cycle_if_guarded(&SubstitutionContextDependency::Attribute(attribute_name.clone()))
+    {
+        return TokenResolution::Cyclic;
+    }
     let attribute_value = context.attributes.and_then(|attributes| {
         attributes.get(&attribute_name).or_else(|| {
             context.attribute_names_are_ascii_case_insensitive.then(|| {
@@ -4103,7 +4161,7 @@ mod tests {
         else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16("calc( 1px + 2px)"));
+        assert_eq!(serialize_tokens(&tokens), utf16("calc(1px + 2px)"));
     }
 
     #[test]
@@ -4177,7 +4235,7 @@ mod tests {
         else {
             panic!("expected environment fallback");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 4px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("4px"));
     }
 
     #[test]
@@ -4185,7 +4243,7 @@ mod tests {
         let TokenResolution::Resolved(tokens) = substitute_without_custom_properties("if(else: 5px)") else {
             panic!("expected unconditional branch substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 5px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("5px"));
     }
 
     #[test]
@@ -4286,7 +4344,7 @@ mod tests {
         let TokenResolution::Resolved(tokens) = substitute_without_custom_properties("var(--missing, 1)px") else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(serialize_tokens(&tokens), utf16(" 1/**/px"));
+        assert_eq!(serialize_tokens(&tokens), utf16("1/**/px"));
     }
 
     #[test]
@@ -4354,10 +4412,10 @@ mod tests {
         else {
             panic!("expected fallback substitution");
         };
-        assert_eq!(values.token_count, 8);
-        assert_eq!(values[0].token_count(), 8);
+        assert_eq!(values.token_count, 7);
+        assert_eq!(values[0].token_count(), 7);
         let (_, children) = values[0].function().unwrap();
-        assert_eq!(children[0].token_count(), 6);
+        assert_eq!(children[0].token_count(), 5);
     }
 
     #[test]
@@ -4372,7 +4430,8 @@ mod tests {
 
     #[test]
     fn substitution_limit_preserves_intermediate_counts() {
-        let limit = "a ".repeat(MAX_SUBSTITUTED_TOKEN_COUNT / 2);
+        // NB: A fallback loses the whitespace it starts and ends with, so the tokens that reach the limit end in none.
+        let limit = "a,".repeat(MAX_SUBSTITUTED_TOKEN_COUNT / 2);
         for (source, valid) in [
             (format!("var(--missing,{limit})"), true),
             (format!("var(--missing,{limit})b"), false),
@@ -4807,19 +4866,6 @@ pub extern "C" fn rust_custom_property_store_declared_count(store: &CustomProper
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_own_count(store: &CustomPropertyStore) -> usize {
     store.own_values.len()
-}
-
-/// Whether `store` declares `name_raw` itself with a value equal to `data`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_declares_value(
-    store: &CustomPropertyStore,
-    name_raw: usize,
-    data: &StyleValueData,
-) -> bool {
-    store
-        .own_values
-        .get(&name_raw)
-        .is_some_and(|entry| entry.declared.is_some() && entry.value.data() == data)
 }
 
 /// Hands every custom property a store declares itself to `callback`, in declaration order, with

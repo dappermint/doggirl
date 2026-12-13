@@ -38,15 +38,45 @@ extern "C" {
 #include <core/SkImage.h>
 
 #ifdef USE_DIRECTX
+#    include <LibCore/Handle.h>
 #    include <LibGfx/D3DSharedTexture.h>
 #    include <LibGfx/Direct3DContext.h>
-#    include <d3d11_1.h>
+#    include <d3d11_4.h>
+#    include <d3d12.h>
 #    include <wrl/client.h>
 #endif
 
 namespace Compositor {
 
 using namespace Compositing::WebGL;
+
+#ifdef USE_DIRECTX
+struct D3DDrawingBufferSync {
+    struct SharedFence {
+        Microsoft::WRL::ComPtr<ID3D11Fence> d3d11;
+        Microsoft::WRL::ComPtr<ID3D12Fence> d3d12;
+
+        bool initialize(ID3D11Device5& device11, ID3D12Device& device12)
+        {
+            if (FAILED(device12.CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&d3d12))))
+                return false;
+            HANDLE handle = nullptr;
+            if (FAILED(device12.CreateSharedHandle(d3d12.Get(), nullptr, GENERIC_ALL, nullptr, &handle)))
+                return false;
+            auto shared_handle = Core::Handle::adopt(handle);
+            return SUCCEEDED(device11.OpenSharedFence(shared_handle.native(), IID_PPV_ARGS(&d3d11)));
+        }
+    };
+
+    static Optional<D3DDrawingBufferSync> create(EGLDisplay, ID3D12Device&);
+    bool synchronize(ID3D12CommandQueue&);
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> angle_context;
+    SharedFence drawing_finished;
+    SharedFence compositing_finished;
+    u64 value { 0 };
+};
+#endif
 
 struct OpenGLContext::ColorBuffer {
     RefPtr<Gfx::PaintingSurface> painting_surface;
@@ -74,6 +104,10 @@ struct OpenGLContext::Impl {
 
     GLuint framebuffer { 0 };
     GLuint depth_buffer { 0 };
+    // With antialiasing, the default framebuffer draws into multisampled renderbuffers, and is resolved into this one,
+    // which holds the color buffer, before the drawing buffer is read or presented.
+    GLuint resolve_framebuffer { 0 };
+    GLuint multisample_color_buffer { 0 };
     EGLint texture_target { 0 };
     bool uses_cpu_painting_surface { false };
     Optional<bool> supports_copy_texture {};
@@ -89,8 +123,13 @@ struct OpenGLContext::Impl {
     // What Skia draws for an upload into one of the page's textures, at the size of the latest upload.
     ColorBuffer upload_color_buffer {};
     Gfx::IntSize upload_color_buffer_size {};
+    EGLSync upload_copy_fence { EGL_NO_SYNC };
     size_t drawing_color_buffer_index { 0 };
     Optional<size_t> presented_color_buffer_index {};
+
+#ifdef USE_DIRECTX
+    Optional<D3DDrawingBufferSync> drawing_buffer_sync {};
+#endif
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
     struct {
@@ -106,6 +145,10 @@ OpenGLContext::OpenGLContext(RefPtr<Gfx::SkiaBackendContext> skia_backend_contex
     , m_webgl_version(webgl_version)
     , m_drawing_buffer_options(drawing_buffer_options)
 {
+#ifdef USE_DIRECTX
+    if (!m_impl->uses_cpu_painting_surface)
+        m_impl->drawing_buffer_sync = D3DDrawingBufferSync::create(m_impl->display, *m_skia_backend_context->direct3d_context().device());
+#endif
 }
 
 OpenGLContext::~OpenGLContext()
@@ -132,8 +175,19 @@ void OpenGLContext::free_surface_resources()
         m_impl->depth_buffer = 0;
     }
 
+    if (m_impl->resolve_framebuffer) {
+        glDeleteFramebuffers(1, &m_impl->resolve_framebuffer);
+        m_impl->resolve_framebuffer = 0;
+    }
+
+    if (m_impl->multisample_color_buffer) {
+        glDeleteRenderbuffers(1, &m_impl->multisample_color_buffer);
+        m_impl->multisample_color_buffer = 0;
+    }
+
     for (auto& color_buffer : m_impl->color_buffers)
         free_color_buffer(color_buffer);
+    wait_for_copy_out_of_upload_color_buffer();
     free_color_buffer(m_impl->upload_color_buffer);
     m_impl->upload_color_buffer_size = {};
     m_impl->drawing_color_buffer_index = 0;
@@ -219,6 +273,41 @@ static Microsoft::WRL::ComPtr<ID3D11Device1> get_d3d11_device(EGLDisplay display
     if (FAILED(reinterpret_cast<ID3D11Device*>(d3d11_device)->QueryInterface(IID_PPV_ARGS(&d3d11_device1))))
         return {};
     return d3d11_device1;
+}
+
+Optional<D3DDrawingBufferSync> D3DDrawingBufferSync::create(EGLDisplay display, ID3D12Device& skia_device)
+{
+    auto device = get_d3d11_device(display);
+    Microsoft::WRL::ComPtr<ID3D11Device5> angle_device;
+    if (!device || FAILED(device.As(&angle_device)))
+        return {};
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    angle_device->GetImmediateContext(&context);
+    D3DDrawingBufferSync sync;
+    if (FAILED(context.As(&sync.angle_context)))
+        return {};
+    if (!sync.drawing_finished.initialize(*angle_device.Get(), skia_device))
+        return {};
+    if (!sync.compositing_finished.initialize(*angle_device.Get(), skia_device))
+        return {};
+    return sync;
+}
+
+bool D3DDrawingBufferSync::synchronize(ID3D12CommandQueue& skia_queue)
+{
+    glFlush();
+    ++value;
+    if (FAILED(angle_context->Signal(drawing_finished.d3d11.Get(), value)))
+        return false;
+    angle_context->Flush();
+
+    if (FAILED(skia_queue.Signal(compositing_finished.d3d12.Get(), value)))
+        return false;
+    if (FAILED(skia_queue.Wait(drawing_finished.d3d12.Get(), value)))
+        return false;
+
+    return SUCCEEDED(angle_context->Wait(compositing_finished.d3d11.Get(), value));
 }
 #endif
 
@@ -386,6 +475,9 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #ifdef ENABLE_WEBGL
 u32 OpenGLContext::color_buffer_texture_target() const
 {
+    // A CPU painting surface's texture is always a 2D one, even after a fallback from a rectangle-texture config.
+    if (m_impl->uses_cpu_painting_surface)
+        return GL_TEXTURE_2D;
     return m_impl->texture_target == EGL_TEXTURE_RECTANGLE_ANGLE ? GL_TEXTURE_RECTANGLE_ANGLE : GL_TEXTURE_2D;
 }
 
@@ -407,7 +499,9 @@ void OpenGLContext::allocate_iosurface_color_buffer(ColorBuffer& color_buffer, G
 {
     color_buffer.shared_image_buffer = make<Gfx::SharedImageBuffer>(Gfx::SharedImageBuffer::create(size));
     color_buffer.painting_surface = MUST(Gfx::PaintingSurface::create_from_shared_image_buffer(*color_buffer.shared_image_buffer, *m_skia_backend_context, origin));
-    color_buffer.presentable_surface = PresentableSurface::create_over_iosurface(*color_buffer.painting_surface, origin, *color_buffer.shared_image_buffer);
+    // NB: The window server shows the pixels of a surface as premultiplied ones.
+    if (m_drawing_buffer_options.premultiplied_alpha)
+        color_buffer.presentable_surface = PresentableSurface::create_over_iosurface(*color_buffer.painting_surface, origin, *color_buffer.shared_image_buffer);
 
     EGLint const surface_attributes[] = {
         EGL_WIDTH,
@@ -603,7 +697,9 @@ void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
     auto& painting_surface = m_impl->color_buffers[m_impl->drawing_color_buffer_index].painting_surface;
     VERIFY(painting_surface);
 
-    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Premultiplied, m_size));
+    // NB: Skia multiplies the colors of unpremultiplied pixels by their alpha as it writes them into the surface.
+    auto alpha_type = m_drawing_buffer_options.premultiplied_alpha ? Gfx::AlphaType::Premultiplied : Gfx::AlphaType::Unpremultiplied;
+    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::RGBA8888, alpha_type, m_size));
 
     GLenum framebuffer_target = GL_FRAMEBUFFER;
     GLenum framebuffer_binding = GL_FRAMEBUFFER_BINDING;
@@ -619,7 +715,7 @@ void OpenGLContext::copy_default_framebuffer_to_cpu_painting_surface()
     if (m_webgl_version == WebGLVersion::WebGL2)
         glGetIntegerv(GL_READ_BUFFER, &original_read_buffer);
 
-    glBindFramebuffer(framebuffer_target, default_framebuffer());
+    glBindFramebuffer(framebuffer_target, color_framebuffer());
     if (m_webgl_version == WebGLVersion::WebGL2)
         glReadBuffer(GL_COLOR_ATTACHMENT0);
 
@@ -685,46 +781,101 @@ void OpenGLContext::allocate_painting_surface_if_needed()
         return;
     m_drawing_buffer_needs_allocation = false;
 
+    // The page's framebuffer and renderbuffer bindings outlive the drawing buffer, and those of the old default ones
+    // move to the new ones.
+    eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
+    auto webgl2 = m_webgl_version == WebGLVersion::WebGL2;
+    GLint draw_framebuffer = 0;
+    GLint read_framebuffer = 0;
+    GLint renderbuffer = 0;
+    glGetIntegerv(webgl2 ? GL_DRAW_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &draw_framebuffer);
+    if (webgl2)
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_framebuffer);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+    auto old_framebuffer = m_impl->framebuffer;
+    auto old_renderbuffer = m_impl->depth_buffer;
+
     free_surface_resources();
 
     VERIFY(!m_size.is_empty());
 
-    auto& color_buffer = m_impl->color_buffers[m_impl->drawing_color_buffer_index];
-    // A driver can offer to share a drawing buffer with Skia and still fail to allocate one (an unsupported format or
-    // modifier, or a failed import), so the context falls back to a CPU painting surface.
-    if (!m_impl->uses_cpu_painting_surface && !allocate_color_buffer(color_buffer)) {
-        m_impl->uses_cpu_painting_surface = true;
-        free_surface_resources();
-    }
-    if (m_impl->uses_cpu_painting_surface)
-        allocate_cpu_painting_surface(color_buffer);
-    VERIFY(color_buffer.is_allocated());
-    VERIFY(eglGetCurrentContext() == m_impl->context);
-
-    glViewport(0, 0, m_size.width(), m_size.height());
-
-    glGenFramebuffers(1, &m_impl->framebuffer);
-    glBindFramebuffer(GL_FRAMEBUFFER, m_impl->framebuffer);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color_buffer_texture_target(), color_buffer.texture, 0);
-
-    if (m_drawing_buffer_options.depth || m_drawing_buffer_options.stencil) {
-        glGenRenderbuffers(1, &m_impl->depth_buffer);
-        glBindRenderbuffer(GL_RENDERBUFFER, m_impl->depth_buffer);
-
-        if (m_drawing_buffer_options.depth && m_drawing_buffer_options.stencil) {
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, m_size.width(), m_size.height());
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
-        } else if (m_drawing_buffer_options.depth) {
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, m_size.width(), m_size.height());
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
-        } else {
-            VERIFY(m_drawing_buffer_options.stencil);
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, m_size.width(), m_size.height());
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
+    auto try_multisampling = m_drawing_buffer_options.antialias;
+    while (true) {
+        auto& color_buffer = m_impl->color_buffers[m_impl->drawing_color_buffer_index];
+        // A driver can offer to share a drawing buffer with Skia and still fail to allocate one (an unsupported format
+        // or modifier, or a failed import), so the context falls back to a CPU painting surface.
+        if (!m_impl->uses_cpu_painting_surface && !allocate_color_buffer(color_buffer)) {
+            m_impl->uses_cpu_painting_surface = true;
+            free_surface_resources();
         }
+        if (m_impl->uses_cpu_painting_surface)
+            allocate_cpu_painting_surface(color_buffer);
+        VERIFY(color_buffer.is_allocated());
+        VERIFY(eglGetCurrentContext() == m_impl->context);
+
+        glViewport(0, 0, m_size.width(), m_size.height());
+
+        auto samples = try_multisampling ? drawing_buffer_sample_count() : 0;
+        glGenFramebuffers(1, &m_impl->framebuffer);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_impl->framebuffer);
+        if (samples > 0) {
+            glGenRenderbuffers(1, &m_impl->multisample_color_buffer);
+            glBindRenderbuffer(GL_RENDERBUFFER, m_impl->multisample_color_buffer);
+            renderbuffer_storage(GL_RGBA8, samples);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m_impl->multisample_color_buffer);
+        } else {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color_buffer_texture_target(), color_buffer.texture, 0);
+        }
+
+        if (m_drawing_buffer_options.depth || m_drawing_buffer_options.stencil) {
+            glGenRenderbuffers(1, &m_impl->depth_buffer);
+            glBindRenderbuffer(GL_RENDERBUFFER, m_impl->depth_buffer);
+
+            if (m_drawing_buffer_options.depth && m_drawing_buffer_options.stencil) {
+                renderbuffer_storage(GL_DEPTH24_STENCIL8, samples);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
+            } else if (m_drawing_buffer_options.depth) {
+                renderbuffer_storage(GL_DEPTH_COMPONENT24, samples);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
+            } else {
+                VERIFY(m_drawing_buffer_options.stencil);
+                renderbuffer_storage(GL_STENCIL_INDEX8, samples);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_impl->depth_buffer);
+            }
+        }
+
+        auto is_complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (samples > 0) {
+            glGenFramebuffers(1, &m_impl->resolve_framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, m_impl->resolve_framebuffer);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color_buffer_texture_target(), color_buffer.texture, 0);
+            is_complete = is_complete && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            glBindFramebuffer(GL_FRAMEBUFFER, m_impl->framebuffer);
+        }
+        if (is_complete)
+            break;
+
+        free_surface_resources();
+        if (samples > 0) {
+            try_multisampling = false;
+            continue;
+        }
+        // A driver can also allocate a shared drawing buffer that it can't render to, which leaves the framebuffer
+        // incomplete, so the context falls back to a CPU painting surface then as well.
+        VERIFY(!m_impl->uses_cpu_painting_surface);
+        m_impl->uses_cpu_painting_surface = true;
     }
 
-    VERIFY(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    auto framebuffer_after_allocation = [&](GLint framebuffer) {
+        return static_cast<GLuint>(framebuffer) == old_framebuffer ? m_impl->framebuffer : static_cast<GLuint>(framebuffer);
+    };
+    if (webgl2) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer_after_allocation(draw_framebuffer));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer_after_allocation(read_framebuffer));
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_after_allocation(draw_framebuffer));
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(renderbuffer) == old_renderbuffer ? m_impl->depth_buffer : static_cast<GLuint>(renderbuffer));
 #endif
 }
 
@@ -747,6 +898,7 @@ void OpenGLContext::flush_drawing_buffer()
 {
 #ifdef ENABLE_WEBGL
     make_current();
+    resolve_drawing_buffer();
 
     // "Before the drawing buffer is presented for compositing the implementation shall ensure that all rendering operations have been flushed to the drawing buffer."
     // With Metal, glFlush flushes the command buffer, but without waiting for it to be scheduled or completed.
@@ -757,6 +909,16 @@ void OpenGLContext::flush_drawing_buffer()
         glFinish();
     else
         eglWaitUntilWorkScheduledANGLE(m_impl->display);
+#    elif defined(USE_DIRECTX)
+    if (!m_impl->uses_cpu_painting_surface && m_impl->drawing_buffer_sync.has_value()) {
+        if (m_impl->drawing_buffer_sync->synchronize(*m_skia_backend_context->direct3d_context().queue()))
+            return;
+        glFinish();
+        m_skia_backend_context->flush_and_submit(*drawing_buffer_surface());
+        m_impl->drawing_buffer_sync.clear();
+        return;
+    }
+    glFinish();
 #    else
     // FIXME: CPU sync for now, but it would be better to export a fence and have Skia wait for it before reading from a
     //        shared surface
@@ -829,7 +991,11 @@ size_t OpenGLContext::next_color_buffer_index_after(size_t presented_index) cons
 
 bool OpenGLContext::allocate_color_buffer(ColorBuffer& color_buffer)
 {
-    return allocate_shared_color_buffer(color_buffer, m_size, Gfx::PaintingSurface::Origin::BottomLeft);
+    if (!allocate_shared_color_buffer(color_buffer, m_size, Gfx::PaintingSurface::Origin::BottomLeft))
+        return false;
+    if (!m_drawing_buffer_options.premultiplied_alpha)
+        color_buffer.painting_surface->set_holds_unpremultiplied_pixels();
+    return true;
 }
 
 bool OpenGLContext::allocate_shared_color_buffer([[maybe_unused]] ColorBuffer& color_buffer, [[maybe_unused]] Gfx::IntSize size, [[maybe_unused]] Gfx::PaintingSurface::Origin origin)
@@ -857,7 +1023,7 @@ void OpenGLContext::attach_color_buffer_to_default_framebuffer(ColorBuffer const
     GLint original_framebuffer;
     glGetIntegerv(framebuffer_binding, &original_framebuffer);
 
-    glBindFramebuffer(framebuffer_target, default_framebuffer());
+    glBindFramebuffer(framebuffer_target, color_framebuffer());
     glFramebufferTexture2D(framebuffer_target, GL_COLOR_ATTACHMENT0, color_buffer_texture_target(), color_buffer.texture, 0);
 
     glBindFramebuffer(framebuffer_target, original_framebuffer);
@@ -929,6 +1095,10 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
     if (!destination_binding.has_value() || size.is_empty() || !can_copy_images_into_textures())
         return false;
 
+    // Skia waits for its own drawing to finish, but ANGLE runs the copy on its own queue, so the next upload must not
+    // draw into the upload buffer until the copy out of it has run.
+    wait_for_copy_out_of_upload_color_buffer();
+
     auto& upload_color_buffer = m_impl->upload_color_buffer;
     if (m_impl->upload_color_buffer_size != size) {
         free_color_buffer(upload_color_buffer);
@@ -946,10 +1116,24 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
     eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_impl->context);
     GLint destination_texture = 0;
     glGetIntegerv(destination_binding.value(), &destination_texture);
-    glCopySubTextureCHROMIUM(upload_color_buffer.texture, 0, target, destination_texture, level, xoffset, yoffset, 0, 0, size.width(), size.height(), flip_y, premultiply_alpha, GL_FALSE);
+    // The upload buffer holds premultiplied colors, as every Skia surface does.
+    glCopySubTextureCHROMIUM(upload_color_buffer.texture, 0, target, destination_texture, level, xoffset, yoffset, 0, 0, size.width(), size.height(), flip_y, GL_FALSE, !premultiply_alpha);
+    m_impl->upload_copy_fence = eglCreateSync(m_impl->display, EGL_SYNC_FENCE, nullptr);
+    glFlush();
     return true;
 #else
     return false;
+#endif
+}
+
+void OpenGLContext::wait_for_copy_out_of_upload_color_buffer()
+{
+#ifdef ENABLE_WEBGL
+    if (m_impl->upload_copy_fence == EGL_NO_SYNC)
+        return;
+    eglClientWaitSync(m_impl->display, m_impl->upload_copy_fence, 0, EGL_FOREVER);
+    eglDestroySync(m_impl->display, m_impl->upload_copy_fence);
+    m_impl->upload_copy_fence = EGL_NO_SYNC;
 #endif
 }
 
@@ -989,5 +1173,65 @@ u32 OpenGLContext::default_framebuffer() const
 {
     return m_impl->framebuffer;
 }
+
+u32 OpenGLContext::resolve_framebuffer() const
+{
+    return m_impl->resolve_framebuffer;
+}
+
+u32 OpenGLContext::color_framebuffer() const
+{
+    return m_impl->resolve_framebuffer ? m_impl->resolve_framebuffer : m_impl->framebuffer;
+}
+
+void OpenGLContext::resolve_drawing_buffer()
+{
+#ifdef ENABLE_WEBGL
+    if (!m_impl->resolve_framebuffer)
+        return;
+
+    GLint original_read_framebuffer;
+    GLint original_draw_framebuffer;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &original_read_framebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &original_draw_framebuffer);
+    // A blit is clipped to the scissor box, which belongs to the page.
+    auto scissor_test_was_enabled = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_impl->framebuffer);
+    GLint original_read_buffer;
+    glGetIntegerv(GL_READ_BUFFER, &original_read_buffer);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_impl->resolve_framebuffer);
+    glBlitFramebuffer(0, 0, m_size.width(), m_size.height(), 0, 0, m_size.width(), m_size.height(), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glReadBuffer(original_read_buffer);
+
+    if (scissor_test_was_enabled)
+        glEnable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, original_read_framebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, original_draw_framebuffer);
+#endif
+}
+
+#ifdef ENABLE_WEBGL
+int OpenGLContext::drawing_buffer_sample_count() const
+{
+    // FIXME: Multisample WebGL 1 drawing buffers too. On OpenGL ES 2, that takes ANGLE extensions which also let the
+    //        page make framebuffer and renderbuffer calls that WebGL 1 rejects, so the bindings must reject them first.
+    if (m_webgl_version != WebGLVersion::WebGL2)
+        return 0;
+    GLint max_samples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
+    return min(4, max_samples);
+}
+
+void OpenGLContext::renderbuffer_storage(u32 internal_format, int samples)
+{
+    if (samples > 0)
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, internal_format, m_size.width(), m_size.height());
+    else
+        glRenderbufferStorage(GL_RENDERBUFFER, internal_format, m_size.width(), m_size.height());
+}
+#endif
 
 }

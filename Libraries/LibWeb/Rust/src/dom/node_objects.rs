@@ -981,7 +981,7 @@ pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, d
 }
 
 /// A new CDATASection node with the node document `document` and the data `data`.
-pub(super) fn create_cdata_section(
+pub(crate) fn create_cdata_section(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     data: ak::Utf16String,
@@ -1003,7 +1003,7 @@ pub(super) fn create_cdata_section(
 }
 
 /// A new Comment node with the node document `document` and the data `data`.
-pub(super) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+pub(crate) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.comment_vtable);
     let document_pointer = document.pointer();
@@ -1022,7 +1022,7 @@ pub(super) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef
 }
 
 /// A new ProcessingInstruction node with the node document `document`, the data `data` and the target `target`.
-pub(super) fn create_processing_instruction(
+pub(crate) fn create_processing_instruction(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     data: ak::Utf16String,
@@ -1053,7 +1053,7 @@ pub(super) fn create_processing_instruction(
 pub const DOM_IMPLEMENTATION_DOCUMENT_OFFSET: usize = 24;
 
 /// A new DocumentType node with the node document `document`, and the name, public ID and system ID given.
-pub(super) fn create_document_type(
+pub(crate) fn create_document_type(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     name: ak::Utf16FlyString,
@@ -1304,9 +1304,7 @@ pub unsafe extern "C" fn rust_dom_create_processing_instruction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_type(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_type(
         &mut main_thread,
         document,
@@ -1355,9 +1353,7 @@ pub unsafe extern "C" fn rust_dom_create_attr(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_fragment(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_fragment(&mut main_thread, document);
     NonNull::from(node.cell())
 }

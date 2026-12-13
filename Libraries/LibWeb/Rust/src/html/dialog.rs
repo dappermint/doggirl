@@ -19,7 +19,7 @@ use libgc_api::Trace;
 
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::element_core::DIALOG_IS_MODAL;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
@@ -27,7 +27,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::hooks;
 use crate::dom::hooks::DialogStep;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::PopoverStep;
 use crate::dom::hooks::ToggleTaskTracker;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -43,9 +42,13 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::top_layer;
 use crate::html::button;
+use crate::html::button::command_is;
 use crate::html::close_watcher;
 use crate::html::close_watcher::ElementCloseWatcher;
 use crate::html::focus;
+use crate::html::focus::FocusTrigger;
+use crate::html::focus::RequestedFocusVisibility;
+use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::popover;
 use crate::html::popover::LightDismissEventType;
 use crate::html::presentational_hints::attribute;
@@ -137,14 +140,6 @@ fn dialog_core(dialog: &NodeRef) -> &DialogCore {
     assert!(dialog.class_id() == NodeClassId::HTMLDialogElement);
     // SAFETY: The payload of a dialog element is a DialogCore.
     unsafe { dialog.payload::<DialogCore>() }
-}
-
-/// `dialog` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, dialog: NodeRef) -> Element<'a> {
-    dialog
-        .read(main_thread)
-        .as_element()
-        .expect("a dialog element is an element")
 }
 
 fn has_open_attribute(main_thread: &MainThread<'_>, dialog: NodeRef) -> bool {
@@ -326,8 +321,8 @@ fn remove_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
 }
 
 /// The focused area of the node document of `dialog`, or null for the viewport.
-fn focused_area(main_thread: &mut MainThread<'_>, dialog: NodeRef) -> Option<NodeRef> {
-    hooks::popover_step(main_thread, dialog.document(), PopoverStep::FocusedArea, None)
+fn focused_area(dialog: NodeRef) -> Option<NodeRef> {
+    focus::focused_area(dialog.document())
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
@@ -361,21 +356,17 @@ pub(crate) fn show(main_thread: &mut MainThread<'_>, this: NodeRef) -> Result<()
     add_open_attribute(main_thread, this);
 
     // 7. Set this's previously focused element to the focused element.
-    let focused_element = focused_area(main_thread, this);
+    let focused_element = focused_area(this);
     dialog_core(&this)
         .previously_focused_element
         .set(focused_element.map(NodeRef::pointer));
 
     // 8. Let document be this's node document.
-    // 9. Let hideUntil be the result of running topmost popover ancestor given this, document's showing hint popover
-    //    list, null, and false.
-    // 10. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given this,
-    //     document's showing auto popover list, null, and false.
-    // 11. If hideUntil is null, then set hideUntil to document.
-    // 12. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, this);
+    // 9. Let hideUntil be the result of running topmost popover ancestor given this, null, and false.
+    // 10. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, this);
 
-    // 13. Run the dialog focusing steps given this.
+    // 11. Run the dialog focusing steps given this.
     focus::run_dialog_focusing_steps(main_thread, this);
 
     Ok(())
@@ -469,21 +460,17 @@ fn show_a_modal_dialog(
     }
 
     // 16. Set subject's previously focused element to the focused element.
-    let focused_element = focused_area(main_thread, subject);
+    let focused_element = focused_area(subject);
     dialog_core(&subject)
         .previously_focused_element
         .set(focused_element.map(NodeRef::pointer));
 
     // 17. Let document be subject's node document.
-    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, document's showing hint
-    //     popover list, null, and false.
-    // 19. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given subject,
-    //     document's showing auto popover list, null, and false.
-    // 20. If hideUntil is null, then set hideUntil to document.
-    // 21. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, subject);
+    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, null, and false.
+    // 19. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, subject);
 
-    // 22. Run the dialog focusing steps given subject.
+    // 20. Run the dialog focusing steps given subject.
     focus::run_dialog_focusing_steps(main_thread, subject);
 
     Ok(())
@@ -562,6 +549,25 @@ pub(crate) fn set_return_value(this: NodeRef, value: ak::Utf16String) {
     drop(old_value);
 }
 
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-closedby
+pub(crate) fn closed_by(main_thread: &MainThread<'_>, this: NodeRef) -> ak::Utf16String {
+    // The closedBy getter steps are to return the keyword corresponding to the computed closed-by state given this.
+    let keyword = match computed_closed_by_state(main_thread, this) {
+        ClosedByState::Any => "any",
+        ClosedByState::CloseRequest => "closerequest",
+        ClosedByState::None => "none",
+    };
+    ak::Utf16String::from_ascii(keyword.as_bytes())
+}
+
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-closedby
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+pub(crate) fn set_closed_by(main_thread: &mut MainThread<'_>, this: NodeRef, value: ak::Utf16String) {
+    // NB: closedBy is [ReflectSetter], whose setter steps set the closedby content attribute to the given value.
+    let local_name = ak::Utf16FlyString::from_utf8("closedby");
+    set_an_attribute_value(main_thread, this, local_name.raw_identity(), value, 0, 0);
+}
+
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog
 pub(crate) fn close_the_dialog(
     main_thread: &mut MainThread<'_>,
@@ -626,15 +632,17 @@ pub(crate) fn close_the_dialog(
         // 3. If subject's node document's focused area of the document's DOM anchor is a shadow-including inclusive
         //    descendant of subject, or wasModal is true, then run the focusing steps for element; the viewport should
         //    not be scrolled by doing this step.
-        let focused_element = focused_area(main_thread, subject);
+        let focused_element = focused_area(subject);
         let is_focus_within_dialog =
             focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, subject));
         if is_focus_within_dialog || was_modal {
-            hooks::popover_step(
+            focus::run_focusing_steps(
                 main_thread,
-                element,
-                PopoverStep::RunFocusingStepsWithoutScrolling,
+                Some(element),
                 None,
+                FocusTrigger::Other,
+                ScrollIntoViewOnFocus::No,
+                RequestedFocusVisibility::Unspecified,
             );
         }
     }
@@ -745,11 +753,6 @@ fn run_dialog_cleanup_steps(main_thread: &mut MainThread<'_>, subject: NodeRef) 
     }
 }
 
-/// Whether `command`, the value the command getter of a button returns, is in the state whose keyword is `keyword`.
-fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
-    units_equal_ascii(command.as_units(), keyword)
-}
-
 /// The is valid command steps of dialog elements.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:is-valid-command-steps
 pub(crate) fn is_valid_command(command: &ak::Utf16String) -> bool {
@@ -810,7 +813,7 @@ fn nearest_clicked_dialog(
     if target.class_id() == NodeClassId::HTMLDialogElement
         && has_open_attribute(main_thread, target)
         && is_modal(target)
-        && !hooks::bounding_client_rect_contains(main_thread, target, client_x, client_y)
+        && !crate::dom::cssom_view::bounding_client_rect_contains(main_thread, target, client_x, client_y)
     {
         return None;
     }
@@ -1033,9 +1036,7 @@ pub unsafe extern "C" fn rust_html_run_light_dismiss_activities(
     client_y: f64,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+    let (mut main_thread, target) = unsafe { main_thread_and_node(target) };
 
     // To run light dismiss activities, given a PointerEvent event:
 

@@ -76,23 +76,22 @@ fn executable_of(frame: &ExecutionContext) -> Gc<Executable> {
     Executable::from_head(frame.executable.get().expect("the frame runs an executable"))
 }
 
-/// Visits every frame strictly above `frame` on the running frame's chain of callers, innermost first.
-/// Returns `false` if `frame` is not on the chain (without calling `visit` on frames above it? No: callers
-/// that require `frame` to be on the chain assert the return value, and the walk only runs when `frame` is live).
-fn for_each_frame_above(
+/// Visits the frames above `frame` on the running frame's chain of callers, innermost first. Returns `None` if
+/// the walk reaches the end of the chain without finding `frame`. The visitor must leave the chain intact.
+fn visit_frames_above(
     vm: &Vm,
     frame: NonNull<ExecutionContext>,
     mut visit: impl FnMut(NonNull<ExecutionContext>),
-) -> bool {
+) -> Option<()> {
     let mut running = NonNull::new(vm.head.running_execution_context.get());
     while let Some(current) = running {
         if current == frame {
-            return true;
+            return Some(());
         }
         visit(current);
         running = NonNull::new(frame_of(current).caller_frame.get());
     }
-    false
+    None
 }
 
 /// The outermost frame strictly above `frame` on the running frame's chain of callers (the one whose
@@ -105,21 +104,6 @@ fn outermost_frame_above(vm: &Vm, frame: NonNull<ExecutionContext>) -> Option<No
             return last;
         }
         last = Some(current);
-        running = NonNull::new(frame_of(current).caller_frame.get());
-    }
-    None
-}
-
-/// The frames above `frame` on the running frame's chain of callers, innermost first, or `None` if `frame` is not on
-/// it.
-fn frames_above(vm: &Vm, frame: NonNull<ExecutionContext>) -> Option<Vec<NonNull<ExecutionContext>>> {
-    let mut frames = Vec::new();
-    let mut running = NonNull::new(vm.head.running_execution_context.get());
-    while let Some(current) = running {
-        if current == frame {
-            return Some(frames);
-        }
-        frames.push(current);
         running = NonNull::new(frame_of(current).caller_frame.get());
     }
     None

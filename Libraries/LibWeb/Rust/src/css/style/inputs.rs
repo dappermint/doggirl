@@ -1673,10 +1673,16 @@ impl StyleEngine {
         self.retained.process_style = process;
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::with_process_style(&Arc::default())
+    }
+
+    /// Start with the process's atoms and default groups so each document can use them from the outset.
+    #[must_use]
+    pub(crate) fn with_process_style(process_style: &Arc<super::ProcessStyle>) -> Self {
         let tree = HostTree::new();
-        let process_style = Arc::<super::ProcessStyle>::default();
         Self {
             retained: RetainedState {
                 counters: Counters::new(),
@@ -1685,7 +1691,7 @@ impl StyleEngine {
                 tree,
                 deepest_element: Arc::default(),
                 rules: crate::fork::ForkShared::new(RuleStore::new()),
-                process_style: Arc::clone(&process_style),
+                process_style: Arc::clone(process_style),
                 declaration_block_version: Arc::new(std::sync::atomic::AtomicU32::new(1)),
 
                 document_style_computation_inputs: Default::default(),
@@ -1724,6 +1730,7 @@ impl StyleEngine {
                 html_element_namespace: StyleAtomID::NONE,
                 sibling_positions: crate::fork::ForkReset::default(),
                 containers_counted_by_style_queries: Default::default(),
+                containers_whose_attributes_style_queries_read: Default::default(),
                 live_style: None,
                 live_style_may_start: crate::fork::ForkReset::original(),
                 live_counters: Default::default(),
@@ -2640,6 +2647,8 @@ impl RetainedState {
             sibling_positions: _,
             // Too many only walk more, and an element's identity is used again.
             containers_counted_by_style_queries: _,
+            // Too many only restyle more, and an element's identity is used again.
+            containers_whose_attributes_style_queries_read: _,
             // Dropped in `forget_departed_elements` when a relation holds a departed element.
             // Scratch of one transaction.
             // Not keyed by style node.

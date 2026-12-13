@@ -50,6 +50,8 @@ from Generators.libweb_bindings.rust_types import rust_interface_path
 from Generators.libweb_bindings.rust_types import rust_type
 from Generators.libweb_bindings.rust_types import rust_union_path
 from Generators.libweb_bindings.rust_types import rust_union_variant
+from Generators.libweb_bindings.rust_types import stores_script_values
+from Generators.libweb_bindings.rust_types import typed_callback_return_type
 from Generators.libweb_bindings.rust_types import union_holds_sequence_of_cells
 from Generators.libweb_bindings.rust_types import union_member_types
 from Utils.webidl_parser import Dictionary
@@ -167,6 +169,8 @@ def rust_to_idl_value(
             return f"record_from_js(vm, {value}, MarkedVec::new(vm), |key| {key}, |value| {record_value})"
         return rust_record_to_idl_value(idl_type, value, identifier, context, what)
     if isinstance(idl_type, IDLParameterizedType) and idl_type.name == "Promise":
+        if stores_script_values():
+            return f"to_promise(vm, {value}).map(crate::bindings::world::StoredPromise::from)"
         return f"to_promise(vm, {value})"
     if isinstance(idl_type, IDLParameterizedType):
         raise UnsupportedByRustBindings(
@@ -182,6 +186,10 @@ def rust_to_idl_value(
         return f"to_byte_string(vm, {value})"
     if name == "boolean":
         return f"to_boolean({value})"
+    if name == "any" and stores_script_values():
+        return f"ThrowCompletionOr::<Value>::Ok({value}).map(crate::bindings::world::StoredValue::from)"
+    if name == "object" and stores_script_values():
+        return f"to_object(vm, {value}).map(|object| crate::bindings::world::StoredValue::from(Value::from_object(object)))"
     if name == "any":
         return f"ThrowCompletionOr::<Value>::Ok({value})"
     if name == "object":
@@ -216,6 +224,14 @@ def rust_to_idl_value(
     enumeration = context.enumeration(idl_type)
     if enumeration is not None:
         return f"<{rust_enumeration_path(enumeration, context)}>::from_js(vm, {value})"
+    return_type = typed_callback_return_type(idl_type, context)
+    if return_type is not None and rust_type(idl_type, context, what).startswith("crate::bindings::callback::Typed"):
+        # NB: The callback converts its result with the conversion to its return type, in the realm of the callback.
+        convert = f"|vm, value| {rust_to_idl_value(return_type, {}, 'value', 'value', context, what)}"
+        if context.callback_function(idl_type) is not None:
+            return f"crate::bindings::callback::TypedCallbackFunction::from_js(vm, {value}, {convert})"
+        operation = context.interfaces[idl_type.name].regular_operations[0]
+        return f'crate::bindings::callback::TypedCallbackInterface::from_js(vm, {value}, "{operation.name}", {convert})'
     callback_function = context.callback_function(idl_type)
     if callback_function is not None:
         if is_promise_type(callback_function.return_type):
@@ -440,7 +456,10 @@ def rust_default_value(
     if member.type.nullable and default_value == "null":
         return "None"
     if name == "any" and default_value in ("null", "undefined"):
-        return "Value::NULL" if default_value == "null" else "Value::UNDEFINED"
+        constant = "NULL" if default_value == "null" else "UNDEFINED"
+        if stores_script_values():
+            return f"crate::bindings::world::StoredValue::{constant}"
+        return f"Value::{constant}"
     if isinstance(member.type, IDLParameterizedType) and name == "sequence" and default_value == "[]":
         if is_sequence_of_cells(member.type, context):
             return "MarkedVec::new(vm)"
@@ -936,8 +955,9 @@ def write_union_from_js(out: TextIO, context: GenerationContext, union_type: IDL
         steps.append(
             """            // 11. If V is an Object, then:
             //     7. If types includes object, then return the IDL value that is a reference to the object V.
+            // NB: The union keeps the object as a StoredValue, as it is of the world of the call that converts it.
             if value.is_object() {
-                return Ok(Self::Object(value.as_object()));
+                return Ok(Self::Object(crate::bindings::world::StoredValue::from(value)));
             }
 """
         )

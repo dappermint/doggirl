@@ -15,7 +15,6 @@ mod property;
 pub(super) use megamorphic::MegamorphicKey;
 pub(super) use property::CacheRegisters;
 pub(super) use property::DeferredCacheProbe;
-pub(super) use property::DeferredPrimitiveBase;
 pub(super) use property::DeferredVmCacheProbe;
 pub(super) use property::PUT_BY_ID_RECORD_BYTES;
 
@@ -48,10 +47,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Branches to `miss` unless the prototype chain validity in `validity`
     /// is still valid. Clobbers `validity`.
     pub(super) fn branch_unless_prototype_chain_valid(&mut self, validity: Gpr, miss: Label) {
-        self.masm.load8(
-            validity,
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(validity, self.runtime.offsets.prototype_chain_validity_valid as i32),
+            miss,
         );
-        self.masm.branch_test32(Condition::Zero, validity, 0xFF, miss);
     }
 }

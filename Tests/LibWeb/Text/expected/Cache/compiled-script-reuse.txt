@@ -4,6 +4,10 @@ Nested function: true
 Function of an immediately invoked function: true
 Different functions: false
 Second realm runs: 10
+Matching inline scripts share code: true
+Inline scripts run in their own realm: 1, 2, 3
+Counter code is shared: true
+Counters in alternating realms: 10001, 10002, 10003, 10004
 Realm-bound code is shared: true
 Top-level object literal prototype is per realm: true
 Template object is stable in a realm: true

@@ -26,7 +26,6 @@
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -120,15 +119,9 @@ static void apply_element_style_invalidation_after_style_change(Layout::BegunRea
     bool const installed_by_render_state = StyleEngineFFI::style_engine_render_state_installed(element.document().style_computer().style_engine().host(), element.style_node_id().value(), element.style_record_identity().value());
     // NB: A read of the style of an element below one that is not displayed installs it with no box to move, and leaves
     //     layout as it was for what reads it next.
-    auto* arena = element.document().layout_node_arena_if_created();
-    if (auto parent = element.element_to_inherit_style_from({}); !installed_by_render_state && parent && has_flag(parent->installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree)) {
-        auto const style_node = element.style_node_id().value();
-        bool const has_bound_box = arena && style_node != 0
-            && Layout::RustFFI::layout_row_bound_slot_id(arena->host(), &read, style_node).index != Compositing::RustFFI::NodeSlotId_INVALID.index;
-        if (!has_bound_box)
-            return;
-    }
-    if (arena && invalidation.needs_relayout() && !installed_by_render_state) {
+    if (auto parent = element.element_to_inherit_style_from({}); !installed_by_render_state && parent && has_flag(parent->installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree) && !element.unsafe_layout_node(read))
+        return;
+    if (auto* arena = element.document().layout_node_arena_if_created(); arena && invalidation.needs_relayout() && !installed_by_render_state) {
         dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(DOM::SetNeedsLayoutReason::StyleChange));
         Layout::RustFFI::render_state_relayout_element_after_style_change(arena->host(), element.style_node_id().value(), invalidation.needs_layout_tree_rebuild());
         Painting::request_document_repaint(element.document(), InvalidateDisplayList::No);
@@ -232,7 +225,7 @@ static void sample_animations_for_installed_record(DOM::AbstractElement abstract
     auto const& style = abstract_element.installed_style();
     if (!style)
         return;
-    Animations::AnimationUpdateContext::ElementData element_data { style, abstract_element.document().style_computer().reconstruct_computed_properties_for_animation(style) };
+    Animations::AnimationUpdateContext::ElementData element_data { style, abstract_element.document().style_computer().create_animation_working_set(style) };
     element_data.base_is_current = true;
     Animations::AnimationUpdateContext context;
     context.elements.set(abstract_element, move(element_data));
@@ -295,6 +288,7 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
 
     ReadonlySpan<StyleSwap> all_swaps { swaps, swap_count };
     ReadonlySpan<u32> all_cleared_descendants { cleared_descendants, cleared_descendant_count };
+    bool const may_have_later_passes = document.is_in_style_stabilization_epoch() || document.is_in_style_stabilization_feedback_epoch();
     size_t next_swap = 0;
     // Swaps in the styles up to the swap `end`, each element's at once.
     auto swap_in_styles_until = [&](size_t end) {
@@ -302,7 +296,7 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         while (next_swap < end) {
             auto const style_node = all_swaps[next_swap].style_node;
             auto* element = element_for(style_node);
-            auto const held_before = element && element->has_style() ? element->installed_style() : InstalledStyle {};
+            auto const held_before = may_have_later_passes && element ? element->installed_style() : InstalledStyle {};
             for (; next_swap < end && all_swaps[next_swap].style_node == style_node; ++next_swap) {
                 if (!element)
                     continue;
@@ -314,63 +308,23 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
                     element->swap_in_custom_highlight_style_record(StyleAtomID { swap.highlight_name }, swap.record);
                     continue;
                 }
-                // A pseudo-element's transitions may start in a later pass too.
-                if (pseudo_element.has_value()) {
+                // A pseudo-element's transitions may start in a later pass too, from its starting style where it held no
+                // style.
+                if (may_have_later_passes && pseudo_element.has_value()) {
                     DOM::AbstractElement abstract_element { *element, pseudo_element };
-                    if (auto const held = abstract_element.installed_style())
-                        style_computer.record_transition_baseline_for_later_passes(abstract_element, held);
+                    style_computer.record_transition_baseline_for_later_passes(abstract_element, abstract_element.installed_style());
                 }
                 element->swap_in_style_record(read, pseudo_element, swap.record);
             }
             // A later pass of this style update may start the element's transitions, against the style the element held
             // before the update rather than this record, or from its starting style where it held none.
-            if (element && held_before != element->installed_style())
+            if (may_have_later_passes && element && held_before != element->installed_style())
                 style_computer.record_transition_baseline_for_later_passes({ *element }, held_before);
         }
     };
 
     // NB: No element holds children waiting to arrive where the document has none below it.
     auto const reveal_waiting = document.descendant_style_arrival_pending() ? CSS::MainEffects::RevealWaiting : CSS::MainEffects::None;
-    GC::RootVector<StyleComputer::PendingTransitionOverlay, 8> pending_transition_overlays;
-    HashTable<DOM::Element const*> pending_transition_elements;
-    Animations::AnimationUpdateContext pending_animation_samples;
-    HashTable<DOM::Element const*> pending_animation_elements;
-    bool style_update_begun_for_transitions = false;
-    ScopeGuard end_style_update_for_transitions = [&] {
-        if (style_update_begun_for_transitions)
-            style_computer.end_style_update();
-    };
-    auto flush_pending_animation_samples = [&] {
-        if (pending_animation_elements.is_empty())
-            return;
-        pending_animation_samples.publish();
-        pending_animation_elements.clear();
-    };
-    auto flush_pending_transition_overlays = [&] {
-        if (pending_transition_overlays.is_empty())
-            return;
-        Vector<RequiredInvalidationAfterStyleChange, 8> invalidations;
-        invalidations.resize(pending_transition_overlays.size());
-        style_computer.publish_pending_transition_overlays(read, pending_transition_overlays.span(), invalidations.span());
-        for (size_t i = 0; i < pending_transition_overlays.size(); ++i) {
-            apply_element_style_invalidation_after_style_change(read, pending_transition_overlays[i].abstract_element.element(), invalidations[i]);
-            application->invalidation |= invalidations[i];
-        }
-        pending_transition_overlays.clear();
-        pending_transition_elements.clear();
-    };
-    auto flush_if_ancestor_pending = [&](DOM::Element const& target) {
-        if (pending_transition_elements.is_empty() && pending_animation_elements.is_empty())
-            return;
-        for (GC::Ptr<DOM::Element const> ancestor = &target; ancestor; ancestor = ancestor->element_to_inherit_style_from({})) {
-            if (!pending_animation_elements.is_empty() && pending_animation_elements.contains(ancestor.ptr()))
-                flush_pending_animation_samples();
-            if (!pending_transition_elements.is_empty() && pending_transition_elements.contains(ancestor.ptr()))
-                flush_pending_transition_overlays();
-            if (pending_transition_elements.is_empty() && pending_animation_elements.is_empty())
-                return;
-        }
-    };
     for (auto const& element_effects : ReadonlySpan<InstalledElementEffects> { effects, effect_count }) {
         auto main_effects = static_cast<CSS::MainEffects>(element_effects.effects);
         main_effects &= ~CSS::MainEffects::RevealWaiting | reveal_waiting;
@@ -387,15 +341,18 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         // An element without a style to start transitions from starts them from its starting style.
         bool const owes_a_transition_step = element && has_flag(main_effects, CSS::MainEffects::Animated)
             && (has_flag(main_effects, CSS::MainEffects::TransitionStep) || element->has_existing_transitions({}));
-        InstalledStyle const held_before_swaps = element && element->has_style() ? element->installed_style() : InstalledStyle {};
-        InstalledStyle const before_change = owes_a_transition_step ? held_before_swaps : InstalledStyle {};
-        // So does that of a pseudo-element.
-        Array<InstalledStyle, DOM::Element::computed_pseudo_elements.size()> pseudo_element_before_change {};
-        if (element && element_effects.pseudo_element_transition_steps != 0) {
-            for (size_t i = 0; i < pseudo_element_before_change.size(); ++i) {
-                auto pseudo_element = DOM::Element::computed_pseudo_elements[i];
-                if ((element_effects.pseudo_element_transition_steps >> to_underlying(pseudo_element)) & 1)
-                    pseudo_element_before_change[i] = element->installed_style(pseudo_element);
+        bool const needs_baseline = owes_a_transition_step || (has_flag(main_effects, CSS::MainEffects::Animated) && document.is_in_style_stabilization_epoch());
+        auto const held_before_swaps = element && needs_baseline ? element->installed_style() : InstalledStyle {};
+        // Only pseudo-elements composed by the host read the previous styles.
+        Optional<Array<InstalledStyle, DOM::Element::computed_pseudo_elements.size()>> pseudo_element_before_change;
+        if (element && element_effects.pseudo_elements_composed != 0) {
+            pseudo_element_before_change.emplace();
+            if (element_effects.pseudo_element_transition_steps != 0) {
+                for (size_t i = 0; i < DOM::Element::computed_pseudo_elements.size(); ++i) {
+                    auto pseudo_element = DOM::Element::computed_pseudo_elements[i];
+                    if ((element_effects.pseudo_element_transition_steps >> to_underlying(pseudo_element)) & 1)
+                        (*pseudo_element_before_change)[i] = element->installed_style(pseudo_element);
+                }
             }
         }
         // The pseudo-elements that are displayed before their swaps, ignoring animations: one that no longer is after
@@ -429,61 +386,32 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         // The host composes the element's animations over the record it installed, and its pseudo-elements, which
         // inherit the composition, after it.
         if (has_flag(main_effects, CSS::MainEffects::Animated)) {
-            flush_if_ancestor_pending(*element);
             DOM::AbstractElement abstract_element { *element };
             if (has_flag(main_effects, CSS::MainEffects::AnimationPlan))
                 style_computer.apply_settled_animation_plan(read, abstract_element);
+
             // NB: The record the element moves from can be one the engine kept for it while the host held none, or only
             //     one below display: none, as for an element displayed again below its ancestor.
             if (document.is_in_style_stabilization_epoch())
                 style_computer.record_transition_stabilization_baseline(abstract_element, held_before_swaps);
-            bool const has_animations = style_computer.has_animations_to_compose(abstract_element);
-            bool const has_custom_overlay = !has_animations && abstract_element.custom_property_data_is_animation_overlay();
-            bool const runs_transition_step = owes_a_transition_step;
-            bool const settle_composition = (has_animations || has_custom_overlay) && runs_transition_step;
-            if (settle_composition)
-                StyleEngineFFI::style_engine_begin_composition_settling(style_computer.style_engine().host(), &read, element->style_node_id().value());
-            if (has_animations) {
-                bool const can_batch_animation_sample = !runs_transition_step
-                    && element_effects.pseudo_elements_composed == 0
-                    && !display_none_before.has_value()
-                    && !has_flag(main_effects, CSS::MainEffects::ClearHiddenDescendants);
-                if (can_batch_animation_sample) {
-                    if (auto const& style = abstract_element.installed_style()) {
-                        Animations::AnimationUpdateContext::ElementData element_data { style, style_computer.reconstruct_computed_properties_for_animation(style) };
-                        element_data.base_is_current = true;
-                        pending_animation_samples.elements.set(abstract_element, move(element_data));
-                        pending_animation_elements.set(element);
-                    }
-                } else {
-                    sample_animations_for_installed_record(abstract_element);
-                }
-            } else if (has_custom_overlay) {
+            StyleEngineFFI::style_engine_begin_composition_settling(style_computer.style_engine().host(), &read, element->style_node_id().value());
+            if (style_computer.has_animations_to_compose(abstract_element))
+                sample_animations_for_installed_record(abstract_element);
+            else
                 style_computer.stop_publishing_animated_custom_properties(abstract_element);
+            if (owes_a_transition_step) {
+                auto step_invalidation = style_computer.run_transition_step_for_installed_record(read, abstract_element, held_before_swaps);
+                apply_element_style_invalidation_after_style_change(read, *element, step_invalidation);
+                application->invalidation |= step_invalidation;
             }
-            if (runs_transition_step) {
-                if (!style_update_begun_for_transitions) {
-                    style_computer.begin_style_update();
-                    style_update_begun_for_transitions = true;
-                }
-                if (auto new_style = style_computer.prepare_transition_step_for_installed_record(read, abstract_element, before_change)) {
-                    pending_transition_overlays.append({ abstract_element, new_style.release_nonnull() });
-                    pending_transition_elements.set(element);
-                    if (settle_composition || element_effects.pseudo_elements_composed != 0 || display_none_before.has_value() || has_flag(main_effects, CSS::MainEffects::ClearHiddenDescendants))
-                        flush_pending_transition_overlays();
-                }
-            }
-            if (settle_composition)
-                StyleEngineFFI::style_engine_end_composition_settling(style_computer.style_engine().host(), &read);
+            StyleEngineFFI::style_engine_end_composition_settling(style_computer.style_engine().host(), &read);
         }
         // The host composes the records swapped in for the element's pseudo-elements that owe the plan of their
         // animations or the transition step, or whose element has animations, as it composes those it settles.
         if (element_effects.pseudo_elements_composed != 0) {
-            flush_if_ancestor_pending(*element);
-            application->invalidation |= element->compose_style_pseudo_element_records(read, element_effects.pseudo_elements_composed, element_effects.pseudo_element_transition_steps, pseudo_element_before_change, pseudo_elements_displayed_before);
+            application->invalidation |= element->compose_style_pseudo_element_records(read, element_effects.pseudo_elements_composed, element_effects.pseudo_element_transition_steps, *pseudo_element_before_change, pseudo_elements_displayed_before);
         }
         if (display_none_before.has_value()) {
-            flush_if_ancestor_pending(*element);
             element->apply_display_none_change(*display_none_before);
             // The animations and transitions the change terminated compose no more over the record.
             if (element->installed_style().view().animated_overlay || element->custom_property_data_is_animation_overlay({}))
@@ -493,8 +421,6 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         // do: those it found below the element in the tree the transaction was computed from. That can be another
         // tree than the document's now, where a write made beside a transaction that flew moved an element in it.
         if (has_flag(main_effects, CSS::MainEffects::ClearHiddenDescendants)) {
-            flush_pending_animation_samples();
-            flush_pending_transition_overlays();
             VERIFY(element_effects.cleared_descendants_begin <= element_effects.cleared_descendants_end);
             VERIFY(element_effects.cleared_descendants_end <= all_cleared_descendants.size());
             for (auto style_node : all_cleared_descendants.slice(element_effects.cleared_descendants_begin, element_effects.cleared_descendants_end - element_effects.cleared_descendants_begin)) {
@@ -505,8 +431,6 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
         if (has_flag(main_effects, CSS::MainEffects::VisibilityFlip))
             document.throttled_animation_visibility_changed();
     }
-    flush_pending_animation_samples();
-    flush_pending_transition_overlays();
     swap_in_styles_until(all_swaps.size());
 
     auto invalidation = decode_style_invalidation(document_damage);
@@ -893,6 +817,8 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
         && !is<DOM::ShadowRoot>(abstract_element.element().root())) {
         auto& style_computer = document.style_computer();
         auto& style_engine = style_computer.style_engine();
+        // A form or fieldset with deferred validity states holds no unpublished write yet for the check below to see.
+        style_engine.record_deferred_validity_states();
         if (!document.has_dirty_style_attributes_to_report()
             && !document.has_unreported_style_attributes_to_report()
             && !document.has_assigned_slot_change_notes()

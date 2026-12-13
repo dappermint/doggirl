@@ -9,7 +9,7 @@
 use crate::display_list::commands::{EffectNodeIndex, SpatialNodeIndex};
 use crate::display_list::layers::{LayerPlacement, WhyCompositorCannotCompositeEffect, media_name};
 use crate::display_list::reach::Reach;
-use crate::display_list::storage::{ListSpan, RunIndexInList};
+use crate::display_list::storage::{DisplayListStorage, ListChunk, ListSpan, RunIndexInChunk, RunIndexInList};
 use crate::display_list::summary::LiveContent;
 use libgfx_rust::IntRect;
 
@@ -63,6 +63,7 @@ pub enum WhyMediaHasNoLayer {
     InsideAnEffectTheCompositorCannotComposite(WhyCompositorCannotCompositeEffect),
     InsideAnEffectThatPushesALayerAtReplay,
     MovesWithinItsSpace,
+    CanvasIsStill,
 }
 
 impl std::fmt::Display for WhyMediaHasNoLayer {
@@ -81,6 +82,7 @@ impl std::fmt::Display for WhyMediaHasNoLayer {
                 "inside an effect that pushes a layer at replay"
             }
             WhyMediaHasNoLayer::MovesWithinItsSpace => "moves within its space",
+            WhyMediaHasNoLayer::CanvasIsStill => "a canvas that has shown the same content for a while",
         })
     }
 }
@@ -91,6 +93,7 @@ impl std::fmt::Display for WhyMediaHasNoLayer {
 pub enum WhyEffectIsComposited {
     ItReadsWhatItsOwnLayerDoesNotHold,
     ItsBackdropFilterReadsPastTheEdgeOfTheFrame,
+    ItFiltersThePageBelowIt,
     ItHoldsAnEffectTheCompositorComposites,
     ItHoldsMedia(LiveContent),
     TheCompositorAnimatesIt,
@@ -105,6 +108,7 @@ impl std::fmt::Display for WhyEffectIsComposited {
             WhyEffectIsComposited::ItsBackdropFilterReadsPastTheEdgeOfTheFrame => {
                 "its backdrop filter reads past the edge of the frame"
             }
+            WhyEffectIsComposited::ItFiltersThePageBelowIt => "it filters the page below it",
             WhyEffectIsComposited::ItHoldsAnEffectTheCompositorComposites => {
                 "it holds an effect the compositor composites"
             }
@@ -144,6 +148,12 @@ pub struct PlacedMedia {
     pub run_index: RunIndexInList,
     /// Where it can show, in the raster coordinates of its run's space.
     pub reach: IntRect,
+}
+
+impl PlacedMedia {
+    pub(crate) fn chunk_and_run<'a>(&self, list: &'a DisplayListStorage) -> (&'a ListChunk, RunIndexInChunk) {
+        list.run_in_known_chunk(self.record_span.begin.chunk_index, self.run_index)
+    }
 }
 
 /// Where each part of a list is placed at the spaces a tree offers, under the values a frame shows. What it decides

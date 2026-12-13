@@ -11,8 +11,9 @@ use super::css_rule::impl_rule_wrappable;
 use super::css_rule::{CSSRule, RuleText, native_rules_of_sheet, selector_list_text};
 use super::css_style_properties::CSSStyleProperties;
 use super::style_property_map::StylePropertyMap;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
 use core::ffi::c_void;
 use libjs_rust::api::GcRefCell;
@@ -65,12 +66,12 @@ impl CSSStyleRule {
     }
 
     // https://drafts.csswg.org/cssom-1/#dom-cssstylerule-selectortext
-    pub(crate) fn selector_text(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn selector_text(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.serialized_selector_text())
     }
 
     // https://drafts.csswg.org/cssom-1/#dom-cssstylerule-selectortext
-    pub(crate) fn set_selector_text(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_selector_text(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         self.replace_selectors(&value);
         Ok(())
     }
@@ -93,17 +94,17 @@ impl CSSStyleRule {
     }
 
     // https://drafts.csswg.org/cssom-1/#dom-cssstylerule-style
-    pub(crate) fn style(&self, cx: &mut CallContext) -> WebIdlResult<Ref<CSSStyleProperties>> {
+    pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSStyleProperties>> {
         Ok(self.rule().declarations_object(cx))
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylerule-stylemap
-    pub(crate) fn style_map(&self, cx: &mut CallContext) -> WebIdlResult<Ref<StylePropertyMap>> {
+    pub(crate) fn style_map(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<StylePropertyMap>> {
         if let Some(style_map) = *self.style_map.borrow() {
             return Ok(style_map);
         }
         let vm = cx.vm();
-        let style_map = StylePropertyMap::create(vm, self.rule().declarations(vm));
+        let style_map = StylePropertyMap::create(vm, self.rule().declarations_object(cx));
         *self.style_map.borrow_mut(vm) = Some(style_map);
         Ok(style_map)
     }
@@ -119,7 +120,7 @@ impl CSSStyleRule {
 
         // 2. Let decls be the result of performing serialize a CSS declaration block on the rule’s associated
         //    declarations, or null if there are no such declarations.
-        let decls = (!self.rule().native_rule().has_no_declarations()).then(|| self.rule().serialized_declarations(vm));
+        let decls = (!self.rule().native_rule().has_no_declarations()).then(|| self.rule().serialized_declarations());
 
         // 3. Let rules be the result of performing serialize a CSS rule on each rule in the rule’s cssRules list,
         //    or null if there are no such rules.

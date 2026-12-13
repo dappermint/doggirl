@@ -5,7 +5,6 @@
  */
 
 #include <LibCore/MimeData.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/RustInterface.h>
@@ -15,12 +14,10 @@
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/FileSystem/Locks.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CustomElements/CustomElementReactions.h>
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/SimilarOriginWindowAgent.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
@@ -48,7 +45,6 @@ namespace Web::Bindings {
 extern "C" {
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable*);
 RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable*, u16* interface_name);
-HTML::CustomElementDefinition* web_bindings_custom_element_definition_of_custom_element(DOM::Element*);
 }
 
 Wrappable* web_bindings_wrappable_relevant_global_impl(Wrappable* wrappable)
@@ -64,37 +60,21 @@ RustInterfaceCell* web_bindings_wrappable_rust_interface_owner(Wrappable* wrappa
     return owner;
 }
 
-HTML::CustomElementDefinition* web_bindings_custom_element_definition_of_custom_element(DOM::Element* element)
-{
-    return custom_element_definition_of_custom_element(*element).ptr();
-}
-
 extern "C" {
 
 void* web_bindings_wrapper_world(HostDefined*, bool* is_main_world);
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
-void web_bindings_run_in_parallel(HTML::EnvironmentSettingsObject*, void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
 u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
 void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*));
-WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context, bool returns_promise);
-WebIDL::CallbackType* web_bindings_create_callback_with_context(JSObject* callable, HTML::EnvironmentSettingsObject* callback_context, bool returns_promise)
-{
-    return GC::Heap::the().allocate<WebIDL::CallbackType>(*JS::HostABI::object_from_abi(callable), *callback_context, returns_promise ? WebIDL::OperationReturnsPromise::Yes : WebIDL::OperationReturnsPromise::No).ptr();
-}
-
 bool web_bindings_settings_objects_are_same_origin_domain(HTML::EnvironmentSettingsObject*, HTML::EnvironmentSettingsObject*);
 bool web_bindings_is_settings_object_of_inactive_window(HTML::EnvironmentSettingsObject*);
-HTML::CustomElementReactionsStack* web_bindings_push_element_queue();
-void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack*);
 u8 web_navigator_compatibility_mode();
 bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentSettingsObject*, ReadonlyBytes name);
-HTML::Window* web_bindings_wrappable_as_window(Wrappable*);
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*));
 DOM::Document* web_bindings_window_associated_document(HTML::Window*);
-HTML::EnvironmentSettingsObject* web_bindings_window_relevant_settings_object(HTML::Window*);
 u64 web_bindings_window_page_id(HTML::Window*);
 bool web_bindings_window_pdf_viewer_supported(HTML::Window*);
 bool web_bindings_window_has_sticky_activation(HTML::Window*);
@@ -139,6 +119,7 @@ struct FfiFileSystemRequest {
 void web_bindings_file_system_request(HTML::EnvironmentSettingsObject*, FfiFileSystemRequest const*, FfiFileSystemResponse*, void* ctx, void (*on_child_name)(void*, u8 const*, size_t));
 bool web_bindings_wrappable_is_service_worker_global_scope(Wrappable*);
 HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document*);
+HTML::Window* web_bindings_document_window(DOM::Document*);
 bool web_bindings_document_is_fully_active(DOM::Document*);
 bool web_bindings_document_is_allowed_to_use_feature(DOM::Document*, u8 feature);
 u8 web_bindings_document_visibility_state(DOM::Document*);
@@ -148,6 +129,8 @@ bool web_bindings_document_is_fully_active_descendant_of_a_top_level_traversable
 DOM::DocumentObserver* web_bindings_document_observe_visibility_state(DOM::Document*, GC::Cell*, void (*steps)(GC::Cell*, bool visible));
 bool web_bindings_document_has_been_destroyed(DOM::Document*);
 URL::FFI::RustUrl web_bindings_document_url(DOM::Document*);
+void web_bindings_document_base_url(DOM::Document*, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*));
+bool web_paint_timing_has_dispatched_scroll_event(HTML::Window*);
 void web_bindings_document_load_timing_info(DOM::Document const*, DOM::DocumentLoadTimingInfo*);
 void web_bindings_document_previous_document_unload_timing(DOM::Document const*, DOM::DocumentUnloadTimingInfo*);
 NavigationTiming::PerformanceNavigationTiming* web_bindings_document_navigation_timing_entry(DOM::Document const*);
@@ -175,6 +158,7 @@ HTML::WindowProxy* web_bindings_window_proxy_in_world(HTML::WindowProxy* window_
 bool web_bindings_a_require_trusted_types_for_directive_was_made();
 void* web_bindings_element_attribute_map(void* element);
 void* web_bindings_relevant_settings_object_of_node_document(void* node);
+void* web_bindings_node_document(void* node);
 size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url);
 u8 web_bindings_take_hook_exception(DOM::RustFFI::HookException* exception, u8* simple_exception_type, FlatPtr* message, WebIDL::DOMException** dom_exception);
 bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
@@ -203,6 +187,11 @@ void* web_bindings_relevant_settings_object_of_node_document(void* node)
     return &document.relevant_settings_object();
 }
 
+void* web_bindings_node_document(void* node)
+{
+    return static_cast<GC::Cell*>(&static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document());
+}
+
 size_t web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(void* node, size_t url)
 {
     auto& document = static_cast<DOM::Node*>(static_cast<GC::Cell*>(node))->document();
@@ -217,34 +206,10 @@ bool web_bindings_settings_object_exposes_experimental_member(HTML::EnvironmentS
     return HTML::WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(*settings_object, StringView { name });
 }
 
-HTML::CustomElementReactionsStack* web_bindings_push_element_queue()
-{
-    auto& reactions_stack = main_thread_similar_origin_window_agent().custom_element_reactions_stack;
-    reactions_stack.element_queue_stack.append({});
-    return &reactions_stack;
-}
-
-void web_bindings_pop_element_queue_and_invoke_reactions(HTML::CustomElementReactionsStack* reactions_stack)
-{
-    auto& element_queue_stack = reactions_stack->element_queue_stack;
-    // OPTIMIZATION: Invoking the custom element reactions in an empty queue does nothing.
-    if (element_queue_stack.last().is_empty()) {
-        element_queue_stack.take_last();
-        return;
-    }
-    auto queue = element_queue_stack.take_last();
-    HTML::invoke_custom_element_reactions(queue);
-}
-
 // The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is: Chrome, Gecko, WebKit.
 u8 web_navigator_compatibility_mode()
 {
     return to_underlying(ResourceLoader::navigator_compatibility_mode());
-}
-
-HTML::Window* web_bindings_wrappable_as_window(Wrappable* wrappable)
-{
-    return wrappable ? as_if<HTML::Window>(*wrappable) : nullptr;
 }
 
 void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTML::Window*))
@@ -253,11 +218,6 @@ void web_bindings_for_each_active_window(void* ctx, void (*on_window)(void*, HTM
         on_window(ctx, &window);
         return IterationDecision::Continue;
     });
-}
-
-HTML::EnvironmentSettingsObject* web_bindings_window_relevant_settings_object(HTML::Window* window)
-{
-    return &window->relevant_settings_object();
 }
 
 DOM::Document* web_bindings_window_associated_document(HTML::Window* window)
@@ -363,6 +323,11 @@ HTML::LocalNavigable* web_bindings_document_navigable(DOM::Document* document)
     return document->navigable().ptr();
 }
 
+HTML::Window* web_bindings_document_window(DOM::Document* document)
+{
+    return document->window().ptr();
+}
+
 bool web_bindings_document_is_fully_active(DOM::Document* document)
 {
     return document->is_fully_active();
@@ -420,6 +385,19 @@ bool web_bindings_document_has_been_destroyed(DOM::Document* document)
 URL::FFI::RustUrl web_bindings_document_url(DOM::Document* document)
 {
     return document->url().to_rust();
+}
+
+void web_bindings_document_base_url(DOM::Document* document, void* url, void (*on_url)(void*, URL::FFI::RustUrl const*))
+{
+    // NB: The base URL is a temporary that the Rust URL may point into, so it is lent for the call.
+    auto base_url = document->base_url();
+    auto rust_url = base_url.to_rust();
+    on_url(url, &rust_url);
+}
+
+bool web_paint_timing_has_dispatched_scroll_event(HTML::Window* window)
+{
+    return window->has_dispatched_scroll_event();
 }
 
 void web_bindings_document_load_timing_info(DOM::Document const* document, DOM::DocumentLoadTimingInfo* load_timing_info)
@@ -566,9 +544,7 @@ HTML::WindowProxy* web_bindings_window_proxy_in_world(HTML::WindowProxy* window_
 {
     if (!window_proxy)
         return nullptr;
-    if (auto browsing_context = window_proxy->associated_browsing_context())
-        return browsing_context->window_proxy_for(*wrapper_world);
-    return window_proxy;
+    return &window_proxy->main_world_window_proxy().window_proxy_for(*wrapper_world);
 }
 
 // Takes the exception that the slot holds: 0 for a simple exception, whose type and message it writes, 1 for a
@@ -598,15 +574,6 @@ bool web_bindings_extract_an_origin(Wrappable* wrappable, void* ctx, void (*on_o
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*))
 {
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
-        steps(cell.ptr());
-    }));
-}
-
-void web_bindings_run_in_parallel(HTML::EnvironmentSettingsObject* settings_object, void* cell, void (*steps)(void*))
-{
-    // NB: The function's captures, which the collector traces, keep the cell alive until the steps run.
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *settings_object }, GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& settings_object, auto& cell, auto& steps) {
-        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
         steps(cell.ptr());
     }));
 }

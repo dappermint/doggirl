@@ -24,12 +24,13 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception;
-use crate::bindings::realm_data::realm_data;
+use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
     agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
-    prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, set_up_agent_data,
+    prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, run_in_realm_of_world,
+    set_up_agent_data,
 };
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
 use crate::html::host_hooks::{
@@ -82,6 +83,7 @@ pub(crate) struct MicrotaskCheckpointState {
     flushes_rendering_stats: Cell<bool>,
     execution_pause_depth: Cell<u32>,
     microtask_checkpoint_deferrals: Cell<u32>,
+    script_forbidden_depth: Cell<u32>,
     microtasks_run: Cell<u64>,
     microtask_queue_size: Cell<u64>,
 }
@@ -242,7 +244,7 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
         }
         Microtask::Callback(microtask) => {
             run_in_decoded_svg_document(microtask.decoded_svg_document.as_ref(), || {
-                microtask.callback.invoke_and_report(vm, &[]);
+                microtask.callback.invoke_and_report(vm, (), ());
             });
         }
         Microtask::Steps(microtask) => {
@@ -302,7 +304,12 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
     }
 
     // 2. Let result be job().
-    let result = HeapFunction::call(job.job, vm);
+    let result = match job.realm.zip(job_settings.as_ref()) {
+        Some((realm, job_settings)) => run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || {
+            HeapFunction::call(job.job, vm)
+        }),
+        None => HeapFunction::call(job.job, vm),
+    };
 
     // 3. If job settings is not null, then clean up after running script with job settings.
     if let Some(job_settings) = &job_settings {
@@ -327,6 +334,17 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
     }
 }
 
+/// Stops the process if a script or a callback starts where LibWeb forbids script, in an HTML::ForbidScript scope.
+pub(crate) fn verify_script_is_allowed(vm: &Vm) {
+    let data = agent_data(vm);
+    let state = data.event_loop().checkpoint_state();
+    assert_eq!(
+        state.script_forbidden_depth.get(),
+        0,
+        "script runs where script is forbidden"
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     let data = agent_data(vm);
@@ -339,7 +357,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 
     // NB: The checkpoint at the end of the task, or of taking finished frames in between tasks, takes what is queued
     //     meanwhile.
-    if state.microtask_checkpoint_deferrals.get() > 0 {
+    if state.microtask_checkpoint_deferrals.get() > 0 || state.script_forbidden_depth.get() > 0 {
         return;
     }
 
@@ -634,6 +652,7 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     vm.set_host_resize_array_buffer(host_resize_array_buffer);
     vm.set_host_grow_shared_array_buffer(host_grow_shared_array_buffer);
     vm.set_host_console_will_print(crate::webdriver::bidi::console_steps);
+    vm.set_host_realm_may_see_frames_of_realm(Some(host_realm_may_see_frames_of_realm));
     install_diagnostic_hooks(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.

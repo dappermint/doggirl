@@ -381,9 +381,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
         }
         let name = self.tok_name;
-        // A label is no use of a variable of that name, so it must not get parsed as one.
-        let next = self.at(self.pos as usize);
-        if next == 0x3A || ((next <= 0x20 || next == 0x2F) && self.peek().0 == T::Colon) {
+        let (next_kind, _, _) = self.peek();
+        if next_kind == T::Colon {
             self.check_identifier(name, start);
             self.next();
             self.next();
@@ -1465,7 +1464,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.expect(T::LBrace);
         let mark = self.scratch.len();
         let mut had_constructor = false;
-        let mut constructor = 0;
+        let mut constructor_index = NONE;
         while self.tok != T::RBrace && self.tok != T::Eof {
             if self.eat(T::Semi) {
                 continue;
@@ -1473,7 +1472,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             let was_constructor = had_constructor;
             let element = self.parse_class_element(super_class != 0, &mut had_constructor);
             if had_constructor && !was_constructor {
-                constructor = self.ast.b[element as usize];
+                constructor_index = (self.scratch.len() - mark) as u32;
             }
             // The constructor stays in the list, so that the list keeps the elements in source order.
             self.scratch.push(element);
@@ -1499,7 +1498,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.ast.extra.push(super_class);
         self.ast.extra.push(list);
         self.ast.extra.push(scope);
-        self.ast.extra.push(constructor);
+        self.ast.extra.push(constructor_index);
         self.ast.extra.push(self.prev_end);
         self.ast.extra.push(default_constructor_row);
         let node = self.ast.push(tag::CLASS, start, name, extra);
@@ -1602,12 +1601,14 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
 
         if self.is_contextual(N_STATIC) {
             self.next();
-            method_start = self.tok_start;
             if self.tok == T::LBrace {
                 return self.parse_class_static_block(self.tok_start, start);
             }
             if self.is_class_element_name_start() || self.tok == T::Star {
                 is_static = true;
+                // NB: The method's source text starts after the `static` modifier, but includes `static` when it is
+                //     the method's name.
+                method_start = self.tok_start;
             } else {
                 key_name = N_STATIC;
             }
@@ -1889,7 +1890,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             .push(u32::from(flags & function_flag::DERIVED_CONSTRUCTOR != 0));
         self.ast.extra.push(0);
         self.ast.extra.push(NONE);
-        self.ast.extra.push(0);
+        self.ast.extra.push(NONE);
         self.ast.extra.push(end);
         self.ast.extra.push(row);
         self.ast.push(tag::CLASS, start, name, extra)

@@ -507,20 +507,17 @@ impl SyntaxTree<'_> {
         let name = self.a(node);
         let extra = self.b(node);
         let super_class = self.extra(extra);
-        let constructor = self.extra(extra + 3);
         let start = self.pos(node);
         let elements = self.list(self.extra(extra + 1));
-        let constructor_index = elements.iter().position(|&element| {
-            constructor != 0 && self.tag(element) == tag::METHOD && self.b(element) == constructor
-        });
+        let constructor_index = self.extra(extra + 3);
+        let constructor_index = (constructor_index != NONE).then_some(constructor_index as usize);
         ClassData {
             name: (name != NONE).then(|| self.identifier(Name(name), start, node)),
             source_text_start: start,
             source_text_end: self.extra(extra + 4),
-            constructor: if constructor_index.is_some() {
-                Expression::new(self, constructor)
-            } else {
-                Expression::with_form(self, node, ExpressionForm::DefaultConstructor)
+            constructor: match constructor_index {
+                Some(index) => Expression::new(self, self.b(elements[index])),
+                None => Expression::with_form(self, node, ExpressionForm::DefaultConstructor),
             },
             super_class: (super_class != 0).then(|| Expression::new(self, super_class)),
             elements: ClassElements {
@@ -582,7 +579,6 @@ impl SyntaxTree<'_> {
             function_id: FunctionId::function(function),
             name: Some(self.identifier(name, self.pos(function), function)),
             kind: self.function_kind(function),
-            is_hoisted: self.resolution(function).is_hoisted(),
         }
     }
 
@@ -630,8 +626,6 @@ impl SyntaxTree<'_> {
                 };
                 FunctionData {
                     name,
-                    source_text_start: self.script.index.start[row],
-                    source_text_end: self.script.index.end[row],
                     body: Statement::with_form(self, node, StatementForm::FunctionBody),
                     parameters: FunctionParameters {
                         tree: self,
@@ -639,10 +633,6 @@ impl SyntaxTree<'_> {
                         first_position,
                         rest_of_default_constructor: None,
                     },
-                    parameter_count: self.script.index.parameter_count[row],
-                    has_simple_parameter_list: flags & function_flag::SIMPLE_PARAMETERS != 0,
-                    function_length: i32::try_from(self.script.index.length[row])
-                        .expect("a function has a sane number of parameters"),
                     kind: FunctionKind::from_async_generator(
                         flags & function_flag::ASYNC != 0,
                         flags & function_flag::GENERATOR != 0,
@@ -664,8 +654,6 @@ impl SyntaxTree<'_> {
                 let has_super_class = self.extra(extra) != 0;
                 let mut function = self.synthetic_function(
                     (name != NONE).then(|| self.plain_identifier(Name(name), start)),
-                    start,
-                    self.extra(extra + 4),
                     Statement::with_form(self, node, StatementForm::DefaultConstructorBody),
                     FunctionParameters {
                         tree: self,
@@ -678,21 +666,13 @@ impl SyntaxTree<'_> {
                 function.parsing_insights.uses_this_from_environment = false;
                 function
             }
-            FunctionSource::ClassFieldInitializer => {
-                let initializer = self.b(node);
-                let expression = Expression::new(self, self.a(initializer));
-                self.synthetic_function(
-                    None,
-                    expression.range().start.offset,
-                    self.pos(initializer),
-                    Statement::with_form(self, node, StatementForm::ClassFieldInitializer),
-                    FunctionParameters::empty(self),
-                )
-            }
+            FunctionSource::ClassFieldInitializer => self.synthetic_function(
+                None,
+                Statement::with_form(self, node, StatementForm::ClassFieldInitializer),
+                FunctionParameters::empty(self),
+            ),
             FunctionSource::StaticInitializer { class_start } => self.synthetic_function(
                 None,
-                class_start,
-                self.block_end(self.a(node)),
                 Statement::with_form(self, node, StatementForm::StaticBlockBody { class_start }),
                 FunctionParameters::empty(self),
             ),
@@ -703,20 +683,13 @@ impl SyntaxTree<'_> {
     fn synthetic_function<'a>(
         &'a self,
         name: Option<Identifier<'a>>,
-        source_text_start: u32,
-        source_text_end: u32,
         body: Statement<'a>,
         parameters: FunctionParameters<'a>,
     ) -> FunctionData<'a> {
         FunctionData {
             name,
-            source_text_start,
-            source_text_end,
             body,
             parameters,
-            parameter_count: u32_from_usize(parameters.len()),
-            has_simple_parameter_list: parameters.rest_of_default_constructor.is_none(),
-            function_length: 0,
             kind: FunctionKind::Normal,
             is_strict_mode: true,
             is_arrow_function: false,
@@ -1016,13 +989,8 @@ impl FunctionId {
 #[derive(Clone, Copy)]
 pub struct FunctionData<'a> {
     pub name: Option<Identifier<'a>>,
-    pub source_text_start: u32,
-    pub source_text_end: u32,
     pub body: Statement<'a>,
     pub parameters: FunctionParameters<'a>,
-    pub parameter_count: u32,
-    pub has_simple_parameter_list: bool,
-    pub function_length: i32,
     pub kind: FunctionKind,
     pub is_strict_mode: bool,
     pub is_arrow_function: bool,
@@ -1794,7 +1762,6 @@ pub struct FunctionDeclarationData<'a> {
     pub function_id: FunctionId,
     pub name: Option<Identifier<'a>>,
     pub kind: FunctionKind,
-    pub is_hoisted: bool,
 }
 
 /// The body of the function that evaluates the initializer of a class field.
@@ -1979,7 +1946,6 @@ pub struct ExportStatementData<'a> {
     tree: &'a SyntaxTree<'a>,
     node: u32,
     pub statement: Option<Statement<'a>>,
-    pub is_default_export: bool,
 }
 
 impl ExportStatementData<'_> {
@@ -2151,22 +2117,6 @@ impl<'a> Scope<'a> {
         self.row.map_or(&[], |row| {
             row.annexb_function_names.of(self.tree.scopes.annexb_function_names)
         })
-    }
-
-    pub fn uses_this(&self) -> bool {
-        self.row.is_some_and(|row| row.uses_this)
-    }
-
-    pub fn uses_this_from_environment(&self) -> bool {
-        self.row.is_some_and(|row| row.uses_this_from_environment)
-    }
-
-    pub fn contains_direct_call_to_eval(&self) -> bool {
-        self.row.is_some_and(|row| row.contains_direct_call_to_eval)
-    }
-
-    pub fn contains_access_to_arguments_object(&self) -> bool {
-        self.row.is_some_and(|row| row.contains_access_to_arguments_object)
     }
 }
 
@@ -2828,28 +2778,22 @@ impl<'a> Statement<'a> {
         let tree = self.tree;
         let node = self.node;
         let (a, b) = (tree.a(node), tree.b(node));
-        let (statement, is_default_export) = match tree.tag(node) {
-            tag::EXPORT_ALL => (None, false),
+        let statement = match tree.tag(node) {
+            tag::EXPORT_ALL => None,
             tag::EXPORT_DEFAULT => {
                 let inner_tag = tree.tag(a);
-                let statement = if inner_tag == tag::FUNCTION && b != 0 {
+                Some(if inner_tag == tag::FUNCTION && b != 0 {
                     Statement::with_form(tree, a, StatementForm::ExportedFunction)
                 } else if inner_tag == tag::CLASS_DECL {
                     Statement::new(tree, a)
                 } else {
                     Statement::with_form(tree, a, StatementForm::ExportedExpression)
-                };
-                (Some(statement), true)
+                })
             }
-            _ if a != 0 => (None, false),
-            _ => (Some(Statement::new(tree, b)), false),
+            _ if a != 0 => None,
+            _ => Some(Statement::new(tree, b)),
         };
-        StatementKind::Export(ExportStatementData {
-            tree,
-            node,
-            statement,
-            is_default_export,
-        })
+        StatementKind::Export(ExportStatementData { tree, node, statement })
     }
 
     pub fn kind(&self) -> StatementKind<'a> {

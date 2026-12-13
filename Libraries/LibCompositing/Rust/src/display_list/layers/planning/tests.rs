@@ -4,20 +4,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::lines_of_plan::{
+    MAXIMUM_NOTE_LINE_COUNT_OF_PLAN, MAXIMUM_NOTE_LINE_LENGTH_OF_PLAN, note_lines_a_plan_holds,
+};
+use super::placing::MAXIMUM_COMPOSITING_NODE_COUNT_OF_PLAN;
 use super::*;
+use crate::display_list::builder::DisplayListBuilder;
 use crate::display_list::commands::{
     CanvasId, ClipNodeIndex, CompositorContextId, ContextRef, EffectNodeIndex, FillRoundedRectRing, SpatialNodeIndex,
     VISUAL_VIEWPORT_NODE_INDEX,
 };
 use crate::display_list::layers::{
-    AnimatedContentReach, LayerIdentity, LayerIndex, MAXIMUM_LAYER_COUNT_OF_LIVE_CONTENT_DRAWN_BY_ITS_RECORD,
-    NodeNamesFromIndices, WhyCompositorCannotCompositeEffect, WindowServerPresentationOfMedia, media_name,
+    AnimatedContentReach, LARGEST_SUMMED_READ_REACH_OF_COMPOSITED_FILTERS_IN_DEVICE_PIXELS, LayerContent,
+    LayerIdentity, LayerIndex, LayerPresentation, MAXIMUM_LAYER_COUNT_OF_LIVE_CONTENT_DRAWN_BY_ITS_RECORD,
+    MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS, MAXIMUM_REACH_OF_NESTED_CONTEXT_SHOWN_FROM_OWN_SURFACE_IN_VIEWPORTS,
+    NodeNamesFromIndices, WhatWindowServerShowsOfFrame, WhyCompositorCannotCompositeEffect, WhyFrameHoldsLayer,
+    WindowServerCompositing, WindowServerPresentationOfMedia, media_name,
 };
-use crate::display_list::placement::{RasterSpaceAnchorKind, RasterSpaceIndex};
-use crate::display_list::storage::ListSpan;
+use crate::display_list::placement::{RasterSpaceAnchorKind, RasterSpaceIndex, RasterSpaces, raster_space_anchors};
 use crate::display_list::summary::LiveContent;
 use crate::display_list::test_fixtures::{
-    GREEN, ListOfOneChunk, VIEWPORT, animation_of, box_sticking_to_top_of_document, canvas, caret, effects,
+    GREEN, ListOfOneChunk, VIEWPORT, animation_of, box_sticking_to_top_of_document, canvas, caret, chunk_of, effects,
     element_with_filter, fill, frosted_glass, nested_context, opacity_animation_of, scroll_bar, scroll_node,
     scroll_record, spinner_in, spinning, transform, transform_animation_of, tree_with_document_scroll,
     tree_with_document_scroller, tree_with_root_isolation_effect,
@@ -86,8 +93,7 @@ fn a_fixed_header_painted_after_a_scrolling_document_leaves_the_base_layer_in_th
         .with(fill(IntRect::new(0, 0, 800, 50), GREEN), viewport);
     let planned = list.planned(&tree, &[]);
     assert_eq!(layer_kinds(&planned.stack), ["base document", "painted viewport"]);
-    let storage = DisplayListStorage::of_builder(&list.builder);
-    assert!(planned.layer_of_record(storage.span_of_run(1).begin).is_some());
+    assert!(planned.stack.layer_of_run(1).is_some());
 }
 
 #[test]
@@ -289,7 +295,6 @@ fn a_raster_only_filter_flattens_its_children_and_keeps_a_sibling_canvas() {
         .with(canvas(ELEMENT, 1), scrolled)
         .with(fill(ELEMENT, GREEN), glass)
         .with(canvas(ELEMENT, 2), document);
-    let storage = list.storage();
     let planned = list.planned(&tree, &[]);
     assert_eq!(planned.stack.why_list_is_one_layer, None);
     assert_eq!(media_with_layers(&planned), [LiveContent::Canvas(CanvasId(2))]);
@@ -299,10 +304,7 @@ fn a_raster_only_filter_flattens_its_children_and_keeps_a_sibling_canvas() {
             planned.placement.runs[run].location.raster_space_index,
             RasterSpaceIndex::VIEWPORT
         );
-        assert_eq!(
-            planned.layer_of_record(storage.span_of_run(run).begin),
-            Some(planned.stack.base_layer)
-        );
+        assert_eq!(planned.stack.layer_of_run(run), Some(planned.stack.base_layer));
     }
     assert_eq!(
         planned.placement.runs[3].location.raster_space_index,
@@ -371,7 +373,12 @@ fn samples_of_a_spinner_leave_its_space_and_raster_geometry_alike() {
         .with(fill(IntRect::new(50, 50, 40, 40), GREEN), spinner);
     let geometry_of_spinner_space_at = |time_ns: i64| {
         let sample = tree.with_visual_animation_samples(time_ns);
-        let (_, geometries) = spaces_with_geometries(&sample, &RasterSpaceAnchorsOfTree::of(&sample), &[], VIEWPORT);
+        let (_, geometries) = spaces_with_geometries(
+            &sample,
+            &RasterSpaceAnchorsOfTree::of(&sample, Arc::default()),
+            &[],
+            VIEWPORT,
+        );
         geometries[1].raster.world.draw_matrix(spinner.spatial)
     };
     assert_eq!(
@@ -1072,16 +1079,57 @@ fn a_disjoint_run_after_a_canvas_returns_to_the_base_layer() {
         .with(fill(IntRect::new(20, 250, 100, 40), GREEN), fade);
     let stack = list.stack(&tree, &[]);
     assert_eq!(layer_kinds(&stack), ["base document", "canvas #0 document"]);
-    let storage = list.storage();
     assert_eq!(
-        stack.layer(stack.base_layer).record_spans,
-        &[
-            storage.span_of_run(0),
-            ListSpan {
-                begin: storage.span_of_run(2).begin,
-                end: storage.span_of_run(3).end
-            }
+        stack.layer(stack.base_layer).content,
+        LayerContent::Painted(&[0..1, 2..4])
+    );
+}
+
+#[test]
+fn a_still_canvas_gets_no_layer_and_does_not_split_the_content_around_it() {
+    let (tree, _, document) = tree_with_document_scroll();
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(canvas(IntRect::new(20, 20, 100, 100), 1), document)
+        .with(fill(IntRect::new(40, 40, 100, 100), GREEN), document)
+        .with(canvas(IntRect::new(20, 300, 100, 100), 2), document)
+        .with(fill(IntRect::new(40, 320, 100, 100), GREEN), document);
+    let (storage, tree) = (list.storage(), Arc::new(tree));
+    let inputs = InputsOfLayerPlan::new(storage.clone(), tree.clone(), Arc::default(), &[], VIEWPORT);
+    assert_eq!(
+        layer_kinds(&inputs.plan().stack),
+        [
+            "base document",
+            "canvas #0 document",
+            "painted document",
+            "canvas #0 document",
+            "painted document"
         ]
+    );
+
+    let inputs_with_still_canvas = InputsOfLayerPlan::new(storage.clone(), tree.clone(), Arc::default(), &[], VIEWPORT)
+        .with_still_canvases([CanvasId(1)].into());
+    assert!(!inputs.plan_alike_as(&inputs_with_still_canvas));
+    let planned = inputs_with_still_canvas.plan();
+    assert_eq!(
+        planned.placement.media_without_layers,
+        [(LiveContent::Canvas(CanvasId(1)), WhyMediaHasNoLayer::CanvasIsStill)]
+    );
+    assert_eq!(media_with_layers(&planned), [LiveContent::Canvas(CanvasId(2))]);
+    assert_eq!(
+        layer_kinds(&planned.stack),
+        ["base document", "canvas #0 document", "painted document"]
+    );
+    assert!(matches!(
+        planned.stack.layer(planned.stack.base_layer).content,
+        LayerContent::Painted([runs]) if *runs == (0..3)
+    ));
+
+    let inputs_with_every_canvas_still = InputsOfLayerPlan::new(storage, tree, Arc::default(), &[], VIEWPORT)
+        .with_still_canvases([CanvasId(1), CanvasId(2)].into());
+    assert_eq!(
+        layer_kinds(&inputs_with_every_canvas_still.plan().stack),
+        ["base document"]
     );
 }
 
@@ -1836,8 +1884,11 @@ fn a_plane_whose_animation_turns_it_out_of_its_sorting_context_is_sorted_by_dept
             Some(root)
         );
         let depth_sorting = storage.depth_sorting(&sample);
-        assert!(!depth_sorting.run_is_sorted_by_depth(0));
-        assert!(depth_sorting.run_is_sorted_by_depth(1) && depth_sorting.run_is_sorted_by_depth(2));
+        assert!(!depth_sorting.run_is_sorted_by_depth(storage.run(0)));
+        assert!(
+            depth_sorting.run_is_sorted_by_depth(storage.run(1))
+                && depth_sorting.run_is_sorted_by_depth(storage.run(2))
+        );
     }
     let stack = layers_planned_alike_for_every_sample(&list, &tree).stack;
     assert!(stack.layering_obstacles.sorts_planes_by_depth);
@@ -1890,11 +1941,10 @@ fn a_depth_sorted_reader_replays_atomically_with_its_backdrop() {
         let planned = list.planned(&tree, &[]);
         assert_eq!(planned.stack.why_list_is_one_layer, None);
         assert!(planned.stack.groups().next().is_none());
-        let storage = DisplayListStorage::of_builder(&list.builder);
-        assert_eq!(
-            planned.stack.layer(planned.stack.base_layer).record_spans,
-            &[storage.whole_span()]
-        );
+        assert!(matches!(
+            planned.stack.layer(planned.stack.base_layer).content,
+            LayerContent::Painted([runs]) if *runs == (0..list.storage().run_count())
+        ));
     }
 }
 
@@ -1936,14 +1986,10 @@ fn a_canvas_replayed_with_a_backdrop_leaves_the_first_foreign_layer_at_ordinal_z
             WhyMediaHasNoLayer::ReplayedWithBackdrop
         )]
     );
-    let storage = list.storage();
-    assert_eq!(
-        planned.stack.layer(planned.stack.base_layer).record_spans,
-        &[ListSpan {
-            begin: storage.span_of_run(0).begin,
-            end: storage.span_of_run(2).end,
-        }]
-    );
+    assert!(matches!(
+        planned.stack.layer(planned.stack.base_layer).content,
+        LayerContent::Painted([runs]) if *runs == (0..3)
+    ));
 }
 
 #[test]
@@ -2019,7 +2065,7 @@ fn a_plan_holds_wherever_a_sticky_box_that_anchors_a_space_is_held() {
     let inputs_with_box_held_at = |y: f32| {
         let mut offsets = vec![FloatPoint::default(); tree.spatial_nodes.len()];
         offsets[sticky_node.0 as usize].y = y;
-        InputsOfLayerPlan::new(storage.clone(), tree.clone(), &offsets, VIEWPORT)
+        InputsOfLayerPlan::new(storage.clone(), tree.clone(), Arc::default(), &offsets, VIEWPORT)
     };
     assert!(inputs_with_box_held_at(0.0).plan_alike_as(&inputs_with_box_held_at(800.0)));
 }
@@ -2138,9 +2184,7 @@ fn content_painted_after_a_sticky_toolbar_covers_a_spinner_in_it() {
             "animated@s3 in sticky@s2 in document"
         ]
     );
-    let storage = DisplayListStorage::of_builder(&list.builder);
-    let card_position = storage.span_of_run(3).begin;
-    let layer_of_card = planned.layer_of_record(card_position).unwrap();
+    let layer_of_card = planned.stack.layer_of_run(3).unwrap();
     assert_ne!(layer_of_card, planned.stack.base_layer);
 }
 
@@ -2160,7 +2204,9 @@ fn raster_scale_preserves_run_ownership_and_scales_offsets() {
         assert_eq!(stack.layers().len(), stack_at_scale.layers().len());
         for (original, scaled) in stack.layers().zip(stack_at_scale.layers()) {
             assert_eq!(original.identity, scaled.identity);
-            assert_eq!(original.record_spans, scaled.record_spans);
+        }
+        for run in 0..3 {
+            assert_eq!(stack.layer_of_run(run), stack_at_scale.layer_of_run(run));
         }
         let composite_offsets_at_scale: Vec<libgfx_rust::IntPoint> = composite_offsets_of_plan
             .iter()
@@ -2238,21 +2284,6 @@ fn a_slide_from_very_far_away_reaches_where_it_ends() {
     }
 }
 
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "the compositor refuses a plan of layers the planner made")]
-fn the_planner_runs_the_checks_of_the_compositor_on_a_plan_of_more_layers() {
-    let (tree, _, document) = tree_with_document_scroll();
-    let viewport_past_coordinate_limit = IntRect::new(0, 0, 600_000_000, 600);
-    let list = ListOfOneChunk::default().with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document);
-    plan_layer_stack(&LayerStackInputs {
-        list: &DisplayListStorage::of_builder(&list.builder),
-        tree: &tree,
-        scroll_offsets: &[],
-        viewport_rect: viewport_past_coordinate_limit,
-    });
-}
-
 #[test]
 fn a_plan_holds_for_a_tree_that_differs_only_in_what_the_main_thread_keeps_of_its_nodes() {
     let (tree, _, document) = tree_with_document_scroll();
@@ -2265,10 +2296,11 @@ fn a_plan_holds_for_a_tree_that_differs_only_in_what_the_main_thread_keeps_of_it
     };
     scroll.state_slot = 3;
     scroll.owner_paintable = NodeSlotId::new(5, 1);
-    let inputs = InputsOfLayerPlan::new(storage.clone(), Arc::new(tree), &[], VIEWPORT);
+    let inputs = InputsOfLayerPlan::new(storage.clone(), Arc::new(tree), Arc::default(), &[], VIEWPORT);
     assert!(inputs.plan_alike_as(&InputsOfLayerPlan::new(
         storage,
         Arc::new(tree_of_other_paintable),
+        Arc::default(),
         &[],
         VIEWPORT
     )));
@@ -2295,30 +2327,49 @@ fn a_plan_holds_for_inputs_that_differ_only_in_what_it_does_not_read() {
         offsets[scroller.0 as usize].y = scroller_y;
         offsets
     };
-    let inputs = InputsOfLayerPlan::new(storage.clone(), tree.clone(), &offsets(0.0, 0.0), VIEWPORT);
+    let inputs = InputsOfLayerPlan::new(
+        storage.clone(),
+        tree.clone(),
+        Arc::default(),
+        &offsets(0.0, 0.0),
+        VIEWPORT,
+    );
 
-    // The compositor scrolls the document, which has a row in its scroll table, and not the scroller.
-    assert!(inputs.plan_alike_as(&inputs.with_scroll_offsets_and_viewport_rect(&offsets(700.0, 0.0), VIEWPORT)));
-    // Inputs made after these for the same tree take what plans work out of the tree alone from them.
+    // A plan holds wherever the document is scrolled to, and not where a scroller that is not in use is.
+    // Inputs made after these for the same tree and scrollers in use take what plans work out of those from them.
     let inputs_after = InputsOfLayerPlan::new_after(
         Some(&inputs),
         storage.clone(),
         tree.clone(),
+        Arc::default(),
         &offsets(700.0, 0.0),
         VIEWPORT,
     );
     assert!(Arc::ptr_eq(&inputs.anchors_of_tree, &inputs_after.anchors_of_tree));
     assert!(inputs.plan_alike_as(&inputs_after));
-    assert!(!inputs.plan_alike_as(&inputs.with_scroll_offsets_and_viewport_rect(&offsets(0.0, 30.0), VIEWPORT)));
-    assert!(!inputs.plan_alike_as(
-        &inputs.with_scroll_offsets_and_viewport_rect(&offsets(0.0, 0.0), IntRect::new(0, 0, 800, 500))
-    ));
+    assert!(!inputs.plan_alike_as(&InputsOfLayerPlan::new_after(
+        Some(&inputs),
+        storage.clone(),
+        tree.clone(),
+        Arc::default(),
+        &offsets(0.0, 30.0),
+        VIEWPORT,
+    )));
+    assert!(!inputs.plan_alike_as(&InputsOfLayerPlan::new_after(
+        Some(&inputs),
+        storage.clone(),
+        tree.clone(),
+        Arc::default(),
+        &offsets(0.0, 0.0),
+        IntRect::new(0, 0, 800, 500),
+    )));
     // A list is told apart by its chunks, and a tree by its content.
     let list_of_same_chunks = DisplayListStorage::of_builder(&list.builder);
     let tree_of_same_content = Arc::new((*tree).clone());
     assert!(inputs.plan_alike_as(&InputsOfLayerPlan::new(
         list_of_same_chunks,
         tree_of_same_content,
+        Arc::default(),
         &[],
         VIEWPORT
     )));
@@ -2327,6 +2378,7 @@ fn a_plan_holds_for_inputs_that_differ_only_in_what_it_does_not_read() {
     assert!(!inputs.plan_alike_as(&InputsOfLayerPlan::new(
         storage,
         Arc::new(tree_of_other_content),
+        Arc::default(),
         &[],
         VIEWPORT
     )));
@@ -2334,10 +2386,49 @@ fn a_plan_holds_for_inputs_that_differ_only_in_what_it_does_not_read() {
     assert!(!inputs.plan_alike_as(&InputsOfLayerPlan::new(
         DisplayListStorage::of_builder(&other_list.builder),
         tree.clone(),
+        Arc::default(),
         &[],
         VIEWPORT
     )));
     assert_eq!(inputs.plan().stack, list.stack(&tree, &offsets(700.0, 0.0)));
+}
+
+#[test]
+fn the_content_of_a_scroller_gets_layers_that_follow_it_only_while_the_scroller_is_in_use() {
+    let (tree, _, contexts) = tree_with_document_scroller(&[IntRect::new(100, 100, 200, 200)]);
+    let (document, scroller) = (contexts[0], contexts[1]);
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(fill(IntRect::new(100, 100, 200, 700), GREEN), scroller);
+    let storage = DisplayListStorage::of_builder(&list.builder);
+    let tree = Arc::new(tree);
+    let inputs = |scrollers_in_use: &[SpatialNodeIndex], scroll_offset_of_scroller: f32| {
+        let mut offsets = vec![FloatPoint::default(); tree.spatial_nodes.len()];
+        offsets[scroller.spatial.0 as usize].y = scroll_offset_of_scroller;
+        InputsOfLayerPlan::new(
+            storage.clone(),
+            tree.clone(),
+            scrollers_in_use.into(),
+            &offsets,
+            VIEWPORT,
+        )
+    };
+
+    // What a scroller that is not in use holds is painted with what is around it, where the scroller is scrolled to.
+    let inputs_with_no_scroller_in_use = inputs(&[], 0.0);
+    assert_eq!(
+        layer_kinds(&inputs_with_no_scroller_in_use.plan().stack),
+        ["base document"]
+    );
+    assert!(!inputs_with_no_scroller_in_use.plan_alike_as(&inputs(&[], 30.0)));
+
+    let inputs_with_scroller_in_use = inputs(&[scroller.spatial], 0.0);
+    assert!(!inputs_with_no_scroller_in_use.plan_alike_as(&inputs_with_scroller_in_use));
+    assert_eq!(
+        layer_kinds(&inputs_with_scroller_in_use.plan().stack),
+        ["base document", "painted scroller@s2 in document"]
+    );
+    assert!(inputs_with_scroller_in_use.plan_alike_as(&inputs(&[scroller.spatial], 30.0)));
 }
 
 fn reach_in_viewport(animation_index: u32, reach: IntRect) -> AnimatedContentReach {
@@ -2588,165 +2679,535 @@ fn a_backdrop_filter_painted_after_an_animation_widens_its_reach_by_how_far_it_r
     );
 }
 
+struct Page {
+    tree: VisualContextTree,
+    list: Arc<DisplayListStorage>,
+}
+
+impl Page {
+    fn of(tree: VisualContextTree, list: &ListOfOneChunk) -> Self {
+        Self {
+            tree,
+            list: list.storage(),
+        }
+    }
+
+    fn planned(&self) -> PlannedLayers {
+        plan_layer_stack(&LayerStackInputs {
+            list: &self.list,
+            tree: &self.tree,
+            scroll_offsets: &[],
+            viewport_rect: VIEWPORT,
+            scrollers_in_use: &self.tree.compositor_scroll_table().scrollers_a_wheel_can_scroll(),
+            still_canvases: &[],
+        })
+    }
+}
+
+// A long page of fills in the document, each in a chunk of its own, under a header fixed to the viewport.
+fn plain_page() -> Page {
+    let (tree, viewport, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let mut chunks = vec![chunk_of(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)];
+    for line in 0..40 {
+        chunks.push(chunk_of(
+            fill(IntRect::new(10, 60 + line * 60, 700, 20), GREEN),
+            document,
+        ));
+    }
+    chunks.push(chunk_of(fill(IntRect::new(0, 0, 800, 50), GREEN), viewport));
+    Page {
+        tree,
+        list: DisplayListStorage::of_chunks(chunks).unwrap(),
+    }
+}
+
+// An element whose opacity the compositor animates holds another whose opacity it animates.
+fn page_with_nested_composited_effects() -> Page {
+    let (mut tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let outer = tree.append_effect_node_under(document, effects(1.0, CompositingAndBlendingOperator::Normal));
+    let inner = tree.append_effect_node_under(outer, effects(1.0, CompositingAndBlendingOperator::Normal));
+    tree.set_visual_animations(vec![
+        opacity_animation_of(outer.effect, 1.0, 0.0),
+        opacity_animation_of(inner.effect, 1.0, 0.0),
+    ]);
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(fill(IntRect::new(100, 100, 300, 300), GREEN), outer)
+        .with(fill(IntRect::new(150, 150, 100, 100), GREEN), inner)
+        .with(fill(IntRect::new(0, 500, 800, 50), GREEN), document);
+    Page::of(tree, &list)
+}
+
+// The background is painted below the root group, which a spinner holds all of, so the compositor composites the
+// root isolation effect over the spinner's transform.
+fn page_with_spinner_holding_the_root_group() -> Page {
+    let (mut tree, viewport) = tree_with_root_isolation_effect(1.0);
+    let spinner = spinner_in(&mut tree, viewport, FloatRect::new(50.0, 50.0, 40.0, 40.0));
+    let list = ListOfOneChunk::default()
+        .with(fill(VIEWPORT, GREEN), ContextRef::default())
+        .with(fill(IntRect::new(50, 50, 40, 40), GREEN), spinner);
+    Page::of(tree, &list)
+}
+
+fn page_under_translucent_root() -> Page {
+    let (tree, viewport) = tree_with_root_isolation_effect(0.5);
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 600), GREEN), viewport)
+        .with(canvas(IntRect::new(100, 100, 200, 100), 1), viewport);
+    Page::of(tree, &list)
+}
+
+// One canvas more than get layers, the last after a fill.
+fn page_with_nine_canvases() -> Page {
+    let (tree, viewport) = tree_with_root_isolation_effect(1.0);
+    let mut list = ListOfOneChunk::default().with(fill(VIEWPORT, GREEN), viewport);
+    for index in 0..9 {
+        list = list
+            .with(fill(IntRect::new(10 + index * 80, 10, 60, 60), GREEN), viewport)
+            .with(
+                canvas(IntRect::new(10 + index * 80, 100, 60, 60), index as u64 + 1),
+                viewport,
+            );
+    }
+    Page::of(tree, &list)
+}
+
+// One scroller with one scroll bar more than get layers, painted last.
+fn page_with_one_scroll_bar_past_the_most_that_get_layers() -> Page {
+    let (tree, _, contexts) = tree_with_document_scroller(&[IntRect::new(100, 100, 300, 200)]);
+    let (document, scroller) = (contexts[0], contexts[1]);
+    let mut list = ListOfOneChunk::default().with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document);
+    for index in 0..=MAXIMUM_LAYER_COUNT_OF_LIVE_CONTENT_DRAWN_BY_ITS_RECORD as i32 {
+        list = list.with(
+            scroll_bar(scroller.spatial, IntRect::new(10 + index * 12, 100, 10, 200)),
+            document,
+        );
+    }
+    Page::of(tree, &list)
+}
+
+// Two elements side by side whose opacity the compositor animates.
+fn page_with_two_fading_siblings() -> Page {
+    let (mut tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let left = tree.append_effect_node_under(document, effects(1.0, CompositingAndBlendingOperator::Normal));
+    let right = tree.append_effect_node_under(document, effects(1.0, CompositingAndBlendingOperator::Normal));
+    tree.set_visual_animations(vec![
+        opacity_animation_of(left.effect, 1.0, 0.0),
+        opacity_animation_of(right.effect, 1.0, 0.0),
+    ]);
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(fill(IntRect::new(100, 100, 200, 200), GREEN), left)
+        .with(fill(IntRect::new(400, 100, 200, 200), GREEN), right)
+        .with(fill(IntRect::new(0, 500, 800, 50), GREEN), document);
+    Page::of(tree, &list)
+}
+
+// A backdrop filter inside a translucent group, which reads only its own layer there, and one over the page, which
+// the compositor composites.
+fn page_with_frosted_glass() -> Page {
+    let (mut tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let translucent_group =
+        tree.append_effect_node_under(document, effects(0.5, CompositingAndBlendingOperator::Normal));
+    let inside_group = frosted_glass(&mut tree, translucent_group, IntRect::new(400, 100, 200, 100));
+    let over_canvas = frosted_glass(&mut tree, document, IntRect::new(100, 100, 200, 100));
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(fill(IntRect::new(380, 80, 240, 140), GREEN), translucent_group)
+        .with(fill(IntRect::new(400, 100, 200, 100), GREEN), inside_group)
+        .with(canvas(IntRect::new(100, 100, 200, 100), 1), document)
+        .with(fill(IntRect::new(100, 100, 200, 100), GREEN), over_canvas)
+        .with(fill(IntRect::new(0, 500, 800, 50), GREEN), document);
+    Page::of(tree, &list)
+}
+
+// Two carets, the first under a box painted over it.
+fn page_with_carets() -> Page {
+    let (tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(caret(IntRect::new(20, 420, 2, 16)), document)
+        .with(caret(IntRect::new(20, 1420, 2, 16)), document)
+        .with(fill(IntRect::new(0, 400, 800, 50), GREEN), document);
+    Page::of(tree, &list)
+}
+
+// Translucent groups nested in each other, with a canvas in the group `canvas_depth` deep, so that the compositor
+// composites the groups around it, and a fill in the innermost group.
+fn page_with_canvas_in_nested_groups(group_count: usize, canvas_depth: usize) -> Page {
+    let (mut tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let mut groups = vec![document];
+    for _ in 0..group_count {
+        groups.push(tree.append_effect_node_under(
+            groups[groups.len() - 1],
+            effects(0.5, CompositingAndBlendingOperator::Normal),
+        ));
+    }
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(canvas(IntRect::new(100, 100, 200, 100), 1), groups[canvas_depth])
+        .with(fill(IntRect::new(150, 150, 200, 100), GREEN), groups[group_count])
+        .with(fill(IntRect::new(0, 500, 800, 50), GREEN), document);
+    Page::of(tree, &list)
+}
+
+fn media_layer_count(stack: &LayerStack) -> usize {
+    stack
+        .layers()
+        .filter(|layer| matches!(layer.content, LayerContent::Media(_)))
+        .count()
+}
+
+// Boxes of the document, each 1 px, alternating with boxes fixed to the viewport that overlap them, so that each fixed
+// pair needs two distinct painted layers.
+fn page_of_document_boxes_alternating_with_fixed_boxes(pair_count: usize) -> Page {
+    let (tree, viewport, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let mut builder = DisplayListBuilder::new();
+    for _ in 0..pair_count {
+        builder.append(&fill(IntRect::new(0, 0, 1, 1), GREEN), &[], document);
+        builder.append(&fill(IntRect::new(0, 0, 1, 1), GREEN), &[], viewport);
+    }
+    Page {
+        tree,
+        list: DisplayListStorage::of_builder(&builder),
+    }
+}
+
 #[test]
-fn plan_for_wire_matches_full_plan_across_single_space_and_bailout_cases() {
-    use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::chunks::Chunk;
-    use crate::display_list::layers::StackOnWire;
-    use crate::display_list::storage::{DisplayListStorage, ListChunk};
-
-    let assert_matches_plan = |list: Arc<DisplayListStorage>, tree: VisualContextTree, scroll_offsets: &[FloatPoint]| {
-        let inputs = InputsOfLayerPlan::new(list, Arc::new(tree), scroll_offsets, VIEWPORT);
-        let planned = inputs.plan();
-        let note_lines = planned.note_lines_for_layers_overlay();
-        assert_eq!(inputs.plan_for_wire(), (planned.stack_on_wire, note_lines));
-    };
-
-    // Full-viewport and partial-viewport single-space pages, including empty ink bounds and empty leading/trailing chunks.
-    let (tree, root) = tree_with_root_isolation_effect(1.0);
-    assert_matches_plan(
-        ListOfOneChunk::default().with(fill(VIEWPORT, GREEN), root).storage(),
-        tree.clone(),
-        &[],
-    );
-    assert_matches_plan(
-        ListOfOneChunk::default()
-            .with(fill(IntRect::new(20, 30, 80, 40), GREEN), root)
-            .with(fill(IntRect::new(50, 60, 0, 10), GREEN), root)
-            .storage(),
-        tree.clone(),
-        &[],
-    );
-    assert_matches_plan(
-        ListOfOneChunk::default()
-            .with(fill(IntRect::new(10, 10, 0, 0), GREEN), root)
-            .storage(),
-        tree.clone(),
-        &[],
+fn a_plan_holding_too_many_nodes_is_one_layer() {
+    let page_at_limit = page_of_document_boxes_alternating_with_fixed_boxes(MAXIMUM_COMPOSITING_NODE_COUNT_OF_PLAN / 2);
+    let planned_at_limit = page_at_limit.planned();
+    assert_eq!(planned_at_limit.stack.why_list_is_one_layer, None);
+    assert_eq!(
+        planned_at_limit.stack.layers().len(),
+        MAXIMUM_COMPOSITING_NODE_COUNT_OF_PLAN
     );
 
-    let mut b1 = DisplayListBuilder::new();
-    b1.append(&fill(IntRect::new(10, 10, 30, 30), GREEN), &[], root);
-    let mut b2 = DisplayListBuilder::new();
-    b2.append(&fill(IntRect::new(200, 150, 40, 20), GREEN), &[], root);
-    let empty_chunk = Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(Chunk::named(
-        Vec::new(),
-        Vec::new(),
-    ))));
-    let multi_chunk = DisplayListStorage::of_chunks(vec![
-        empty_chunk.clone(),
-        Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(b1.take_chunk()))),
-        Arc::new(ListChunk::of_chunk_made_in_this_process(&Arc::new(b2.take_chunk()))),
-        empty_chunk,
-    ])
-    .unwrap();
-    let wire_fast = InputsOfLayerPlan::new(multi_chunk.clone(), Arc::new(tree.clone()), &[], VIEWPORT).plan_for_wire();
-    assert!(matches!(wire_fast.0, StackOnWire::Layered(_)));
-    assert!(wire_fast.1.is_empty());
-    assert_matches_plan(multi_chunk, tree.clone(), &[]);
+    let page = page_of_document_boxes_alternating_with_fixed_boxes((MAXIMUM_COMPOSITING_NODE_COUNT_OF_PLAN / 2) + 1);
+    let planned = page.planned();
+    assert_eq!(
+        planned.stack.why_list_is_one_layer,
+        Some(WhyListIsOneLayer::PlanHoldsTooManyNodesOrSpans)
+    );
+}
 
-    // Visible run, offscreen run in a separate context, and another visible run in the same chunk.
-    let mut offscreen_tree = tree;
-    let offscreen_ctx = transformed_context(&mut offscreen_tree, root, FloatRect::new(0.0, 0.0, 10.0, 10.0));
-    assert_matches_plan(
-        ListOfOneChunk::default()
-            .with(fill(IntRect::new(10, 10, 20, 20), GREEN), root)
-            .with(fill(IntRect::new(5000, 5000, 20, 20), GREEN), offscreen_ctx)
-            .with(fill(IntRect::new(100, 100, 20, 20), GREEN), root)
-            .storage(),
-        offscreen_tree,
-        &[],
+// A page can nest composited effects deeper than a walk over the nodes of its plan can hold frames of on a stack.
+#[test]
+fn composited_effects_nested_far_past_the_limit_give_one_layer() {
+    let page = page_with_canvas_in_nested_groups(100_000, 100_000);
+    assert_eq!(
+        page.planned().stack.why_list_is_one_layer,
+        Some(WhyListIsOneLayer::CompositedEffectsNestTooDeep)
+    );
+}
+
+#[test]
+fn composited_effects_nest_in_a_plan_as_deep_as_the_limit() {
+    let deepest = MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS;
+    let page_at_limit = page_with_canvas_in_nested_groups(deepest, deepest);
+    let planned = page_at_limit.planned();
+    let stack = &planned.stack;
+    assert_eq!(stack.why_list_is_one_layer, None);
+    let (canvas_layer_index, _) = stack
+        .layers()
+        .enumerate()
+        .find(|(_, layer)| matches!(layer.content, LayerContent::Media(_)))
+        .expect("the canvas has a layer");
+    assert_eq!(
+        stack.groups_around_layer(LayerIndex(canvas_layer_index)).count(),
+        deepest
     );
 
-    // Clipped and statically transformed runs within a single viewport space.
-    let (mut clipped_tree, clip_root) = tree_with_root_isolation_effect(1.0);
-    let mut translated = FloatMatrix4x4::identity();
-    translated.elements[0][3] = 50.0;
-    translated.elements[1][3] = 25.0;
-    let moved_spatial = clipped_tree.append_spatial(
-        SpatialData::Transform(TransformData {
-            matrix: translated,
-            ..transform(FloatRect::new(0.0, 0.0, 60.0, 40.0))
-        }),
-        clip_root.spatial,
+    let page_past_limit = page_with_canvas_in_nested_groups(deepest + 1, deepest + 1);
+    assert_eq!(
+        page_past_limit.planned().stack.why_list_is_one_layer,
+        Some(WhyListIsOneLayer::CompositedEffectsNestTooDeep)
     );
-    let clipped = clipped_context(
-        &mut clipped_tree,
-        ContextRef {
-            spatial: moved_spatial,
-            ..clip_root
+}
+
+#[test]
+fn the_read_reaches_of_the_composited_filters_around_a_layer_add_up_to_at_most_the_largest_sum() {
+    let stack = page_with_nested_composited_effects().planned().stack;
+    let read_reach_of_one_filter = 5000;
+    let read_reach_by_layer = stack.summed_read_reach_of_composited_filters_by_layer(|_, _| read_reach_of_one_filter);
+    let largest = LARGEST_SUMMED_READ_REACH_OF_COMPOSITED_FILTERS_IN_DEVICE_PIXELS;
+    assert!(read_reach_of_one_filter < largest && 2 * read_reach_of_one_filter > largest);
+    let expected: Vec<i32> = (0..stack.layers().len())
+        .map(|layer_index| {
+            let nesting = stack.groups_around_layer(LayerIndex(layer_index)).count() as i32;
+            (nesting * read_reach_of_one_filter).min(largest)
+        })
+        .collect();
+    assert_eq!(read_reach_by_layer, expected);
+    assert!(read_reach_by_layer.contains(&read_reach_of_one_filter));
+    assert!(read_reach_by_layer.contains(&largest));
+}
+
+#[test]
+fn the_note_lines_of_a_plan_are_the_lines_the_overlay_of_layers_showed() {
+    let lines_of = |page: Page| page.planned().note_lines_for_layers_overlay();
+    assert_eq!(
+        lines_of(page_with_nested_composited_effects()),
+        [
+            "composited e1 space=document: the compositor animates it",
+            "composited e2 space=document inside e1: the compositor animates it",
+        ]
+    );
+    assert_eq!(
+        lines_of(page_with_spinner_holding_the_root_group()),
+        ["composited e0 space=viewport: it holds content in another raster space"]
+    );
+    assert!(lines_of(page_with_nine_canvases()).is_empty());
+    assert_eq!(
+        lines_of(page_with_one_scroll_bar_past_the_most_that_get_layers()),
+        ["no layer for vertical scroll bar: past the most media that get layers"]
+    );
+    assert_eq!(
+        lines_of(page_with_two_fading_siblings()),
+        [
+            "composited e1 space=document: the compositor animates it",
+            "composited e2 space=document: the compositor animates it",
+        ]
+    );
+    assert_eq!(
+        lines_of(page_with_frosted_glass()),
+        [
+            "composited e3 space=document reads=[85,85 230x130]: it filters the page below it",
+            "e2 is not composited: it reads only its own layer",
+        ]
+    );
+    assert!(lines_of(page_under_translucent_root()).is_empty());
+    assert!(lines_of(plain_page()).is_empty());
+}
+
+#[test]
+fn note_lines_past_what_a_plan_holds_are_cut() {
+    // The last character that fits is cut in two at the length a line holds, so the line ends before it.
+    let long_line = format!("a{}", "é".repeat(MAXIMUM_NOTE_LINE_LENGTH_OF_PLAN));
+    let lines = note_lines_a_plan_holds(std::iter::repeat_n(long_line, MAXIMUM_NOTE_LINE_COUNT_OF_PLAN + 1));
+    assert_eq!(lines.len(), MAXIMUM_NOTE_LINE_COUNT_OF_PLAN);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.len() == MAXIMUM_NOTE_LINE_LENGTH_OF_PLAN - 1)
+    );
+}
+
+// Reads the stack as the compositor reads it for a frame over the whole viewport, and as the dump reads it.
+// The window server shows a caret from a surface of its own, as it shows a tile, and the base layer with it.
+#[test]
+fn a_window_server_shows_carets_and_the_base_layer() {
+    let stack = page_with_carets().planned().stack;
+    let composite_offsets = stack.composite_offsets(&[FloatPoint::default(); 4]);
+    let window_server = WhatWindowServerShowsOfFrame {
+        compositing: WindowServerCompositing {
+            shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: false,
+            filters_what_is_below_layers: true,
         },
-        IntRect::new(0, 0, 60, 40),
-        libgfx_rust::CornerRadii::default(),
-    );
-    assert_matches_plan(
-        ListOfOneChunk::default()
-            .with(fill(IntRect::new(0, 0, 400, 400), GREEN), clipped)
-            .storage(),
-        clipped_tree,
-        &[],
-    );
-
-    // Bailout: document scroller anchor.
-    let (scroll_tree, _doc_root, doc_scroll) = tree_with_document_scroll();
-    assert_matches_plan(
-        ListOfOneChunk::default().with(fill(VIEWPORT, GREEN), doc_scroll).storage(),
-        scroll_tree,
-        &[FloatPoint::default(), FloatPoint { x: 0.0, y: 120.0 }],
-    );
-
-    // Bailout: layer-pushing effect (opacity).
-    let (mut effect_tree, effect_root) = tree_with_root_isolation_effect(1.0);
-    let translucent = element_with_own_effect(&mut effect_tree, effect_root, effect_root, 0.5);
-    assert_matches_plan(
-        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), translucent).storage(),
-        effect_tree,
-        &[],
-    );
-
-    // Bailout: live canvas media.
-    let (canvas_tree, canvas_root) = tree_with_root_isolation_effect(1.0);
-    assert_matches_plan(
-        ListOfOneChunk::default().with(canvas(ELEMENT, 7), canvas_root).storage(),
-        canvas_tree,
-        &[],
-    );
-
-    // Bailout: animated node.
-    let (mut anim_tree, anim_root) = tree_with_root_isolation_effect(1.0);
-    let anim_effect = element_with_own_effect(&mut anim_tree, anim_root, anim_root, 1.0);
-    anim_tree.set_visual_animations(vec![opacity_animation_of(anim_effect.effect, 1.0, 0.0)]);
-    assert_matches_plan(
-        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), anim_effect).storage(),
-        anim_tree,
-        &[],
-    );
-
-    // Bailout: 3D sorting context.
-    let (mut sort_tree, sort_root) = tree_with_root_isolation_effect(1.0);
-    let preserve = sort_tree.append_spatial(
-        SpatialData::Transform(TransformData {
-            establishes_sorting_context: true,
-            ..transform(ELEMENT.to_float())
-        }),
-        sort_root.spatial,
-    );
-    let mut moved_forward = FloatMatrix4x4::identity();
-    moved_forward.elements[2][3] = 10.0;
-    let plane = ContextRef {
-        spatial: sort_tree.append_spatial(
-            SpatialData::Transform(TransformData {
-                matrix: moved_forward,
-                sorting_context_root_index: Some(preserve),
-                ..transform(ELEMENT.to_float())
-            }),
-            preserve,
-        ),
-        ..sort_root
+        can_show_media_of_layer: &|_| true,
+        can_composite_effect_of_node: &|_| true,
+        can_precomposite_effect_of_node: &|_| false,
     };
-    assert_matches_plan(
-        ListOfOneChunk::default().with(fill(ELEMENT, GREEN), plane).storage(),
-        sort_tree,
-        &[],
+    let caret_layers: Vec<LayerIndex> = (0..stack.layers().len())
+        .map(LayerIndex)
+        .filter(|&layer| matches!(stack.layer(layer).content, LayerContent::OwnSurface(_)))
+        .collect();
+    assert_eq!(caret_layers.len(), 2);
+    let presentation = stack.presentation_of_layers(&composite_offsets, &window_server);
+    assert_eq!(presentation[stack.base_layer.0], LayerPresentation::ShownByWindowServer);
+    assert!(
+        caret_layers
+            .iter()
+            .all(|layer| presentation[layer.0] == LayerPresentation::ShownByWindowServer)
     );
+}
+
+#[test]
+fn a_window_server_is_given_no_canvas_it_cannot_show_below_the_viewport() {
+    let (tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(canvas(IntRect::new(100, 2000, 200, 100), 1), document)
+        .with(fill(IntRect::new(150, 2050, 200, 100), GREEN), document);
+    let stack = Page::of(tree, &list).planned().stack;
+    let composite_offsets = stack.composite_offsets(&[FloatPoint::default(); 4]);
+    let window_server = WhatWindowServerShowsOfFrame {
+        compositing: WindowServerCompositing {
+            shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: false,
+            filters_what_is_below_layers: true,
+        },
+        can_show_media_of_layer: &|_| false,
+        can_composite_effect_of_node: &|_| true,
+        can_precomposite_effect_of_node: &|_| false,
+    };
+    assert_eq!(media_layer_count(&stack), 1);
+    let presentation = stack.presentation_of_layers(&composite_offsets, &window_server);
+    assert_eq!(presentation[stack.base_layer.0], LayerPresentation::ShownByWindowServer);
+    let layers_above_base = stack.layers().zip(&presentation).skip(stack.base_layer.0 + 1);
+    for (layer, shown) in layers_above_base {
+        assert_eq!(
+            shown.is_held_by_frame(),
+            matches!(layer.content, LayerContent::Media(_))
+        );
+    }
+}
+
+fn page_with_nested_context_between_fills(rect_of_nested_context: IntRect) -> Page {
+    let (tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0];
+    let list = ListOfOneChunk::default()
+        .with(fill(IntRect::new(0, 0, 800, 2600), GREEN), document)
+        .with(nested_context(rect_of_nested_context, 1, document), document)
+        .with(fill(IntRect::new(150, 150, 200, 100), GREEN), document);
+    Page::of(tree, &list)
+}
+
+fn layers_of_nested_contexts(stack: &LayerStack) -> Vec<LayerIndex> {
+    (0..stack.layers().len())
+        .map(LayerIndex)
+        .filter(|&layer| {
+            matches!(
+                stack.layer(layer).identity,
+                LayerIdentity::Media {
+                    content: LiveContent::CompositedContext(_),
+                    ..
+                }
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_window_server_shows_a_nested_context_from_a_surface_of_its_own_and_the_layers_below_it() {
+    let stack = page_with_nested_context_between_fills(IntRect::new(100, 100, 200, 100))
+        .planned()
+        .stack;
+    let composite_offsets = stack.composite_offsets(&[FloatPoint::default(); 4]);
+    let window_server = WhatWindowServerShowsOfFrame {
+        compositing: WindowServerCompositing {
+            shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: false,
+            filters_what_is_below_layers: false,
+        },
+        can_show_media_of_layer: &|_| false,
+        can_composite_effect_of_node: &|_| true,
+        can_precomposite_effect_of_node: &|_| false,
+    };
+    let layers_of_nested_contexts = layers_of_nested_contexts(&stack);
+    assert_eq!(layers_of_nested_contexts.len(), 1);
+    assert!(matches!(
+        stack.layer(layers_of_nested_contexts[0]).content,
+        LayerContent::OwnSurface(_)
+    ));
+    assert_eq!(media_layer_count(&stack), 0);
+    let presentation = stack.presentation_of_layers(&composite_offsets, &window_server);
+    assert!(
+        presentation
+            .iter()
+            .all(|&shown| shown == LayerPresentation::ShownByWindowServer)
+    );
+}
+
+#[test]
+fn the_frame_holds_a_nested_context_that_reaches_farther_than_a_surface_of_its_own_holds() {
+    let height_past_what_a_surface_holds =
+        MAXIMUM_REACH_OF_NESTED_CONTEXT_SHOWN_FROM_OWN_SURFACE_IN_VIEWPORTS * VIEWPORT.height + 1;
+    let stack = page_with_nested_context_between_fills(IntRect::new(100, 100, 200, height_past_what_a_surface_holds))
+        .planned()
+        .stack;
+    let composite_offsets = stack.composite_offsets(&[FloatPoint::default(); 4]);
+    let window_server = WhatWindowServerShowsOfFrame {
+        compositing: WindowServerCompositing {
+            shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: false,
+            filters_what_is_below_layers: false,
+        },
+        can_show_media_of_layer: &|_| true,
+        can_composite_effect_of_node: &|_| true,
+        can_precomposite_effect_of_node: &|_| false,
+    };
+    let layers_of_nested_contexts = layers_of_nested_contexts(&stack);
+    assert_eq!(layers_of_nested_contexts.len(), 1);
+    let layer_of_nested_context = layers_of_nested_contexts[0];
+    assert_eq!(
+        stack.why_frame_holds_layer(layer_of_nested_context, &window_server),
+        WhyFrameHoldsLayer::ReachesFartherThanASurfaceOfItsOwnHolds
+    );
+    let presentation = stack.presentation_of_layers(&composite_offsets, &window_server);
+    for (index, choice) in presentation.iter().enumerate() {
+        assert_eq!(choice.is_held_by_frame(), index <= layer_of_nested_context.0);
+    }
+}
+
+// Scrollers get spaces shallowest first, and an animated transform that is turned away takes no space, so those
+// after it still get one, however many are turned away.
+#[test]
+fn anchors_are_chosen_shallowest_first_and_past_candidates_that_are_turned_away() {
+    let (mut tree, _, contexts) = tree_with_document_scroller(&[]);
+    let document = contexts[0].spatial;
+    let scrollport = IntRect::new(0, 0, 100, 100);
+    let mut records = tree.compositor_scroll_table().nodes.to_vec();
+    let mut scrollers_nested_in_one_another = Vec::new();
+    let mut innermost_scroller = document;
+    for _ in 0..9 {
+        let node = scroll_node(&mut tree, innermost_scroller);
+        records.push(scroll_record(node, innermost_scroller, scrollport, 300.0, false));
+        scrollers_nested_in_one_another.push(node);
+        innermost_scroller = node;
+    }
+    let scroller_in_document = scroll_node(&mut tree, document);
+    records.push(scroll_record(scroller_in_document, document, scrollport, 300.0, false));
+    assert!(tree.set_compositor_scroll_table(CompositorScrollTable {
+        nodes: records.into(),
+        ..CompositorScrollTable::default()
+    }));
+    let mut animations = Vec::new();
+    for _ in 0..2000 {
+        let node = tree.append_spatial(
+            SpatialData::Transform(transform(FloatRect::new(0.0, 0.0, 10.0, 10.0))),
+            document,
+        );
+        tree.append_effect(
+            effects(1.0, CompositingAndBlendingOperator::Multiply),
+            EffectNodeIndex::NONE,
+            node,
+            ClipNodeIndex::NONE,
+        );
+        animations.push(spinning(node));
+    }
+    let spinners: Vec<SpatialNodeIndex> = (0..3)
+        .map(|_| {
+            let node = tree.append_spatial(
+                SpatialData::Transform(transform(FloatRect::new(0.0, 0.0, 10.0, 10.0))),
+                document,
+            );
+            animations.push(spinning(node));
+            node
+        })
+        .collect();
+    tree.set_visual_animations(animations);
+
+    let anchors = raster_space_anchors(&tree, &tree.compositor_scroll_table().scrollers_a_wheel_can_scroll());
+    let [first, second, third, fourth, fifth, ..] = scrollers_nested_in_one_another[..] else {
+        unreachable!();
+    };
+    let mut expected_anchors = vec![document, first, scroller_in_document, second, third, fourth, fifth];
+    expected_anchors.extend(&spinners);
+    assert_eq!(anchors, expected_anchors);
+    let parent_indices: Vec<usize> = RasterSpaces::spaces_at_anchors(&tree, &anchors, VIEWPORT)
+        .iter()
+        .skip(1)
+        .map(|space| space.parent_index.0)
+        .collect();
+    assert_eq!(parent_indices, [0, 1, 1, 2, 4, 5, 6, 1, 1, 1]);
 }

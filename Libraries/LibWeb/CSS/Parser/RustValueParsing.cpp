@@ -128,19 +128,4 @@ RefPtr<StyleValue const> Parser::parse_primitive_value_from_source(ValueType val
     return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
 }
 
-RefPtr<StyleValue const> parse_svg_d_presentation_attribute(Utf16View value)
-{
-    if (value.is_empty())
-        return nullptr;
-    ValueParserFFI::ParseContext context {};
-    context.is_svg_presentation_attribute = true;
-    ValueParserFFI::FfiParseStatus status { ValueParserFFI::FfiParseStatus::Invalid };
-    auto const* parsed = ValueParserFFI::rust_parse_css_value(
-        &context, to_underlying(PropertyID::D), ffi_utf16_view(value), &status);
-    if (status != ValueParserFFI::FfiParseStatus::Parsed)
-        return nullptr;
-    VERIFY(parsed);
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
-}
-
 }

@@ -16,8 +16,8 @@ use super::composite_order::composite_order;
 use super::easing::CompactEasing;
 use super::effect::{AnimationEffectCell, EffectHandle};
 use super::effect::{EffectTimingAtLocalTime, resolve_effect_timing};
+use super::ffi::element_tree_order;
 use super::ffi::{FfiScrollTimelineSource, SCROLLER_NEAREST, retained_view_inset};
-use super::ffi::{FfiTreeOrder, host_tree_order};
 use super::ffi::{invalidate, run_procedure, run_procedure_on};
 use super::keyframes::{KeyframeProperty, KeyframeSet, ProcessedKeyframe, key_of_offset};
 use super::procedures::AnimationError;
@@ -27,12 +27,12 @@ use crate::css::animation::FfiCompositeOperation;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
 use crate::css::style::effect_descriptions::easing_from_computed_timing_function;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
+use crate::dom::node::NodeCell;
+use crate::dom::node_ref::NodeRef;
+use crate::stage::{MainThread, OnMainThread};
 use libcompositing_rust::easing::{Easing, FfiEasingKind};
 
-pub use super::ffi::{
-    FfiHostEffect as HostEffect, HostEffectPerformer, element_node_document,
-    web_animation_compare_elements_in_tree_order,
-};
+pub use super::ffi::{FfiHostEffect as HostEffect, HostEffectPerformer, element_node_document};
 pub use super::keyframes::CompositeOperationOrAuto;
 pub use crate::css::animation::FfiCompositeOperation as CompositeOperation;
 pub use libcompositing_rust::animation_timing::{AnimationPlayState, AnimationReplaceState};
@@ -48,6 +48,10 @@ impl ParsedEasing {
     #[must_use]
     pub fn serialization(&self) -> &ak::Utf16String {
         &self.serialization
+    }
+
+    pub(crate) fn into_parts(self) -> (Easing, ak::Utf16String) {
+        (self.easing, self.serialization)
     }
 
     /// The `linear` keyword.
@@ -477,10 +481,33 @@ impl EffectRecordRef {
     }
 }
 
+/// The animations associated with the element `node`, and with the elements of its subtree where `subtree` is set, or
+/// with the elements of the subtree of the document or shadow root `node`.
+pub fn associated_animations(cx: impl OnMainThread, node: &NodeCell, subtree: bool) -> Vec<AnimationRecordRef> {
+    let main_thread = MainThread::of(cx);
+    // SAFETY: The bindings hand over a live node.
+    let root = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let mut animations = Vec::new();
+    let mut current = Some(root);
+    while let Some(node) = current {
+        if let Some(element_animations) = node.element_animations() {
+            animations.extend(
+                element_animations
+                    .associated()
+                    .iter()
+                    .cloned()
+                    .map(AnimationRecordRef::from_handle),
+            );
+        }
+        current = if subtree { node.next_in_subtree(root) } else { None };
+    }
+    animations
+}
+
 /// https://www.w3.org/TR/web-animations-1/#animation-composite-order
-/// Sorts the animations in composite order, with `tree_order` comparing elements in tree order.
-pub fn sort_in_composite_order(animations: &mut [AnimationRecordRef], tree_order: FfiTreeOrder) {
-    let mut tree_order = host_tree_order(tree_order);
+/// Sorts the animations in composite order.
+pub fn sort_in_composite_order(animations: &mut [AnimationRecordRef]) {
+    let mut tree_order = element_tree_order();
     animations.sort_by(|a, b| {
         if std::ptr::eq(a.cell(), b.cell()) {
             return std::cmp::Ordering::Equal;
@@ -1270,20 +1297,17 @@ pub fn timeline_range_name_to_string(name: u8) -> Option<&'static str> {
 
 pub use super::css_events::FfiCssEventType as CssEventType;
 pub use super::pending_animation_events::{
-    FfiPendingAnimationEvent as PendingAnimationEvent, PendingAnimationEventKind,
+    FfiPendingAnimationEvent as PendingAnimationEvent, PendingAnimationEventKind, TimeEventType,
 };
 
 /// https://www.w3.org/TR/web-animations-1/#update-animations-and-send-events
 /// Takes the events of the pending animation event queue of a document, whose animations the host's
-/// `DocumentAnimations` `animations` are, in the order to dispatch them in, comparing elements in tree order with
-/// `tree_order`, each with the animation it is of.
+/// `DocumentAnimations` `animations` are, in the order to dispatch them in, each with the animation it is of.
 ///
 /// # Safety
 /// `animations` must be what a live document knows of animations, which nothing else reaches for the call.
 pub unsafe fn take_pending_animation_events_to_dispatch(
     animations: NonNull<c_void>,
-    tree_order: FfiTreeOrder,
-    dispatch_css_events: bool,
 ) -> Vec<(AnimationRecordRef, PendingAnimationEvent)> {
     // SAFETY: Guaranteed by the caller.
     let animations = unsafe {
@@ -1294,7 +1318,7 @@ pub unsafe fn take_pending_animation_events_to_dispatch(
     // NB: Steps 4 to 6 take and sort the events.
     animations
         .pending_events
-        .take_events_to_dispatch(dispatch_css_events, &mut host_tree_order(tree_order))
+        .take_events_to_dispatch(&mut element_tree_order())
         .into_iter()
         .map(|event| (AnimationRecordRef::from_handle(event.animation), event.event))
         .collect()

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/DistinctNumeric.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/NonnullRefPtr.h>
@@ -85,16 +86,25 @@ public:
     AnimatedImage const* animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId) const;
     // The messages of WebContent and of a presentation that the scroll and input logic takes undecoded.
     IPC::RawMessage::OutcomeInRust handle_message_from_web_content(WebContentClientId, IPC::RawMessage&);
+    // Hands a message that is prepared on another thread over to that thread as it arrives, payload and all.
+    void prepare_message_from_web_content(WebContentClientId, IPC::RawMessage&);
+    // Whether the next message of the client can be handled yet: one prepared on another thread can once that is done.
+    bool is_web_content_message_ready(WebContentClientId, i32 message_id) const;
     IPC::RawMessage::OutcomeInRust handle_message_from_presentation(PresentationId, IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_control(IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_render_clock(WebContentClientId, IPC::RawMessage&);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
-    // Paints once the video sinks that the screenshot draws have frames following their clocks, and tells the client.
-    void request_screenshot(ConnectionFromWebContent&, Web::CompositorContextId, Compositing::ScreenshotRequestId, Gfx::ShareableBitmap, Gfx::IntPoint origin);
+    // A screenshot for the Browser of a context of the client, which names the context and area once it has handed over
+    // their frames. The Browser is answered through on_screenshot_taken.
+    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
-    // it, and tells the requester once every one of them has handed over its frames, or gone away.
-    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId, u64 request_id);
+    // it, and tells the client once every one of them has handed over its frames, or gone away. Only a screenshot that
+    // the Browser asked the client for, of a context the client owns, has them paint.
+    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId);
+    void screenshot_frame_ready(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
     void did_paint_contexts_for_screenshot(ConnectionFromWebContent& painter, u64 preparation_id);
+    Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;
     Optional<Gfx::ShareableBitmap> take_frame_snapshot(Web::CompositorContextId);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
@@ -155,7 +165,7 @@ private:
     CanvasHost& canvas_host_of(WebContentClientId);
     void begin_canvas_2d_painting(WebContentClientId, Compositing::CanvasId, RustFFI::FfiCanvas2DPainter&);
     bool end_canvas_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu();
-    void report_live_content(Web::CompositorContextId, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*));
+    void report_live_content(Web::CompositorContextId, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*));
     bool window_server_gpu_device(RustFFI::FfiWindowServerGpuDevice&);
     Gfx::PaintingSurface const* wrap_d3d12_resource_as_surface(void* resource, Gfx::IntSize);
     void finish_gpu_work();
@@ -202,9 +212,21 @@ private:
     HashMap<WebContentClientId, HashMap<u64, NonnullOwnPtr<StagedRasterization>>> m_staged_rasterizations;
 
     // A screenshot whose context has descendants in other processes, which waits for those processes to paint them.
+    // The context and area of a screenshot, as named by the client the Browser asked for it.
+    struct ScreenshotFrame {
+        WebContentClientId client;
+        Compositing::ScreenshotRequestId request_id;
+        Web::CompositorContextId context_id;
+        Gfx::IntSize size;
+        Gfx::IntPoint origin;
+    };
+    void take_screenshot_of_frame(ScreenshotFrame);
+    void finish_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    // The screenshots waiting for their clients to name their frames.
+    HashMap<Compositing::ScreenshotRequestId, WebContentClientId> m_requested_screenshots;
     struct ScreenshotPreparation {
         WebContentClientId requester;
-        u64 request_id { 0 };
+        Compositing::ScreenshotRequestId request_id;
         HashTable<WebContentClientId> awaited_painters;
         RefPtr<Core::Timer> deadline;
     };
@@ -258,11 +280,8 @@ private:
     };
     // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
     struct PendingScreenshot {
-        WebContentClientId requester;
-        Web::CompositorContextId context_id;
-        Compositing::ScreenshotRequestId request_id;
+        ScreenshotFrame frame;
         Gfx::ShareableBitmap target_bitmap;
-        Gfx::IntPoint origin;
         Vector<ScreenshotSink> sinks;
         RefPtr<Core::Timer> deadline;
     };
@@ -303,6 +322,11 @@ private:
         bool origin_clean { true };
     };
     HashMap<Compositing::CanvasId, PlaceholderCanvas> m_placeholder_canvases;
+
+    // What the threads that prepare the messages of WebContent wake the event loop through, to have it resume the
+    // connection a message was prepared for.
+    class ClientWorkQueueWake;
+    NonnullRefPtr<ClientWorkQueueWake> m_client_work_queue_wake;
 
     // The logic of the compositor, which is Rust (compositor_core): the contexts, their scrolling and input, and when and
     // what of their frames is painted and presented. It is never entered while one of its own calls runs.

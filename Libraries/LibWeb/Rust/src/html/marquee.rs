@@ -15,7 +15,8 @@ use core::cell::Cell;
 use libgc_api::Trace;
 
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::cssom_view::{LayoutMetric, offset_size};
+use crate::dom::element::as_element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
@@ -98,13 +99,6 @@ fn marquee_core(marquee: &NodeRef) -> &MarqueeCore {
     assert!(marquee.class_id() == NodeClassId::HTMLMarqueeElement);
     // SAFETY: The payload of a marquee element is a MarqueeCore.
     unsafe { marquee.payload::<MarqueeCore>() }
-}
-
-fn as_element<'a>(main_thread: &'a MainThread<'_>, marquee: NodeRef) -> Element<'a> {
-    marquee
-        .read(main_thread)
-        .as_element()
-        .expect("a marquee element is an element")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -365,17 +359,23 @@ pub(crate) fn run_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef, gene
     let (container_extent, mover_extent) = match core.extents.get() {
         Some(extents) => extents,
         None => {
-            let extents = if direction.is_vertical() {
-                (
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::ContainerHeight, 0.0, 0),
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::MoverHeight, 0.0, 0),
-                )
-            } else {
-                (
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::ContainerWidth, 0.0, 0),
-                    hooks::marquee_step(main_thread, marquee, MarqueeStep::MoverWidth, 0.0, 0),
-                )
+            // The internal shadow tree holds its style, then the container, which holds the mover. The sizes leave out
+            // transforms, as the translation of the mover does.
+            let container = || {
+                marquee
+                    .shadow_root()
+                    .and_then(|shadow_root| shadow_root.first_child())
+                    .and_then(|style| style.next_sibling())
+                    .expect("a marquee that runs has its internal shadow tree")
             };
+            let mover = || container().first_child().expect("the container holds the mover");
+            let metric = if direction.is_vertical() {
+                LayoutMetric::OffsetHeight
+            } else {
+                LayoutMetric::OffsetWidth
+            };
+            let container_extent = f64::from(offset_size(main_thread, container(), metric));
+            let extents = (container_extent, f64::from(offset_size(main_thread, mover(), metric)));
             core.extents.set(Some(extents));
             extents
         }
@@ -474,9 +474,7 @@ pub(crate) fn run_frame(main_thread: &mut MainThread<'_>, marquee: NodeRef, gene
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_marquee_run_frame(marquee: &NodeCell, generation: u64, now: f64) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let marquee = unsafe { NodeRef::from_cell(marquee, &main_thread) };
+    let (mut main_thread, marquee) = unsafe { main_thread_and_node(marquee) };
     run_frame(&mut main_thread, marquee, generation, now);
 }
 

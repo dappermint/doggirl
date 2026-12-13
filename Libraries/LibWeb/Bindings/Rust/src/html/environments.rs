@@ -9,20 +9,24 @@
 //! state of the surrounding agent that they keep. The environment settings objects themselves stay in C++, whose
 //! callers reach these algorithms through the exports at the end of the module.
 
-use core::cell::RefCell;
+use core::cell::{OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
+
+use ak::Utf16FlyString;
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ExecutionContext, Gc, GcRefCell, Must, Object, OwnedExecutionContext,
-    Realm, ScriptOrModule, Trace, Vm, wrappable_of,
+    Realm, ScriptOrModule, SharedArrayBufferBinding, Trace, Vm, wrappable_of,
 };
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{
     CppEnvironmentSettingsObject, current_settings_object, settings_object_of_realm,
 };
+use crate::bindings::world_realms::register_realm_of_world;
 use crate::bindings::wrapper::{create_wrapper, remember_global_object_wrapper};
 use crate::html::microtask_queue::{EventLoopOfAgent, Microtask, perform_a_microtask_checkpoint};
 use crate::html::window_proxy::ensure_window_proxy_object;
@@ -94,6 +98,10 @@ pub(crate) struct AgentData {
     /// The hashes of the date strings that the agent logged it could not parse, see diagnostic_hooks.rs.
     #[gc(untraced)]
     pub(crate) logged_unrecognized_date_string_hashes: RefCell<HashSet<u64>>,
+    /// The names of the accessors of the CSS properties, which every realm of the agent defines, see
+    /// css_style_properties.rs.
+    #[gc(untraced)]
+    pub(crate) css_property_accessor_names: OnceCell<Rc<[(Utf16FlyString, u32)]>>,
 }
 
 static AGENT_DATA_CLASS: EmbedderClass<AgentData> = EmbedderClass::new("HTMLScriptingAgentData");
@@ -186,6 +194,32 @@ pub(crate) fn clean_up_after_running_script(vm: &Vm, settings: &CppEnvironmentSe
     if vm.running_execution_context().is_none() {
         perform_a_microtask_checkpoint(vm);
     }
+}
+
+/// Runs the steps with the realm as the current realm, once its settings object was prepared to run script, and with
+/// the script or module as that of the realm's execution context.
+///
+/// NB: The settings object of the realm of a wrapper world other than the main one is that of the realm of the main
+///     world, whose realm execution context preparing to run script pushed. Such a realm gets an execution context of
+///     its own on top of that while the steps run, so that what they create in the current realm, as the TypeError of
+///     a revoked Proxy or of an operation of a user object that is not callable, is of its world.
+pub(crate) fn run_in_realm_of_world<R>(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    settings: &CppEnvironmentSettingsObject,
+    script_or_module: ScriptOrModule,
+    steps: impl FnOnce() -> R,
+) -> R {
+    if settings.realm() == realm {
+        return steps();
+    }
+    let context = OwnedExecutionContext::create(0, 0, 0);
+    context.set_realm(Some(realm));
+    context.set_script_or_module(script_or_module);
+    vm.push_execution_context(context.as_non_null());
+    let result = steps();
+    assert_eq!(vm.pop_execution_context(), context.as_non_null());
+    result
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#topmost-script-having-execution-context
@@ -419,13 +453,21 @@ pub unsafe extern "C" fn web_html_create_a_new_javascript_realm(
     // 1. Perform InitializeHostDefinedRealm() with the provided customizations for creating the global object and the
     //    global this binding.
     // 2. Let realm execution context be the running JavaScript execution context.
-    let realm = Realm::initialize_host_defined_realm_in(
+    // OPTIMIZATION: Fold step 5 into SetDefaultGlobalBindings. Deleting SharedArrayBuffer afterwards would shift
+    //               the slots of subsequent global properties and make the JIT treat untouched globals as assigned.
+    let shared_array_buffer = if cross_origin_isolation_mode_is_none {
+        SharedArrayBufferBinding::Hidden
+    } else {
+        SharedArrayBufferBinding::Exposed
+    };
+    Realm::initialize_host_defined_realm_in(
         vm,
         new_context,
         Some(&create_global_object),
         global_this_window_proxy
             .is_some()
             .then_some(&create_global_this_value as &dyn Fn(Gc<Realm>) -> Gc<Object>),
+        shared_array_buffer,
     )
     .must();
 
@@ -433,18 +475,13 @@ pub unsafe extern "C" fn web_html_create_a_new_javascript_realm(
     assert_eq!(vm.pop_execution_context(), NonNull::from(new_context));
 
     // 4. Let realm be realm execution context's Realm component.
-
     // 5. If agent's agent cluster's cross-origin isolation mode is "none":
-    if cross_origin_isolation_mode_is_none {
-        // 1. Let global be realm's global object.
-        let global = realm.global_object();
-
-        // 2. Let status be ! global.[[Delete]]("SharedArrayBuffer").
-        let status = global.internal_delete(vm, &vm.names.SharedArrayBuffer).must();
-
-        // 3. Assert: status is true.
-        assert!(status);
-    }
+    //    1. Let global be realm's global object.
+    //    2. Let status be ! global.[[Delete]]("SharedArrayBuffer").
+    //    3. Assert: status is true.
+    // NB: No author script runs between installing the default bindings and this deletion, and the host does
+    //     not use the binding during initialization. Omitting it in step 1 leaves the same own properties in
+    //     the same order. The intrinsic remains available to WebAssembly.
 
     // 6. Return realm execution context.
     cell.as_non_null().cast()
@@ -467,6 +504,7 @@ pub unsafe extern "C" fn web_html_set_host_defined_of_new_realm(
     // SAFETY: Guaranteed by the caller.
     unsafe { realm.set_host_defined(Some(host_defined)) };
     remember_global_object_wrapper(vm, realm);
+    register_realm_of_world(vm, realm, realm_execution_context);
 }
 
 /// The Bindings::Wrappable that the global object of the realm of the realm execution context, a RealmExecutionContext
@@ -486,7 +524,8 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
 
 /// Sets up the web interfaces of a window in the realm of the realm execution context, a RealmExecutionContext cell
 /// from create_a_new_javascript_realm(), whose global object is a wrapper of the window, and gives the global object
-/// the internals property if C++ created an Internals object for the window.
+/// the internals property if C++ created an Internals object for the window, and the chrome property in the Chrome
+/// navigator compatibility mode, in the main world of a process that hosts no pages of an extension.
 ///
 /// # Safety
 ///
@@ -496,10 +535,20 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
 pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
     realm_execution_context: NonNull<c_void>,
     internals: Option<NonNull<c_void>>,
+    process_hosts_extension_pages: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
     let realm = unsafe { realm_of_cell(realm_execution_context) };
     crate::bindings::intrinsics::initialize_window_global_object(Vm::of_this_thread(), realm);
+    // The pages of an extension and its content scripts get the extension API's chrome object instead.
+    if !process_hosts_extension_pages
+        && crate::bindings::realm_data::wrapper_world_of(Vm::of_this_thread(), realm).is_main_world()
+        && crate::bindings::interface::navigator_compatibility_mode_is(
+            crate::bindings::interface::NavigatorCompatibilityMode::Chrome,
+        )
+    {
+        crate::html::chrome_object::define_chrome_property(realm);
+    }
     if let Some(internals) = internals {
         // SAFETY: Guaranteed by the caller.
         unsafe { crate::internals::internals::define_internals_property(realm, internals) };

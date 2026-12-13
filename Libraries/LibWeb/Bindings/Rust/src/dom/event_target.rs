@@ -11,17 +11,17 @@ use core::ffi::c_void;
 use ak::{Utf16FlyString, Utf16String};
 use libweb_rust::dom::bindings::{self as dom_bindings, DispatchEventError, EventTargetCell};
 
-use crate::bindings::callback::CallbackInterfaceObject;
+use crate::bindings::WebIdlResult;
+use crate::bindings::callback::{CallbackInterfaceObject, create_callback_type};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_event::DomEvent;
+use crate::bindings::dom_event::is_mouse_event;
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::web_bindings_dispatch_event;
 use crate::bindings::interface::{ConstructedCppCell, Ref, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::abort_signal::AbortSignal;
 use crate::html::environments::incumbent_settings_object;
-use crate::webidl::callback_type::web_bindings_create_callback_with_context;
 
 unsafe extern "C" {
     fn web_dom_event_target_create_for_constructor() -> *mut c_void;
@@ -115,7 +115,7 @@ fn flatten_more(options: AddEventListenerOptionsOrBoolean) -> FlattenedOptions {
 #[inline(always)]
 pub(crate) fn add_event_listener(
     this: &DomEventTarget,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     type_: Utf16String,
     callback: Option<CallbackInterfaceObject>,
     options: AddEventListenerOptionsOrBoolean,
@@ -147,11 +147,12 @@ pub(crate) fn add_event_listener(
     //    callback is listener’s callback, and capture is listener’s capture, then append listener to eventTarget’s
     //    event listener list.
     let event_type = Utf16FlyString::from_utf16_string(&type_);
-    let callback = callback.object().as_non_null().cast::<c_void>();
-    // SAFETY: The target and the callback are live, and the bindings run on the main thread.
-    let Some(passive) =
-        (unsafe { dom_bindings::event_listener_to_append(this.cell(), &event_type, callback, capture, passive) })
-    else {
+    let callback_object = callback.object();
+    let callback = callback_object.as_non_null().cast::<c_void>();
+    // SAFETY: The callback is a live object.
+    let passive =
+        unsafe { dom_bindings::event_listener_to_append(cx, this.cell(), &event_type, callback, capture, passive) };
+    let Some(passive) = passive else {
         // NB: Step 6 adds the abort steps to remove the listener only to a listener that step 5 appends: the steps
         //     would remove a listener that the list does not contain, which does nothing.
         return Ok(());
@@ -166,11 +167,7 @@ pub(crate) fn add_event_listener(
     // SAFETY: The target, the callback and the signal are live, the type is an interned string that the call borrows,
     //         and LibWeb returns a live callback, which the listener keeps alive.
     unsafe {
-        let callback = web_bindings_create_callback_with_context(
-            callback.as_ptr(),
-            incumbent_settings_object(cx.vm()).as_ptr(),
-            false,
-        );
+        let callback = create_callback_type(cx.vm(), callback_object, &incumbent_settings_object(cx.vm()));
         web_bindings_append_event_listener(
             this.cell(),
             event_type.raw_identity(),
@@ -188,7 +185,7 @@ pub(crate) fn add_event_listener(
 #[inline(always)]
 pub(crate) fn remove_event_listener(
     this: &DomEventTarget,
-    _: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     type_: Utf16String,
     callback: Option<CallbackInterfaceObject>,
     options: EventListenerOptionsOrBoolean,
@@ -200,20 +197,24 @@ pub(crate) fn remove_event_listener(
     //    is capture, then remove an event listener with this and that event listener.
     let event_type = Utf16FlyString::from_utf16_string(&type_);
     let callback = callback.map(|callback| callback.object().as_non_null().cast::<c_void>());
-    // SAFETY: The target and the callback are live, and the bindings run on the main thread.
-    unsafe { dom_bindings::remove_event_listener(this.cell(), &event_type, callback, capture) };
+    // SAFETY: The callback, where there is one, is a live object.
+    unsafe { dom_bindings::remove_event_listener(cx, this.cell(), &event_type, callback, capture) };
     Ok(())
 }
 
 /// https://dom.spec.whatwg.org/#dom-eventtarget-dispatchevent
-pub(crate) fn dispatch_event(this: &DomEventTarget, _: &mut CallContext, event: CppInterface) -> WebIdlResult<bool> {
-    let event = DomEvent::of_wrapper(&event).expect("a wrapper of an Event wraps one");
+pub(crate) fn dispatch_event(
+    this: &DomEventTarget,
+    cx: &BrandedCallContext<'_>,
+    event: CppInterface,
+) -> WebIdlResult<bool> {
+    let event_wrapper = event;
+    let event = DomEvent::of_wrapper(&event_wrapper).expect("a wrapper of an Event wraps one");
 
     // 1. If event's dispatch flag is set, or if its initialized flag is not set, then throw an "InvalidStateError"
     //    DOMException.
     // 2. Initialize event's isTrusted attribute to false.
-    // SAFETY: The event is live, and the bindings run on the main thread.
-    match unsafe { dom_bindings::prepare_to_dispatch_event_for_bindings(event.cell()) } {
+    match dom_bindings::prepare_to_dispatch_event_for_bindings(cx, event.cell()) {
         Ok(()) => {}
         Err(DispatchEventError::BeingDispatched) => {
             return Err(dom_exception(
@@ -230,12 +231,18 @@ pub(crate) fn dispatch_event(this: &DomEventTarget, _: &mut CallContext, event: 
     }
 
     // 3. Return the result of dispatching event to this.
-    // SAFETY: The event target and the event are live, and the bindings run on the main thread.
-    Ok(unsafe { web_bindings_dispatch_event(core::ptr::from_ref(this.cell()).cast_mut().cast(), event.as_ptr()) })
+    // NB: The event is not trusted, so EventTarget::dispatch_event() has no activation notification steps to run
+    //     before it dispatches it, and libweb_rust dispatches it without C++.
+    Ok(dom_bindings::dispatch_untrusted_event(
+        cx,
+        event.cell(),
+        this.cell(),
+        || is_mouse_event(&event_wrapper),
+    ))
 }
 
 /// https://dom.spec.whatwg.org/#dom-eventtarget-eventtarget
-pub(crate) fn construct(_: &mut CallContext) -> WebIdlResult<ConstructedCppCell> {
+pub(crate) fn construct(_: &BrandedCallContext<'_>) -> WebIdlResult<ConstructedCppCell> {
     // The new EventTarget() constructor steps are to do nothing.
     // SAFETY: LibWeb creates a new EventTarget.
     let target = unsafe { web_dom_event_target_create_for_constructor() };

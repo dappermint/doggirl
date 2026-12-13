@@ -25,7 +25,7 @@ use libjs_abi::Builtin;
 use libjs_jit::artifact::{Artifact, Layout};
 use libjs_jit::bytecode::EnvironmentCoordinate;
 use libjs_jit::code::{Dependency, non_relinkable};
-use libjs_jit::relocation::{self, CellId, Relocation};
+use libjs_jit::relocation::{self, CellId, ExecutableAddress, Relocation};
 
 use super::code::{CompileState, InlinedFunction, JitCode, SnapshotExecutable, SnapshotExecutables};
 use super::compile_queue::Compiled;
@@ -938,7 +938,7 @@ pub(crate) struct JitTemplate {
     tables: Box<[u32]>,
     layout: Layout,
     relocations: Box<[Relocation]>,
-    direct_call_entries: Box<[(u32, u32)]>,
+    executable_addresses: Box<[(u32, ExecutableAddress)]>,
     source_cell_addresses: Box<[u64]>,
     cells: Box<[RelinkCell]>,
     aux_cells: Box<[RelinkCell]>,
@@ -968,7 +968,7 @@ impl JitTemplate {
             + self.code.len()
             + self.tables.len() * size_of::<u32>()
             + self.relocations.len() * size_of::<Relocation>()
-            + self.direct_call_entries.len() * size_of::<(u32, u32)>()
+            + size_of_val(&*self.executable_addresses)
             + self.source_cell_addresses.len() * size_of::<u64>()
             + self.cells.len() * size_of::<RelinkCell>()
             + self.aux_cells.len() * size_of::<RelinkCell>()
@@ -1330,10 +1330,10 @@ fn match_prototype_property_entry(
     }
     if val.is_accessor() {
         let acc = val.as_accessor();
-        if acc.getter().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
+        if acc.getter_if_made().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
             return Some(AccessorKind::Getter);
         }
-        if acc.setter().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
+        if acc.setter_if_made().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
             return Some(AccessorKind::Setter);
         }
     }
@@ -1351,8 +1351,8 @@ fn extract_prototype_property_cell(
     let val = proto.get_direct(offset);
     match kind {
         AccessorKind::Data => val.is_cell().then(|| val.as_cell()),
-        AccessorKind::Getter => val.is_accessor().then(|| val.as_accessor().getter().map(Gc::upcast))?,
-        AccessorKind::Setter => val.is_accessor().then(|| val.as_accessor().setter().map(Gc::upcast))?,
+        AccessorKind::Getter => val.is_accessor().then(|| val.as_accessor().getter_if_made().map(Gc::upcast))?,
+        AccessorKind::Setter => val.is_accessor().then(|| val.as_accessor().setter_if_made().map(Gc::upcast))?,
     }
 }
 
@@ -1521,7 +1521,7 @@ fn find_in_intrinsic_holder_slots(
                         }
                     } else if val.is_accessor() {
                         let acc = val.as_accessor();
-                        if let Some(g) = acc.getter() {
+                        if let Some(g) = acc.getter_if_made() {
                             let cell_addr = g.as_ptr() as usize;
                             if !slots.contains_key(&cell_addr)
                                 && let Some(recipe_key) = RecipePropertyKey::capture(vm, key)
@@ -1529,7 +1529,7 @@ fn find_in_intrinsic_holder_slots(
                                 slots.insert(cell_addr, (holder_id, recipe_key, AccessorKind::Getter));
                             }
                         }
-                        if let Some(s) = acc.setter() {
+                        if let Some(s) = acc.setter_if_made() {
                             let cell_addr = s.as_ptr() as usize;
                             if !slots.contains_key(&cell_addr)
                                 && let Some(recipe_key) = RecipePropertyKey::capture(vm, key)
@@ -1764,7 +1764,12 @@ pub(crate) fn capture_template(
 
     let artifact = compiled.artifact();
     let entries = &snapshot_executables.entries;
-    let used_execs = find_used_snapshot_executables(artifact, entries.len());
+    let mut used_execs = find_used_snapshot_executables(artifact, entries.len());
+    for &(_, reference) in &*compiled.executable_addresses {
+        if let ExecutableAddress::PropertyCache { executable, .. } = reference {
+            *used_execs.get_mut(executable as usize)? = true;
+        }
+    }
 
     // Resolve which inlined executables (indices 1..) are actually used by the artifact and how to find them.
     let mut inlined_executables = Vec::with_capacity(entries.len().saturating_sub(1));
@@ -2038,7 +2043,7 @@ pub(crate) fn capture_template(
         tables: compiled.words[..compiled.layout.kept_len()].to_vec().into_boxed_slice(),
         layout: compiled.layout,
         relocations,
-        direct_call_entries: compiled.direct_call_entries[..].to_vec().into_boxed_slice(),
+        executable_addresses: compiled.executable_addresses[..].to_vec().into_boxed_slice(),
         source_cell_addresses,
         cells,
         aux_cells: aux_cells.into_boxed_slice(),
@@ -2635,9 +2640,9 @@ fn find_property_on_object(
             Some(AccessorKind::Data)
         } else if val.is_accessor() {
             let acc = val.as_accessor();
-            if acc.getter().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
+            if acc.getter_if_made().is_some_and(|g| g.upcast::<CellHeader>() == target_cell) {
                 Some(AccessorKind::Getter)
-            } else if acc.setter().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
+            } else if acc.setter_if_made().is_some_and(|s| s.upcast::<CellHeader>() == target_cell) {
                 Some(AccessorKind::Setter)
             } else {
                 None
@@ -3524,20 +3529,6 @@ fn try_relink_and_install_inner(
         .into_iter()
         .map(|cell| cell.expect("all embedded cells resolved"))
         .collect();
-    let entry_table = if template.direct_call_entries.is_empty() {
-        None
-    } else {
-        let Some(table) = vm.jit.entry_table.as_ref() else {
-            return false;
-        };
-        for &(_, exec_cell_idx) in &template.direct_call_entries {
-            if final_cells[exec_cell_idx as usize].downcast::<Executable>().is_none() {
-                inc(&stats.relink_miss_cell);
-                return false;
-            }
-        }
-        Some(table)
-    };
     let encoding = super::cell_encoding(vm);
     let perf_map = vm.jit.options.perf_map;
     let name = perf_map.then(|| super::describe_executable(&target_executable));
@@ -3562,16 +3553,35 @@ fn try_relink_and_install_inner(
             let new_bytes = relocation::relocated_bytes(reloc.kind, &old_bytes, target_addr, encoding);
             code_bytes[offset..offset + size].copy_from_slice(&new_bytes[..size]);
         }
-        if let Some(entry_table) = entry_table {
-            for &(offset, exec_cell_idx) in &template.direct_call_entries {
-                let callee_exec = final_cells[exec_cell_idx as usize]
-                    .downcast::<Executable>()
-                    .expect("validated executable");
-                let entry_addr = entry_table.entry_address(callee_exec.head.jit_entry_slot.get());
-                let off = offset as usize;
-                assert!(off + 8 <= code_bytes.len());
-                code_bytes[off..off + 8].copy_from_slice(&entry_addr.to_le_bytes());
-            }
+        for &(offset, reference) in &template.executable_addresses {
+            let address = match reference {
+                ExecutableAddress::DirectCall(cell) => {
+                    let Some(table) = vm.jit.entry_table.as_ref() else {
+                        return false;
+                    };
+                    let Some(callee) = final_cells[cell.0 as usize].downcast::<Executable>() else {
+                        inc(&stats.relink_miss_cell);
+                        return false;
+                    };
+                    table.entry_address(callee.head.jit_entry_slot.get())
+                }
+                ExecutableAddress::PropertyCache {
+                    executable,
+                    cache_index,
+                } => {
+                    let Some(owner) = resolved_execs[executable as usize] else {
+                        inc(&stats.relink_miss_inlined);
+                        return false;
+                    };
+                    let Some(cache) = owner.property_lookup_caches().get(cache_index as usize) else {
+                        inc(&stats.relink_miss_cell);
+                        return false;
+                    };
+                    core::ptr::from_ref(cache) as u64
+                }
+            };
+            let offset = offset as usize;
+            code_bytes[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
         }
         let block = CodeBlock {
             bytes: code_bytes,

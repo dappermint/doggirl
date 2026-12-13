@@ -21,6 +21,7 @@
 #include <QFont>
 #include <QFontMetrics>
 #include <QImage>
+#include <QMargins>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
@@ -103,9 +104,9 @@ QColor chrome_background(QPalette const& palette)
     return Theme::chrome(palette).toolbar;
 }
 
-QColor chrome_surface(QPalette const&)
+QColor chrome_surface(QPalette const& palette)
 {
-    return Theme::panel().surface;
+    return Theme::panel(palette).surface;
 }
 
 QColor chrome_surface_recessed(QPalette const&)
@@ -290,14 +291,12 @@ QWidget#LadybirdMenuZoomRow QPushButton:pressed {{
 
 QString toolbar_container_style_sheet(QPalette const& palette)
 {
-    auto dark = is_dark(palette);
-
     auto background_color = chrome_background(palette);
     auto background = style_sheet_color(background_color);
     auto surface_hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto surface_pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto separator = style_sheet_color(chrome_border(palette));
-    auto window_controls_separator = style_sheet_color(mix(chrome_background(palette), chrome_border(palette), dark ? 0.36 : 0.46));
+    auto window_controls_separator = style_sheet_color(chrome_separator(palette));
     auto text = style_sheet_color(chrome_button_text(palette));
     auto disabled_text = style_sheet_color(chrome_muted_text(palette));
     auto close_hover = style_sheet_color(chrome_destructive_hover());
@@ -1045,6 +1044,7 @@ QString devtools_banner_style_sheet(QPalette const& palette)
     auto hover = style_sheet_color(chrome_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_surface_pressed(palette));
     auto text = style_sheet_color(chrome_text(palette));
+    auto link = style_sheet_color(Theme::panel().link);
 
     return qformatted(R"(
 QWidget#LadybirdDevToolsBanner {{
@@ -1074,8 +1074,20 @@ QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
     background: {4};
     border-color: {2};
 }}
+
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink {{
+    color: {6};
+    border: 0;
+    padding: 2px 3px;
+}}
+
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink:hover,
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink:pressed {{
+    background: transparent;
+    text-decoration: underline;
+}}
 )",
-        background, border, control_border, hover, pressed, text);
+        background, border, control_border, hover, pressed, text, link);
 }
 
 QString notification_bar_style_sheet(QPalette const& palette)
@@ -1266,9 +1278,9 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
         style_sheet_color(chrome_sidebar_background(palette)));
 }
 
-QString autocomplete_popup_style_sheet(QPalette const&)
+QString autocomplete_popup_style_sheet(QPalette const& palette)
 {
-    auto const& panel = Theme::panel();
+    auto const& panel = Theme::panel(palette);
     return qformatted(R"(
 QListView#LadybirdAutocompleteList {{
     color: {0};
@@ -1344,22 +1356,28 @@ QFrame#LadybirdPopoverSeparator {{
     border: 0;
 }}
 
-QPushButton#LadybirdPopoverLink {{
+QPushButton#LadybirdPopoverHeaderButton {{
     color: {0};
     background: transparent;
     border: 0;
-    border-radius: 5px;
-    padding: 4px 6px;
+    border-radius: 6px;
+    padding: 4px 8px;
     font-size: 12px;
     font-weight: 500;
 }}
 
-QPushButton#LadybirdPopoverLink:hover {{
-    text-decoration: underline;
-}}
-
+QPushButton#LadybirdPopoverHeaderButton:hover,
 QPushButton#LadybirdPopoverRow:hover {{
     background: {6};
+}}
+
+QPushButton#LadybirdPopoverHeaderButton:pressed,
+QPushButton#LadybirdPopoverRow:pressed {{
+    background: {8};
+}}
+
+QPushButton#LadybirdPopoverHeaderButton:disabled {{
+    color: {3};
 }}
 
 QPushButton#LadybirdPopoverRow {{
@@ -1408,11 +1426,6 @@ QLabel#LadybirdMessagePopoverTitle {{
     font-weight: 600;
 }}
 
-QLabel#LadybirdMessagePopoverIcon {{
-    background: {9};
-    border-radius: 8px;
-}}
-
 QLabel#LadybirdMessagePopoverBody {{
     color: {3};
     font-size: 12px;
@@ -1451,8 +1464,7 @@ QPushButton#LadybirdMessagePopoverAcceptButton:pressed {{
 }}
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.muted),
-        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)),
-        style_sheet_color(panel.information));
+        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)));
 }
 
 QString bookmark_popover_style_sheet(QPalette const&)
@@ -2434,6 +2446,38 @@ QPushButton#LadybirdPageCardPrimaryButton:pressed {{
 )",
         style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(panel.muted), style_sheet_color(panel.control), style_sheet_color(panel.pressed),
         style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)));
+}
+
+// The update button has the shape of the toolbar's icon buttons, filled in the primary color to set it apart from them.
+// Its margins keep it apart from the buttons beside it. In the window's corner, it rounds its corner to follow the window's.
+QString update_button_style_sheet(QMargins const& margins, int top_trailing_radius)
+{
+    auto primary = Theme::primary();
+    return qformatted(R"(
+QPushButton#LadybirdUpdateButton {{
+    color: #ffffff;
+    background: {0};
+    border: 0;
+    border-radius: {3}px;
+    border-top-right-radius: {5}px;
+    margin: 0 {6}px 0 {7}px;
+    min-height: {4}px;
+    max-height: {4}px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+QPushButton#LadybirdUpdateButton:hover,
+QPushButton#LadybirdUpdateButton:checked {{
+    background: {1};
+}}
+
+QPushButton#LadybirdUpdateButton:pressed {{
+    background: {2};
+}}
+)",
+        style_sheet_color(primary), style_sheet_color(primary.darker(110)), style_sheet_color(primary.darker(122)), static_cast<int>(CONTROL_FRAME_RADIUS), UPDATE_BUTTON_HEIGHT, top_trailing_radius, margins.right(), margins.left());
 }
 
 static void paint_circular_control_frame(QPainter& painter, QRect const& rect, qreal device_pixel_ratio, QColor const& background, QColor const& border)

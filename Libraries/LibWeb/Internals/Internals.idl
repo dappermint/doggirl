@@ -41,7 +41,7 @@ interface Internals {
     // Collects garbage once the current task is over. With moveCells, the collection moves every cell it can.
     [CreatesPromise] Promise<undefined> gcAsync(optional boolean moveCells = false);
     // Discards every decoded image frame that can be decoded again, and returns how many were discarded.
-    unsigned long long discardDecodedImageFrames();
+    [ImplementedIn=Rust] unsigned long long discardDecodedImageFrames();
     // The size of the frame an image element is shown with, as "<width>x<height>", or the empty string if it has none.
     DOMString decodedImageFrameSize(Element image);
     // How long an image is drawn smaller than its frame before it is decoded smaller, where zero decodes it smaller
@@ -51,10 +51,15 @@ interface Internals {
     // This does not work for values stored only in optimized locals or registers.
     [ImplementedIn=Rust] undefined markAsGarbage(DOMString variableName);
     [ImplementedIn=Rust] boolean wrapperIsPreserved(object object);
+    // A new RTCEncodedAudioFrame or RTCEncodedVideoFrame whose data is a new ArrayBuffer of the bytes, without a
+    // connection that sends it.
+    [ImplementedIn=Rust] RTCEncodedAudioFrame createEncodedAudioFrame(sequence<octet> bytes);
+    [ImplementedIn=Rust] RTCEncodedVideoFrame createEncodedVideoFrame(sequence<octet> bytes);
     // Runs the script in the realm that the window of this document has in the world of the given name, which is a
-    // world other than the main one, as that of a browser extension, made on first use. Returns the completion value
-    // of the script as it is, or throws what the script throws.
-    [ImplementedIn=Rust] any evaluateInWorld(DOMString worldName, DOMString source);
+    // world other than the main one, as that of a browser extension, made on first use. Every window of the agent names
+    // the same world with the same name. Returns the completion value
+    // of the script as it is, or throws what the script throws, which are of that world.
+    [ImplementedIn=Rust, ReturnsValuesOfOtherWorlds] any evaluateInWorld(DOMString worldName, DOMString source);
     // Asks the global of the given document, or else the global of the object's realm.
     [ImplementedIn=Rust] boolean hasPendingActivity(object object, optional Document document);
     unsigned long long messagePortPendingOutgoingMessageCount(MessagePort port);
@@ -112,7 +117,7 @@ interface Internals {
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
     undefined sendTextThroughUIProcess(DOMString text);
-    undefined sendKeyThroughUIProcess(DOMString keyName);
+    undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     undefined grantTransientActivation();
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
@@ -126,10 +131,24 @@ interface Internals {
     [CreatesPromise] Promise<undefined> releaseActions();
     [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
-    // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character.
-    undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0);
+    // The labels of the items the open select picker shows, joined by " | ", with a "*" before the selected ones.
+    DOMString selectPickerItems();
+    // Closes the open select picker by choosing its item with the given label, as the user would.
+    undefined chooseSelectPickerItem(DOMString label);
+    // The ID the open select picker gives its item with the given label, or 0 if it shows no such item.
+    unsigned long selectPickerItemId(DOMString label);
+    // The ID of the request that showed the open select picker, or of the last one that showed a picker.
+    unsigned long long selectPickerRequestId();
+    // Closes a select picker as the UI does once the user chooses an item in it, reporting the given request and item.
+    undefined completeSelectPicker(unsigned long long requestId, unsigned long itemId);
+    // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character,
+    // and the unmodified character without modifiers, if one is given.
+    undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0, optional DOMString unmodifiedCharacter = "");
     undefined sendTextEditingCommand(HTMLElement target, DOMString commandName, optional boolean extendSelection = false);
     undefined paste(HTMLElement target, DOMString text);
+    // Copy, cut, and paste as the browser's Copy, Cut, and Paste commands do.
+    undefined copySelection();
+    undefined cutSelection();
     undefined pasteFromClipboard();
     undefined commitText();
 
@@ -181,7 +200,7 @@ interface Internals {
     [ImplementedIn=Rust] DOMString devtoolsGrip(any value);
     [ImplementedIn=Rust] DOMString devtoolsProperties(any value);
     [ImplementedIn=Rust] DOMString devtoolsLog(sequence<any> arguments);
-    DOMString devtoolsLoggedProperties(unsigned long long objectId);
+    [ImplementedIn=Rust] DOMString devtoolsLoggedProperties(unsigned long long objectId);
     [ImplementedIn=Rust] DOMString devtoolsLogTable(object tableData);
     // Whether errors keep long stack traces, as they do while a DevTools client or a WebDriver BiDi session is attached.
     [ImplementedIn=Rust] undefined setLongStackTracesEnabled(boolean enabled);
@@ -227,6 +246,13 @@ interface Internals {
     boolean setHttpMemoryCacheEnabled(boolean enabled);
     // Whether two functions run the same compiled code, which compiles them if they did not run yet.
     [ImplementedIn=Rust] boolean functionsShareCode(any a, any b);
+    // Adds a style sheet to this window's document with the given cascade origin, which no script of the document can
+    // see, and returns the handle that removes it.
+    unsigned long long insertCSS(DOMString css, InternalsCSSOrigin origin);
+    // Removes the sheets that insertCSS() added with this text and origin, and returns whether there were any.
+    boolean removeCSS(DOMString css, InternalsCSSOrigin origin);
+    // Removes the sheet that insertCSS() returned the handle of, and returns whether there was one.
+    boolean removeCSSByHandle(unsigned long long handle);
     // Whether a classic script from the given URL is in the compiled script cache for this window's partition.
     boolean compiledScriptCacheContains(DOMString url);
     boolean setDiskCacheEnabledForNavigations(boolean enabled);
@@ -242,13 +268,13 @@ interface Internals {
     // Traces the layout passes of the document until takeLayoutTrace(), and its layout tree builds where asked.
     undefined beginLayoutTrace(optional LayoutTraceOptions options = {});
     undefined updateLayoutForTesting();
-    DOMString takeLayoutTrace();
-    undefined beginDisplayListTrace();
-    DOMString takeDisplayListTrace();
+    [ImplementedIn=Rust] DOMString takeLayoutTrace();
+    [ImplementedIn=Rust] undefined beginDisplayListTrace();
+    [ImplementedIn=Rust] DOMString takeDisplayListTrace();
     // Traces what the updates of the visual context tree do until takeVisualContextTrace(), which answers one block per
     // update: its scope, then a line per node of a box it allocated, repurposed, updated or released, and whether it
     // gave the tree a new structural epoch or needs a new recording. Updates run by the render clock are not traced.
-    undefined beginVisualContextTrace();
+    [ImplementedIn=Rust] undefined beginVisualContextTrace();
     DOMString takeVisualContextTrace();
     // Lays out and brings the visual context tree up to date, as a read of paint properties does.
     undefined updateVisualContextsForTesting();
@@ -387,6 +413,53 @@ interface Internals {
     // notification whose page was gone. "{}" outside test-web.
     DOMString notificationsStateForTesting();
 
+    // Opens the popup of the toolbar button of the extension with the ID, as a click on the button would in the tab of
+    // this page. Resolves with why the browser refused to or could not, or with the empty string once the popup's page
+    // has loaded.
+    Promise<DOMString> openExtensionPopup(DOMString extensionId);
+    // The popup of an extension that the tab of this page has open, as JSON: its URL, its size, whether it takes input,
+    // and whether it is part of the tab. "null" with none open.
+    DOMString extensionPopupState();
+    // Resolves with the state of the popup, as extensionPopupState() gives it, once the browser has changed it so that
+    // it is no longer the state given.
+    Promise<DOMString> extensionPopupStateChange(DOMString state);
+    // Loads the test extension with the name as a new extension, with an ID and a UUID of its own, as each copy of a
+    // test that runs at the same time needs. Resolves with {"id", "uuid"} as JSON once its background page has loaded,
+    // or with why it could not load.
+    Promise<DOMString> loadTestExtension(DOMString name);
+    // Unloads the extension with the ID, as disabling it would. Resolves with the empty string once it is unloaded, or
+    // with why it was not.
+    Promise<DOMString> unloadExtension(DOMString id);
+    // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
+    // once the click is sent, or with why it was not.
+    Promise<DOMString> clickExtensionAction(DOMString id);
+    // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
+    Promise<DOMString> extensionActionState(DOMString id);
+    // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with
+    // why it will not.
+    Promise<DOMString> extensionBackgroundPageLoaded(DOMString id);
+    // Sends the browser a report of a window, as a UI would, as JSON: {window, tabs, current, focused, closing, popup,
+    // state, moved, close}, where a window of null is a new one, a tab of "new" is a new tab and "this" the tab of this
+    // page, and close names tabs that close before the report. Resolves with the window and the tabs of the report as
+    // JSON, or with why it was not sent.
+    Promise<DOMString> reportWindowForTesting(DOMString report);
+    // Resolves with the JSON of the next request of extensions for the windows that this page reported, as the UI gets
+    // it: {id, kind, moves, tab, window, pinned, urls, focused, state, popup, left, top, width, height, drawAttention}.
+    Promise<DOMString> windowRequestForTesting();
+    // Answers a request as the UI does once it did it, from the JSON {id, error, window}, where window is the key of a
+    // window that the request opened. Resolves with the empty string, or with why the answer was not taken.
+    Promise<DOMString> answerWindowRequestForTesting(DOMString answer);
+    // Resolves with the JSON list of the items of extensions that a context menu of the tab of this page would show, for
+    // the context as JSON: {linkUrl, srcUrl, mediaType, selectionText, editable}, or of the last context menu of the tab
+    // for the empty string. Each item has {id, parentId, extension (its ID), type, title, enabled, checked}, and the IDs
+    // are those that extensionMenuItemClickForTesting() takes.
+    Promise<DOMString> extensionMenuItemsForTesting(DOMString context);
+    // Clicks the item with the ID of the last list of extensionMenuItemsForTesting(). Resolves with the empty string
+    // once the click is sent, or with why it was not.
+    Promise<DOMString> extensionMenuItemClickForTesting(unsigned long long id);
+    // Resolves with "true" if a top-level page of the origin asked the browser for a prompt to unload, else "false".
+    Promise<DOMString> beforeUnloadPromptRequested(DOMString origin);
+
     // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, with its
     // parameters as JSON, and returns {"value": ...} or {"error": a WebDriver error code} as JSON.
     DOMString virtualAuthenticatorCommandForTesting(DOMString command, DOMString parameters);
@@ -508,11 +581,11 @@ interface Internals {
     // Makes the layout tree builds and layouts of the document split their work for the style and layout threads
     // however little of it there is, so that tests of a few dozen elements reach every parallel path. It lasts for the
     // life of the document.
-    undefined forceParallelLayout();
+    [ImplementedIn=Rust] undefined forceParallelLayout();
     // Makes the layouts of the document lay out and place again each clean box they would reuse the stored layout of,
     // and check that the reuse would have given the same, as debug builds always do. It lasts for the life of the
     // document.
-    undefined verifyReusedLayouts();
+    [ImplementedIn=Rust] undefined verifyReusedLayouts();
     // What the style engine and the style updates of the document counted and measured, for the style update capture
     // tools. Tests do not read it: traces and dumps say what the engine did.
     [ImplementedIn=Rust] object styleEngineCounters();
@@ -528,7 +601,7 @@ interface Internals {
     // once however many of them share it.
     unsigned long long styleMemoryOfFrames();
     // Makes the document's render state panic answering this call, which waits for it: the WebContent process crashes.
-    undefined panicRenderStateForTesting();
+    [ImplementedIn=Rust] undefined panicRenderStateForTesting();
     // Each way what live style holds for the document disagrees with a cold pass over the same inputs, or with the
     // records the host installed, one per element or pseudo-element. Empty where they agree.
     sequence<DOMString> styleSelfCheck();
@@ -623,6 +696,7 @@ enum InternalsNavigatorCompatibilityMode { "chrome", "gecko", "webkit" };
 enum SpellingMenuItem { "none", "guess", "ignore", "learn" };
 enum DisplayListDumpFormat { "text", "jsonl" };
 enum ScrollGesturePhase { "none", "ongoing", "momentum", "ended" };
+enum InternalsCSSOrigin { "author", "user" };
 enum MouseEventThroughUIProcessType { "mousedown", "mouseup", "mousemove", "mouseleave" };
 
 dictionary StyleRecordsDumpOptions {

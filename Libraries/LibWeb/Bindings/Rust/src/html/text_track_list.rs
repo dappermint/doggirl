@@ -21,10 +21,12 @@ use libweb_rust::dom::bindings::compare_document_position;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::queries::DOCUMENT_POSITION_FOLLOWING;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::on_main_thread;
 use crate::html::text_track::{ReadinessState, TextTrack, TextTrackKind, TextTrackMode, TrackListEvent};
 use crate::html::text_track_cue::AnyTextTrackCue;
 
@@ -151,6 +153,7 @@ impl TextTrackList {
     }
 
     pub(crate) fn add_track(&self, vm: &Vm, track: Ref<TextTrack>) {
+        let cx = on_main_thread(vm);
         // https://html.spec.whatwg.org/multipage/media.html#list-of-text-tracks
         // The text tracks are sorted as follows:
         // 1. The text tracks corresponding to track element children of the media element, in tree order.
@@ -162,12 +165,11 @@ impl TextTrackList {
             Some(track_element) => tracks
                 .iter()
                 .position(|entry| match entry.track_element() {
-                    // SAFETY: The track elements are live nodes, and this runs on the main thread.
-                    Some(entry_element) => unsafe {
-                        compare_document_position(node_cell(track_element), node_cell(entry_element))
+                    Some(entry_element) => {
+                        compare_document_position(cx, node_cell(track_element), node_cell(entry_element))
                             & DOCUMENT_POSITION_FOLLOWING
                             != 0
-                    },
+                    }
                     None => true,
                 })
                 .unwrap_or(tracks.len()),
@@ -578,18 +580,22 @@ impl TextTrackList {
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-texttracklist-length
-    pub(crate) fn length(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn length(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(u32::try_from(self.text_tracks.borrow().len()).expect("a list has fewer tracks than an index can name"))
     }
 
-    pub(crate) fn item(&self, _: &mut CallContext, index: u32) -> WebIdlResult<Ref<TextTrack>> {
+    pub(crate) fn item(&self, _: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Ref<TextTrack>> {
         // To determine the value of an indexed property of a TextTrackList object for a given index index, the user
         // agent must return the indexth text track in the list represented by the TextTrackList object.
         Ok(self.text_tracks.borrow()[index as usize])
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-texttracklist-gettrackbyid
-    pub(crate) fn get_track_by_id(&self, _: &mut CallContext, id: Utf16String) -> WebIdlResult<Option<Ref<TextTrack>>> {
+    pub(crate) fn get_track_by_id(
+        &self,
+        _: &BrandedCallContext<'_>,
+        id: Utf16String,
+    ) -> WebIdlResult<Option<Ref<TextTrack>>> {
         // The getTrackById(id) method must return the first TextTrack in the TextTrackList object whose id IDL
         // attribute would return a value equal to the value of the id argument. When no tracks match the given
         // argument, the method must return null.

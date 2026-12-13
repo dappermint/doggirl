@@ -20,7 +20,7 @@ use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::{PresentableSurface, PresentableSurfacePool};
 use crate::window_server::{Backdrop, Group, MediaToShow, PlannedContent, PlannedSublayer, SublayerContent};
 use libcompositing_rust::display_list::layers::{
-    CompositeChild, GroupIndex, Layer, LayerContent, LayerIdentity, LayerIndex, LayerPresentation, SpaceToFrame,
+    CompositeChild, GroupIndex, Layer, LayerContent, LayerIndex, LayerPresentation, SpaceToFrame,
     WindowServerCompositing, WindowServerPlacementsOfMedia,
 };
 use libcompositing_rust::display_list::summary::LiveContent as LiveMedia;
@@ -115,7 +115,6 @@ pub(super) enum WhyMediaIsReplayed {
     Placement(WhyWindowServerCannotShowMedia),
     NoPlacement(LiveMedia),
     CanvasHasNoPresentableSurface,
-    VideoHasNoFrame,
     HighDynamicRangeIsNotShownNow,
     WindowServerShowsNoTiles,
     WindowServerCannotShowThePlacement,
@@ -133,12 +132,8 @@ impl std::fmt::Display for WhyMediaIsReplayed {
             WhyMediaIsReplayed::ContextIsPresentedFromCpuMemory => "the context is presented from CPU memory",
             WhyMediaIsReplayed::Placement(rejection) => return write!(formatter, "{rejection}"),
             WhyMediaIsReplayed::NoPlacement(LiveMedia::ImageFrame(_)) => "the window server does not show images",
-            WhyMediaIsReplayed::NoPlacement(LiveMedia::CompositedContext(_)) => {
-                "the window server does not show nested contexts"
-            }
             WhyMediaIsReplayed::NoPlacement(_) => "where the window server would show it is not worked out",
             WhyMediaIsReplayed::CanvasHasNoPresentableSurface => "the canvas has no surface the window server can show",
-            WhyMediaIsReplayed::VideoHasNoFrame => "the video has no frame",
             WhyMediaIsReplayed::HighDynamicRangeIsNotShownNow => {
                 "the window server does not show high dynamic range now"
             }
@@ -194,43 +189,28 @@ fn unclipped_untransformed_surface_sublayer(
 }
 
 impl ContextPresenting {
-    pub(super) fn why_window_server_shows_no_media_of_this_context(
+    /// What the window server can composite for this frame, or why the frame holds all its layers.
+    pub(super) fn window_server_compositing(
         &self,
         env: &PresentingEnvironment<'_>,
-    ) -> Option<WhyMediaIsReplayed> {
+    ) -> Result<WindowServerCompositing, WhyMediaIsReplayed> {
         if !self.shown_in_remote_layer {
-            return Some(WhyMediaIsReplayed::ContextIsNotShownInARemoteLayer);
+            return Err(WhyMediaIsReplayed::ContextIsNotShownInARemoteLayer);
         }
         if !env.has_gpu {
-            return Some(WhyMediaIsReplayed::NoGpu);
+            return Err(WhyMediaIsReplayed::NoGpu);
         }
         if self.presents_from_cpu_memory {
-            return Some(WhyMediaIsReplayed::ContextIsPresentedFromCpuMemory);
+            return Err(WhyMediaIsReplayed::ContextIsPresentedFromCpuMemory);
         }
         let Some(window_server) = env.window_server_showing_context() else {
-            return Some(WhyMediaIsReplayed::ContextIsNotShownInARemoteLayer);
+            return Err(WhyMediaIsReplayed::ContextIsNotShownInARemoteLayer);
         };
-        if !window_server.compositing().shows_tiles_of_painted_layers {
-            return Some(WhyMediaIsReplayed::WindowServerShowsNoTiles);
+        let compositing = window_server.compositing();
+        if !compositing.shows_tiles_of_painted_layers {
+            return Err(WhyMediaIsReplayed::WindowServerShowsNoTiles);
         }
-        None
-    }
-
-    /// What the window server composites by itself of the layers of this context's frames. It shows tiles and media
-    /// of a context it shows anything of, and none of any other.
-    pub(super) fn window_server_compositing(&self, env: &PresentingEnvironment<'_>) -> WindowServerCompositing {
-        let compositing_of_window_server = env
-            .window_server_showing_context()
-            .map(|window_server| window_server.compositing())
-            .unwrap_or_default();
-        let shows_tiles_of_painted_layers = self.why_window_server_shows_no_media_of_this_context(env).is_none();
-        WindowServerCompositing {
-            shows_tiles_of_painted_layers,
-            shows_extended_range_tiles: shows_tiles_of_painted_layers
-                && compositing_of_window_server.shows_extended_range_tiles,
-            filters_what_is_below_layers: shows_tiles_of_painted_layers
-                && compositing_of_window_server.filters_what_is_below_layers,
-        }
+        Ok(compositing)
     }
 
     pub(super) fn why_window_server_does_not_show_media_layer(
@@ -241,29 +221,29 @@ impl ContextPresenting {
         layer: &Layer,
         live_content: &LiveContent,
     ) -> Option<WhyMediaIsReplayed> {
-        let LayerIdentity::Media { content, .. } = &layer.identity else {
+        let LayerContent::Media(media) = layer.content else {
             return None;
         };
+        let content = &media.content;
         let placement = match window_server_placements_of_media.of_layer(layer_index) {
             Some(Ok(placement)) => placement,
             Some(Err(why)) => return Some(WhyMediaIsReplayed::Placement(*why)),
             None => return Some(WhyMediaIsReplayed::NoPlacement(*content)),
         };
+        // A canvas without a surface and a video without a frame draw nothing, whoever composites them.
         let media = match content {
             LiveMedia::Canvas(id) => {
-                let Some(surface) = live_content
-                    .canvases
-                    .get(&id.0)
-                    .and_then(|canvas| canvas.presentable_surface.as_ref())
-                else {
+                let canvas_with_surface = live_content.canvases.get(&id.0)?;
+                let Some(surface) = canvas_with_surface.presentable_surface.as_ref() else {
                     return Some(WhyMediaIsReplayed::CanvasHasNoPresentableSurface);
                 };
                 MediaToShow::Surface(surface)
             }
             LiveMedia::VideoFrame(id) => {
-                let Some(frame) = live_content.video_sinks.get(&id.0).and_then(|sink| sink.frame.as_ref()) else {
-                    return Some(WhyMediaIsReplayed::VideoHasNoFrame);
-                };
+                let frame = live_content
+                    .video_sinks
+                    .get(&id.0)
+                    .and_then(|sink| sink.frame.as_ref())?;
                 if !env.window_server_may_show_high_dynamic_range && frame.color.holds_high_dynamic_range() {
                     return Some(WhyMediaIsReplayed::HighDynamicRangeIsNotShownNow);
                 }
@@ -357,13 +337,12 @@ impl ContextPresenting {
         frame: &FrameToPaint<'_>,
         painted_layers: &PaintedLayers,
         like: &Rc<PaintingSurface>,
-        live_content: &LiveContent,
         overlays_draw_same_as_in_latest_frame: bool,
     ) -> Option<Vec<PlannedSublayer>> {
         if !self.present_compositor_overlays_to_window_server(env, frame, like, overlays_draw_same_as_in_latest_frame) {
             return None;
         }
-        let sublayers = self.sublayers_shown_by_window_server(painted_layers, live_content);
+        let sublayers = self.sublayers_shown_by_window_server(painted_layers);
         (sublayers.len() <= MAXIMUM_SUBLAYERS_THE_WINDOW_SERVER_SHOWS_OF_FRAME).then_some(sublayers)
     }
 
@@ -477,6 +456,7 @@ impl ContextPresenting {
         painted: &PaintedLayers,
         effect_group: GroupIndex,
         group_index: Option<usize>,
+        rect_of_raster_shown: IntRect,
     ) -> Option<usize> {
         let node_index = effect_group;
         let node = &painted.stack.group(node_index);
@@ -504,8 +484,12 @@ impl ContextPresenting {
             },
         ));
         let index_of_group_of_effect = Some(sublayers.len() - 1);
-        // The filtered backdrop is below all the effect holds.
-        if let Some(backdrop) = &placement.backdrop {
+        // The filtered backdrop is below all the effect holds. A window server filters whatever its window shows within
+        // the region, and past the frame that is what the window holds next to the page.
+        if let Some(backdrop) = &placement.backdrop
+            && let region_shown_by_frame = backdrop.region.intersected(rect_of_raster_shown.to_float())
+            && !region_shown_by_frame.is_empty()
+        {
             let mut index_of_group_of_backdrop = index_of_group_of_effect;
             if backdrop.corner_radii.has_any_radius() {
                 sublayers.push(group_clipping_to(
@@ -520,7 +504,7 @@ impl ContextPresenting {
                 identity: identity_of(EffectSublayer::Backdrop),
                 group_index: index_of_group_of_backdrop,
                 content: SublayerContent::Backdrop(Backdrop {
-                    region: backdrop.region,
+                    region: region_shown_by_frame,
                     filters: backdrop.filters,
                 }),
             });
@@ -530,11 +514,7 @@ impl ContextPresenting {
 
     /// The sublayers the window server shows of a frame that did `painted` with its layers, bottom to top, each group
     /// before the sublayers in it.
-    pub(super) fn sublayers_shown_by_window_server(
-        &self,
-        painted: &PaintedLayers,
-        live_content: &LiveContent,
-    ) -> Vec<PlannedSublayer> {
+    fn sublayers_shown_by_window_server(&self, painted: &PaintedLayers) -> Vec<PlannedSublayer> {
         let layers = &self.layers.window_server;
         let mut sublayers = Vec::new();
         if !painted.shown_by_window_server() {
@@ -589,6 +569,7 @@ impl ContextPresenting {
                             painted,
                             effect_group,
                             index_of_group_around,
+                            rect_of_raster_shown,
                         ));
                         return;
                     }
@@ -625,40 +606,23 @@ impl ContextPresenting {
                 let layer_index = compositing.layer_index;
                 let layer = compositing.layer_in(&painted.stack);
                 let group_index = innermost_group_index(&entered_groups);
-                if let (LayerContent::Media { .. }, LayerIdentity::Media { content, ordinal }) =
-                    (&layer.content, layer.identity)
-                {
+                if let LayerContent::Media(media) = layer.content {
                     let Some(Ok(placement)) = painted.window_server_placements_of_media.of_layer(layer_index) else {
                         return;
                     };
-                    let (planned_content, sublayer_identity_of_media, has_content) = match content {
-                        LiveMedia::Canvas(id) => (
-                            PlannedContent::Canvas(id.0),
-                            CANVAS_SUBLAYER_IDENTITY_TAG | id.0,
-                            live_content
-                                .canvases
-                                .get(&id.0)
-                                .is_some_and(|canvas| canvas.presentable_surface.is_some()),
-                        ),
-                        LiveMedia::VideoFrame(id) => (
-                            PlannedContent::Video(id.0),
-                            VIDEO_SUBLAYER_IDENTITY_TAG | id.0,
-                            live_content
-                                .video_sinks
-                                .get(&id.0)
-                                .is_some_and(|sink| sink.frame.is_some() && sink.frame_has_surface),
-                        ),
+                    // Presentation checked this frame's live content. The plan holds IDs until the frame
+                    // acquires the surfaces and video frames it will actually show.
+                    let (planned_content, sublayer_identity_of_media) = match media.content {
+                        LiveMedia::Canvas(id) => (PlannedContent::Canvas(id.0), CANVAS_SUBLAYER_IDENTITY_TAG | id.0),
+                        LiveMedia::VideoFrame(id) => (PlannedContent::Video(id.0), VIDEO_SUBLAYER_IDENTITY_TAG | id.0),
                         LiveMedia::ImageFrame(_)
                         | LiveMedia::CompositedContext(_)
                         | LiveMedia::Caret
                         | LiveMedia::ScrollBar { .. } => return,
                     };
-                    if !has_content {
-                        return;
-                    }
                     sublayers.push(PlannedSublayer {
                         identity: sublayer_identity_of_media
-                            | (u64::from(ordinal) << MEDIA_ORDINAL_SHIFT_PAST_CANVAS_AND_VIDEO_IDS),
+                            | (u64::from(media.ordinal) << MEDIA_ORDINAL_SHIFT_PAST_CANVAS_AND_VIDEO_IDS),
                         group_index,
                         content: SublayerContent::Placed {
                             content: planned_content,
@@ -667,7 +631,7 @@ impl ContextPresenting {
                     });
                     return;
                 }
-                if let LayerContent::OwnSurface { .. } = layer.content {
+                if let LayerContent::OwnSurface(_) = layer.content {
                     if let Some((surface, rect_in_layer_space)) =
                         self.layers.tiles.own_surface_of(&compositing.identity)
                     {

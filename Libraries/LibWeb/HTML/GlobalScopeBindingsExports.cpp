@@ -209,7 +209,7 @@ void web_html_invoke_frame_request_callback(WebIDL::CallbackType&, double now);
 extern "C" {
 double web_html_window_metric(DOM::EventTarget*, WindowMetric);
 void web_html_window_move_or_resize(DOM::EventTarget*, WindowMoveOrResize, i32, i32);
-bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, GlobalScopeObject, ObjectToWrap* result);
+bool web_html_global_scope_object(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, Bindings::WrapperWorld*, GlobalScopeObject, ObjectToWrap* result);
 WebIDL::Promise* web_html_service_worker_global_scope_skip_waiting(DOM::EventTarget*);
 CSS::FontFaceSet* web_html_worker_global_scope_fonts(DOM::EventTarget*);
 CustomElementRegistry* web_html_window_custom_elements(DOM::EventTarget*);
@@ -241,7 +241,7 @@ bool web_html_global_scope_cancel_animation_frame(DOM::RustFFI::HookException*, 
 EnvironmentSettingsObject* web_html_global_scope_relevant_settings_object(DOM::EventTarget*, bool is_window);
 bool web_html_global_scope_btoa(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
 bool web_html_global_scope_atob(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, FlatPtr data, FlatPtr* result);
-bool web_html_global_scope_set_timer(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, i32* id);
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException*, DOM::EventTarget*, bool is_window, TimerHandlerKind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, GC::Cell* world_realm, i32* id);
 void web_html_global_scope_clear_timer(DOM::EventTarget*, bool is_window, i32 id, bool repeat);
 bool web_html_worker_global_scope_import_scripts(DOM::RustFFI::HookException*, DOM::EventTarget*, FlatPtr const* urls, size_t count, bool (*run_classic_script)(void*, ClassicScript&), void* context);
 MessagePort* web_html_dedicated_worker_global_scope_internal_port(DOM::EventTarget*);
@@ -253,8 +253,10 @@ double web_html_window_metric(DOM::EventTarget* target, WindowMetric metric)
     auto& window = as_window(target);
     switch (metric) {
     case WindowMetric::InnerWidth:
+        window.update_layout_that_sizes_viewport();
         return window.inner_width();
     case WindowMetric::InnerHeight:
+        window.update_layout_that_sizes_viewport();
         return window.inner_height();
     case WindowMetric::ScrollX:
         return window.scroll_x();
@@ -290,7 +292,7 @@ void web_html_window_move_or_resize(DOM::EventTarget* target, WindowMoveOrResize
     VERIFY_NOT_REACHED();
 }
 
-bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, GlobalScopeObject which, ObjectToWrap* result)
+bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, Bindings::WrapperWorld* wrapper_world, GlobalScopeObject which, ObjectToWrap* result)
 {
     auto value = [&]() -> WebIDL::ExceptionOr<ObjectToWrap> {
         switch (which) {
@@ -321,7 +323,7 @@ bool web_html_global_scope_object(DOM::RustFFI::HookException* exception, DOM::E
         case GlobalScopeObject::VisualViewport:
             return object_to_wrap(as_window(target).visual_viewport());
         case GlobalScopeObject::Event: {
-            auto event = as_window(target).event();
+            auto event = as_window(target).event(*wrapper_world);
             if (!event.has<GC::Ref<DOM::Event>>())
                 return ObjectToWrap {};
             return object_to_wrap(event.get<GC::Ref<DOM::Event>>());
@@ -676,7 +678,7 @@ bool web_html_global_scope_atob(DOM::RustFFI::HookException* exception, DOM::Eve
     return string_completed(*exception, as_window_or_worker_global_scope(target, is_window).atob(string), result);
 }
 
-bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, i32* id)
+bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM::EventTarget* target, bool is_window, TimerHandlerKind kind, FlatPtr string, void* handler, i32 timeout, GC::Cell* arguments, bool repeat, GC::Cell* world_realm, i32* id)
 {
     *id = 0;
     TimerHandler timer_handler = [&]() -> TimerHandler {
@@ -691,8 +693,8 @@ bool web_html_global_scope_set_timer(DOM::RustFFI::HookException* exception, DOM
         VERIFY_NOT_REACHED();
     }();
     auto& global_scope = as_window_or_worker_global_scope(target, is_window);
-    auto result = repeat ? global_scope.set_interval(move(timer_handler), timeout, arguments)
-                         : global_scope.set_timeout(move(timer_handler), timeout, arguments);
+    auto result = repeat ? global_scope.set_interval(move(timer_handler), timeout, arguments, world_realm)
+                         : global_scope.set_timeout(move(timer_handler), timeout, arguments, world_realm);
     if (!DOM::completed_normally(*exception, result))
         return false;
     *id = result.release_value();

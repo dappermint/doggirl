@@ -242,10 +242,12 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
                     .iter()
                     .all(|input| block_of[input.index()].is_none_or(|block| !loop_.blocks.contains(block)));
                 // NB: Refinements belong to the edge into their block. Calls in
-                //     cold blocks stay there, where they rarely run, rather
-                //     than run whenever the loop is entered.
+                //     cold blocks, and truthiness fallbacks that some
+                //     iterations skip, stay there rather than run whenever the
+                //     loop is entered.
+                let rarely_runs = is_cold || (matches!(data.op, Op::ToBoolean) && !runs_every_iteration);
                 let movable = !matches!(data.op, Op::Refine { .. })
-                    && !(properties.is_call && is_cold)
+                    && !(properties.is_call && rarely_runs)
                     && !properties.can_lazy_exit
                     && !properties.allocates
                     && properties.writes.is_empty()

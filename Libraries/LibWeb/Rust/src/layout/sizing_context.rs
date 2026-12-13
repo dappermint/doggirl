@@ -32,6 +32,14 @@ impl ResolvedBlockSize {
     }
 }
 
+/// Whether a block size resolved for a quirks-mode body grows to fill the html element.
+/// https://quirks.spec.whatwg.org/#the-body-element-fills-the-html-element-quirk
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyFillsHtmlElementQuirk {
+    Apply,
+    Defer,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OuterInlineContributions {
     pub(crate) min_content_inline_size: CssPixels,
@@ -127,13 +135,6 @@ impl ContentInlineSizeAnswers {
                 first_line_max_content: Some(measurement.first_line_max_content),
                 dependencies,
             },
-        }
-    }
-
-    fn of_both(answer: ContentInlineSizeAnswer) -> Self {
-        Self {
-            min: answer,
-            max: answer,
         }
     }
 
@@ -1862,12 +1863,19 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
     ) -> Option<TransferredInlineSizeLimits> {
         let node = sized.node;
         let facts = self.facts(node);
-        if !self.should_treat_inline_size_as_auto(sized, available_space) {
+        // NB: An intrinsic size keyword asks for the box's intrinsic size, which these limits apply to.
+        if !self.should_treat_inline_size_as_auto(sized, available_space)
+            && !self.style(node).width().is_intrinsic_sizing_constraint()
+        {
             return None;
         }
         let ratio = facts.preferred_aspect_ratio()?;
         let style = self.style(node);
-        let containing_block_inline_size = available_space.inline_size.to_px_or_zero();
+        // NB: Percentage padding resolves against the containing block's inline size, which the available space only is
+        //     where it is definite. Under an intrinsic sizing constraint it is zero.
+        let containing_block_inline_size = constraints
+            .percentage_basis_inline_size
+            .unwrap_or_else(|| available_space.inline_size.to_px_or_zero());
         // NB: The block axis padding may not be resolved into the used values yet, so it is resolved from the style.
         let definite_block_size = |size: &ComputedSize| -> Option<CssPixels> {
             if !size.is_length_percentage()
@@ -2101,9 +2109,12 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             SizingAxis::Inline => (style.width(), style.min_width()),
             SizingAxis::Block => (style.height(), style.min_height()),
         };
-        // INTEROP: Other engines only apply this minimum when the preferred size is auto, not when it is a percentage
-        //          that is treated as auto.
-        if !preferred_size.is_auto() || !self.has_automatic_minimum_size_from_aspect_ratio(node, min_size) {
+        // INTEROP: Other engines only apply this minimum when the preferred size is auto or an intrinsic size keyword,
+        //          not when it is a percentage that is treated as auto. For a flex or grid item, they disagree on
+        //          the keywords, so only auto applies.
+        let preferred_size_is_automatic = preferred_size.is_auto()
+            || (preferred_size.is_intrinsic_sizing_constraint() && !self.facts(node).is_flex_or_grid_item());
+        if !preferred_size_is_automatic || !self.has_automatic_minimum_size_from_aspect_ratio(node, min_size) {
             return None;
         }
         let minimum = content_size.unwrap_or_else(|| {
@@ -2192,6 +2203,26 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             }
             return self.measure_intrinsic_block_size(content_box, other_axis_size, content_constraints);
         }
+        // NB: The block axis here of a box that establishes an orthogonal flow is its inline axis in its own frame, so
+        //     its content's min-content inline size there is the minimum, at the inline size here as its block size.
+        if self.establishes_orthogonal_flow(node) {
+            let own_frame = formatting_context::frame_established_by(&self.pass, node);
+            let sizing = SizingContext::new(self.state, self.pass.in_frame_of(own_frame.writing_mode()));
+            let constraints_in_own_frame = ContainingBlockConstraints {
+                percentage_basis_inline_size: Some(transferred_size),
+                percentage_basis_block_size: Some(other_axis_size),
+                quirks_mode_percentage_basis_block_size: None,
+            };
+            return sizing
+                .measure_intrinsic_inline_size(
+                    node,
+                    constraints_in_own_frame,
+                    Some(other_axis_size),
+                    IntrinsicSizeCacheKind::MinContentInline,
+                )
+                .min
+                .size;
+        }
         let mut root = used_values::cells_before_sizing(&self.pass, node, constraints);
         root.set_content_inline_size(other_axis_size);
         root.set_content_block_size(transferred_size);
@@ -2224,9 +2255,19 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         constraints: ContainingBlockConstraints,
     ) -> bool {
         let node = sized.node;
-        self.style(node).height().is_auto()
-            && self.has_automatic_minimum_size_from_aspect_ratio(node, self.style(node).min_height())
-            && !self.should_treat_block_size_as_auto(sized, available_space, constraints)
+        let height = self.style(node).height();
+        if !self.has_automatic_minimum_size_from_aspect_ratio(node, self.style(node).min_height()) {
+            return false;
+        }
+        if height.is_auto() {
+            return !self.should_treat_block_size_as_auto(sized, available_space, constraints);
+        }
+        // NB: An intrinsic size keyword for the block size of a box with a definite inline size resolves through its
+        //     aspect ratio, as should_treat_block_size_as_auto() has it. The automatic minimum of a flex or grid item is
+        //     the one its container gives it instead.
+        height.is_intrinsic_sizing_constraint()
+            && sized.metrics().has_definite_inline_size()
+            && !self.facts(node).is_flex_or_grid_item()
     }
 
     /// Grows a block size that was transferred through the preferred aspect ratio to the automatic minimum size, once the
@@ -2310,13 +2351,35 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         child_automatic_block_size: Option<CssPixels>,
         automatic_block_size_fallback: impl FnOnce() -> CssPixels,
     ) {
+        self.resolve_used_block_size_if_treated_as_auto_with_body_quirk(
+            sized_cells,
+            available_space,
+            constraints,
+            child_automatic_block_size,
+            automatic_block_size_fallback,
+            BodyFillsHtmlElementQuirk::Apply,
+        );
+    }
+
+    /// Like `resolve_used_block_size_if_treated_as_auto`, where `body_quirk` says whether a quirks-mode body grows to
+    /// fill the html element.
+    pub(crate) fn resolve_used_block_size_if_treated_as_auto_with_body_quirk(
+        &self,
+        sized_cells: SizedCells<'_>,
+        available_space: AvailableSpace,
+        constraints: ContainingBlockConstraints,
+        child_automatic_block_size: Option<CssPixels>,
+        automatic_block_size_fallback: impl FnOnce() -> CssPixels,
+        body_quirk: BodyFillsHtmlElementQuirk,
+    ) {
         let sized = sized_cells.sized_box();
-        if let Some(resolved) = self.used_block_size_if_treated_as_auto(
+        if let Some(resolved) = self.used_block_size_if_treated_as_auto_with_body_quirk(
             sized,
             available_space,
             constraints,
             child_automatic_block_size,
             automatic_block_size_fallback,
+            body_quirk,
         ) {
             sized_cells.cells.update_cells(|cells| resolved.apply_to_cells(cells));
         }
@@ -2351,6 +2414,25 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         constraints: ContainingBlockConstraints,
         child_automatic_block_size: Option<CssPixels>,
         automatic_block_size_fallback: impl FnOnce() -> CssPixels,
+    ) -> Option<ResolvedBlockSize> {
+        self.used_block_size_if_treated_as_auto_with_body_quirk(
+            sized,
+            available_space,
+            constraints,
+            child_automatic_block_size,
+            automatic_block_size_fallback,
+            BodyFillsHtmlElementQuirk::Apply,
+        )
+    }
+
+    fn used_block_size_if_treated_as_auto_with_body_quirk(
+        &self,
+        sized: SizedBox<'_>,
+        available_space: AvailableSpace,
+        constraints: ContainingBlockConstraints,
+        child_automatic_block_size: Option<CssPixels>,
+        automatic_block_size_fallback: impl FnOnce() -> CssPixels,
+        body_quirk: BodyFillsHtmlElementQuirk,
     ) -> Option<ResolvedBlockSize> {
         let node = sized.node;
         if !self.should_treat_block_size_as_auto(sized, available_space, constraints) {
@@ -2404,36 +2486,66 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             makes_block_size_definite = true;
         }
 
-        if facts.document_in_quirks_mode() && facts.is_html_body_element() && is_plain_auto(style.height()) {
-            // 3.7. The body element fills the html element quirk
-            // https://quirks.spec.whatwg.org/#the-body-element-fills-the-html-element-quirk
-            // FIXME: Handle vertical writing mode.
-
-            // The element body must additionally meet the following conditions:
-            // - The computed value of the 'position' property of element is neither 'absolute' nor 'fixed'.
-            // - The computed value of the 'float' property of element is 'none'.
-            // - Element is not an inline-level element.
-            // - Element is not a multi-column spanning element.
-            // NON-STANDARD: We don't check column-span since no browser actually excludes it.
-            if !facts.is_absolutely_positioned() && !facts.is_floating() && !facts.is_inline() {
-                // 1. Let margins be sum of the used values of the margin-left and margin-right properties of element
-                //    if element has a vertical writing mode, otherwise let margins be the sum of the used values of
-                //    the margin-top and margin-bottom properties of element.
-                let metrics = sized.metrics();
-                let margins = metrics.margin_top() + metrics.margin_bottom();
-                // 2. Let size be the size of element's parent element's content box in the block flow direction minus margins.
-                let size = constraints.block_basis() - margins;
-                // 3. Return the bigger value of size and the normal border box size the element would have
-                //    according to the CSS specification.
-                // NB: block_size is a content box size, so this takes the border and padding off size.
-                block_size = block_size.max(size - metrics.border_box_top(false) - metrics.border_box_bottom(false));
-            }
+        if body_quirk == BodyFillsHtmlElementQuirk::Apply {
+            block_size = self.block_size_grown_to_fill_html_element(sized, available_space, constraints, block_size);
         }
         Some(ResolvedBlockSize {
             content_block_size: block_size,
             makes_block_size_definite,
             follows_layout_input: false,
         })
+    }
+
+    /// Whether `node` is a body that fills the html element.
+    /// https://quirks.spec.whatwg.org/#the-body-element-fills-the-html-element-quirk
+    pub(crate) fn fills_html_element(&self, node: Node) -> bool {
+        let facts = self.facts(node);
+        // 3.7. The body element fills the html element quirk
+        // The element body must additionally meet the following conditions:
+        // - The computed value of the 'position' property of element is neither 'absolute' nor 'fixed'.
+        // - The computed value of the 'float' property of element is 'none'.
+        // - Element is not an inline-level element.
+        // - Element is not a multi-column spanning element.
+        // NON-STANDARD: We don't check column-span since no browser actually excludes it.
+        facts.document_in_quirks_mode()
+            && facts.is_html_body_element()
+            && is_plain_auto(self.style(node).height())
+            && !facts.is_absolutely_positioned()
+            && !facts.is_floating()
+            && !facts.is_inline()
+    }
+
+    /// `block_size`, a content block size of `sized`, grown to the size with which it fills the html element where it
+    /// is a body that the quirk applies to.
+    pub(crate) fn block_size_grown_to_fill_html_element(
+        &self,
+        sized: SizedBox<'_>,
+        available_space: AvailableSpace,
+        constraints: ContainingBlockConstraints,
+        block_size: CssPixels,
+    ) -> CssPixels {
+        if !self.fills_html_element(sized.node) {
+            return block_size;
+        }
+        // FIXME: Handle vertical writing mode.
+        // 1. Let margins be sum of the used values of the margin-left and margin-right properties of element
+        //    if element has a vertical writing mode, otherwise let margins be the sum of the used values of
+        //    the margin-top and margin-bottom properties of element.
+        let metrics = sized.metrics();
+        let margins = metrics.margin_top() + metrics.margin_bottom();
+        // 2. Let size be the size of element's parent element's content box in the block flow direction minus margins.
+        let size = constraints.block_basis() - margins;
+        // 3. Return the bigger value of size and the normal border box size the element would have
+        //    according to the CSS specification.
+        // NB: Block sizes here are content box sizes, so this takes the border and padding off size.
+        // INTEROP: Like Chrome and Firefox, a max-height still limits the block size the body fills.
+        let filling_block_size = self.clamp_block_size_to_min_max(
+            sized,
+            size - metrics.border_box_top(false) - metrics.border_box_bottom(false),
+            available_space,
+            constraints,
+        );
+        block_size.max(filling_block_size)
     }
 
     pub(crate) fn resolve_box_model_metrics_against_inline_basis(
@@ -3165,6 +3277,27 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         Some(answer.size)
     }
 
+    // https://drafts.csswg.org/css2/#inline-replaced-width
+    /// The inline size of a replaced box with automatic sizes, transferred through its aspect ratio from a definite block
+    /// size that its parent assigned it, such as the stretched cross size of a flex item: its used height.
+    fn inline_size_transferred_from_assigned_block_size(
+        &self,
+        sized: SizedBox<'_>,
+        block_size: Option<CssPixels>,
+    ) -> Option<CssPixels> {
+        let block_size = block_size?;
+        let node = sized.node;
+        let style = self.style(node);
+        if !self.facts(node).is_replaced_box()
+            || !self.facts(node).has_preferred_aspect_ratio()
+            || !style.width().is_auto()
+            || !style.height().is_auto()
+        {
+            return None;
+        }
+        Some(self.content_inline_size_from_aspect_ratio(sized, block_size))
+    }
+
     fn definite_block_size_of_replaced_box_in_held_metrics(&self, sized: SizedBox<'_>) -> Option<CssPixels> {
         let node = sized.node;
         if !self.facts(node).is_replaced_box() {
@@ -3272,18 +3405,50 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         }
     }
 
-    fn content_inline_size_ignoring_content(&self, node: Node) -> Option<ContentInlineSizeAnswer> {
+    fn content_inline_size_ignoring_content(&self, node: Node) -> Option<ContentInlineSizeAnswers> {
         // Boxes with no children have zero intrinsic inline size.
         let size = if !self.has_children(node) && !self.has_size_without_children(node) {
             CssPixels::default()
         } else {
             self.size_contained_content_inline_size(node)?
         };
-        Some(ContentInlineSizeAnswer {
+        let answer = |size| ContentInlineSizeAnswer {
             size,
             first_line_max_content: None,
             dependencies: IntrinsicMeasurementDependencies::default(),
+        };
+        Some(ContentInlineSizeAnswers {
+            min: answer(self.size_contained_columns_inline_size(node, size, true)),
+            max: answer(self.size_contained_columns_inline_size(node, size, false)),
         })
+    }
+
+    /// The min-content or max-content inline size of `node`, given the inline size of its contents, which size
+    /// containment makes as if it had none.
+    // https://drafts.csswg.org/css-contain-2/#containment-size
+    // NB: A size-contained multi-column container sizes as if it had no content, but its columns and the gaps between
+    //     them still contribute to its intrinsic sizes.
+    fn size_contained_columns_inline_size(
+        &self,
+        node: Node,
+        content_size: CssPixels,
+        is_min_content: bool,
+    ) -> CssPixels {
+        let facts = self.facts(node);
+        // NB: The columns lie along the box's own inline axis, which is not this context's where the box establishes an
+        //     orthogonal flow. An explicit intrinsic width stands for the whole content box, columns and all.
+        if facts.is_replaced_box()
+            || !facts.lays_out_in_columns()
+            || self.establishes_orthogonal_flow(node)
+            || facts.style().contain_intrinsic_width_has_length()
+        {
+            return content_size;
+        }
+        clamp_to_max_dimension_value(fragmentation::multicol_intrinsic_inline_size(
+            facts.style(),
+            content_size,
+            is_min_content,
+        ))
     }
 
     fn size_contained_content_inline_size(&self, node: Node) -> Option<CssPixels> {
@@ -3373,9 +3538,12 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
             return answered_from_style(transferred);
         }
+        if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
+            return answered_from_style(transferred);
+        }
         let auto_size = self.auto_content_size(node);
         if let Some(width) = auto_size.width {
-            return answered_from_style(width);
+            return answered_from_style(self.size_contained_columns_inline_size(node, width, true));
         }
         // https://drafts.csswg.org/css-forms-1/#valdef-field-sizing-fixed
         // For element with default preferred size, the UA must set the intrinsic size to the default preferred size
@@ -3421,6 +3589,9 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
             return answered_from_style(transferred);
         }
+        if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
+            return answered_from_style(transferred);
+        }
         if auto_size.width.is_none()
             && (facts.default_preferred_width().is_some() || facts.default_preferred_height().is_some())
         {
@@ -3441,7 +3612,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             };
         }
         if let Some(width) = auto_size.width {
-            return answered_from_style(width);
+            return answered_from_style(self.size_contained_columns_inline_size(node, width, false));
         }
         if facts.is_replaced_box() {
             let definite_block_size = block_size.filter(|_| auto_size.height.is_none());
@@ -3641,8 +3812,8 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         kind: IntrinsicSizeCacheKind,
     ) -> ContentInlineSizeAnswers {
         self.state.note_content_size_asked_for();
-        if let Some(answer) = self.content_inline_size_ignoring_content(node) {
-            return ContentInlineSizeAnswers::of_both(answer);
+        if let Some(answers) = self.content_inline_size_ignoring_content(node) {
+            return answers;
         }
         // NB: Sizes that depend on the container are not cached on the node, which may be measured on its own too.
         //     They are measured in a run of their own, so their dependencies are assumed as for a skipped child.
@@ -3850,6 +4021,32 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
         );
         formatting_context::ChildRunShape::of_measurement_root(&self.pass, node, root, input)
+    }
+
+    /// The baselines of the contents of a box laid out at `inline_size` with an indefinite block size, with the content
+    /// block size it lays out to, if its contents are what it lays out to measure its block size.
+    pub(crate) fn content_baselines_at_inline_size(
+        &self,
+        node: Node,
+        inline_size: CssPixels,
+        constraints: ContainingBlockConstraints,
+    ) -> Option<(formatting_context::DerivedBaselines, CssPixels)> {
+        let facts = self.facts(node);
+        // NB: A text control's natural height comes from its rows, but its baselines still come from its text.
+        let natural_block_size = self.auto_content_size(node).height;
+        let is_text_control = facts.is_text_input() || facts.data().kind.get() == NodeKind::TextAreaBox;
+        if self.establishes_orthogonal_flow(node)
+            || facts.is_replaced_box()
+            || (natural_block_size.is_some() && !is_text_control)
+            || (!self.has_children(node) && !self.has_size_without_children(node))
+        {
+            return None;
+        }
+        let result = self.measure_block_size_with_normal_layout(node, inline_size, constraints);
+        Some((
+            result.baselines,
+            natural_block_size.unwrap_or(result.automatic_content_block_size),
+        ))
     }
 
     fn measure_block_size_with_normal_layout(

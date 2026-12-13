@@ -12,6 +12,7 @@
 
 use ak::Utf16StringUnits;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -29,10 +30,12 @@ use crate::dom::hooks;
 use crate::dom::hooks::ARIA_ROLE_NONE;
 use crate::dom::hooks::ARIA_ROLE_NOT_IN_MAP;
 use crate::dom::hooks::AriaStep;
+use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::strings::units_equal_ascii;
+use crate::dom::queries::flat_tree_parent;
+use crate::editing::algorithms::has_local_name;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -293,26 +296,16 @@ const DEFAULT_ROLES_OF_LOCAL_NAMES: [(&str, AriaRole); 30] = [
     ("u", AriaRole::generic),
 ];
 
-fn has_local_name(main_thread: &MainThread<'_>, element: NodeRef, local_name: &str) -> bool {
-    element
-        .read(main_thread)
-        .as_element()
-        .is_some_and(|element| units_equal_ascii(element.local_name().units(), local_name))
-}
-
-fn has_one_of_local_names(main_thread: &MainThread<'_>, element: NodeRef, local_names: &[&str]) -> bool {
-    local_names
-        .iter()
-        .any(|local_name| has_local_name(main_thread, element, local_name))
-}
-
-/// The parent of `node` where it is an element.
-fn parent_element(node: NodeRef) -> Option<NodeRef> {
-    node.parent().filter(|parent| parent.is_element())
+/// The parent of `node` in the flat tree, where it is an element. The accessibility tree follows the flat tree, so the
+/// context a role depends on does too.
+fn flat_tree_parent_element(node: NodeRef) -> Option<NodeRef> {
+    flat_tree_parent(node).filter(|parent| parent.is_element())
 }
 
 fn ancestor_elements(element: NodeRef) -> impl Iterator<Item = NodeRef> {
-    core::iter::successors(parent_element(element), |&ancestor| parent_element(ancestor))
+    core::iter::successors(flat_tree_parent_element(element), |&ancestor| {
+        flat_tree_parent_element(ancestor)
+    })
 }
 
 fn role_or_default(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
@@ -337,10 +330,7 @@ fn input_default_role(main_thread: &MainThread<'_>, input: NodeRef) -> Option<Ar
         return None;
     }
     let has_attribute = |name: &str| {
-        let element = input
-            .read(main_thread)
-            .as_element()
-            .expect("an input element is an element");
+        let element = as_element(main_thread, input);
         attribute(element, name).is_some()
     };
     match type_state(input) {
@@ -400,6 +390,93 @@ fn input_default_role(main_thread: &MainThread<'_>, input: NodeRef) -> Option<Ar
 
 /// The default ARIA role of `element`, an HTML element.
 /// https://www.w3.org/TR/html-aria/#docconformance
+/// Whether every code unit is an ASCII space, as AK::is_ascii_space() has it, which includes U+000B VERTICAL TAB.
+fn is_all_ascii_space(units: Utf16StringUnits<'_>) -> bool {
+    let is_space = |unit: u16| matches!(unit, 0x09..=0x0D | 0x20);
+    match units {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            units.iter().all(|&unit| is_space(u16::from(unit)))
+        }
+        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| is_space(unit)),
+    }
+}
+
+fn image_default_role(main_thread: &MainThread<'_>, image: NodeRef) -> AriaRole {
+    use AriaRole as Role;
+
+    let element = as_element(main_thread, image);
+    // https://www.w3.org/TR/html-aria/#el-img
+    // https://www.w3.org/TR/html-aria/#el-img-no-alt
+    // https://w3c.github.io/aria/#image
+    // NOTE: The "image" role value is a synonym for the older "img" role value; however, the el-img test in
+    //       https://wpt.fyi/results/html-aam/roles.html expects the value to be "image" (not "img").
+    // NB: Only an alt attribute that is present and empty makes an img decorative. A missing alt is not a
+    //     declaration that the image says nothing.
+    if attribute_in_no_namespace(element, "alt").is_none_or(|alt| !alt.units().is_empty()) {
+        return Role::image;
+    }
+    // https://www.w3.org/TR/html-aam/#el-img-empty-alt
+    // An img whose alt is empty is decorative, and its implicit role none keeps it out of the accessibility tree. But
+    // an accessible name from another naming mechanism restores the image role — and that's aria-label or
+    // aria-labelledby: a title doesn't override an empty alt, and an empty or whitespace-only aria-label names
+    // nothing (the el-img-empty-alt-* tests in https://wpt.fyi/results/html-aam/roles-contextual.html). The
+    // aria-labelledby check is the one the name computation makes, so the role comes back exactly when a name would.
+    // WebKit does the same (hasARIAAccNameAttribute() in AccessibilityRenderObject::computeIsIgnored()); Blink
+    // (AXNodeObject::ShouldIncludeBasedOnSemantics()) and Gecko (nsAccessibilityService::ShouldCreateImgAccessible())
+    // keep the img for any ARIA attribute, an empty one included, and fail the empty and whitespace-only tests.
+    if attribute_in_no_namespace(element, "aria-label").is_some_and(|label| !is_all_ascii_space(label.units())) {
+        return Role::image;
+    }
+    if let Some(labelled_by) = attribute_in_no_namespace(element, "aria-labelledby") {
+        let document = image.document();
+        if split_on_ascii_whitespace(labelled_by.units()).any(|id| get_an_element_by_id(document, id).is_some()) {
+            return Role::image;
+        }
+    }
+    // https://www.w3.org/TR/html-aria/#el-img-empty-alt
+    // NOTE: The "none" role value is a synonym for the older "presentation" role value; however, the el-img-alt-no-value
+    //       test in https://wpt.fyi/results/html-aam/roles.html expects the value to be "none" (not "presentation").
+    Role::none
+}
+
+/// The default role of `select`, a select element.
+fn select_default_role(main_thread: &MainThread<'_>, select: NodeRef) -> AriaRole {
+    let element = as_element(main_thread, select);
+    // https://www.w3.org/TR/html-aria/#el-select-multiple-or-size-greater-1
+    if attribute(element, "multiple").is_some() {
+        return AriaRole::listbox;
+    }
+    if let Some(size) = attribute(element, "size")
+        && size_as_ak_number(size.units()).is_some_and(|size| size > 1)
+    {
+        return AriaRole::listbox;
+    }
+    // https://www.w3.org/TR/html-aria/#el-select
+    AriaRole::combobox
+}
+
+/// The integer that `units` spell between leading and trailing whitespace, with an optional sign before its digits, or
+/// None where it does not fit into an i32, as AK's to_number<int>() reads it.
+fn size_as_ak_number(units: Utf16StringUnits<'_>) -> Option<i32> {
+    let units = crate::html::microsyntaxes::code_units(units);
+    let is_whitespace = |unit: &u16| matches!(*unit, 0x20 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D);
+    let start = units.iter().position(|unit| !is_whitespace(unit))?;
+    let end = units.iter().rposition(|unit| !is_whitespace(unit))? + 1;
+    let number = &units[start..end];
+    let digits = match number.first() {
+        Some(&unit) if unit == u16::from(b'-') || unit == u16::from(b'+') => &number[1..],
+        _ => number,
+    };
+    if digits.is_empty()
+        || !digits
+            .iter()
+            .all(|&unit| (u16::from(b'0')..=u16::from(b'9')).contains(&unit))
+    {
+        return None;
+    }
+    i32::try_from(crate::html::microsyntaxes::integer_digits_value(number)?).ok()
+}
+
 fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AriaRole> {
     use AriaRole as Role;
 
@@ -414,6 +491,10 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         return input_default_role(main_thread, element);
     }
 
+    if class_id == NodeClassId::HTMLSelectElement {
+        return Some(select_default_role(main_thread, element));
+    }
+
     if matches!(class_id, NodeClassId::HTMLAnchorElement | NodeClassId::HTMLAreaElement) {
         // https://www.w3.org/TR/html-aria/#el-a-no-href
         // https://www.w3.org/TR/html-aria/#el-area-no-href
@@ -423,6 +504,10 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         // https://www.w3.org/TR/html-aria/#el-a
         // https://www.w3.org/TR/html-aria/#el-area
         return Some(Role::generic);
+    }
+
+    if class_id == NodeClassId::HTMLImageElement {
+        return Some(image_default_role(main_thread, element));
     }
 
     // https://www.w3.org/TR/html-aria/#el-li
@@ -445,7 +530,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
         let table = core::iter::successors(element.parent(), |ancestor| ancestor.parent())
             .find(|ancestor| ancestor.class_id() == NodeClassId::HTMLTableElement)?;
 
-        if has_local_name(main_thread, element, "th") {
+        if has_local_name(element, &["th"]) {
             // https://w3c.github.io/html-aam/#el-th-columnheader
             // th (is a column header or column group header): columnheader role
             // https://w3c.github.io/html-aam/#el-th-rowheader
@@ -462,10 +547,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
             // the four keywords this way before any heuristic.
             // https://html.spec.whatwg.org/multipage/tables.html#column-header
             let scope_is_one_of = |keywords: [&str; 2]| {
-                let cell = element
-                    .read(main_thread)
-                    .as_element()
-                    .expect("a th element is an element");
+                let cell = as_element(main_thread, element);
                 attribute_in_no_namespace(cell, "scope").is_some_and(|scope| {
                     keywords
                         .iter()
@@ -484,10 +566,10 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
                 //         el-th and el-th-in-row tests at https://wpt.fyi/results/html-aam/table-roles.html require
                 //         doing these ancestor checks — and implementing them causes the behavior to match that of
                 //         other engines.
-                if has_local_name(main_thread, ancestor, "thead") {
+                if has_local_name(ancestor, &["thead"]) {
                     return Some(Role::columnheader);
                 }
-                if has_local_name(main_thread, ancestor, "tbody") {
+                if has_local_name(ancestor, &["tbody"]) {
                     return Some(Role::rowheader);
                 }
             }
@@ -524,10 +606,10 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
     }
 
     // https://www.w3.org/TR/html-aria/#el-aside
-    if has_local_name(main_thread, element, "aside") {
+    if has_local_name(element, &["aside"]) {
         // https://w3c.github.io/html-aam/#el-aside
         for ancestor in ancestor_elements(element) {
-            if has_one_of_local_names(main_thread, ancestor, &["article", "aside", "nav", "section"])
+            if has_local_name(ancestor, &["article", "aside", "nav", "section"])
                 && accessible_name_is_empty(main_thread, element)
             {
                 return Some(Role::generic);
@@ -539,13 +621,13 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
 
     // https://www.w3.org/TR/html-aria/#el-footer
     // https://www.w3.org/TR/html-aria/#el-header
-    let is_footer = has_local_name(main_thread, element, "footer");
-    if is_footer || has_local_name(main_thread, element, "header") {
+    let is_footer = has_local_name(element, &["footer"]);
+    if is_footer || has_local_name(element, &["header"]) {
         // If not a descendant of an article, aside, main, nav or section element, or an element with role=article,
         // complementary, main, navigation or region then (footer) role=contentinfo (header) role=banner. Otherwise,
         // role=generic.
         for ancestor in ancestor_elements(element) {
-            if has_one_of_local_names(main_thread, ancestor, &["article", "aside", "main", "nav", "section"])
+            if has_local_name(ancestor, &["article", "aside", "main", "nav", "section"])
                 || matches!(
                     role_or_default(main_thread, ancestor),
                     Some(Role::article | Role::complementary | Role::main | Role::navigation | Role::region)
@@ -564,7 +646,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
     }
 
     // https://www.w3.org/TR/html-aria/#el-section
-    if has_local_name(main_thread, element, "section") {
+    if has_local_name(element, &["section"]) {
         // role=region if the section element has an accessible name
         if !accessible_name_is_empty(main_thread, element) {
             return Some(Role::region);
@@ -575,7 +657,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
 
     DEFAULT_ROLES_OF_LOCAL_NAMES
         .iter()
-        .find(|(local_name, _)| has_local_name(main_thread, element, local_name))
+        .find(|(local_name, _)| has_local_name(element, &[local_name]))
         .map(|(_, role)| *role)
 }
 
@@ -589,9 +671,7 @@ fn default_role(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Ar
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_element_default_role(element: &NodeCell, role: &mut AriaRole) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     default_role(&mut main_thread, element)
         .inspect(|default_role| *role = *default_role)
         .is_some()
@@ -790,14 +870,14 @@ fn role_from_role_value(
         // without the required accessible parent of role list), User Agents MUST ignore the role token, and return the
         // computedrole as if the ignored role token had not been included.
         if let Some(context_roles) = required_context_roles(role) {
-            let mut ancestor = parent_element(element);
+            let mut ancestor = flat_tree_parent_element(element);
             while let Some(current) = ancestor {
                 if role_or_default(main_thread, current)
                     .is_some_and(|ancestor_role| context_roles.contains(&ancestor_role))
                 {
                     return Some(role);
                 }
-                ancestor = parent_element(current);
+                ancestor = flat_tree_parent_element(current);
             }
             continue;
         }
@@ -858,9 +938,7 @@ pub unsafe extern "C" fn rust_aria_role_from_role_value(
     source: RoleSource,
 ) -> u8 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: C++ lends the string for the call.
     let role_string = unsafe { ak::Utf16String::from_raw_borrowed(role_string) };
     role_from_role_value(&mut main_thread, element, role_string.as_units(), source)

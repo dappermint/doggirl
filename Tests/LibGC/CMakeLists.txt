@@ -19,8 +19,24 @@ set(TEST_SOURCES
     TestPrimitiveStorage.cpp
 )
 
+# The graph dump only lists the frames of the stack in a build with cpptrace, and it finds them by their frame
+# pointers, which Windows does not keep. Its test runs WebAssembly code where the tests can, so it is an executable of
+# its own, apart from the Rust library that TestLibGC links.
+if (NOT WIN32 AND cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
+    ladybird_test(TestGCGraphDump.cpp LibGC LIBS LibGC)
+    if (TARGET wasm_callback_test)
+        target_link_libraries(TestGCGraphDump PRIVATE wasm_callback_test)
+        target_compile_definitions(TestGCGraphDump PRIVATE TEST_RUNS_WEBASSEMBLY=1)
+    endif()
+endif()
+
 # Rust code that allocates from a heap, which only runs in a process that links LibGC as the C++ build does.
 import_rust_crate(MANIFEST_PATH RustAPI/Cargo.toml CRATE_NAME libgc_api_test FEATURES allocator)
 
 target_sources(TestLibGC PRIVATE ${TEST_SOURCES})
 target_link_libraries(TestLibGC PRIVATE LibGC LibThreading libgc_api_test)
+
+# Only Linux limits a process's address space with RLIMIT_AS, and a sanitizer's shadow memory needs more than the limit.
+if (LINUX AND NOT ENABLE_ADDRESS_SANITIZER AND NOT ENABLE_MEMORY_SANITIZER AND NOT ENABLE_THREAD_SANITIZER)
+    ladybird_python_test(test-primitive-storage-small-address-space.py ARGS $<TARGET_FILE:js>)
+endif()

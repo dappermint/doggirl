@@ -5,7 +5,6 @@
  */
 
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
-use crate::css::ffi_support::FfiUtf16View;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge};
@@ -13,19 +12,20 @@ use crate::layout::script_entries::FfiCaretPosition;
 use crate::layout::svg_formatting_context;
 use crate::layout::used_values::FfiCssPixelPoint;
 use crate::layout::used_values::FfiCssPixelRect;
-use crate::painting::host::visual_context::FfiSvgFilterPrimitive;
 use crate::painting::paint_changes::{PaintChange, queue};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::paintable_rows::{PaintableRowsRead, with_inline_pieces};
-use crate::painting::svg_filter::SvgFilterPrimitive;
 use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
 use crate::render_state::{DocumentHost, RenderWait};
 use std::ffi::c_void;
 
 mod main_thread_entries;
 
-pub(crate) use main_thread_entries::{MainThreadFfiEntry, main_visual_context_tree};
+pub(crate) use main_thread_entries::{
+    MainThreadFfiEntry, all_point_hits, caret_at_point, hit_caret_position, main_visual_context_tree,
+    take_recording_traces, topmost_point_hit,
+};
 
 crate::render_state::held_node_entries!();
 
@@ -95,18 +95,6 @@ pub struct FfiChromeMetrics {
 pub struct FfiPhysicalResizeAxes {
     pub horizontal: bool,
     pub vertical: bool,
-}
-
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_chrome_state_callback(
-    host: &DocumentHost,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, NodeSlotId, PaintableRowResetKind),
-) {
-    host.host_tables().chrome_state_callback.set(Some((context, callback)));
 }
 
 /// Copies the row in `slot` to `row`, where it is populated. The host reads it from the rows it holds where they still
@@ -203,14 +191,23 @@ pub extern "C" fn document_host_note_visual_context_tree_needs_compositor_update
         .set(true);
 }
 
-/// Has `host` forget its document's scroll state and the visual context tree changes left for the compositor, as the
-/// viewport's row or the document's paint state starts over.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_viewport_row_was_reset(host: &DocumentHost) {
+/// Has `host` forget its document's scroll state, the visual context tree changes left for the compositor and the boxes
+/// with 'content-visibility: auto', as the viewport's row or the document's paint state starts over.
+pub(crate) fn viewport_row_was_reset(host: &DocumentHost) {
     host.forget_scroll_state();
     host.paint_preparation()
         .visual_context_tree_needs_compositor_update
         .set(false);
+    host.host_tables()
+        .boxes_with_auto_content_visibility
+        .borrow_mut()
+        .clear();
+}
+
+/// Starts the document's paint state over, as a layout tree build replaces the document's tree.
+pub(crate) fn reset_paint_state(host: &DocumentHost) {
+    viewport_row_was_reset(host);
+    host.host_tables().recording_traces.borrow_mut().clear();
 }
 
 #[unsafe(no_mangle)]
@@ -287,42 +284,6 @@ pub extern "C" fn render_state_svg_geometry(
     };
     *out = geometry;
     true
-}
-
-#[repr(C)]
-pub struct FfiOptionalAffineTransform {
-    pub has_value: bool,
-    pub transform: svg_formatting_context::FfiAffineTransform,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_viewport_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> FfiOptionalAffineTransform {
-    read_arena(host, node_read(), slot, |arena, slot| {
-        let transform = if arena.paintable_row_is_populated(slot) {
-            crate::painting::paintable_geometry::committed_svg_viewport_transform(arena, slot)
-        } else {
-            None
-        };
-        FfiOptionalAffineTransform {
-            has_value: transform.is_some(),
-            transform: transform.unwrap_or_default(),
-        }
-    })
-}
-
-/// The transform an SVG element's box was laid out with: its own CSS transform about its transform origin, reduced to
-/// 2D, with a <use> element's x/y translation multiplied in.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_element_transform(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-) -> svg_formatting_context::FfiAffineTransform {
-    let mut geometry = svg_formatting_context::SvgGeometry::default();
-    render_state_svg_geometry(host, slot, &mut geometry);
-    geometry.local_transform
 }
 
 #[unsafe(no_mangle)]
@@ -402,17 +363,6 @@ pub(crate) fn background_color_can_be_compositor_animated(
     })
 }
 
-pub(super) fn apply_walk_assignments(
-    arena: &mut crate::layout::LayoutNodeArena,
-    outcome: &mut crate::painting::visual_context::incremental::IncrementalUpdateOutcome,
-) {
-    arena.with_paintable_rows_mut(|paintable_rows| {
-        for assignment in std::mem::take(&mut outcome.assignments) {
-            assignment.apply(paintable_rows);
-        }
-    });
-}
-
 /// Marks the entry the event loop calls between two tasks to take a finished recording in.
 pub(crate) struct TakesFinishedRecordingIn {
     _private: (),
@@ -474,103 +424,6 @@ pub enum FfiRecordingLanding {
     NeedsVectorImages,
 }
 
-/// One `<area>` of an image map, as the document hands it over: the style-tree identity to name as
-/// the hit target, the state of its `shape` attribute, and where its parsed `coords` sit in the
-/// flat array published beside it.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiImageMapArea {
-    pub style_node: u32,
-    pub shape: u8,
-    pub coords_offset: u32,
-    pub coords_count: u32,
-}
-
-/// Adds a color stop to `sink`, the paint server handed to the callback.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_arena_paint_push_color_stop(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    color: libgfx_rust::Color,
-    position: f32,
-) {
-    if let crate::painting::svg_paint_resources::PublishedSvgPaintServer::Gradient(gradient) = sink {
-        gradient
-            .stops
-            .push(crate::painting::svg_paint_resources::PublishedSvgGradientStop { color, position });
-    }
-}
-
-/// Makes `sink`, the paint server handed to the callback, the gradient `description` describes.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_arena_svg_paint_resources_push_gradient(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    description: &crate::painting::host::FfiSvgGradientDescription,
-) {
-    *sink = crate::painting::svg_paint_resources::PublishedSvgPaintServer::Gradient(
-        crate::painting::svg_paint_resources::PublishedSvgGradient {
-            description: *description,
-            stops: Vec::new(),
-        },
-    );
-}
-
-/// # Safety
-///
-/// `css_transform_entries` must point at `css_transform_count` readable `ComputedResolvedTransform` values of a live
-/// computed style.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_svg_paint_resources_push_pattern(
-    sink: &mut crate::painting::svg_paint_resources::PublishedSvgPaintServer,
-    description: &crate::painting::host::FfiSvgPatternDescription,
-    css_transform_entries: *const c_void,
-    css_transform_count: usize,
-) {
-    *sink = crate::painting::svg_paint_resources::PublishedSvgPaintServer::Pattern(
-        crate::painting::svg_paint_resources::PublishedSvgPattern {
-            description: *description,
-            css_transform: unsafe {
-                ak::slice_from_raw_parts(
-                    css_transform_entries.cast::<crate::css::computed_value_types::ComputedResolvedTransform>(),
-                    css_transform_count,
-                )
-            }
-            .to_vec(),
-        },
-    );
-}
-
-/// The glyph cells a text content element's box committed for its own characters, one per code
-/// unit. The cells belong to the committed fragment, so they are read before the next commit.
-#[repr(C)]
-pub struct FfiSvgTextCharacterCells {
-    pub cells: *const svg_formatting_context::FfiSvgTextCharacterCell,
-    pub count: usize,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_svg_text_character_cells(
-    host: &DocumentHost,
-    paintable: NodeSlotId,
-) -> FfiSvgTextCharacterCells {
-    read_arena(host, node_read(), paintable, |arena, paintable| {
-        let none = FfiSvgTextCharacterCells {
-            cells: std::ptr::null(),
-            count: 0,
-        };
-        let paintable_rows = arena.paintable_rows();
-        if !paintable_rows.paintable_row_is_populated(paintable) {
-            return none;
-        }
-        match crate::painting::paintable_geometry::committed_svg_text_character_cells(&paintable_rows, paintable) {
-            Some(cells) => FfiSvgTextCharacterCells {
-                cells: cells.as_ptr(),
-                count: cells.len(),
-            },
-            None => none,
-        }
-    })
-}
-
 /// The part of `rect`, in the viewport, that the content clips of the containing blocks of the box in `slot` leave.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_visible_rect_in_containing_blocks(
@@ -611,24 +464,44 @@ pub unsafe extern "C" fn render_state_collect_boxes_with_auto_content_visibility
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
     root: NodeSlotId,
+) {
+    let boxes = read_arena(host, read, root, |arena, root| {
+        let mut boxes = Vec::new();
+        crate::painting::content_visibility::for_each_box_with_auto_content_visibility(
+            &arena.paintable_rows(),
+            root,
+            |slot| boxes.push(slot),
+        );
+        boxes
+    });
+    *host.host_tables().boxes_with_auto_content_visibility.borrow_mut() = boxes;
+}
+
+/// Hands `push_box` the boxes with 'content-visibility: auto' that the last layout tree change collected.
+///
+/// # Safety
+///
+/// `push_box` is called synchronously with `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn render_state_boxes_with_auto_content_visibility(
+    host: &DocumentHost,
     context: *mut c_void,
     push_box: unsafe extern "C" fn(*mut c_void, NodeSlotId),
 ) {
-    let boxes = {
-        read_arena(host, read, root, |arena, root| {
-            let mut boxes = Vec::new();
-            crate::painting::content_visibility::for_each_box_with_auto_content_visibility(
-                &arena.paintable_rows(),
-                root,
-                |slot| boxes.push(slot),
-            );
-            boxes
-        })
-    };
+    let boxes = host.host_tables().boxes_with_auto_content_visibility.borrow().clone();
     for slot in boxes {
-        // SAFETY: The C++ callback appends the slot id to a caller-owned collection.
+        // SAFETY: Guaranteed by the caller.
         unsafe { push_box(context, slot) };
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &DocumentHost) -> bool {
+    !host
+        .host_tables()
+        .boxes_with_auto_content_visibility
+        .borrow()
+        .is_empty()
 }
 
 #[repr(C)]
@@ -731,8 +604,7 @@ pub extern "C" fn render_state_text_has_rendered_text(host: &DocumentHost, prima
 
 /// Whether the DOM text whose layout node is `primary` is on a line: one that holds rendered text of it, or one that a
 /// preserved newline in it ends with nothing on it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_lines(host: &DocumentHost, primary: NodeSlotId) -> bool {
+pub(crate) fn render_state_text_has_lines(host: &DocumentHost, primary: NodeSlotId) -> bool {
     read_arena(host, node_read(), primary, |arena, primary| {
         !InlineCursor::new(&arena.paintable_rows())
             .lines_of_text(primary)
@@ -741,12 +613,7 @@ pub extern "C" fn render_state_text_has_lines(host: &DocumentHost, primary: Node
 }
 
 /// The first and last DOM offsets on lines belonging to this text, including fragmentless preserved breaks.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_line_bounds(
-    host: &DocumentHost,
-    primary: NodeSlotId,
-    bounds: &mut FfiVisualLine,
-) -> bool {
+pub(crate) fn render_state_text_line_bounds(host: &DocumentHost, primary: NodeSlotId) -> Option<FfiVisualLine> {
     fn line_bounds(rows: &impl PaintRead, primary: NodeSlotId) -> Option<FfiVisualLine> {
         let lines = InlineCursor::new(rows).lines_of_text(primary);
         Some(FfiVisualLine {
@@ -762,34 +629,23 @@ pub extern "C" fn render_state_text_line_bounds(
             .is_empty()
             .then(|| line_bounds(rows, primary))
     });
-    let result = known.flatten().unwrap_or_else(|| {
+    known.flatten().unwrap_or_else(|| {
         read_arena(host, node_read(), primary, |arena, primary| {
             line_bounds(&arena.paintable_rows(), primary)
         })
-    });
-    if let Some(result) = result {
-        *bounds = result;
-        return true;
-    }
-    false
+    })
 }
 
 /// The caret position at the start of the first line of the DOM text whose layout node is `primary`, or at the end of
 /// its last line.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_edge(
-    host: &DocumentHost,
-    primary: NodeSlotId,
-    end: bool,
-) -> FfiInlineCaretPosition {
+pub(crate) fn render_state_text_edge(host: &DocumentHost, primary: NodeSlotId, end: bool) -> FfiInlineCaretPosition {
     read_arena(host, node_read(), (primary, end), |arena, (primary, end)| {
         FfiInlineCaretPosition::of(InlineCursor::new(&arena.paintable_rows()).text_edge(primary, end))
     })
 }
 
 /// The first line of the DOM text whose layout node is `primary`, or its last, where it holds rendered text of it.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_rendered_edge_line(
+pub(crate) fn render_state_text_rendered_edge_line(
     host: &DocumentHost,
     primary: NodeSlotId,
     end: bool,
@@ -801,8 +657,7 @@ pub extern "C" fn render_state_text_rendered_edge_line(
 
 /// The caret position one grapheme right of (`forward`) or left of `offset` in the DOM text whose layout node is
 /// `primary`, where the grapheme boundary of the DOM text that way is `grapheme_boundary`, if `has_grapheme_boundary`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_character_step(
+pub(crate) fn render_state_text_character_step(
     host: &DocumentHost,
     primary: NodeSlotId,
     offset: usize,
@@ -848,8 +703,7 @@ fn has_rendered_text_matching(
     found
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_rendered_text_before(
+pub(crate) fn render_state_text_has_rendered_text_before(
     host: &DocumentHost,
     primary: NodeSlotId,
     offset: usize,
@@ -863,8 +717,7 @@ pub extern "C" fn render_state_text_has_rendered_text_before(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_text_has_rendered_text_after(
+pub(crate) fn render_state_text_has_rendered_text_after(
     host: &DocumentHost,
     primary: NodeSlotId,
     offset: usize,
@@ -1001,8 +854,7 @@ fn navigation_candidates<'a, A: PaintRead>(
 }
 
 /// The line the caret at `position` is on, if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_line(host: &DocumentHost, position: FfiCaretPosition) -> FfiInlineLine {
+pub(crate) fn render_state_caret_line(host: &DocumentHost, position: FfiCaretPosition) -> FfiInlineLine {
     read_arena(host, node_read(), position, |arena, position| {
         let rows = arena.paintable_rows();
         let cursor = InlineCursor::new(&rows);
@@ -1013,8 +865,7 @@ pub extern "C" fn render_state_caret_line(host: &DocumentHost, position: FfiCare
 }
 
 /// The line that holds `line` outside the atomic inline boxes its line root is in.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_line_outside_atomic_inlines(
+pub(crate) fn render_state_caret_line_outside_atomic_inlines(
     host: &DocumentHost,
     line: FfiInlineLine,
 ) -> FfiInlineLine {
@@ -1028,8 +879,7 @@ pub extern "C" fn render_state_caret_line_outside_atomic_inlines(
 }
 
 /// The next line after `line` (or the previous one) in its line root that holds a caret position, if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_adjacent_caret_line(
+pub(crate) fn render_state_adjacent_caret_line(
     host: &DocumentHost,
     line: FfiInlineLine,
     forward: bool,
@@ -1044,8 +894,7 @@ pub extern "C" fn render_state_adjacent_caret_line(
 }
 
 /// The caret position on `line` nearest the inline coordinate `x`, which a move between lines kept.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_position_at_inline_coordinate(
+pub(crate) fn render_state_caret_position_at_inline_coordinate(
     host: &DocumentHost,
     line: FfiInlineLine,
     x: CssPixels,
@@ -1059,8 +908,7 @@ pub extern "C" fn render_state_caret_position_at_inline_coordinate(
 }
 
 /// The caret position at `edge` of `line`, among its editable line content where `editable_only`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_position_at_line_edge(
+pub(crate) fn render_state_caret_position_at_line_edge(
     host: &DocumentHost,
     line: FfiInlineLine,
     edge: LineEdge,
@@ -1088,12 +936,7 @@ pub extern "C" fn render_state_caret_position_at_line_edge(
 }
 
 /// The middle of `line` along the block axis.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_line_block_coordinate(
-    host: &DocumentHost,
-    line: FfiInlineLine,
-    out: &mut CssPixels,
-) {
+pub(crate) fn render_state_caret_line_block_coordinate(host: &DocumentHost, line: FfiInlineLine, out: &mut CssPixels) {
     *out = read_arena(host, node_read(), line, |arena, line| {
         let rows = arena.paintable_rows();
         line.line(&rows)
@@ -1103,8 +946,7 @@ pub extern "C" fn render_state_caret_line_block_coordinate(
 }
 
 /// The inline coordinate of the caret at `position`, which a move to another line keeps.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_caret_inline_coordinate(
+pub(crate) fn render_state_caret_inline_coordinate(
     host: &DocumentHost,
     position: FfiCaretPosition,
     out: &mut FfiOptionalCssPixels,
@@ -1268,37 +1110,6 @@ pub unsafe extern "C" fn render_state_paintable_grid_layout_json(
     }
 }
 
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_paintable_flex_layout_json(
-    host: &DocumentHost,
-    paintable: NodeSlotId,
-    container_node_id: i64,
-    context: *mut c_void,
-    consume: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-    document_context: *const c_void,
-    resolve_node_id: unsafe extern "C" fn(*const c_void, u32) -> i64,
-) {
-    let data = {
-        read_arena(host, node_read(), paintable, |arena, paintable| {
-            if !arena.paintable_row_is_populated(paintable) {
-                return None;
-            }
-            crate::painting::paintable_geometry::committed_flex_layout_data(arena, paintable)
-        })
-    };
-    if let Some(data) = data {
-        // SAFETY: The host answers synchronously from the document the paintable belongs to.
-        let json = crate::painting::devtools_layout::serialize_flex_layout(&data, container_node_id, |style_node| {
-            let node_id = unsafe { resolve_node_id(document_context, style_node.raw()) };
-            (node_id >= 0).then_some(node_id)
-        });
-        unsafe { consume(context, json.as_ptr(), json.len()) };
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_paintable_used_grid_tracks(
     host: &DocumentHost,
@@ -1336,19 +1147,21 @@ pub extern "C" fn render_state_has_visual_context_tree(
     })
 }
 
+/// Sends the compositor the visual context tree of `host`'s document again where it runs visual animations.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_visual_context_tree_has_visual_animations(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> bool {
-    read_arena(host, read, (), |arena, ()| {
+pub extern "C" fn render_state_republish_visual_animations(host: &DocumentHost, read: &crate::render_state::BegunRead) {
+    let has_visual_animations = read_arena(host, read, (), |arena, ()| {
         let paint_state = arena.paint_state();
         paint_state
             .visual_context
             .tree
             .as_deref()
             .is_some_and(|tree| tree.has_visual_animations())
-    })
+    });
+    if has_visual_animations {
+        document_host_note_visual_context_tree_needs_compositor_update(host);
+        crate::animations::rendering_trace::note_rendering_trace_event("compositor animations updated");
+    }
 }
 
 /// Hands `push_keyframe_color` the keyframe colors of each background color animation the visual context tree runs on
@@ -1456,66 +1269,6 @@ pub unsafe extern "C" fn layout_arena_paint_push_bytes(sink: *mut c_void, bytes:
     if length > 0 {
         vec.extend_from_slice(unsafe { ak::slice_from_raw_parts(bytes, length) });
     }
-}
-
-/// # Safety
-///
-/// Every pointer in `primitive` must be readable for the length that accompanies it, each UTF-16
-/// view must satisfy [`FfiUtf16View::units`], and each non-null component transfer table must
-/// hold 256 bytes.
-unsafe fn svg_filter_primitive_from_ffi(primitive: &FfiSvgFilterPrimitive) -> SvgFilterPrimitive {
-    let name = |view: FfiUtf16View| view.to_utf16().unwrap_or_default();
-    SvgFilterPrimitive {
-        values: primitive.values,
-        in1: name(primitive.in1),
-        in2: name(primitive.in2),
-        result: name(primitive.result),
-        merge_inputs: unsafe { ak::slice_from_raw_parts(primitive.merge_inputs, primitive.merge_input_count) }
-            .iter()
-            .map(|view| name(*view))
-            .collect(),
-        color_matrix_values: unsafe {
-            ak::slice_from_raw_parts(primitive.color_matrix_values, primitive.color_matrix_value_count)
-        }
-        .to_vec(),
-        component_transfer_tables: primitive.component_transfer_tables.map(|table| {
-            (!table.is_null()).then(|| {
-                let table = unsafe { ak::slice_from_raw_parts(table, 256) };
-                Box::new(<[u8; 256]>::try_from(table).expect("a component transfer table holds 256 entries"))
-            })
-        }),
-        image_frame: (!primitive.image_frame.is_null())
-            .then(|| unsafe { libgfx_rust::image_frame::ImageFrameHandle::retain(primitive.image_frame) }),
-    }
-}
-
-/// # Safety
-///
-/// `sink` must be the pointer handed to the callback, used synchronously; every pointer in
-/// `primitive` must be readable for the length that accompanies it, each UTF-16 view satisfying
-/// [`FfiUtf16View::units`], each non-null component transfer table holding 256 bytes, and
-/// `image_frame` null or pointing to a live `Gfx::DecodedImageFrame`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_paint_push_svg_filter_primitive(
-    sink: *mut c_void,
-    primitive: &FfiSvgFilterPrimitive,
-) {
-    let filter = unsafe { &mut *sink.cast::<crate::painting::svg_paint_resources::PublishedSvgFilter>() };
-    filter
-        .primitives
-        .push(unsafe { svg_filter_primitive_from_ffi(primitive) });
-}
-
-/// # Safety
-///
-/// `sink` must be the pointer handed to the callback, used synchronously.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_arena_paint_set_svg_filter_region(
-    sink: *mut c_void,
-    region: &crate::painting::host::visual_context::FfiSvgFilterRegion,
-) {
-    let filter = unsafe { &mut *sink.cast::<crate::painting::svg_paint_resources::PublishedSvgFilter>() };
-    filter.region = *region;
 }
 
 /// Notes that the SVG paint resources the document's rows enrolled may have changed, and answers whether any row

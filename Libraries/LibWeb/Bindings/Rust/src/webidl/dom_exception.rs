@@ -16,8 +16,9 @@ use ak::Utf16String;
 use libjs_rust::api::{ErrorDataCell, Gc, Object, Realm, Vm, wrappable_of};
 use libweb_rust::dom::strings::units_equal_ascii;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::with_call_context;
 use crate::html::structured_serialize::reader::StructuredSerializeReader;
 use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 
@@ -71,7 +72,7 @@ pub(crate) fn create(realm: Gc<Realm>, fields: &DOMExceptionFields) -> Gc<Object
         unsafe { web_dom_exception_create_for_constructor(fields.message.raw_identity(), fields.name.raw_identity()) };
     let exception = NonNull::new(exception).expect("LibWeb creates the exception");
     // SAFETY: LibWeb returns a live DOMException.
-    unsafe { wrap_wrappable(&CallContext::new(Vm::of_this_thread(), realm), exception) }
+    unsafe { with_call_context(Vm::of_this_thread(), realm, |cx| wrap_wrappable(cx, exception)) }
 }
 
 // https://webidl.spec.whatwg.org/#idl-DOMException
@@ -147,9 +148,10 @@ mod members {
     use libjs_rust::api::wrappable_of;
 
     use super::legacy_code;
+    use crate::bindings::WebIdlResult;
     use crate::bindings::conversions::CppInterface;
     use crate::bindings::interface::ConstructedCppCell;
-    use crate::bindings::{CallContext, WebIdlResult};
+    use crate::bindings::world::BrandedCallContext;
 
     unsafe extern "C" {
         fn web_dom_exception_name(exception: NonNull<c_void>) -> usize;
@@ -172,7 +174,7 @@ mod members {
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-domexception
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         message: Utf16String,
         name: Utf16String,
     ) -> WebIdlResult<ConstructedCppCell> {
@@ -187,20 +189,20 @@ mod members {
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-name
-    pub(crate) fn name(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The name getter steps are to return this’s name.
         Ok(name_of(this))
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-message
-    pub(crate) fn message(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn message(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The message getter steps are to return this’s message.
         // SAFETY: The wrapper keeps the exception alive, and LibWeb hands over the string.
         Ok(unsafe { Utf16String::from_raw_owned(web_dom_exception_message(exception(this))) })
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-code
-    pub(crate) fn code(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn code(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // The code getter steps are to return the legacy code indicated in the error names table for this’s name, or 0
         // if no such entry exists in the table.
         Ok(legacy_code(&name_of(this)))

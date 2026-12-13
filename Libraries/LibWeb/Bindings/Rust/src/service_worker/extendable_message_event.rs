@@ -13,12 +13,12 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Must, Object, Realm, Trace, Value, Vm};
 use liburl_rust::origin::Origin;
 
-use crate::bindings::CallContext;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{UsvString, frozen_array_to_js, rooted_sequence_to_js};
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, wrap};
 use crate::bindings::setlike::WorldEntries;
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::html::message_port::MessagePort;
 use crate::service_worker::client::AnyClient;
 use crate::service_worker::extendable_event::{ExtendableEvent, ExtendableEventInit};
@@ -37,7 +37,7 @@ pub(crate) enum ClientOrServiceWorkerOrMessagePort {
 /// convert.
 pub(crate) struct ExtendableMessageEventInit<'vm> {
     pub(crate) parent: ExtendableEventInit,
-    pub(crate) data: Value,
+    pub(crate) data: StoredValue,
     pub(crate) origin: UsvString,
     pub(crate) last_event_id: Utf16String,
     pub(crate) source: Option<ClientOrServiceWorkerOrMessagePort>,
@@ -48,7 +48,7 @@ pub(crate) struct ExtendableMessageEventInit<'vm> {
 #[derive(Trace)]
 pub(crate) struct ExtendableMessageEvent {
     extendable_event: ExtendableEvent,
-    data: Value,
+    data: StoredValue,
 
     // Each ExtendableMessageEvent has an origin (an origin, a string, or null), initially null.
     #[gc(untraced)]
@@ -79,7 +79,7 @@ pub(crate) enum ExtendableMessageEventOrigin {
 }
 
 pub(crate) struct ExtendableMessageEventFields {
-    pub(crate) data: Value,
+    pub(crate) data: StoredValue,
     pub(crate) origin: ExtendableMessageEventOrigin,
     pub(crate) last_event_id: Utf16String,
     pub(crate) source: Option<ClientOrServiceWorkerOrMessagePort>,
@@ -115,7 +115,7 @@ impl ExtendableMessageEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: ExtendableMessageEventInit<'_>,
     ) -> WebIdlResult<Ref<Self>> {
@@ -139,13 +139,13 @@ impl ExtendableMessageEvent {
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-extendablemessageevent-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn data<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // The data attribute must return the value it was initialized to.
-        Ok(self.data)
+        Ok(self.data.load(cx))
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-extendablemessageevent-origin
-    pub(crate) fn origin(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn origin(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(match &self.origin {
             // 1. If this's origin is an origin, then return the serialization of this's origin.
             ExtendableMessageEventOrigin::Origin(origin) => UsvString::from_utf8(&origin.serialize()),
@@ -166,19 +166,22 @@ impl ExtendableMessageEvent {
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-extendablemessageevent-lasteventid
-    pub(crate) fn last_event_id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn last_event_id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The lastEventId attribute must return the value it was initialized to.
         Ok(self.last_event_id.clone())
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-extendablemessageevent-source
-    pub(crate) fn source(&self, _: &mut CallContext) -> WebIdlResult<Option<ClientOrServiceWorkerOrMessagePort>> {
+    pub(crate) fn source(
+        &self,
+        _: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Option<ClientOrServiceWorkerOrMessagePort>> {
         // The source attribute must return the value it was initialized to.
         Ok(self.source.clone())
     }
 
     // https://w3c.github.io/ServiceWorker/#dom-extendablemessageevent-ports
-    pub(crate) fn ports(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn ports<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // The ports attribute must return the value it was initialized to.
         let ports = self.ports_arrays.get_or_create(cx, || {
             let ports = MarkedVec::with_capacity(cx.vm(), self.ports.len());
@@ -188,6 +191,6 @@ impl ExtendableMessageEvent {
             let array = rooted_sequence_to_js(cx, ports, |port| Ok(Value::from_object(wrap(cx, *port))));
             frozen_array_to_js(cx, array).must().as_object()
         });
-        Ok(Value::from_object(ports))
+        Ok(Value::from_object(ports).to_world_value(cx))
     }
 }

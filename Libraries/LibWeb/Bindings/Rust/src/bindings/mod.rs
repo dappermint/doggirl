@@ -52,13 +52,19 @@ pub(crate) mod services;
 pub(crate) mod setlike;
 pub(crate) mod structured_data;
 pub(crate) mod testing;
-pub(crate) mod world_value;
+pub(crate) mod world;
+pub(crate) mod world_boundary;
+pub(crate) mod world_realms;
+mod world_value;
 pub(crate) mod wrapper;
 
 use ak::Utf16String;
 use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libweb_rust::dom::bindings::{
+    OnMainThreadByContract, pop_element_queue_and_invoke_custom_element_reactions, push_element_queue,
+};
 
-use crate::bindings::services::{web_bindings_pop_element_queue_and_invoke_reactions, web_bindings_push_element_queue};
+use crate::bindings::world::BrandedCallContext;
 use crate::webidl::dom_exception::{self, DOMExceptionFields};
 
 /// Runs the steps of a [CEReactions] construct, https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
@@ -68,9 +74,11 @@ use crate::webidl::dom_exception::{self, DOMExceptionFields};
     allow(dead_code, reason = "only the generated bindings use the function")
 )]
 pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> R) -> R {
-    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
     // SAFETY: The bindings run on the main thread.
-    let reactions_stack = unsafe { web_bindings_push_element_queue() };
+    let cx = unsafe { OnMainThreadByContract::new() };
+
+    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
+    push_element_queue(cx);
 
     // 2. Run the originally-specified steps for this construct, catching any exceptions. If the steps return a value,
     //    let value be the returned value. If they throw an exception, let exception be the thrown exception.
@@ -78,8 +86,7 @@ pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> 
 
     // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
     // 4. Invoke custom element reactions in queue.
-    // SAFETY: The bindings run on the main thread, and the queue is the one this function pushed.
-    unsafe { web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack) };
+    pop_element_queue_and_invoke_custom_element_reactions(cx);
 
     // 5. If an exception exception was thrown by the original steps, rethrow exception.
     // 6. If a value value was returned from the original steps, return value.
@@ -89,7 +96,7 @@ pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> 
 /// What the bindings pass the implementation of an interface: the VM, and the realm that the implementation creates
 /// its results in. For an attribute or an operation, that is the realm of the object it runs on; for a constructor,
 /// the current realm.
-pub(crate) struct CallContext<'vm> {
+pub(in crate::bindings) struct CallContext<'vm> {
     vm: &'vm Vm,
     realm: Gc<Realm>,
 }
@@ -145,13 +152,15 @@ impl Exception {
     /// https://webidl.spec.whatwg.org/#es-exceptions
     pub(crate) fn throw_in_current_realm(self, vm: &Vm) -> Throw {
         let realm = vm.current_realm().expect("a native function runs in a realm");
-        self.throw(&CallContext::new(vm, realm))
+        CallContext::new(vm, realm).with_brand(|cx| self.throw(cx))
     }
 
-    pub(crate) fn throw(self, cx: &CallContext) -> Throw {
+    /// The exception as a completion of the realm of the context. A value that script of another wrapper world threw is
+    /// converted for the world of the realm, as StoredValue::load() converts a value.
+    pub(crate) fn throw(self, cx: &BrandedCallContext<'_>) -> Throw {
         let vm = cx.vm();
         match self {
-            Self::Thrown(throw) => throw,
+            Self::Thrown(throw) => Throw::new(world::value_for_world_of_realm(vm, cx.realm(), throw.value())),
             Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
             Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
             Self::Dom(name, message) => {

@@ -8,8 +8,6 @@
 
 #include <AK/NeverDestroyed.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibUnicode/CharacterTypes.h>
-#include <LibUnicode/Segmenter.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/Invalidation/LanguageInvalidator.h>
@@ -20,11 +18,8 @@
 #include <LibWeb/DOM/SelectionchangeEventDispatching.h>
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/SubtreeInsertionScope.h>
-#include <LibWeb/Editing/EditCommand.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/SpellCheckController.h>
-#include <LibWeb/Editing/WritingSuggestionController.h>
-#include <LibWeb/HTML/Focus.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -34,12 +29,11 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/TextNode.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Selection/CaretNavigation.h>
-#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::HTML {
@@ -153,7 +147,7 @@ bool FormAssociatedElement::show_validation_message()
     auto& anchor = validation_anchor ? *validation_anchor : element;
     if (!anchor.check_visibility({}))
         return false;
-    run_focusing_steps(&anchor);
+    DOM::RustFFI::rust_html_run_focusing_steps(&anchor, nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
     // A focus handler can hide the anchor. Keep the focus decision, and omit the prompt for the hidden field.
     if (!anchor.check_visibility({}))
         return true;
@@ -170,7 +164,8 @@ bool FormAssociatedElement::show_validation_message()
     auto message = Utf16String::adopt_raw(DOM::RustFFI::rust_html_validation_message_to_show(&element));
     if (message.is_empty())
         return false;
-    auto rect = anchor.get_bounding_client_rect();
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&anchor, &rect);
     auto position = navigable->to_page_position(CSSPixelPoint { rect.left(), rect.bottom() });
     document.page().client().page_did_show_validation_message(navigable->local_root()->id(), position, move(message));
     return true;
@@ -209,17 +204,6 @@ void FormAssociatedElement::RareData::visit_edges(GC::Cell::Visitor& visitor)
         [](auto&) { });
 }
 
-void FormAssociatedTextControlElement::set_value_was_last_changed_by_user_edit(bool value)
-{
-    if (value_was_last_changed_by_user_edit() == value)
-        return;
-    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT, value);
-
-    // NB: The minlength and maxlength constraints only apply to a value that a user edit changed last, so this can
-    //     change which validity pseudo-classes match, even when the value itself stays the same.
-    CSS::Invalidation::invalidate_style_after_validity_change(text_control_to_html_element());
-}
-
 // NB: libweb_rust keeps the selection and runs the APIs of the selection, see Rust/src/html/text_control.rs.
 static_assert(to_underlying(SelectionDirection::Forward) == DOM::RustFFI::SELECTION_DIRECTION_FORWARD);
 static_assert(to_underlying(SelectionDirection::Backward) == DOM::RustFFI::SELECTION_DIRECTION_BACKWARD);
@@ -228,10 +212,6 @@ static_assert(to_underlying(TextAffinity::Downstream) == DOM::RustFFI::TEXT_AFFI
 static_assert(to_underlying(SelectionSource::UI) == to_underlying(DOM::RustFFI::SelectionSource::Ui));
 static_assert(to_underlying(SelectionSource::DOM) == to_underlying(DOM::RustFFI::SelectionSource::Dom));
 static_assert(to_underlying(SelectionSource::ValueChange) == to_underlying(DOM::RustFFI::SelectionSource::ValueChange));
-static_assert(to_underlying(Bindings::SelectionMode::Select) == to_underlying(DOM::RustFFI::SelectionMode::Select));
-static_assert(to_underlying(Bindings::SelectionMode::Start) == to_underlying(DOM::RustFFI::SelectionMode::Start));
-static_assert(to_underlying(Bindings::SelectionMode::End) == to_underlying(DOM::RustFFI::SelectionMode::End));
-static_assert(to_underlying(Bindings::SelectionMode::Preserve) == to_underlying(DOM::RustFFI::SelectionMode::Preserve));
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
 Utf16String FormAssociatedTextControlElement::relevant_value() const
@@ -253,17 +233,6 @@ bool FormAssociatedTextControlElement::selection_applies() const
 {
     auto const* input_element = as_if<HTMLInputElement>(text_control_to_html_element());
     return !input_element || input_element->selection_or_range_applies();
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setrangetext
-WebIDL::ExceptionOr<void> FormAssociatedTextControlElement::set_range_text(Utf16View replacement, WebIDL::UnsignedLong start, WebIDL::UnsignedLong end, Bindings::SelectionMode selection_mode, SelectionSource selection_source)
-{
-    // NB: The steps write the new value into the text node that shows it.
-    if (!replacement.is_empty())
-        ensure_text_node();
-    if (!DOM::RustFFI::rust_html_text_control_set_range_text(&text_control_to_html_element(), Utf16String::from_utf16(replacement).into_raw(), start, end, static_cast<DOM::RustFFI::SelectionMode>(selection_mode), static_cast<DOM::RustFFI::SelectionSource>(selection_source)))
-        return WebIDL::IndexSizeError::create("The start argument must be less than or equal to the end argument"_utf16);
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-textarea/input-setselectionrange
@@ -296,7 +265,9 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
     auto& html_element = text_control_to_html_element();
     switch (step) {
     case DOM::RustFFI::TextControlStep::ScrollCursorIntoView:
-        scroll_cursor_into_view();
+        // NB: This flushes the cursor reveal an earlier edit left pending, so it brings the cursor into view around the
+        //     text control too.
+        reveal_cursor_if_pending();
         return;
     case DOM::RustFFI::TextControlStep::SelectionWasChanged:
         if (flag) {
@@ -311,20 +282,22 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
 
         // NB: A selection change ends typing coalescence in the editing history, unless it was
         //     made by the recorded edit itself or by history application.
-        if (auto history = html_element.document().editing_history_if_exists())
-            history->selection_changed();
+        if (html_element.document().has_editing_history())
+            DOM::RustFFI::rust_editing_history_selection_changed(&html_element.document());
 
         selection_was_changed(source);
-        return;
-    case DOM::RustFFI::TextControlStep::EndTypingCoalescence:
-        if (auto history = html_element.document().editing_history_if_exists())
-            history->selection_changed();
         return;
     case DOM::RustFFI::TextControlStep::InvalidateStyleAfterDirectionalityChange:
         CSS::Invalidation::invalidate_style_after_directionality_change(html_element);
         return;
     case DOM::RustFFI::TextControlStep::FocusWithoutScrolling:
         html_element.focus({ .prevent_scroll = true });
+        return;
+    case DOM::RustFFI::TextControlStep::UserInteractedWithWebAuthenticationField:
+        user_interacted_with_web_authentication_field();
+        return;
+    case DOM::RustFFI::TextControlStep::SelectAll:
+        select_all();
         return;
     }
     VERIFY_NOT_REACHED();
@@ -356,12 +329,6 @@ void FormAssociatedTextControlElement::conditional_web_authentication_request_st
         user_interacted_with_web_authentication_field();
 }
 
-void FormAssociatedTextControlElement::user_typed_in_web_authentication_field()
-{
-    if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS))
-        user_interacted_with_web_authentication_field();
-}
-
 Optional<CSSPixels> FormAssociatedTextControlElement::line_move_inline_coordinate() const
 {
     if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE))
@@ -375,172 +342,50 @@ void FormAssociatedTextControlElement::set_line_move_inline_coordinate(Optional<
     m_text_control_core.line_move_inline_coordinate = coordinate.has_value() ? coordinate->raw_value() : 0;
 }
 
+// NB: libweb_rust runs the user edits of the element, see Rust/src/html/text_control_editing.rs.
 void FormAssociatedTextControlElement::handle_insert(Utf16FlyString const& input_type, Utf16View data)
 {
-    auto text_node = ensure_text_node();
-    if (!text_node || !static_cast<FormAssociatedElement&>(text_control_to_html_element()).is_mutable())
-        return;
-
-    // NB: A script can insert text on its own, such as with execCommand(), and that is not the user typing.
-    if (!text_control_to_html_element().document().is_inside_script_edit_on_its_own()) {
-        if (auto* input = as_if<HTMLInputElement>(text_control_to_html_element()))
-            input->user_typed_in_web_authentication_field();
-        else if (auto* textarea = as_if<HTMLTextAreaElement>(text_control_to_html_element()))
-            textarea->user_typed_in_web_authentication_field();
-    }
-
-    Utf16View data_for_insertion = data;
-    Optional<Utf16String> truncated_data_for_insertion;
-
-    if (auto max_length = text_node->max_length(); max_length.has_value()) {
-        auto remaining_length = *max_length - text_node->length_in_utf16_code_units();
-        if (remaining_length < data.length_in_code_units()) {
-            truncated_data_for_insertion = Utf16String::from_utf16(data.substring_view(0, remaining_length));
-            data_for_insertion = truncated_data_for_insertion->utf16_view();
-        }
-    }
-
-    auto selection_start = this->selection_start();
-    auto selection_end = this->selection_end();
-
-    // Record the edit on the document's editing history so the user can undo it. Pastes never
-    // coalesce with typing, like in the editing host path.
-    auto& html_element = text_control_to_html_element();
-    auto category = first_is_one_of(input_type, UIEvents::InputTypes::insertFromPaste, UIEvents::InputTypes::insertReplacementText)
-        ? Editing::UndoStep::Category::Other
-        : Editing::UndoStep::Category::Insertion;
-    auto history = html_element.document().editing_history();
-    history->begin_recording(html_element, category);
-    auto old_value = relevant_value();
-    auto old_text_node_data = text_node->data();
-    auto clamped_start = min(selection_start, old_value.length_in_code_units());
-    auto clamped_end = min(selection_end, old_value.length_in_code_units());
-    auto removed_data = Utf16String::from_utf16(old_value.substring_view(clamped_start, clamped_end - clamped_start));
-
-    {
-        Editing::EditingHistory::ProxyMutationScope proxy_scope { html_element };
-        MUST(set_range_text(data_for_insertion, selection_start, selection_end, Bindings::SelectionMode::End, SelectionSource::ValueChange));
-    }
-
-    if (auto step = history->undo_step_being_recorded(); step) {
-        if (removed_data.utf16_view() != data_for_insertion) {
-            step->add_command(html_element.heap().allocate<Editing::ReplaceDataCommand>(
-                *text_node, clamped_start, removed_data, Utf16String::from_utf16(data_for_insertion)));
-        }
-        if (input_type == UIEvents::InputTypes::insertLineBreak || input_type == UIEvents::InputTypes::insertParagraph)
-            step->set_closes_after_next_merge();
-    }
-    history->end_recording();
-
-    // The input event's data attribute is only set for certain input types according to:
-    // https://w3c.github.io/input-events/#overview
-    Optional<Utf16String> data_for_input_event;
-    if (first_is_one_of(input_type, UIEvents::InputTypes::insertText, UIEvents::InputTypes::insertCompositionText, UIEvents::InputTypes::insertFromPaste, UIEvents::InputTypes::insertReplacementText))
-        data_for_input_event = Utf16String::from_utf16(data_for_insertion);
-
-    // NB: Typing into a control that is at its maximum length changes nothing. A listener for the input event may undo
-    //     the edit, so this checks before it runs.
-    if (!html_element.document().had_user_edits() && text_node->data() != old_text_node_data)
-        html_element.document().did_make_user_edit();
-    did_edit_text_node(input_type, data_for_input_event, old_value);
-    html_element.document().spell_check_controller().did_user_edit(html_element);
-    html_element.document().writing_suggestion_controller().did_user_edit(html_element);
-    reveal_cursor_after_edit();
+    if (data.has_latin1_storage())
+        DOM::RustFFI::rust_html_text_control_handle_insert(&text_control_to_html_element(), input_type.raw_identity(), data.latin1_span().data(), nullptr, data.length_in_code_units());
+    else
+        DOM::RustFFI::rust_html_text_control_handle_insert(&text_control_to_html_element(), input_type.raw_identity(), nullptr, reinterpret_cast<u16 const*>(data.utf16_span().data()), data.length_in_code_units());
 }
 
 GC::Ptr<DOM::StaticRange> FormAssociatedTextControlElement::deletion_target_range(Utf16FlyString const& input_type)
 {
+    size_t start = 0;
+    size_t end = 0;
+    if (!DOM::RustFFI::rust_html_text_control_deletion_target_range(&text_control_to_html_element(), input_type.raw_identity(), &start, &end))
+        return nullptr;
     auto text = form_associated_element_to_text_node();
-    if (!text || !static_cast<FormAssociatedElement&>(text_control_to_html_element()).is_mutable())
-        return nullptr;
-    auto start = min(selection_start(), text->length());
-    auto end = min(selection_end(), text->length());
-    if (start == end) {
-        if (input_type == UIEvents::InputTypes::deleteContentBackward) {
-            start = text->grapheme_segmenter().previous_boundary(start).value_or(start);
-        } else if (input_type == UIEvents::InputTypes::deleteContentForward) {
-            end = text->grapheme_segmenter().next_boundary(end).value_or(end);
-        } else if (input_type == UIEvents::InputTypes::deleteWordBackward) {
-            while (true) {
-                auto boundary = text->word_segmenter().previous_boundary(start);
-                if (!boundary.has_value())
-                    break;
-                auto word = text->data().substring_view(*boundary, start - *boundary);
-                start = *boundary;
-                if (!Unicode::Segmenter::should_continue_beyond_word(word))
-                    break;
-            }
-        } else if (input_type == UIEvents::InputTypes::deleteWordForward) {
-            while (true) {
-                auto boundary = text->word_segmenter().next_boundary(end);
-                if (!boundary.has_value())
-                    break;
-                auto word = text->data().substring_view(end, *boundary - end);
-                end = *boundary;
-                if (!Unicode::Segmenter::should_continue_beyond_word(word))
-                    break;
-            }
-        } else if (input_type == UIEvents::InputTypes::deleteHardLineForward) {
-            auto value = text->data().utf16_view();
-            while (end < text->length() && value.code_unit_at(end) != '\n')
-                ++end;
-            if (start == end && end < text->length())
-                ++end;
-        }
-    }
-    if (start == end)
-        return nullptr;
     return text->heap().allocate<DOM::StaticRange>(*text, start, *text, end);
 }
 
 void FormAssociatedTextControlElement::handle_delete(Utf16FlyString const& input_type, [[maybe_unused]] DispatchInputEvent dispatch_input_event)
 {
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node || !static_cast<FormAssociatedElement&>(text_control_to_html_element()).is_mutable())
-        return;
+    DOM::RustFFI::rust_html_text_control_handle_delete(&text_control_to_html_element(), input_type.raw_identity());
+}
 
-    auto range = deletion_target_range(input_type);
-    if (!range)
-        return;
-    auto selection_start = range->start_offset();
-    auto selection_end = range->end_offset();
-
-    // Record the edit on the document's editing history so the user can undo it. Backward and
-    // forward deletion runs coalesce separately, and cuts never coalesce, like in the editing
-    // host path.
-    auto& html_element = text_control_to_html_element();
-    auto category = Editing::UndoStep::Category::Other;
-    if (input_type == UIEvents::InputTypes::deleteContentBackward)
-        category = Editing::UndoStep::Category::BackwardDeletion;
-    else if (input_type == UIEvents::InputTypes::deleteContentForward)
-        category = Editing::UndoStep::Category::ForwardDeletion;
-    auto history = html_element.document().editing_history();
-    history->begin_recording(html_element, category);
-    auto old_value = relevant_value();
-    auto old_text_node_data = text_node->data();
-    auto clamped_start = min(selection_start, old_value.length_in_code_units());
-    auto clamped_end = min(selection_end, old_value.length_in_code_units());
-    auto removed_data = Utf16String::from_utf16(old_value.substring_view(clamped_start, clamped_end - clamped_start));
-
-    {
-        Editing::EditingHistory::ProxyMutationScope proxy_scope { html_element };
-        MUST(set_range_text({}, selection_start, selection_end, Bindings::SelectionMode::End, SelectionSource::ValueChange));
-    }
-
-    if (auto step = history->undo_step_being_recorded(); step && !removed_data.is_empty()) {
-        step->add_command(html_element.heap().allocate<Editing::ReplaceDataCommand>(
-            *text_node, clamped_start, removed_data, Utf16String {}));
-    }
-    history->end_recording();
-
-    // NB: Deleting at the start or end of a control changes nothing. A listener for the input event may undo the edit,
-    //     so this checks before it runs.
-    if (!html_element.document().had_user_edits() && text_node->data() != old_text_node_data)
+// NB: libweb_rust calls these around the input event of a user edit of the element, see
+//     Rust/src/html/text_control_editing.rs.
+void FormAssociatedTextControlElement::will_fire_user_edit_input_event(DOM::Node* node, bool data_changed)
+{
+    auto& html_element = as<HTMLElement>(*node);
+    if (data_changed)
         html_element.document().did_make_user_edit();
-    did_edit_text_node(input_type, {}, old_value);
-    html_element.document().spell_check_controller().did_user_edit(html_element);
-    html_element.document().writing_suggestion_controller().did_user_edit(html_element);
-    reveal_cursor_after_edit();
+
+    // AD-HOC: Editing the value may change which validity pseudo-classes match.
+    CSS::Invalidation::invalidate_style_after_validity_change(html_element);
+}
+
+void FormAssociatedTextControlElement::did_fire_user_edit_input_event(DOM::Node* node)
+{
+    auto& html_element = as<HTMLElement>(*node);
+    if (auto* text_area = as_if<HTMLTextAreaElement>(html_element))
+        text_area->update_placeholder_visibility();
+
+    Editing::did_user_edit_text_control(html_element);
+    html_element.fast_as<FormAssociatedTextControlElement>()->reveal_cursor_after_edit();
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-stringifier
@@ -557,23 +402,41 @@ void FormAssociatedTextControlElement::collapse_selection_to_offset(size_t posit
     move_selection_end_to(position, affinity, CollapseSelection::Yes);
 }
 
+// NB: libweb_rust moves the selection end, see Rust/src/html/text_control_editing.rs.
 void FormAssociatedTextControlElement::move_selection_end_to(size_t offset, TextAffinity affinity, CollapseSelection collapse)
 {
-    auto& core = m_text_control_core;
-    if (core.selection_end != offset || selection_end_affinity() != affinity || (collapse == CollapseSelection::Yes && core.selection_start != offset))
-        set_line_move_inline_coordinate({});
-    if (collapse == CollapseSelection::Yes)
-        core.selection_start = offset;
-    core.selection_end = offset;
-    core.selection_end_affinity = to_underlying(affinity);
-    if (collapse == CollapseSelection::Yes || core.selection_start == core.selection_end)
-        core.selection_direction = to_underlying(SelectionDirection::None);
-    else
-        core.selection_direction = to_underlying(core.selection_end < core.selection_start ? SelectionDirection::Backward : SelectionDirection::Forward);
+    DOM::RustFFI::rust_html_text_control_move_selection_end_to(&text_control_to_html_element(), offset, affinity == TextAffinity::Downstream, collapse == CollapseSelection::Yes);
+}
 
-    // NB: Caret movement ends typing coalescence in the editing history.
-    if (auto history = text_control_to_html_element().document().editing_history_if_exists())
-        history->selection_changed();
+void FormAssociatedTextControlElement::move_cursor(DOM::RustFFI::TextControlCaretMovement movement, CollapseSelection collapse)
+{
+    if (DOM::RustFFI::rust_html_text_control_move_cursor(&text_control_to_html_element(), movement, collapse == CollapseSelection::Yes))
+        selection_was_changed(SelectionSource::UI);
+}
+
+// INTEROP: Other engines also bring the cursor into view in the scrolling boxes around the text control when the user
+//          edits it, as near as it takes and respecting their scroll padding.
+static void reveal_cursor_in_scrolling_boxes(HTMLElement& element, DOM::Text* text_node, WebIDL::UnsignedLong selection_end)
+{
+    // NB: A control that lost focus during the edit leaves the scrolling boxes to the control that took it.
+    if (!element.is_focused())
+        return;
+    if (!text_node || !text_node->is_connected())
+        return;
+    auto& document = text_node->document();
+    Layout::ForcedReadScope read { document };
+    auto offset = min<WebIDL::UnsignedLong>(selection_end, text_node->length());
+    // OPTIMIZATION: A live range would stay registered with the document until it is garbage collected, and every change
+    //               to the DOM would have to adjust it until then.
+    auto cursor = text_node->heap().allocate<DOM::StaticRange>(*text_node, offset, *text_node, offset);
+    // NB: A cursor on an empty line has no client rect to bring into view, and the text control already shows it.
+    bool cursor_has_rect = false;
+    DOM::RustFFI::rust_dom_range_client_rects(cursor.ptr(), &cursor_has_rect, [](void* has_rect, DOM::RustFFI::ClientRect) {
+        *static_cast<bool*>(has_rect) = true;
+    });
+    if (!cursor_has_rect)
+        return;
+    DOM::scroll_a_target_into_view(read, DOM::ScrollIntoViewTarget { static_cast<DOM::AbstractRange*>(cursor.ptr()) }, DOM::Element::ScrollBehavior::Instant, DOM::Element::ScrollLogicalPosition::Nearest, DOM::Element::ScrollLogicalPosition::Nearest);
 }
 
 void FormAssociatedTextControlElement::reveal_cursor_after_edit()
@@ -585,10 +448,22 @@ void FormAssociatedTextControlElement::reveal_cursor_after_edit()
         return;
     }
     scroll_cursor_into_view();
+    reveal_cursor_in_scrolling_boxes(text_control_to_html_element(), form_associated_element_to_text_node().ptr(), m_text_control_core.selection_end);
 }
 
 void FormAssociatedTextControlElement::reveal_cursor_if_pending()
 {
+    // NB: Only an edit leaves a cursor reveal pending.
+    if (!has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL))
+        return;
+    scroll_cursor_into_view();
+    reveal_cursor_in_scrolling_boxes(text_control_to_html_element(), form_associated_element_to_text_node().ptr(), m_text_control_core.selection_end);
+}
+
+void FormAssociatedTextControlElement::reveal_cursor_in_control_if_pending()
+{
+    // NB: A control losing focus is still the focused area while it does, so it reveals its cursor in itself only and
+    //     leaves the scrolling boxes around it to the control taking focus.
     if (has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_HAS_PENDING_CURSOR_REVEAL))
         scroll_cursor_into_view();
 }
@@ -627,10 +502,8 @@ void FormAssociatedTextControlElement::selection_was_changed(SelectionSource sou
     if (element.document().page().accessibility_interested() && element.is_focused())
         element.document().page().client().page_did_change_accessibility_tree();
 
-    if (auto* controller = element.document().spell_check_controller_if_exists())
-        controller->did_change_selection();
-    if (auto* controller = element.document().writing_suggestion_controller_if_exists())
-        controller->did_change_selection();
+    if (element.document().editing_follows_caret())
+        Editing::queue_editing_tasks(element.document(), DOM::RustFFI::rust_editing_did_change_selection(&element.document()));
 
     // NB: Called during selection change handling, layout may be stale. The render state finds the text's box as it
     //     applies the repaint, so the change reads nothing of it.
@@ -690,20 +563,12 @@ void FormAssociatedTextControlElement::set_selection_focus(GC::Ref<DOM::Node> fo
 
 void FormAssociatedTextControlElement::move_cursor_to_start(CollapseSelection collapse)
 {
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-    move_selection_end_to(0, TextAffinity::Downstream, collapse);
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::Start, collapse);
 }
 
 void FormAssociatedTextControlElement::move_cursor_to_end(CollapseSelection collapse)
 {
-    auto text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-    move_selection_end_to(text_node->length(), TextAffinity::Downstream, collapse);
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::End, collapse);
 }
 
 void FormAssociatedTextControlElement::move_cursor_on_lines(Layout::RustFFI::FfiTextCaretMovement movement, CollapseSelection collapse, CSSPixels page_distance)
@@ -742,28 +607,12 @@ void FormAssociatedTextControlElement::move_cursor_to_end_of_current_line(Collap
 
 void FormAssociatedTextControlElement::move_cursor_to_start_of_paragraph(CollapseSelection collapse)
 {
-    auto text = form_associated_element_to_text_node();
-    if (!text)
-        return;
-    auto value = text->data().utf16_view();
-    auto offset = min(static_cast<size_t>(m_text_control_core.selection_end), value.length_in_code_units());
-    while (offset > 0 && value.code_unit_at(offset - 1) != '\n')
-        --offset;
-    move_selection_end_to(offset, TextAffinity::Downstream, collapse);
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::StartOfParagraph, collapse);
 }
 
 void FormAssociatedTextControlElement::move_cursor_to_end_of_paragraph(CollapseSelection collapse)
 {
-    auto text = form_associated_element_to_text_node();
-    if (!text)
-        return;
-    auto value = text->data().utf16_view();
-    auto offset = min(static_cast<size_t>(m_text_control_core.selection_end), value.length_in_code_units());
-    while (offset < value.length_in_code_units() && value.code_unit_at(offset) != '\n')
-        ++offset;
-    move_selection_end_to(offset, TextAffinity::Downstream, collapse);
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::EndOfParagraph, collapse);
 }
 
 void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, CollapseSelection collapse)
@@ -788,7 +637,7 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
     // NB: Moving the cursor by a page scrolls the text control by the same page, so the cursor keeps its place in the
     //     view. Extending the selection by a page only reveals its end, as any selection change does.
     if (collapse == CollapseSelection::Yes)
-        element.set_scroll_top(element.scroll_top() + (forward ? distance : -distance));
+        DOM::RustFFI::rust_dom_element_set_scroll_position(&element, DOM::RustFFI::LayoutMetric::ScrollTop, DOM::RustFFI::rust_dom_element_layout_metric(&element, DOM::RustFFI::LayoutMetric::ScrollTop) + (forward ? distance : -distance));
 
     move_cursor_on_lines(forward ? Layout::RustFFI::FfiTextCaretMovement::NextPage : Layout::RustFFI::FfiTextCaretMovement::PreviousPage, collapse, distance);
 }
@@ -796,6 +645,18 @@ void FormAssociatedTextControlElement::move_cursor_by_page(bool forward, Collaps
 void FormAssociatedTextControlElement::move_cursor_to_physical_line_boundary(bool left, CollapseSelection collapse)
 {
     move_cursor_on_lines(left ? Layout::RustFFI::FfiTextCaretMovement::LineLeft : Layout::RustFFI::FfiTextCaretMovement::LineRight, collapse);
+}
+
+// One grapheme step in the text. At a soft wrap, the offset has a caret position at the end of the earlier line and at
+// the start of the next, and a step visits both.
+static Optional<DOM::RustFFI::CaretLocation> location_after_character_step(DOM::Text& text, size_t offset, TextAffinity affinity, DOM::RustFFI::SelectionDirection direction)
+{
+    auto& document = text.document();
+    Layout::ForcedReadScope read { document };
+    DOM::RustFFI::CaretLocation location {};
+    if (!DOM::RustFFI::rust_selection_location_after_character_step(&document, document.layout_node_arena().host(), read, &text, offset, affinity == TextAffinity::Downstream, direction, &location))
+        return {};
+    return location;
 }
 
 void FormAssociatedTextControlElement::increment_cursor_position_offset(CollapseSelection collapse)
@@ -808,8 +669,8 @@ void FormAssociatedTextControlElement::increment_cursor_position_offset(Collapse
         collapse_selection_to_offset(max(m_text_control_core.selection_start, m_text_control_core.selection_end));
     }
     // Otherwise, move forward if possible
-    else if (auto new_position = Selection::location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), Selection::SelectionDirection::Forward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->affinity, collapse);
+    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Forward); new_position.has_value()) {
+        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
     }
     selection_was_changed(SelectionSource::UI);
 }
@@ -824,48 +685,20 @@ void FormAssociatedTextControlElement::decrement_cursor_position_offset(Collapse
         collapse_selection_to_offset(min(m_text_control_core.selection_start, m_text_control_core.selection_end));
     }
     // Otherwise, move backward if possible
-    else if (auto new_position = Selection::location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), Selection::SelectionDirection::Backward); new_position.has_value()) {
-        move_selection_end_to(new_position->offset, new_position->affinity, collapse);
+    else if (auto new_position = location_after_character_step(*text_node, m_text_control_core.selection_end, selection_end_affinity(), DOM::RustFFI::SelectionDirection::Backward); new_position.has_value()) {
+        move_selection_end_to(new_position->offset, new_position->downstream ? TextAffinity::Downstream : TextAffinity::Upstream, collapse);
     }
     selection_was_changed(SelectionSource::UI);
 }
 
 void FormAssociatedTextControlElement::increment_cursor_position_to_next_word(CollapseSelection collapse)
 {
-    auto const text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-
-    while (true) {
-        if (auto offset = text_node->word_segmenter().next_boundary(m_text_control_core.selection_end); offset.has_value()) {
-            auto word = text_node->data().substring_view(m_text_control_core.selection_end, *offset - m_text_control_core.selection_end);
-            move_selection_end_to(*offset, TextAffinity::Downstream, collapse);
-            if (Unicode::Segmenter::should_continue_beyond_word(word))
-                continue;
-        }
-        break;
-    }
-
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::NextWord, collapse);
 }
 
 void FormAssociatedTextControlElement::decrement_cursor_position_to_previous_word(CollapseSelection collapse)
 {
-    auto const text_node = form_associated_element_to_text_node();
-    if (!text_node)
-        return;
-
-    while (true) {
-        if (auto offset = text_node->word_segmenter().previous_boundary(m_text_control_core.selection_end); offset.has_value()) {
-            auto word = text_node->data().substring_view(*offset, m_text_control_core.selection_end - *offset);
-            move_selection_end_to(*offset, TextAffinity::Downstream, collapse);
-            if (Unicode::Segmenter::should_continue_beyond_word(word))
-                continue;
-        }
-        break;
-    }
-
-    selection_was_changed(SelectionSource::UI);
+    move_cursor(DOM::RustFFI::TextControlCaretMovement::PreviousWord, collapse);
 }
 
 void FormAssociatedTextControlElement::increment_cursor_position_to_next_line(CollapseSelection collapse)

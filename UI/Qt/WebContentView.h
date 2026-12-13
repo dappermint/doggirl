@@ -160,7 +160,11 @@ public:
     void set_page_dim(qreal);
     // A card that floats over the page, such as the find bar. Qt paints it above the page, so whatever presents the
     // page above Qt's painting steps aside while it shows.
-    void add_floating_surface(QWidget&);
+    enum class FloatingSurfaceStay : u8 {
+        Briefly,
+        UntilDismissed,
+    };
+    void add_floating_surface(QWidget&, FloatingSurfaceStay = FloatingSurfaceStay::Briefly);
     void remove_floating_surface(QWidget&);
     // The address field's suggestions float over the page as such a card does, but outlive the view, as they belong to
     // the window.
@@ -195,6 +199,8 @@ public:
 
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     QAccessibleInterface* accessibility_interface_for_node(i64 node_id);
+    // The node of an interface this view made, if it made that one.
+    Optional<i64> accessibility_node_id_of(QAccessibleInterface const*) const;
 #endif
 
     QPoint map_point_to_global_position(Gfx::IntPoint) const;
@@ -275,6 +281,7 @@ private:
     Array<QWidget*, 4> overlays() const;
     bool is_page_covered_by_overlay() const;
     bool has_floating_surface_over_page() const;
+    bool presents_from_cpu_memory_while_covered() const;
 
 #if !defined(Q_OS_WIN)
     virtual void accessibilityActiveChanged(bool active) override;
@@ -292,6 +299,8 @@ private:
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     void deregister_accessibility_interfaces();
     QHash<i64, AccessibilityInterface*> m_accessibility_elements;
+    QHash<QAccessibleInterface const*, i64> m_accessibility_node_ids;
+    AccessibilityInterface* take_accessibility_interface(i64 node_id);
     i64 m_caret_node_id { -1 };
     int m_caret_offset { -1 };
     friend class WebContentViewAccessible;
@@ -299,6 +308,13 @@ private:
 
     // Takes the steps that follow each tree update: after a change, with the IDs of the nodes it removed.
     void did_update_accessibility_tree(Optional<Vector<i64>> removed_ids);
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    void announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const&, WebView::AccessibilityTreeManager::NodeAfterChange const&,
+        WebView::AccessibilityTreeManager::ParentAfterChange const&);
+    void announce_accessibility_objects_arriving();
+    Vector<i64> m_accessibility_objects_arriving;
+    bool m_accessibility_focus_needs_new_identity { false };
+#endif
 
     OwnPtr<WebView::AccessibilityTreeManager> m_accessibility_manager;
     bool m_posted_initial_accessibility_focus { false };
@@ -325,6 +341,7 @@ private:
 
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
+    u64 m_select_dropdown_closes_queued { 0 };
     QPointer<QMenu> m_context_menu;
 
     PageOverlay* m_crash_overlay { nullptr };
@@ -344,6 +361,7 @@ private:
     struct FloatingSurface {
         QPointer<QWidget> surface;
         QPointer<QObject> watcher;
+        FloatingSurfaceStay stay { FloatingSurfaceStay::Briefly };
     };
     Vector<FloatingSurface> m_floating_surfaces;
     bool m_suggestions_over_page { false };

@@ -71,7 +71,7 @@ pub static NATIVE_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
     is_cacheable_for_absence_of: |_, vm, property_key| {
         *property_key != vm.names.length && *property_key != vm.names.name
     },
-    eligible_for_own_property_enumeration_fast_path: |object| !object.has_lazy_native_length_and_name(),
+    eligible_for_own_property_enumeration_fast_path: Some(|object| !object.has_lazy_native_length_and_name()),
     internal_own_property_keys: NativeFunction::internal_own_property_keys,
     internal_call: Some(NativeFunction::internal_call),
     internal_construct: Some(NativeFunction::internal_construct),

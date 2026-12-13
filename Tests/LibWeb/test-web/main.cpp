@@ -65,6 +65,7 @@ static Vector<ByteString> s_loaded_from_http_server;
 static Vector<ByteString> s_loaded_from_https_server;
 static Vector<ByteString> s_frame_rate_capped;
 static Vector<ByteString> s_loaded_from_insecure_origin;
+static Vector<ByteString> s_loaded_under_shared_domain;
 static HashMap<WebView::ViewImplementation const*, size_t> s_current_test_index_by_view;
 
 struct TestRunContext {
@@ -159,6 +160,8 @@ static ErrorOr<void> load_test_config(StringView test_root_path)
             TRY(add_config_paths(test_root_path, config->keys(group), s_frame_rate_capped));
         } else if (group == "LoadFromInsecureOrigin"sv) {
             TRY(add_config_paths(test_root_path, config->keys(group), s_loaded_from_insecure_origin));
+        } else if (group == "LoadUnderSharedDomain"sv) {
+            TRY(add_config_paths(test_root_path, config->keys(group), s_loaded_under_shared_domain));
         } else {
             warnln("Unknown group '{}' in config {}", group, config_path);
         }
@@ -1078,7 +1081,12 @@ static void run_test(TestWebView& view, TestRunContext& context, size_t test_ind
                 VERIFY(echo_server_port.has_value());
                 auto relative_path = LexicalPath::relative_path(real_path, app.test_root_path);
                 VERIFY(relative_path.has_value());
-                auto hostname = unique_hostname_within(is_loaded_from_insecure_origin ? "test"sv : "localhost"sv, "test-web"sv);
+                // NB: The tests under a shared domain each get a host of their own within it, so that a match pattern can
+                //     name the hosts of all of them, as the manifest of a test extension does. They share their site.
+                auto domain = is_loaded_from_insecure_origin ? "test"sv : "localhost"sv;
+                if (s_loaded_under_shared_domain.contains_slow(test.input_path))
+                    domain = is_loaded_from_insecure_origin ? "shared.test"sv : "shared.localhost"sv;
+                auto hostname = unique_hostname_within(domain, "test-web"sv);
                 url = URL::Parser::basic_parse(ByteString::formatted("{}://{}:{}/static/{}", is_loaded_over_https ? "https"sv : "http"sv, hostname, echo_server_port.value(), relative_path.value())).release_value();
             } else {
                 url = URL::create_with_file_scheme(real_path).release_value();
@@ -1333,19 +1341,26 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     // We need to wait for the initial about:blank load to complete before starting the tests, otherwise we may load the
     // test URL before the about:blank load completes. WebContent currently cannot handle this, and will drop the test URL.
     // Nothing else bounds this wait, so it gets the per-test timeout.
+    // NB: A signal stops the run, as it does once the tests run, which it does by rejecting this promise.
+    s_all_tests_complete = Core::Promise<Empty>::construct();
     bool initial_load_timed_out = false;
     auto initial_load_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(app.per_test_timeout_in_seconds), [&] {
         initial_load_timed_out = true;
     });
     initial_load_timer->start();
     Core::EventLoop::current().spin_until([&]() {
-        return initial_load_tracker.all_ready() || initial_load_timed_out;
+        return initial_load_tracker.all_ready() || initial_load_timed_out || test_run_was_stopped();
     });
     initial_load_timer->stop();
+    if (test_run_was_stopped())
+        return s_all_tests_complete->await().release_error();
     if (!initial_load_tracker.all_ready()) {
         warnln("test-web: {} of {} views did not finish their initial about:blank load within {} seconds", concurrency - initial_load_tracker.ready_count(), concurrency, app.per_test_timeout_in_seconds);
         return Error::from_string_literal("Timed out waiting for the initial about:blank loads");
     }
+    TRY(app.wait_for_test_extensions(test_run_was_stopped));
+    if (test_run_was_stopped())
+        return s_all_tests_complete->await().release_error();
 
     // Initialize view display states (used for idle tracking even when not on TTY)
     s_view_display_states.resize(concurrency);
@@ -1366,7 +1381,6 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
     // Initialize per-view functions (for waking idle views)
     s_view_run_next_test.resize_and_keep_capacity(concurrency);
 
-    s_all_tests_complete = Core::Promise<Empty>::construct();
     auto current_test = 0uz;
 
     Vector<TestCompletion> non_passing_tests;
@@ -1405,6 +1419,7 @@ static ErrorOr<int> run_tests(Core::AnonymousBuffer const& theme, Web::DevicePix
 
             // A test's virtual authenticators live in this process too.
             view->reset_virtual_authenticators();
+            view->reset_extension_test_ui();
 
             // Don't try to reset state if WebContent crashed - it's gone
             if (test_result != TestResult::Crashed) {
@@ -1648,6 +1663,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     TRY(Core::Directory::create(app->results_directory, Core::Directory::CreateDirectories::Yes));
 
     TRY(app->launch_test_fixtures());
+    TRY(app->load_test_extensions());
     TRY(app->create_service_worker_store());
 
     return TestWeb::run_tests(theme, window_size);

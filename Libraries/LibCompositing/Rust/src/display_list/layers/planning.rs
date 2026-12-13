@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Plans the layers of a display list. WebContent's Paint thread plans them and sends the plan to the compositor. The
-//! compositor takes a plan as it is, once the plan passes the checks of its wire form, and never plans.
+//! Plans the layers of a display list for compositor frames and WebContent's display list dumps.
 //!
 //! Placement selects a raster space and composite clips for each scene item. Packing assigns whole runs to
 //! painted layers in each effect group, crossing earlier siblings only when their swept reaches are disjoint.
 
-use super::{LayerStack, LayeredPlan, LayeringObstacles, StackOnWire, WhyListIsOneLayer};
+use super::{LayerStack, LayeredPlan, LayeringObstacles, WhyListIsOneLayer, rect_is_within_coordinate_limit};
+use crate::display_list::commands::{CanvasId, SpatialNodeIndex};
 use crate::display_list::placement::RasterSpace;
 use crate::display_list::storage::DisplayListStorage;
 use crate::visual_context::queries::NestingOfLiveEffects;
@@ -35,17 +35,16 @@ pub use placing::MAXIMUM_ANIMATED_NODES_WITH_LAYERS;
 use placing::place_list;
 use raster_spaces_for_placing::{RasterSpaceAnchorsOfTree, spaces_with_geometries};
 
-/// A plan of the layers of a list: the stack the compositor composites frames from, what of the stack a plan carries
-/// to the compositor, and where the parts of the list are placed among the spaces of the stack, which only the dump,
-/// the overlay of layers and the tests read.
+/// The stack the compositor composites frames from and where the list's contents are placed among its spaces,
+/// which the dump and layers overlay read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedLayers {
     pub stack: LayerStack,
-    pub stack_on_wire: StackOnWire,
     pub placement: ListPlacement,
 }
 
-/// What a plan of the layers of a list reads, all of which WebContent publishes.
+/// What a plan of the layers of a list reads. WebContent publishes all of it but the scrollers in use and the still
+/// canvases, which only the compositor knows.
 pub struct LayerStackInputs<'a> {
     pub list: &'a DisplayListStorage,
     /// The tree as WebContent published it, without the samples of the compositor's animations, with its visual
@@ -57,6 +56,12 @@ pub struct LayerStackInputs<'a> {
     pub scroll_offsets: &'a [FloatPoint],
     /// The viewport in device pixels.
     pub viewport_rect: IntRect,
+    /// The scroll nodes besides the document's that are being scrolled or are about to be, in the order of their
+    /// indices. The content of each gets layers that follow it, and the plan holds wherever they are scrolled to.
+    pub scrollers_in_use: &'a [SpatialNodeIndex],
+    /// The canvases that get no layers of their own, as they have shown the same content for a while, in the order of
+    /// their IDs.
+    pub still_canvases: &'a [CanvasId],
 }
 
 // An animation of the opacity or filter of the root isolation effect makes it more than a plain group at some sample.
@@ -81,6 +86,9 @@ fn why_list_cannot_be_layered(inputs: &LayerStackInputs<'_>) -> Option<WhyListIs
     if inputs.viewport_rect.is_empty() {
         return Some(WhyListIsOneLayer::EmptyViewport);
     }
+    if !rect_is_within_coordinate_limit(inputs.viewport_rect) {
+        return Some(WhyListIsOneLayer::ViewportIsPastCoordinateLimit);
+    }
     if inputs.list.run_count() == 0 {
         return Some(WhyListIsOneLayer::EmptyDisplayList);
     }
@@ -93,48 +101,20 @@ fn why_list_cannot_be_layered(inputs: &LayerStackInputs<'_>) -> Option<WhyListIs
 /// Works out the layers of a list from where `place_list` placed its parts among `spaces`, whose extents are not filled
 /// in.
 ///
-/// A plan of more nodes or run spans than the compositor decodes, or of composited effects nested deeper than
+/// A plan with too many compositing nodes or run spans, or effects nested deeper than
 /// `MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS`, gives the list one layer. Within those limits no layer that an effect the
 /// compositor composites or a canvas, video or nested context needs is given up, as that would draw the list wrong,
 /// and a layer holds tiles only where its content reaches, which the pool of tiles gives back.
-///
-/// A plan of more layers that fails the checks the compositor runs on a plan it receives is a bug of the planner. A
-/// build with debug assertions panics on it, and other builds give the list one layer.
 fn build_layer_stack(
     inputs: &LayerStackInputs<'_>,
     placement: ListPlacement,
     plan: Result<LayeredPlan, WhyListIsOneLayer>,
     spaces: Vec<RasterSpace>,
     layering_obstacles: LayeringObstacles,
-    nesting_of_live_effects: &NestingOfLiveEffects<'_>,
 ) -> PlannedLayers {
-    let stack_of_plan = plan.and_then(|plan| {
-        let stack_on_wire = StackOnWire::Layered(plan.clone());
-        LayerStack::of_plan_passing_checks(
-            plan,
-            spaces,
-            inputs.list,
-            inputs.tree,
-            inputs.viewport_rect,
-            layering_obstacles,
-            nesting_of_live_effects,
-        )
-        .map(|stack| (stack, stack_on_wire))
-        .map_err(|why_plan_fails_checks| {
-            debug_assert!(
-                false,
-                "the compositor refuses a plan of layers the planner made: {why_plan_fails_checks}"
-            );
-            ak::warnln!(
-                "WebContent: Sending one layer, as the compositor refuses the plan of layers: {why_plan_fails_checks}"
-            );
-            WhyListIsOneLayer::PlanFailsChecksOfCompositor
-        })
-    });
-    match stack_of_plan {
-        Ok((stack, stack_on_wire)) => PlannedLayers {
-            stack,
-            stack_on_wire,
+    match plan {
+        Ok(plan) => PlannedLayers {
+            stack: LayerStack::of_layered_plan(plan, spaces, inputs.tree, layering_obstacles),
             placement,
         },
         Err(why_list_is_one_layer) => one_layer(inputs, why_list_is_one_layer, layering_obstacles, placement),
@@ -151,11 +131,10 @@ fn one_layer(
     PlannedLayers {
         stack: LayerStack::one_layer_replaying_whole_list(
             inputs.viewport_rect,
-            inputs.list.whole_span(),
+            inputs.list.run_count(),
             Some(why_list_is_one_layer),
             layering_obstacles,
         ),
-        stack_on_wire: StackOnWire::OneLayer(why_list_is_one_layer),
         placement,
     }
 }
@@ -169,24 +148,24 @@ fn scroll_offsets_layer_plans_read(
         .iter()
         .enumerate()
         .map(|(node_index, &scroll_offset)| {
-            if leaves_out_scroll_offset_of_node
-                .get(node_index)
-                .copied()
-                .unwrap_or(false)
-            {
-                FloatPoint::default()
-            } else {
-                scroll_offset
-            }
+            scroll_offset_a_plan_reads(scroll_offset, leaves_out_scroll_offset_of_node, node_index)
         })
         .collect()
 }
 
+fn scroll_offset_a_plan_reads(offset: FloatPoint, leaves_out: &[bool], node_index: usize) -> FloatPoint {
+    if leaves_out.get(node_index).copied().unwrap_or(false) {
+        FloatPoint::default()
+    } else {
+        offset
+    }
+}
+
 /// Plans the layers of a list, and gives the stack with where it placed the parts of the list. The plan holds for every
-/// sample of the compositor's animations and wherever the compositor scrolls the nodes it scrolls. Where the window
-/// server can show the media of the stack is left to be worked out for each frame.
+/// sample of the compositor's animations and wherever the document and the scrollers in use are scrolled to. Where the
+/// window server can show the media of the stack is left to be worked out for each frame.
 pub fn plan_layer_stack(inputs: &LayerStackInputs<'_>) -> PlannedLayers {
-    let anchors_of_tree = RasterSpaceAnchorsOfTree::of(inputs.tree);
+    let anchors_of_tree = RasterSpaceAnchorsOfTree::of(inputs.tree, inputs.scrollers_in_use.into());
     let scroll_offsets_read =
         scroll_offsets_layer_plans_read(inputs.scroll_offsets, &anchors_of_tree.leaves_out_scroll_offset_of_node);
     plan_layer_stack_at_anchors(
@@ -198,7 +177,7 @@ pub fn plan_layer_stack(inputs: &LayerStackInputs<'_>) -> PlannedLayers {
     )
 }
 
-// `anchors_of_tree` are those of `inputs.tree`, and `inputs.scroll_offsets` hold zero for each node whose offset
+// `anchors_of_tree` are those of `inputs.tree` with `inputs.scrollers_in_use`, and `inputs.scroll_offsets` hold zero for each node whose offset
 // `RasterSpaceAnchorsOfTree::leaves_out_scroll_offset_of_node` names.
 fn plan_layer_stack_at_anchors(
     inputs: &LayerStackInputs<'_>,
@@ -217,49 +196,49 @@ fn plan_layer_stack_at_anchors(
     );
     let spaces_of_stack = spaces.spaces().to_vec();
     let (placement, plan) = place_list(inputs, spaces, &geometries, &nesting_of_live_effects);
-    build_layer_stack(
-        inputs,
-        placement,
-        plan,
-        spaces_of_stack,
-        layering_obstacles,
-        &nesting_of_live_effects,
-    )
+    build_layer_stack(inputs, placement, plan, spaces_of_stack, layering_obstacles)
 }
 
-/// What a plan of the layers of a list is made from, all of which WebContent publishes: the list, the tree, the viewport
-/// rect, and of the scroll offsets, those the plan reads. A plan made from inputs holds for others that plan alike.
+/// What a plan of the layers of a list is made from: the list, the tree, the viewport rect, and of the scroll offsets,
+/// those the plan reads, all of which WebContent publishes, and the scrollers in use and the canvases of the list that
+/// are still, which the compositor tells. A plan made from inputs holds for others that plan alike.
 pub struct InputsOfLayerPlan {
     list: Arc<DisplayListStorage>,
     tree: Arc<VisualContextTree>,
     viewport_rect: IntRect,
     anchors_of_tree: Arc<RasterSpaceAnchorsOfTree>,
     scroll_offsets_plan_reads: Vec<FloatPoint>,
+    still_canvases: Arc<[CanvasId]>,
 }
 
 impl InputsOfLayerPlan {
+    /// `scrollers_in_use` are in the order of their indices.
     pub fn new(
         list: Arc<DisplayListStorage>,
         tree: Arc<VisualContextTree>,
+        scrollers_in_use: Arc<[SpatialNodeIndex]>,
         scroll_offsets: &[FloatPoint],
         viewport_rect: IntRect,
     ) -> Self {
-        Self::new_after(None, list, tree, scroll_offsets, viewport_rect)
+        Self::new_after(None, list, tree, scrollers_in_use, scroll_offsets, viewport_rect)
     }
 
-    /// As `new`, but where `earlier` inputs were made for the same tree, what plans work out of the tree alone comes
-    /// from them.
+    /// As `new`, but where `earlier` inputs were made for the same tree with the same scrollers in use, what plans
+    /// work out of those alone comes from them.
     pub fn new_after(
         earlier: Option<&Self>,
         list: Arc<DisplayListStorage>,
         tree: Arc<VisualContextTree>,
+        scrollers_in_use: Arc<[SpatialNodeIndex]>,
         scroll_offsets: &[FloatPoint],
         viewport_rect: IntRect,
     ) -> Self {
         let tree = VisualContextTree::tree_of_layer_plans_for(&tree, earlier.map(|earlier| &earlier.tree));
         let anchors_of_tree = match earlier {
-            Some(earlier) if Arc::ptr_eq(&earlier.tree, &tree) => earlier.anchors_of_tree.clone(),
-            _ => Arc::new(RasterSpaceAnchorsOfTree::of(&tree)),
+            Some(earlier) if Arc::ptr_eq(&earlier.tree, &tree) && *earlier.scrollers_in_use() == scrollers_in_use => {
+                earlier.anchors_of_tree.clone()
+            }
+            _ => Arc::new(RasterSpaceAnchorsOfTree::of(&tree, scrollers_in_use)),
         };
         Self {
             scroll_offsets_plan_reads: scroll_offsets_layer_plans_read(
@@ -270,26 +249,65 @@ impl InputsOfLayerPlan {
             tree,
             viewport_rect,
             anchors_of_tree,
+            still_canvases: Arc::default(),
         }
     }
 
-    /// The inputs of the same list and tree under other scroll offsets and another viewport rect.
-    pub fn with_scroll_offsets_and_viewport_rect(&self, scroll_offsets: &[FloatPoint], viewport_rect: IntRect) -> Self {
-        Self::new_after(
-            Some(self),
-            self.list.clone(),
-            self.tree.clone(),
-            scroll_offsets,
-            viewport_rect,
-        )
+    pub fn with_still_canvases(mut self, still_canvases: Arc<[CanvasId]>) -> Self {
+        debug_assert!(
+            still_canvases.is_sorted(),
+            "still canvases are in the order of their IDs"
+        );
+        self.still_canvases = still_canvases;
+        self
+    }
+
+    pub fn still_canvases(&self) -> &Arc<[CanvasId]> {
+        &self.still_canvases
+    }
+
+    pub fn scrollers_in_use(&self) -> &Arc<[SpatialNodeIndex]> {
+        &self.anchors_of_tree.scrollers_in_use
     }
 
     pub fn viewport_rect(&self) -> IntRect {
         self.viewport_rect
     }
 
+    pub fn tree(&self) -> &Arc<VisualContextTree> {
+        &self.tree
+    }
+
+    pub fn list(&self) -> &Arc<DisplayListStorage> {
+        &self.list
+    }
+
+    /// The nodes whose scroll offsets affect the plan, in tree index order.
+    pub fn nodes_whose_scroll_offset_plan_reads(&self) -> impl Iterator<Item = u32> {
+        self.anchors_of_tree
+            .leaves_out_scroll_offset_of_node
+            .iter()
+            .enumerate()
+            .filter(|&(_, &leaves_out)| !leaves_out)
+            .map(|(index, _)| index as u32)
+    }
+
+    /// Compares the offsets a plan would read without allocating another input snapshot.
+    pub fn reads_same_offsets(&self, scroll_offsets: &[FloatPoint]) -> bool {
+        let leaves_out = &self.anchors_of_tree.leaves_out_scroll_offset_of_node;
+        (0..self.scroll_offsets_plan_reads.len().max(scroll_offsets.len())).all(|node_index| {
+            let offset = scroll_offsets.get(node_index).copied().unwrap_or_default();
+            self.scroll_offsets_plan_reads
+                .get(node_index)
+                .copied()
+                .unwrap_or_default()
+                == scroll_offset_a_plan_reads(offset, leaves_out, node_index)
+        })
+    }
+
     /// Whether a plan made from these inputs is the plan of `other`: the lists hold the same chunks in the same order,
-    /// the trees have the same content, the viewport rects are the same, and the plan reads the same scroll offsets.
+    /// the trees have the same content, the viewport rects are the same, the plan reads the same scroll offsets, the
+    /// same scrollers are in use, and the same canvases are still.
     pub fn plan_alike_as(&self, other: &Self) -> bool {
         // A list of scroll offsets leaves out the zero offsets of the nodes past its end.
         let offset_at =
@@ -299,6 +317,8 @@ impl InputsOfLayerPlan {
             .len()
             .max(other.scroll_offsets_plan_reads.len());
         self.viewport_rect == other.viewport_rect
+            && (Arc::ptr_eq(&self.still_canvases, &other.still_canvases) || self.still_canvases == other.still_canvases)
+            && self.scrollers_in_use() == other.scrollers_in_use()
             && (0..node_count).all(|node_index| {
                 offset_at(&self.scroll_offsets_plan_reads, node_index)
                     == offset_at(&other.scroll_offsets_plan_reads, node_index)
@@ -315,129 +335,10 @@ impl InputsOfLayerPlan {
                 tree: &self.tree,
                 scroll_offsets: &self.scroll_offsets_plan_reads,
                 viewport_rect: self.viewport_rect,
+                scrollers_in_use: self.scrollers_in_use(),
+                still_canvases: &self.still_canvases,
             },
             &self.anchors_of_tree,
         )
-    }
-
-    /// Produces the wire representation and layer-overlay notes of this plan, using a direct single-band
-    /// fast path when no scrollers, sticky/animated nodes, layer-pushing effects, blending, or live media exist.
-    pub fn plan_for_wire(&self) -> (StackOnWire, Vec<String>) {
-        if let Some(fast) = self.try_plan_single_viewport_band_for_wire() {
-            return fast;
-        }
-        let planned = self.plan();
-        let note_lines = planned.note_lines_for_layers_overlay();
-        (planned.stack_on_wire, note_lines)
-    }
-
-    fn try_plan_single_viewport_band_for_wire(&self) -> Option<(StackOnWire, Vec<String>)> {
-        let layer_inputs = LayerStackInputs {
-            list: &self.list,
-            tree: &self.tree,
-            scroll_offsets: &self.scroll_offsets_plan_reads,
-            viewport_rect: self.viewport_rect,
-        };
-        if why_list_cannot_be_layered(&layer_inputs).is_some()
-            || !super::wire::compositor_takes_plans_within(self.viewport_rect)
-            || !self.anchors_of_tree.anchors.is_empty()
-            || self
-                .anchors_of_tree
-                .spatial_node_moves_on_its_own()
-                .iter()
-                .any(|&moves| moves)
-            || LayeringObstacles::of(&self.tree).sorts_planes_by_depth
-            || !self.tree.visual_animations().is_empty()
-        {
-            return None;
-        }
-        if self.tree.effect_nodes.iter().enumerate().any(|(index, node)| {
-            let effect = crate::display_list::commands::EffectNodeIndex(index as u32);
-            if self.tree.root_isolation_effect == Some(effect) {
-                matches!(
-                    &node.data,
-                    crate::visual_context::EffectNodeData::Mask(_)
-                        | crate::visual_context::EffectNodeData::Effects(crate::visual_context::EffectsData {
-                            filter: Some(_),
-                            ..
-                        })
-                        | crate::visual_context::EffectNodeData::Effects(crate::visual_context::EffectsData {
-                            backdrop_filter: Some(_),
-                            ..
-                        })
-                )
-            } else {
-                node.data.pushes_layer()
-            }
-        }) {
-            return None;
-        }
-        let planning_records = self.list.planning_records();
-        if planning_records
-            .live_content_records
-            .iter()
-            .any(|record| !matches!(record.content, crate::display_list::summary::LiveContent::ImageFrame(_)))
-        {
-            return None;
-        }
-
-        let spaces = crate::display_list::placement::RasterSpaces::of_spaces(
-            &self.tree,
-            vec![RasterSpace::of_viewport(self.viewport_rect)],
-        );
-        let what_every_space_of_tree_shares = crate::display_list::placement::WhatEverySpaceOfTreeShares::of(&self.tree);
-        let geometry = crate::display_list::placement::RasterSpaceGeometry::new(
-            &self.tree,
-            &spaces,
-            crate::display_list::placement::RasterSpaceIndex::VIEWPORT,
-            &self.scroll_offsets_plan_reads,
-            libgfx_rust::FloatMatrix4x4::identity(),
-            &what_every_space_of_tree_shares,
-        );
-        let mut reach = IntRect::default();
-        let mut record_spans: Vec<crate::display_list::storage::ListSpan> = Vec::new();
-        let root_isolation_effect = self.tree.root_isolation_effect;
-        let mut root_entry_state: u8 = 0;
-        for (chunk_index, chunk) in self.list.chunks().iter().enumerate() {
-            let chunk_index = crate::display_list::storage::ChunkIndexInList(chunk_index as u32);
-            for run in chunk.runs() {
-                if let Some(root) = root_isolation_effect {
-                    let in_root = run.context.effect == root
-                        || (!run.context.effect.is_none()
-                            && self.tree.effect_chain_from(run.context.effect).any(|e| e == root));
-                    if in_root {
-                        if root_entry_state == 2 {
-                            return None;
-                        }
-                        root_entry_state = 1;
-                    } else if root_entry_state == 1 {
-                        root_entry_state = 2;
-                    }
-                }
-                if run.ink_bounds.is_empty() {
-                    continue;
-                }
-                let run_reach = geometry
-                    .reach_of_content_without_filters_or_masks(run.ink_bounds.to_float(), run.context)
-                    .part_of(self.viewport_rect);
-                if run_reach.is_empty() {
-                    continue;
-                }
-                reach = reach.united(run_reach);
-                let run_span = crate::display_list::storage::ListSpan {
-                    begin: crate::display_list::storage::ListPosition::new(chunk_index, run.offset),
-                    end: crate::display_list::storage::ListPosition::new(chunk_index, run.offset + run.size),
-                };
-                match record_spans.last_mut() {
-                    Some(last) if last.end == run_span.begin => last.end = run_span.end,
-                    _ => record_spans.push(run_span),
-                }
-            }
-        }
-        let plan = super::LayeredPlan::single_viewport_band(record_spans, reach);
-        if super::wire::plan_holds_more_than_compositor_decodes(&plan) {
-            return None;
-        }
-        Some((StackOnWire::Layered(plan), Vec::new()))
     }
 }

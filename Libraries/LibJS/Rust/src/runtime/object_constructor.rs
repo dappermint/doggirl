@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::ControlFlow;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -26,7 +24,9 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::get_iterator_values;
 use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::object::{IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions};
+use crate::runtime::object::{
+    CopyPropertiesWith, IndexedStorageKind, IntegrityLevel, PropertyKind, ShouldThrowExceptions,
+};
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_descriptor::{from_property_descriptor, to_property_descriptor};
 use crate::runtime::property_key::PropertyKey;
@@ -34,6 +34,7 @@ use crate::runtime::realm::Realm;
 use crate::runtime::shape::{ASSIGN_PLAN_MAX_PROPERTIES, AssignPlan};
 use crate::runtime::value::same_value;
 use crate::utf16::utf16_formatted;
+use core::ops::ControlFlow;
 
 /// %Object.is%, which JIT code inlines with a runtime helper fallback.
 pub(crate) static IS_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectConstructor::is);
@@ -209,16 +210,19 @@ impl ObjectConstructor {
             // i. Let from be ! ToObject(nextSource).
             let from = next_source.to_object(vm).must();
 
-            // OPTIMIZATION: Setting the properties of an ordinary source on an empty target that has no setters or
-            //               read-only properties in the way gives it a copy of them, which can be made directly.
-            if to != from && to.assign_properties_to_new_object(vm, &from) {
+            // OPTIMIZATION: A new ordinary object takes a copy of the properties of an ordinary source directly.
+            if to != from
+                && (to.copy_properties_to_new_object(vm, &from, CopyPropertiesWith::Set)
+                    || try_assign_from_shape(vm, &to, &from))
+            {
                 continue;
             }
 
-            // OPTIMIZATION: Snapshot named property keys and offsets without converting keys to JS strings.
-            // Read current values directly while the source shape is unchanged. Getters and target setters
-            // can mutate the source, so retain every original key and recheck the shape before each read.
-            if try_assign_from_shape(vm, &to, &from)? {
+            // OPTIMIZATION: The properties of an ordinary source are read from its shape and its storage.
+            if from.indexed_storage_kind() == IndexedStorageKind::None
+                && from.own_named_properties_are_those_of_its_shape()
+            {
+                to.copy_named_properties_of(vm, &from, CopyPropertiesWith::Set, |_| false)?;
                 continue;
             }
 
@@ -587,14 +591,8 @@ impl ObjectConstructor {
         let object = vm.argument(0).to_object(vm)?;
 
         // 2. Let keyList be ? EnumerableOwnProperties(obj, key).
-        // OPTIMIZATION: The enumerable own keys of an object whose own keys are those of its shape are the enumerable
-        //               string keys of the shape, which the shape caches as a contiguous slice of string values.
-        if object.own_property_keys_are_those_of_its_shape() {
-            let array = Array::create_empty(vm, realm);
-            object
-                .shape()
-                .with_own_enumerable_string_keys(vm, |keys, _| array.set_indexed_property_elements(keys));
-            return Ok(Value::from_object(array));
+        if let Some(keys) = try_keys_from_shape(vm, realm, object) {
+            return Ok(keys);
         }
         let name_list = object.enumerable_own_property_names(vm, PropertyKind::Key)?;
 
@@ -832,260 +830,43 @@ fn get_own_property_keys(
     Ok(name_list)
 }
 
-fn source_eligible_for_shape_assign(source: &Object) -> bool {
-    source.eligible_for_own_property_enumeration_fast_path()
-        && !source.has_intrinsic_accessors()
-        && !source.may_interfere_with_indexed_property_access()
-        && !source.has_parameter_map()
-        && !source.is_ecmascript_function_object()
-        && source.indexed_storage_kind() == IndexedStorageKind::None
-        && !source.shape().is_dictionary()
-}
-
-/// Applies `plan` from `source` onto `target` if no copied source slot or overwritten target slot holds an accessor.
-/// Returns `true` if applied, or `false` having performed no mutations.
-#[inline]
-fn try_apply_assign_plan(
-    vm: &Vm,
-    target: &Object,
-    source: &Object,
-    target_shape: crate::layout::cell::Gc<crate::runtime::shape::Shape>,
-    plan: &AssignPlan,
-) -> bool {
-    let Some(result_shape) = plan.result_shape else {
-        return false;
-    };
-    let adds_properties = result_shape != target_shape;
-    if adds_properties {
-        if target_shape.is_non_extensible()
-            || target.requires_slow_add_own_property()
-            || result_shape.has_watched_slots()
-            || result_shape.is_prototype_shape()
-        {
-            return false;
-        }
-        if target_shape.prototype().is_some()
-            && !plan.prototype_validity.is_some_and(|validity| validity.is_valid())
-        {
-            return false;
-        }
-    }
-    let count = plan.copy_count as usize;
-    if !plan.source_all_writable {
-        for &(src_off, _) in &plan.copies[..count] {
-            if source.get_direct(u32::from(src_off)).is_accessor() {
-                return false;
-            }
-        }
-    }
-    if adds_properties {
-        target.prepare_for_shape_transition(result_shape.property_count());
-        target_shape.mark_unstable(vm);
-    }
-    for &(src_off, dst_off) in &plan.copies[..count] {
-        target.write_direct_from_assign(u32::from(dst_off), source.get_direct(u32::from(src_off)));
-    }
-    if adds_properties {
-        target.finish_shape_transition(result_shape);
-    }
-    true
-}
-
-/// Fast `Object.assign(target, src1, src2, src3)` helper for JIT code. Runs no JS code and allocates no GC cells;
-/// returns `None` having done nothing observable if any source needs the slow path or misses shape caches.
-pub(crate) fn object_assign_running_no_code(
-    vm: &Vm,
-    target_val: Value,
-    src1: Value,
-    src2: Value,
-    src3: Value,
-) -> Option<Value> {
-    if !target_val.is_object() {
+/// Returns a fresh array of enumerable string keys when the shape supplies all own keys.
+/// This path can also run without a native frame in JIT code since it never calls user code.
+pub(crate) fn try_keys_from_shape(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) -> Option<Value> {
+    if !object.own_property_keys_are_those_of_its_shape() {
         return None;
     }
-    let target = target_val.as_object();
-    let realm = vm.current_realm()?;
-    let initial_shape = target.shape();
-    if !target.has_ordinary_named_property_lookup_and_set()
-        || target.has_intrinsic_accessors()
-        || initial_shape.is_dictionary()
-        || initial_shape.has_watched_slots()
-        || initial_shape.is_prototype_shape()
-        || target.has_global_object_flag()
-        || initial_shape.realm() != realm
-    {
-        return None;
-    }
-
-    let raw_sources = [src1, src2, src3];
-    let mut sources: [Option<Gc<Object>>; 3] = [None; 3];
-    let mut source_count = 0usize;
-    for src in raw_sources {
-        if src.is_nullish() {
-            continue;
-        }
-        if !src.is_object() {
-            return None;
-        }
-        let source = src.as_object();
-        if source == target || !source_eligible_for_shape_assign(&source) {
-            return None;
-        }
-        if source.shape().property_count() == 0 {
-            continue;
-        }
-        sources[source_count] = Some(source);
-        source_count += 1;
-    }
-    if source_count == 0 {
-        return Some(target_val);
-    }
-
-    #[derive(Clone, Copy)]
-    enum Step {
-        Identical { source: Gc<Object>, count: usize },
-        Plan { source: Gc<Object>, plan_index: usize },
-    }
-
-    let new_object_shape = realm.new_object_shape();
-    let obj_proto = new_object_shape.prototype();
-    let obj_proto_validity = obj_proto.and_then(|proto| proto.shape().prototype_chain_validity());
-    let target_can_use_identical = target.indexed_storage_kind() == IndexedStorageKind::None
-        && target.eligible_for_own_property_enumeration_fast_path()
-        && !target.may_interfere_with_indexed_property_access()
-        && !target.requires_slow_add_own_property();
-    let mut plan_entries: Option<core::cell::Ref<'_, [AssignPlan]>> = None;
-
-    let mut steps: [Option<Step>; 3] = [None; 3];
-    let mut cur_shape = initial_shape;
-
-    for (step_idx, source_slot) in sources[..source_count].iter().enumerate() {
-        let source = source_slot.expect("source slot is populated");
-        let source_shape = source.shape();
-
-        // First try the identical-layout fast copy when the target is still an empty new object.
-        if cur_shape == new_object_shape
-            && target_can_use_identical
-            && source_shape.realm() == realm
-            && let Some(proto) = obj_proto
-            && let Some(proto_validity) = obj_proto_validity
-            && let Some(assign_copy) = source_shape.cached_assign_copy()
-            && assign_copy.identical_layout
-            && assign_copy.prototype_validity == proto_validity
-            && proto_validity.is_valid()
-            && assign_copy.copy_shape.prototype() == Some(proto)
-            && !assign_copy.copy_shape.has_watched_slots()
-            && !assign_copy.copy_shape.is_prototype_shape()
-        {
-            let count = source_shape.property_count() as usize;
-            if !assign_copy.all_writable
-                && source
-                    .named_properties_prefix(count)
-                    .iter()
-                    .any(|value| value.is_accessor())
-            {
-                return None;
-            }
-            steps[step_idx] = Some(Step::Identical { source, count });
-            cur_shape = assign_copy.copy_shape;
-            continue;
-        }
-
-        // Otherwise consult the VM's cached (cur_shape, source_shape) AssignPlan by index without copying it.
-        let entries = plan_entries.get_or_insert_with(|| vm.assign_plan_cache().borrow_entries());
-        let plan_index = crate::runtime::shape::AssignPlanCache::find_index(entries, cur_shape, source_shape)?;
-        let plan = &entries[plan_index];
-        let result_shape = plan.result_shape?;
-        if result_shape != cur_shape {
-            if initial_shape.is_non_extensible()
-                || target.requires_slow_add_own_property()
-                || result_shape.has_watched_slots()
-                || result_shape.is_prototype_shape()
-            {
-                return None;
-            }
-            if cur_shape.prototype().is_some()
-                && !plan.prototype_validity.is_some_and(|validity| validity.is_valid())
-            {
-                return None;
-            }
-        }
-        let count = plan.copy_count as usize;
-        if !plan.source_all_writable {
-            let src_ptr = source.named_properties_ptr();
-            for &(src_off, _) in &plan.copies[..count] {
-                // SAFETY: `src_off` is a valid own property offset of `source_shape`.
-                if unsafe { *src_ptr.add(usize::from(src_off)) }.is_accessor() {
-                    return None;
-                }
-            }
-        }
-        steps[step_idx] = Some(Step::Plan { source, plan_index });
-        cur_shape = result_shape;
-    }
-
-    // All steps validated with zero mutations and zero GC allocations. Apply in a single batch.
-    if cur_shape != initial_shape {
-        target.prepare_for_shape_transition(cur_shape.property_count());
-        initial_shape.mark_unstable(vm);
-    }
-    let dst_ptr = target.named_properties_ptr();
-    for step in steps[..source_count].iter().flatten() {
-        match *step {
-            Step::Identical { source, count } => {
-                // SAFETY: `prepare_for_shape_transition` ensured capacity >= `count`, `source != target`,
-                //         and `count <= source.named_storage_capacity()`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(source.named_properties_ptr(), dst_ptr, count);
-                }
-            }
-            Step::Plan { source, plan_index } => {
-                let plan = &plan_entries.as_deref().expect("plan entries borrowed for Plan step")[plan_index];
-                let src_ptr = source.named_properties_ptr();
-                for &(src_off, dst_off) in &plan.copies[..plan.copy_count as usize] {
-                    // SAFETY: `prepare_for_shape_transition` ensured target capacity >= `cur_shape.property_count()`,
-                    //         `src_off` and `dst_off` are validated own offsets, and `target` is unwatched non-global.
-                    unsafe {
-                        *dst_ptr.add(usize::from(dst_off)) = *src_ptr.add(usize::from(src_off));
-                    }
-                }
-            }
-        }
-    }
-    if cur_shape != initial_shape {
-        target.finish_shape_transition(cur_shape);
-    }
-    Some(target_val)
+    let array = Array::create(vm, realm, 0, None).must();
+    object
+        .shape()
+        .with_own_enumerable_string_keys(vm, |enumerable_keys, _| {
+            array.set_indexed_property_elements(enumerable_keys);
+        });
+    Some(Value::from_object(array))
 }
 
-fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowCompletionOr<bool> {
+fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> bool {
     let source_shape = source.shape();
     if !source_eligible_for_shape_assign(source) {
-        return Ok(false);
+        return false;
     }
 
     let source_property_count = source_shape.property_count();
     if source_property_count == 0 {
-        return Ok(true);
+        return true;
     }
 
     let target_shape = target.shape();
-    let target_ordinary_unwatched = target.has_ordinary_named_property_lookup_and_set()
-        && !target.has_intrinsic_accessors()
-        && !target_shape.has_watched_slots()
-        && !target_shape.is_prototype_shape()
-        && !target.has_global_object_flag();
-
     // OPTIMIZATION: Consult or build a cached `(target_shape, source_shape) -> AssignPlan` that handles both
     //               overwriting existing writable own properties and appending new default data properties in one
     //               shape transition, without allocating a MarkedVec or repeating Shape::lookup calls.
-    if target_ordinary_unwatched && !target_shape.is_dictionary() {
+    if target_eligible_for_shape_assign(target) {
         if !core::ptr::eq(target, source)
             && target_shape.realm() == source_shape.realm()
             && let Some(plan) = vm.assign_plan_cache().get(target_shape, source_shape)
             && try_apply_assign_plan(vm, target, source, target_shape, &plan)
         {
-            return Ok(true);
+            return true;
         }
 
         if target_shape == source_shape {
@@ -1142,7 +923,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                         });
                     }
                 }
-                return Ok(true);
+                return true;
             }
         } else if !core::ptr::eq(target, source)
             && target_shape.realm() == source_shape.realm()
@@ -1217,15 +998,18 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                     for &(src_off, dst_off) in &copies[..copy_count] {
                         target.write_direct_from_assign(u32::from(dst_off), source.get_direct(u32::from(src_off)));
                     }
-                    return Ok(true);
-                } else if !target_shape.is_non_extensible() && !target.requires_slow_add_own_property() {
+                    return true;
+                } else if !target_shape.is_non_extensible()
+                    && !target.requires_slow_add_own_property()
+                    && next_new_offset <= crate::runtime::object::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY
+                {
                     let proto = target_shape.prototype();
                     let current_realm = vm.current_realm();
                     let prototype_validity = match proto {
                         None => None,
                         Some(prototype) => {
-                            let is_object_proto = current_realm
-                                .is_some_and(|realm| prototype == realm.object_prototype());
+                            let is_object_proto =
+                                current_realm.is_some_and(|realm| prototype == realm.object_prototype());
                             let validity = prototype.shape().prototype_chain_validity();
                             if !is_object_proto || !validity.is_some_and(|v| v.is_valid()) {
                                 can_cache_plan = false;
@@ -1261,7 +1045,7 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
                                 );
                             }
                             target.finish_shape_transition(result_shape);
-                            return Ok(true);
+                            return true;
                         }
                     }
                 }
@@ -1269,71 +1053,228 @@ fn try_assign_from_shape(vm: &Vm, target: &Object, source: &Object) -> ThrowComp
         }
     }
 
-    // The key, storage offset and enumerability of each property, read out first since nothing may allocate while
-    // the shape is borrowed.
-    let properties: MarkedVec<(PropertyKey, u32, bool)> = MarkedVec::with_capacity(vm, source_property_count as usize);
-    let mut has_non_string_keys = false;
-    let mut source_has_accessors = false;
-    source_shape.for_each_property_in_insertion_order(|property_key, metadata| {
-        if !property_key.is_string() {
-            has_non_string_keys = true;
-            return ControlFlow::Break(());
+    false
+}
+
+// A function's non-writable "name" or "length" may not be in its shape yet. Both making and reusing an
+// assignment plan must respect the target's [[GetOwnProperty]] and [[DefineOwnProperty]].
+fn target_eligible_for_shape_assign(target: &Object) -> bool {
+    let shape = target.shape();
+    target.has_ordinary_property_methods()
+        && !target.has_unimplemented_properties()
+        && !target.has_intrinsic_accessors()
+        && !target.has_global_object_flag()
+        && !shape.has_watched_slots()
+        && !shape.is_prototype_shape()
+        && !shape.is_dictionary()
+}
+
+fn source_eligible_for_shape_assign(source: &Object) -> bool {
+    source.own_named_properties_are_those_of_its_shape()
+        && source.indexed_storage_kind() == IndexedStorageKind::None
+        && !source.shape().is_dictionary()
+}
+
+/// Applies `plan` from `source` onto `target` if no copied source slot or overwritten target slot holds an accessor.
+/// Returns `true` if applied, or `false` having performed no mutations.
+#[inline]
+fn try_apply_assign_plan(
+    vm: &Vm,
+    target: &Object,
+    source: &Object,
+    target_shape: crate::layout::cell::Gc<crate::runtime::shape::Shape>,
+    plan: &AssignPlan,
+) -> bool {
+    let Some(result_shape) = plan.result_shape else {
+        return false;
+    };
+    let adds_properties = result_shape != target_shape;
+    if adds_properties {
+        if target_shape.is_non_extensible()
+            || target.requires_slow_add_own_property()
+            || result_shape.has_watched_slots()
+            || result_shape.is_prototype_shape()
+        {
+            return false;
         }
-        let is_enumerable = metadata.attributes.is_enumerable();
-        if is_enumerable && source.get_direct(metadata.offset).is_accessor() {
-            source_has_accessors = true;
+        if target_shape.prototype().is_some() && !plan.prototype_validity.is_some_and(|validity| validity.is_valid()) {
+            return false;
         }
-        properties.push((property_key.clone(), metadata.offset, is_enumerable));
-        ControlFlow::Continue(())
-    });
-    if has_non_string_keys {
-        return Ok(false);
+    }
+    let count = plan.copy_count as usize;
+    if !plan.source_all_writable {
+        for &(src_off, _) in &plan.copies[..count] {
+            if source.get_direct(u32::from(src_off)).is_accessor() {
+                return false;
+            }
+        }
+    }
+    if adds_properties {
+        target.prepare_for_shape_transition(result_shape.property_count());
+        target_shape.mark_unstable(vm);
+    }
+    for &(src_off, dst_off) in &plan.copies[..count] {
+        target.write_direct_from_assign(u32::from(dst_off), source.get_direct(u32::from(src_off)));
+    }
+    if adds_properties {
+        target.finish_shape_transition(result_shape);
+    }
+    true
+}
+
+/// Fast `Object.assign(target, src1, src2, src3)` helper for JIT code. Runs no JS code and allocates no GC cells;
+/// returns `None` having done nothing observable if any source needs the slow path or misses shape caches.
+pub(crate) fn object_assign_running_no_code(
+    vm: &Vm,
+    target_val: Value,
+    src1: Value,
+    src2: Value,
+    src3: Value,
+) -> Option<Value> {
+    if !target_val.is_object() {
+        return None;
+    }
+    let target = target_val.as_object();
+    let realm = vm.current_realm()?;
+    let initial_shape = target.shape();
+    if !target_eligible_for_shape_assign(&target) || initial_shape.realm() != realm {
+        return None;
     }
 
-    let mut can_define_direct_new = !source_has_accessors
-        && target_ordinary_unwatched
-        && !target.requires_slow_add_own_property()
-        && !target_shape.is_non_extensible()
-        && target.set_of_properties_of_creates_them(vm, source);
+    let raw_sources = [src1, src2, src3];
+    let mut sources: [Option<Gc<Object>>; 3] = [None; 3];
+    let mut source_count = 0usize;
+    for src in raw_sources {
+        if src.is_nullish() {
+            continue;
+        }
+        if !src.is_object() {
+            return None;
+        }
+        let source = src.as_object();
+        if source == target || !source_eligible_for_shape_assign(&source) {
+            return None;
+        }
+        if source.shape().property_count() == 0 {
+            continue;
+        }
+        sources[source_count] = Some(source);
+        source_count += 1;
+    }
+    if source_count == 0 {
+        return Some(target_val);
+    }
 
-    for index in 0..properties.len() {
-        let (property_key, offset, is_enumerable) = properties.get(index).expect("the index is in bounds");
-        let mut value;
-        if source.shape() == source_shape {
-            if !is_enumerable {
-                continue;
-            }
-            value = source.get_direct(offset);
-            if value.is_accessor() {
-                can_define_direct_new = false;
-                value = source.get(vm, &property_key)?;
-            }
-        } else {
-            can_define_direct_new = false;
-            let descriptor = source.internal_get_own_property(vm, &property_key)?;
-            if !descriptor
-                .is_some_and(|descriptor| descriptor.enumerable.expect("an own property descriptor is complete"))
+    #[derive(Clone, Copy)]
+    enum Step {
+        Identical { source: Gc<Object>, count: usize },
+        Plan { source: Gc<Object>, plan_index: usize },
+    }
+
+    let new_object_shape = realm.new_object_shape();
+    let obj_proto = new_object_shape.prototype();
+    let obj_proto_validity = obj_proto.and_then(|proto| proto.shape().prototype_chain_validity());
+    let target_can_use_identical = target.indexed_storage_kind() == IndexedStorageKind::None
+        && target.eligible_for_own_property_enumeration_fast_path()
+        && !target.may_interfere_with_indexed_property_access()
+        && !target.requires_slow_add_own_property();
+    let mut plan_entries: Option<core::cell::Ref<'_, [AssignPlan]>> = None;
+
+    let mut steps: [Option<Step>; 3] = [None; 3];
+    let mut cur_shape = initial_shape;
+
+    for (step_idx, source_slot) in sources[..source_count].iter().enumerate() {
+        let source = source_slot.expect("source slot is populated");
+        let source_shape = source.shape();
+
+        // First try the identical-layout fast copy when the target is still an empty new object.
+        if cur_shape == new_object_shape
+            && target_can_use_identical
+            && source_shape.realm() == realm
+            && let Some(proto) = obj_proto
+            && let Some(proto_validity) = obj_proto_validity
+            && proto_validity.is_valid()
+            && source_shape.set_of_properties_was_found_to_create_them(proto_validity)
+            && let Some(copy_shape) = source_shape.cached_copy_shape()
+            && copy_shape.property_count() == source_shape.property_count()
+            && copy_shape.prototype() == Some(proto)
+            && !copy_shape.has_watched_slots()
+            && !copy_shape.is_prototype_shape()
+        {
+            let count = source_shape.property_count() as usize;
+            if source
+                .named_properties_prefix(count)
+                .iter()
+                .any(|value| value.is_accessor())
             {
-                continue;
+                return None;
             }
-            value = source.get(vm, &property_key)?;
+            steps[step_idx] = Some(Step::Identical { source, count });
+            cur_shape = copy_shape;
+            continue;
         }
-        // OPTIMIZATION: [[Set]] of an own writable data property of an object with ordinary property lookup and [[Set]]
-        //               changes its value, and nothing else. When no accessors can run and target's prototype chain has
-        //               no blocking setters/read-only properties, missing properties can also be added directly.
-        if target.has_ordinary_named_property_lookup_and_set() && !target.has_intrinsic_accessors() {
-            if let Some(metadata) = target.shape().lookup(&property_key) {
-                if metadata.attributes.is_writable() && !target.get_direct(metadata.offset).is_accessor() {
-                    target.replace_direct(vm, metadata.offset, value);
-                    continue;
+
+        // Otherwise consult the VM's cached (cur_shape, source_shape) AssignPlan by index without copying it.
+        let entries = plan_entries.get_or_insert_with(|| vm.assign_plan_cache().borrow_entries());
+        let plan_index = crate::runtime::shape::AssignPlanCache::find_index(entries, cur_shape, source_shape)?;
+        let plan = &entries[plan_index];
+        let result_shape = plan.result_shape?;
+        if result_shape != cur_shape {
+            if initial_shape.is_non_extensible()
+                || target.requires_slow_add_own_property()
+                || result_shape.has_watched_slots()
+                || result_shape.is_prototype_shape()
+            {
+                return None;
+            }
+            if cur_shape.prototype().is_some() && !plan.prototype_validity.is_some_and(|validity| validity.is_valid()) {
+                return None;
+            }
+        }
+        let count = plan.copy_count as usize;
+        if !plan.source_all_writable {
+            let src_ptr = source.named_properties_ptr();
+            for &(src_off, _) in &plan.copies[..count] {
+                // SAFETY: `src_off` is a valid own property offset of `source_shape`.
+                if unsafe { *src_ptr.add(usize::from(src_off)) }.is_accessor() {
+                    return None;
                 }
-            } else if can_define_direct_new {
-                target.define_direct_property(vm, &property_key, value, DEFAULT_ATTRIBUTES);
-                continue;
             }
         }
-        can_define_direct_new = false;
-        target.set(vm, &property_key, value, ShouldThrowExceptions::Yes)?;
+        steps[step_idx] = Some(Step::Plan { source, plan_index });
+        cur_shape = result_shape;
     }
-    Ok(true)
+
+    // All steps validated with zero mutations and zero GC allocations. Apply in a single batch.
+    if cur_shape != initial_shape {
+        target.prepare_for_shape_transition(cur_shape.property_count());
+        initial_shape.mark_unstable(vm);
+    }
+    let dst_ptr = target.named_properties_ptr();
+    for step in steps[..source_count].iter().flatten() {
+        match *step {
+            Step::Identical { source, count } => {
+                // SAFETY: `prepare_for_shape_transition` ensured capacity >= `count`, `source != target`,
+                //         and `count <= source.named_storage_capacity()`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(source.named_properties_ptr(), dst_ptr, count);
+                }
+            }
+            Step::Plan { source, plan_index } => {
+                let plan = &plan_entries.as_deref().expect("plan entries borrowed for Plan step")[plan_index];
+                let src_ptr = source.named_properties_ptr();
+                for &(src_off, dst_off) in &plan.copies[..plan.copy_count as usize] {
+                    // SAFETY: `prepare_for_shape_transition` ensured target capacity >= `cur_shape.property_count()`,
+                    //         `src_off` and `dst_off` are validated own offsets, and `target` is unwatched non-global.
+                    unsafe {
+                        *dst_ptr.add(usize::from(dst_off)) = *src_ptr.add(usize::from(src_off));
+                    }
+                }
+            }
+        }
+    }
+    if cur_shape != initial_shape {
+        target.finish_shape_transition(cur_shape);
+    }
+    Some(target_val)
 }

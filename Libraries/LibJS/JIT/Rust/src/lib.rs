@@ -371,14 +371,10 @@ fn run_stages<M: asm::PortableMacroAssembler>(
             0
         };
     compiled.has_array_iterator_watchpoints = graph.has_array_iterator_watchpoints;
-    compiled.direct_call_entries.clear();
-    for &(offset, exec_cell) in &*generated.direct_call_entries {
-        if let Some(cell_idx) = embedded.index_of(exec_cell) {
-            compiled.direct_call_entries.push((offset, cell_idx.0));
-        } else {
-            compiled.non_relinkable_reasons |= code::non_relinkable::DIRECT_CALL_ENTRY;
-        }
-    }
+    compiled.executable_addresses.clear();
+    compiled
+        .executable_addresses
+        .try_extend_from_slice(&generated.executable_addresses)?;
     compiled.layout = layout;
     Ok(())
 }

@@ -9,6 +9,7 @@
 
 #include <AK/Array.h>
 #include <AK/Optional.h>
+#include <AK/ScopeGuard.h>
 #include <AK/kmalloc.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
@@ -176,6 +177,8 @@ public:
 
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
+    // The window's name in its reports to the Hub.
+    u64 hub_window_key() const { return m_hub_window_key; }
     SessionStore& session() const;
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     QIcon favicon_for_unloaded_tab(URL::URL const&, Optional<WebView::HistoryEntry> const&) const;
@@ -214,7 +217,6 @@ public:
 
     enum class PageCardSlot : u8 {
         RestoreSession,
-        Update,
         RebuildNeeded,
     };
     void show_page_card(PageCardSlot, QString const& title, QString const& text, Vector<PageCard::Button>);
@@ -224,6 +226,8 @@ public:
     // Asks every tab's page if the window may close, without closing it, and reports the answer. Once the pages agree,
     // a close() goes straight through.
     void request_close_preflight(Function<void(bool approved)> on_complete);
+    // Whether the user lets the active downloads stop, if closing this window ends them.
+    bool may_stop_active_downloads_on_close();
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
     void raise_for_close_prompt();
     // Unminimizes, raises and activates the window, so the user sees it in front.
@@ -331,6 +335,21 @@ private:
     void update_window_title(QString const&);
     void register_window_with_session_store();
     void sync_session_tab_order();
+    // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
+    // view of the tab that the user moved, if a move made the report.
+    void report_window_to_hub(Optional<u64> moved_view_id = {});
+    // Holds the reports of the window back while one action makes several changes to its tabs, such as an insertion and
+    // a selection, and sends one report of all of them as the guard goes, so that the Hub never sees the steps between.
+    [[nodiscard]] auto batch_reports_to_hub()
+    {
+        ++m_hub_report_batch_depth;
+        return ScopeGuard([this] {
+            if (--m_hub_report_batch_depth == 0 && m_hub_report_is_held_back) {
+                m_hub_report_is_held_back = false;
+                report_window_to_hub(exchange(m_held_back_moved_view_id, {}));
+            }
+        });
+    }
     void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
 
     void set_current_tab(Tab* tab);
@@ -345,6 +364,7 @@ private:
     QMargins maximized_window_overhang() const;
 #endif
     bool should_draw_window_border() const;
+    QColor window_background() const;
     void update_window_border();
     void report_session_window_geometry();
 
@@ -368,6 +388,7 @@ private:
     void reveal_menu_bar_temporarily();
     void hide_temporary_menu_bar();
     void update_menu_bar_visibility();
+    bool page_is_fullscreen() const;
     void update_menu_bar_window_control_icons();
 
     void update_window_decoration_state();
@@ -394,7 +415,7 @@ private:
     };
     Optional<SidebarLayout> m_sidebar_layout;
     bool m_sidebar_expanded { true };
-    Array<QPointer<PageCard>, 3> m_page_cards;
+    Array<QPointer<PageCard>, 2> m_page_cards;
     QPointer<WebContentView> m_page_cards_view;
     Vector<QPointer<Tab>> m_background_tabs_from_current_tab;
     DevToolsBanner* m_devtools_banner { nullptr };
@@ -418,6 +439,13 @@ private:
     IsPopupWindow m_is_popup_window { IsPopupWindow::No };
 
     Optional<SessionWindowId> m_session_window_id;
+    // The window's name in its reports to the Hub, and whether the window closes, which its last report tells.
+    u64 m_hub_window_key { 0 };
+    bool m_closing_for_hub { false };
+    bool m_reported_closing_to_hub { false };
+    u32 m_hub_report_batch_depth { 0 };
+    bool m_hub_report_is_held_back { false };
+    Optional<u64> m_held_back_moved_view_id;
     size_t m_failed_download_count { 0 };
     size_t m_acknowledged_failed_download_count { 0 };
     Optional<i64> m_window_close_active_tab_index;

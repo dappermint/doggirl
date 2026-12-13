@@ -13,9 +13,9 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapAccess.h>
-#include <LibWeb/Animations/NamedTimelines.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -28,10 +28,8 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/FrameCompletion.h>
 #include <LibWeb/HTML/EventLoop/RenderingSchedulerCounters.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
-#include <LibWeb/HTML/ListOfAvailableImages.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -49,9 +47,7 @@
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/PointerLock/PointerLock.h>
@@ -65,6 +61,8 @@ extern "C" {
 void web_html_set_aside_the_javascript_execution_context_stack();
 void web_html_restore_the_javascript_execution_context_stack();
 bool web_html_javascript_execution_context_stack_is_empty();
+// Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
+void web_rust_paint_timing_mark_paint_timing(DOM::Document&);
 }
 
 GC_DEFINE_ALLOCATOR(EventLoop);
@@ -632,9 +630,9 @@ void EventLoop::process_input_events() const
                 [&](Web::KeyEvent const& key_event) {
                     switch (key_event.type) {
                     case Web::KeyEvent::Type::KeyDown:
-                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key);
+                        return page.handle_keydown(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.should_insert_text, key_event.async_scroll_performed_default_action, key_event.editing_commands, key_event.native_editing_binding_resolved, key_event.user_input_scroll_count_with_nothing_to_scroll, key_event.physical_key, key_event.unmodified_key);
                     case Web::KeyEvent::Type::KeyUp:
-                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key);
+                        return page.handle_keyup(key_event.key, key_event.modifiers, key_event.code_point, key_event.repeat, key_event.physical_key, key_event.unmodified_key);
                     }
                     VERIFY_NOT_REACHED();
                 },
@@ -855,7 +853,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
         return HeldTasks::All;
     // The focus fixup of every doc whose focused area is not its viewport reads that area as the update leaves it, and
     // the Event Timing entries pending for a doc are reported as the update reaches them.
-    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return focus_fixup_rule_may_apply(*document) || EventTiming::has_pending_event_timing_entries(*document); }))
+    if (any_of(docs.span().slice(0, docs.size() - 1), [](auto const& document) { return DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document->focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(*document); }))
         return HeldTasks::All;
     // The lanes of a doc the update took in present nothing until it seals their plan, which its tasks would hold up.
     auto lanes_wait = [&](DOM::Document const& document) {
@@ -865,7 +863,7 @@ static HeldTasks tasks_rendering_update_holds(Vector<GC::Root<DOM::Document>> co
     if (any_of(docs.span().slice(0, docs.size() - 1), [&](auto const& document) { return lanes_wait(*document); }))
         return HeldTasks::All;
     auto& document = *docs.last();
-    if (document.has_resize_observers() || focus_fixup_rule_may_apply(document) || EventTiming::has_pending_event_timing_entries(document))
+    if (document.has_resize_observers() || DOM::RustFFI::rust_html_focus_fixup_rule_may_apply(document.focused_area().ptr()) || EventTiming::has_pending_event_timing_entries(document))
         return HeldTasks::OfLastDocument;
     if (lanes_wait(document))
         return HeldTasks::OfLastDocument;
@@ -1103,13 +1101,18 @@ void EventLoop::update_the_rendering()
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
 
+    // AD-HOC: A style sheet link only holds the first rendering of its document, see
+    //         HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps().
+    for (auto& document : docs)
+        document->set_has_been_rendered();
+
     // FIXME: 6. For each doc of docs, reveal doc.
 
     // 7. For each doc of docs, flush autofocus candidates for doc if its node navigable is a top-level traversable.
     for (auto& document : docs) {
         auto navigable = document->navigable();
         if (navigable && navigable->is_top_level_traversable())
-            document->flush_autofocus_candidates();
+            DOM::RustFFI::rust_html_flush_autofocus_candidates(document.ptr());
     }
 
     // 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
@@ -1125,7 +1128,7 @@ void EventLoop::update_the_rendering()
             navigable->end_scroll_sequences_that_completed_since_the_last_frame();
         }
         // AD-HOC: A text control that script edited reveals its cursor now, once for all of the edits. See the note
-        //         at FormAssociatedTextControlElement::CursorRevealAfterEdit.
+        //         at FormAssociatedTextControlElement::reveal_cursor_if_pending().
         if (auto* text_control = as_if<FormAssociatedTextControlElement>(document->focused_area().ptr()))
             text_control->reveal_cursor_if_pending();
         document->run_the_scroll_steps(frame_timestamp);
@@ -1140,6 +1143,19 @@ void EventLoop::update_the_rendering()
     for (auto& document : docs) {
         document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
     };
+
+    // AD-HOC: The documents of SVG images aren't in docs, but their animations run as the rendering updates. Running
+    //         animations keep asking for frames, so only the documents that asked since the last update need it.
+    if (!m_decoded_svg_documents_that_requested_frames.is_empty()) {
+        GC::RootVector<GC::Ref<DOM::Document>> decoded_svg_documents;
+        for (auto* document : m_decoded_svg_documents_that_requested_frames)
+            decoded_svg_documents.append(*document);
+        m_decoded_svg_documents_that_requested_frames.clear();
+        for (auto& document : decoded_svg_documents) {
+            SVG::ScopedSVGImageDocument scope { *document, SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+            document->update_animations_and_send_events(relative_frame_timestamp_for(*document));
+        }
+    }
 
     // AD-HOC: Marquee elements move their contents in each rendering update, as animations do.
     for (auto& document : docs)
@@ -1301,7 +1317,11 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 3. For each element element with 'auto' used value of 'content-visibility':
         auto* document_element = document.document_element();
         if (document_element) {
-            for (auto box_slot : document.paint_state().boxes_with_auto_content_visibility()) {
+            Vector<Compositing::RustFFI::NodeSlotId> boxes_with_auto_content_visibility;
+            Layout::RustFFI::render_state_boxes_with_auto_content_visibility(document.layout_node_arena().host(), &boxes_with_auto_content_visibility, [](void* boxes, Compositing::RustFFI::NodeSlotId slot) {
+                static_cast<Vector<Compositing::RustFFI::NodeSlotId>*>(boxes)->append(slot);
+            });
+            for (auto box_slot : boxes_with_auto_content_visibility) {
                 auto* layout_node = Painting::layout_node_for_committed_slot(read, document.layout_node_arena(), box_slot);
                 if (!layout_node)
                     continue;
@@ -1332,7 +1352,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
             // 1. Set resizeObserverDepth to the result of broadcasting active resize observations given doc.
-            resize_observer_depth = document.broadcast_active_resize_observations(read);
+            resize_observer_depth = document.broadcast_active_resize_observations();
 
             // 2. Continue.
             continue;
@@ -1371,8 +1391,18 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
     //     animation that moved to another timeline takes its time from it in this frame, so the timelines update their
     //     current time and style and layout run again.
     bool animations_changed_timeline = false;
-    if (document.has_named_timelines())
-        animations_changed_timeline = document.named_timelines().update_tracked_animations();
+    {
+        // NB: The animations stay alive while their timelines are looked up, which can run script.
+        GC::RootVector<Animations::AnimationRef> animations;
+        Animations::RustFFI::FfiNamedTimelinesHost host {
+            .context = &animations,
+            .timeline_declarations_generation = document.timeline_declarations_generation(),
+            .keep_alive = Animations::keep_animation_alive_in,
+            .in_execution_context = Animations::in_execution_context_of_animation,
+            .perform = Animations::web_animation_perform_host_effect,
+        };
+        animations_changed_timeline = Animations::RustFFI::animations_document_update_named_timelines(&document, &host);
+    }
     if (animations_changed_timeline)
         requires_style_and_layout_update = true;
 
@@ -1422,11 +1452,14 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         //         tasks of a doc whose focused area is not its viewport, so that script found the viewport focused, which
         //         needs no fixup: the next rendering update fixes up what the script focused.
         if (update_in_flight && update_in_flight->ran_script_of_beside(*document)) {
-            if (focus_fixup_rule_applies(*document))
+            if (DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
                 document->page().client().request_frame();
             continue;
         }
-        run_focus_fixup_rule(*document);
+        if (!DOM::RustFFI::rust_html_focus_fixup_rule_applies(document.ptr()))
+            continue;
+        TemporaryExecutionContext execution_context { document->relevant_settings_object() };
+        DOM::RustFFI::rust_html_run_focus_fixup_rule(document.ptr());
     }
 
     // 18. For each doc of docs, perform pending transition operations for doc. [CSSVIEWTRANSITIONS]
@@ -1478,7 +1511,10 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
         //         in step 16. Nothing is rendered for it anymore.
         if (!document->navigable() || document->navigable()->active_document().ptr() != document.ptr())
             continue;
-        PaintTiming::mark_paint_timing(*document);
+        // AD-HOC: Nothing is painted for a document whose initial paint is deferred until its fonts load.
+        if (document->font_computer().should_defer_initial_paint())
+            continue;
+        web_rust_paint_timing_mark_paint_timing(*document);
     }
 
     // https://w3c.github.io/event-timing/#sec-modifications-HTML
@@ -1600,9 +1636,6 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
         return Blocker::ContentVisibilityAuto;
     if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
         return Blocker::ScrollTimeline;
-    // The animations that name their timeline look it up again after style and layout.
-    if (document.has_named_timelines())
-        return Blocker::ScrollTimeline;
     return Blocker::None;
 }
 
@@ -1721,7 +1754,7 @@ void EventLoop::ensure_frame_completion_registered()
 
 bool EventLoop::has_frame_in_flight() const
 {
-    if (m_rendering_update_in_flight && m_rendering_update_in_flight->document().style_computer().style_engine().render_document().frame_flies())
+    if (m_rendering_update_in_flight && Layout::RustFFI::document_host_frame_flies(m_rendering_update_in_flight->document().style_computer().style_engine().render_document().host()))
         return true;
     return !m_navigables_with_frames_in_flight.is_empty();
 }
@@ -1931,6 +1964,7 @@ void web_html_run_in_decoded_svg_document(DOM::Document&, void* context, void (*
 static_assert(sizeof(MicrotaskCheckpointState) == 32);
 static_assert(offsetof(MicrotaskCheckpointState, execution_pause_depth) == 4);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_checkpoint_deferrals) == 8);
+static_assert(offsetof(MicrotaskCheckpointState, script_forbidden_depth) == 12);
 static_assert(offsetof(MicrotaskCheckpointState, microtasks_run) == 16);
 static_assert(offsetof(MicrotaskCheckpointState, microtask_queue_size) == 24);
 
@@ -2049,7 +2083,7 @@ void EventLoop::add_stats(JsonObject& values) const
         // NB: Unless script still holds its objects, a destroyed document that survives a collection is leaked.
         if (document->has_been_destroyed())
             ++destroyed_documents;
-        available_images += document->list_of_available_images().size();
+        available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
         style_sheets += document->style_scope().style_sheets().size();
         font_faces += document->fonts()->set_size();
@@ -2071,6 +2105,13 @@ void EventLoop::unregister_document(Badge<DOM::Document>, DOM::Document& documen
     // This runs from the document's finalizer, so the GC may already have cleared our weak pointer to it, as well as to
     // any other document dying in the same collection.
     m_documents.remove_all_matching([&](auto const& entry) { return !entry || entry.ptr().ptr() == &document; });
+    m_decoded_svg_documents_that_requested_frames.remove(&document);
+}
+
+void EventLoop::decoded_svg_document_with_animations_did_request_frame(DOM::Document& document)
+{
+    VERIFY(document.is_decoded_svg());
+    m_decoded_svg_documents_that_requested_frames.set(&document);
 }
 
 void EventLoop::document_navigable_did_change(Badge<DOM::Document>)

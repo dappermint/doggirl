@@ -69,7 +69,6 @@ enum class ShouldComputeRole {
     X(DefaultPreferredSizeAttributeChange)            \
     X(EditableStateChange)                            \
     X(FinalizeACrossDocumentNavigation)               \
-    X(GeneratedContentImageFinishedLoading)           \
     X(HTMLCanvasElementWidthOrHeightChange)           \
     X(HTMLImageElementReactToChangesInTheEnvironment) \
     X(HTMLImageElementUpdateTheImageData)             \
@@ -206,19 +205,13 @@ public:
     NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
-    bool is_exclusive_text() const { return type() == NodeType::TEXT_NODE; }
     bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
-    bool is_document_type() const { return type() == NodeType::DOCUMENT_TYPE_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
-    bool is_character_data() const { return first_is_one_of(type(), NodeType::TEXT_NODE, NodeType::COMMENT_NODE, NodeType::CDATA_SECTION_NODE, NodeType::PROCESSING_INSTRUCTION_NODE); }
     bool is_document_fragment() const { return type() == NodeType::DOCUMENT_FRAGMENT_NODE; }
-    bool is_slottable() const { return is_element() || is_text() || is_cdata_section(); }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
-    bool is_cdata_section() const { return type() == NodeType::CDATA_SECTION_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
-    bool is_svg_graphics_element() const { return fast_is<SVG::SVGGraphicsElement>(); }
     bool is_svg_mask_element() const { return fast_is<SVG::SVGMaskElement>(); }
     bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
@@ -243,9 +236,7 @@ public:
     bool may_be_editable_or_editing_host() const;
     GC::Ptr<Node> editing_host();
 
-    bool has_spelling_markers() const { return m_core.cpp_flags.has_spelling_markers; }
-    void set_has_spelling_markers(Badge<Editing::SpellingMarkers>, bool value) { m_core.cpp_flags.has_spelling_markers = value; }
-    CSS::UserSelect user_select_used_value() const;
+    bool has_spelling_markers() const { return m_core.flags & RustFFI::NODE_HAS_SPELLING_MARKERS; }
 
     bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
     bool recompute_editable_subtree_flag();
@@ -260,10 +251,8 @@ public:
     bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
     bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
     bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
-    bool is_html_media_element() const { return fast_is<HTML::HTMLMediaElement>(); }
     bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
-    bool is_html_template_element() const { return fast_is<HTML::HTMLTemplateElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
     bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
     bool is_html_frameset_element() const { return fast_is<HTML::HTMLFrameSetElement>(); }
@@ -309,7 +298,7 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const;
+    WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&) const;
 
     // NOTE: This is intended for the JS bindings.
     bool has_child_nodes() const { return has_children(); }
@@ -349,7 +338,6 @@ public:
     GC::Ptr<Document> owner_document() const;
 
     Element const* enclosing_link_element() const;
-    HTML::HTMLElement const* enclosing_html_element() const;
 
     Utf16String child_text_content() const;
 
@@ -407,8 +395,6 @@ public:
 
     MUST_UPCALL virtual void inserted();
     virtual void post_connection();
-    // Whether the node's class overrides post_connection(), which insertions skip the post-connection steps without.
-    bool has_post_connection_steps() const { return node_class_steps(node_class_id()) & RustFFI::NODE_CLASS_HAS_POST_CONNECTION_STEPS; }
     using IsSubtreeRoot = RustFFI::IsSubtreeRoot;
     MUST_UPCALL virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root);
     MUST_UPCALL virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor);
@@ -477,8 +463,6 @@ public:
     CSS::StyleScope& style_scope();
     CSS::StyleScope const& style_scope() const { return const_cast<Node*>(this)->style_scope(); }
 
-    void set_document(Badge<Document, NamedNodeMap>, Document&);
-
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
     template<typename T>
@@ -497,12 +481,8 @@ public:
     template<typename T>
     T const* fast_as() const = delete;
 
-    using ChildrenToExclude = RustFFI::ChildrenToExclude;
-    WebIDL::ExceptionOr<void> ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, ChildrenToExclude = ChildrenToExclude::Nothing) const;
-
     // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
     // NB: libweb_rust runs the algorithm, see Rust/src/dom/tree.rs.
-    bool is_host_including_inclusive_ancestor_of(Node const& other) const { return RustFFI::rust_dom_is_host_including_inclusive_ancestor_of(this, &other); }
 
     bool is_scripting_enabled() const;
     bool is_scripting_disabled() const;
@@ -522,13 +502,8 @@ public:
     Optional<String> webdriver_node_id() const;
     void set_webdriver_node_id(String) const;
 
-    WebIDL::ExceptionOr<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
-
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
-    // NB: These are the NonDocumentTypeChildNode methods, which are exposed on Element and CharacterData objects.
-    WebIDL::ExceptionOr<void> before_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> after_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> replace_with_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
+    // NB: Empty if the steps threw.
+    Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
     void replace_all(GC::Ptr<Node>);
     void replace_all(GC::RootVector<GC::Ref<Node>>);
@@ -578,9 +553,7 @@ public:
     ErrorOr<Utf16String> accessible_description(Document const&, bool name_used_title) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
-    Optional<Utf16String> lookup_namespace_uri(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
-    Vector<Utf16FlyString> get_in_scope_prefixes() const;
 
     bool is_inert() const;
 
@@ -637,8 +610,6 @@ protected:
     explicit Node(VtableProbe);
     explicit Node(RustMadePrefix);
 
-    void set_document(Document&);
-
     virtual OwnPtr<RareData> create_rare_data() const;
     RareData& ensure_rare_data() const;
     RareData* rare_data() { return m_rare_data; }
@@ -676,7 +647,6 @@ protected:
     void build_accessibility_tree(AccessibilityTreeNode& parent);
 
     // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
-    static Optional<Utf16View> first_valid_id(Utf16View, Document const&);
 
 private:
     friend class TreeNode<Node>;

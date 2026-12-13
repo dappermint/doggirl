@@ -104,7 +104,8 @@ pub const HAS_HASH: u32 = 1 << 1;
 /// Set in `Utf16StringDataHeader::flags` when Latin-1 storage holds a byte above 0x7F. Without it, Latin-1 storage is
 /// ASCII.
 pub const CONTAINS_NON_ASCII: u32 = 1 << 3;
-const UNKNOWN_CODE_POINT_LENGTH: u32 = u32::MAX;
+/// The most code units a string can have. Unicode libraries measure text with a signed 32-bit integer.
+pub const MAX_LENGTH_IN_CODE_UNITS: usize = i32::MAX as usize;
 
 /// Mirrors `AK::Detail::Utf16StringDataHeader`. The string's storage follows it directly.
 #[repr(C, align(8))]
@@ -550,6 +551,17 @@ impl Utf16String {
         Self::from_ascii_without_validation(string)
     }
 
+    /// Creates a string in AK's native representation from bytes that are known to be ASCII, without looking at them.
+    ///
+    /// # Safety
+    ///
+    /// Every byte of `string` must be ASCII.
+    #[inline]
+    pub unsafe fn from_ascii_unchecked(string: &[u8]) -> Self {
+        debug_assert!(string.is_ascii(), "an ASCII string holds ASCII bytes");
+        Self::from_ascii_without_validation(string)
+    }
+
     /// Creates a string in AK's native representation from Latin-1 bytes, one per code unit.
     pub fn from_latin1(string: &[u8]) -> Self {
         if string.is_ascii() {
@@ -713,6 +725,163 @@ impl Utf16String {
         }
     }
 
+    /// Creates a string in AK's native representation from `pieces` one after the other, choosing canonical one-byte
+    /// storage when every code unit is at most U+00FF and UTF-16 storage otherwise, and writing directly into the
+    /// string's storage in a single allocation.
+    ///
+    /// The pieces are read twice, to measure them and to copy them, so both passes of the iterator must yield the same
+    /// ones. If they do not, this panics, or the string is of the pieces of the second pass in the storage that the
+    /// first pass chose.
+    pub fn from_units_concatenation<'a, I>(pieces: I) -> Self
+    where
+        I: IntoIterator<Item = Utf16StringUnits<'a>>,
+        I::IntoIter: Clone,
+    {
+        let iter = pieces.into_iter();
+        let mut length = 0usize;
+        let mut has_utf16 = false;
+        let mut has_non_ascii = false;
+        for piece in iter.clone() {
+            match piece {
+                Utf16StringUnits::Ascii(units) => {
+                    length += units.len();
+                }
+                Utf16StringUnits::Latin1(units) => {
+                    length += units.len();
+                    if !has_utf16 && !has_non_ascii && !units.is_ascii() {
+                        has_non_ascii = true;
+                    }
+                }
+                Utf16StringUnits::Utf16(units) => {
+                    length += units.len();
+                    if !has_utf16 {
+                        let mut max_unit = 0u16;
+                        let (chunks, remainder) = units.as_chunks::<8>();
+                        for chunk in chunks {
+                            max_unit |=
+                                chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6] | chunk[7];
+                            if max_unit > 0xff {
+                                has_utf16 = true;
+                                break;
+                            }
+                        }
+                        if !has_utf16 {
+                            for &code_unit in remainder {
+                                max_unit |= code_unit;
+                                if max_unit > 0xff {
+                                    has_utf16 = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if max_unit > 0x7f {
+                            has_non_ascii = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_utf16 {
+            let result = Self::create_uninitialized(length, StorageKind::Utf16);
+            let storage = result.long_storage().cast::<u16>();
+            let mut offset = 0usize;
+            for piece in iter {
+                assert!(
+                    piece.len() <= length - offset,
+                    "the pieces add up to the length of the string"
+                );
+                match piece {
+                    Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+                        let (chunks, remainder) = units.as_chunks::<16>();
+                        for chunk in chunks {
+                            let wide = chunk.map(u16::from);
+                            // SAFETY: `offset + 16 <= length`, and `storage` holds `length` u16 units.
+                            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), storage.add(offset), 16) };
+                            offset += 16;
+                        }
+                        for (index, &byte) in remainder.iter().enumerate() {
+                            // SAFETY: `offset + remainder.len() <= length`, and `storage` holds `length` u16 units.
+                            unsafe { storage.add(offset + index).write(u16::from(byte)) };
+                        }
+                        offset += remainder.len();
+                    }
+                    Utf16StringUnits::Utf16(units) => {
+                        // SAFETY: `offset + units.len() <= length`, and source/destination do not overlap.
+                        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), storage.add(offset), units.len()) };
+                        offset += units.len();
+                    }
+                }
+            }
+            assert_eq!(offset, length, "the pieces add up to the length of the string");
+            return result;
+        }
+
+        let is_ascii = !has_non_ascii;
+        if is_ascii && length < size_of::<usize>() {
+            let mut bytes = [0u8; size_of::<usize>() - 1];
+            let mut offset = 0usize;
+            let mut widest_unit = 0u16;
+            for piece in iter {
+                match piece {
+                    Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+                        bytes[offset..offset + units.len()].copy_from_slice(units);
+                        offset += units.len();
+                    }
+                    Utf16StringUnits::Utf16(units) => {
+                        for (index, &code_unit) in units.iter().enumerate() {
+                            bytes[offset + index] = code_unit as u8;
+                            widest_unit |= code_unit;
+                        }
+                        offset += units.len();
+                    }
+                }
+            }
+            assert_eq!(offset, length, "the pieces add up to the length of the string");
+            // NB: The pieces are read twice, and nothing makes an iterator yield the same ones both times.
+            assert!(
+                widest_unit <= 0x7f && bytes.is_ascii(),
+                "the pieces are the ones that were measured"
+            );
+            return Self::from_short_ascii(&bytes[..length]);
+        }
+
+        let result = Self::create_uninitialized(length, StorageKind::one_byte(is_ascii));
+        let storage = result.long_storage();
+        let mut offset = 0usize;
+        let mut widest_unit = 0u16;
+        for piece in iter {
+            assert!(
+                piece.len() <= length - offset,
+                "the pieces add up to the length of the string"
+            );
+            match piece {
+                Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+                    // SAFETY: `offset + units.len() <= length`, and source/destination do not overlap.
+                    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), storage.add(offset), units.len()) };
+                    offset += units.len();
+                }
+                Utf16StringUnits::Utf16(units) => {
+                    for (index, &code_unit) in units.iter().enumerate() {
+                        // SAFETY: `offset + units.len() <= length`, and every code unit was checked <= 0xff.
+                        unsafe { storage.add(offset + index).write(code_unit as u8) };
+                        widest_unit |= code_unit;
+                    }
+                    offset += units.len();
+                }
+            }
+        }
+        assert_eq!(offset, length, "the pieces add up to the length of the string");
+        // NB: The pieces are read twice, and nothing makes an iterator yield the same ones both times.
+        assert!(widest_unit <= 0xff, "the pieces are the ones that were measured");
+        if is_ascii {
+            // SAFETY: Every byte of the allocation is written.
+            let bytes = unsafe { crate::slice_from_raw_parts(storage.cast_const(), length) };
+            assert!(bytes.is_ascii(), "the pieces are the ones that were measured");
+        }
+        result
+    }
+
     /// Creates a string in AK's native representation of `length` ASCII bytes, which `fill` writes into the string's
     /// storage directly.
     pub fn from_ascii_with(length: usize, fill: impl FnOnce(&mut [u8])) -> Self {
@@ -766,7 +935,7 @@ impl Utf16String {
     }
 
     fn create_uninitialized(length: usize, kind: StorageKind) -> Self {
-        assert!(length < UNKNOWN_CODE_POINT_LENGTH as usize);
+        assert!(length <= MAX_LENGTH_IN_CODE_UNITS);
         let has_latin1_storage = kind != StorageKind::Utf16;
         let unit_size = if has_latin1_storage { 1 } else { size_of::<u16>() };
         assert!(

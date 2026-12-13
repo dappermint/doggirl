@@ -25,9 +25,9 @@ use super::super::Width::W32;
 use super::super::Width::W64;
 use super::super::relocation::CellConstant;
 use super::super::relocation::CellEncoding;
-use super::super::relocation::CellId;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
+use super::super::relocation::ExecutableAddress;
 use super::super::relocation::RelocationKind;
 use super::*;
 use ak::ZoneMap;
@@ -54,8 +54,8 @@ pub struct MacroAssembler<'a> {
     constants128: ZoneMap<'a, u128, Label>,
     /// The cells of `PortableMacroAssembler::move_cell()` and its kind, in the same pool.
     cell_constants: ZoneMap<'a, CellConstant, Label>,
-    /// Direct-call entry-table slot addresses paired with their target executable cell, in the same pool.
-    direct_call_entries: ZoneMap<'a, (CellId, u64), Label>,
+    /// Addresses to rebind when installing a template in a different realm.
+    executable_addresses: ZoneMap<'a, (ExecutableAddress, u64), Label>,
     /// See `PortableMacroAssembler::forbid_untyped_cells()`: how cells are encoded, the addresses of the cells,
     /// sorted, and whether an immediate of plain bits was one of them.
     cell_encoding: Option<CellEncoding>,
@@ -579,7 +579,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
             constants: ZoneMap::new_in(work),
             constants128: ZoneMap::new_in(work),
             cell_constants: ZoneMap::new_in(work),
-            direct_call_entries: ZoneMap::new_in(work),
+            executable_addresses: ZoneMap::new_in(work),
             cell_encoding: None,
             forbidden_cells: ZoneVec::new_in(work),
             has_untyped_cell: false,
@@ -617,16 +617,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn finish(self, cells: &mut impl core::iter::Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
         struct Sink;
-        impl core::iter::Extend<(u32, CellId)> for Sink {
-            fn extend<T: IntoIterator<Item = (u32, CellId)>>(&mut self, _: T) {}
+        impl core::iter::Extend<(u32, ExecutableAddress)> for Sink {
+            fn extend<T: IntoIterator<Item = (u32, ExecutableAddress)>>(&mut self, _: T) {}
         }
-        self.finish_with_direct_calls(cells, &mut Sink)
+        self.finish_with_executable_addresses(cells, &mut Sink)
     }
 
-    fn finish_with_direct_calls(
+    fn finish_with_executable_addresses(
         mut self,
         cells: &mut impl core::iter::Extend<(u32, RelocationKind)>,
-        direct_call_entries: &mut impl core::iter::Extend<(u32, CellId)>,
+        executable_addresses: &mut impl core::iter::Extend<(u32, ExecutableAddress)>,
     ) -> Result<usize, AsmError> {
         if self.has_untyped_cell {
             return Err(AsmError::UntypedCell);
@@ -659,15 +659,15 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
                 self.assembler.data_u64(cell.bits());
             }
         }
-        if !self.direct_call_entries.is_empty() {
+        if !self.executable_addresses.is_empty() {
             self.assembler.align_data(8);
-            for (&(executable, entry), label) in self.direct_call_entries.iter() {
+            for (&(reference, address), label) in self.executable_addresses.iter() {
                 self.assembler.bind(*label);
-                direct_call_entries.extend([(
+                executable_addresses.extend([(
                     u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
-                    executable,
+                    reference,
                 )]);
-                self.assembler.data_u64(entry);
+                self.assembler.data_u64(address);
             }
         }
         self.assembler.finish()?;
@@ -708,10 +708,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.ldr_literal(dst, label);
     }
 
-    fn move_direct_call_entry(&mut self, dst: Gpr, executable: CellId, entry: u64) {
+    fn move_executable_address(&mut self, dst: Gpr, reference: ExecutableAddress, address: u64) {
         let label = *self
-            .direct_call_entries
-            .entry((executable, entry))
+            .executable_addresses
+            .entry((reference, address))
             .or_insert_with(|| self.assembler.new_label());
         self.assembler.ldr_literal(dst, label);
     }
@@ -1167,9 +1167,21 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(condition_code(condition), target);
     }
 
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        self.load8(ADDRESS_SCRATCH, address);
+        self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+    }
+
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
         self.load_store(MemOp::Ldrh, ADDRESS_SCRATCH.0, address);
         self.branch_compare_imm(W32, condition, ADDRESS_SCRATCH, i64::from(imm), target);
+    }
+
+    fn branch32_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {
+        self.load_store(MemOp::LdrW, ADDRESS_SCRATCH.0, address);
+        self.assembler.cmp(W32, ADDRESS_SCRATCH, rhs);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn branch64_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {

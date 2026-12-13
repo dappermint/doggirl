@@ -11,10 +11,12 @@ from collections.abc import Iterable
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import FrozenSet
 from typing import List
 from typing import Optional
+from typing import Set
 from typing import Tuple
 
 from Generators.libweb_bindings.context import GenerationContext
@@ -92,6 +94,7 @@ RUNTIME_UNION_TYPES = {"ArrayBufferView": "ArrayBufferView", "BufferSource": "Bu
 SHARED_UNNAMED_UNIONS = {
     "DOMStringOrDOMStringSequence": "crate::bindings::conversions",
     "NodeOrDOMString": "crate::bindings::dom_node",
+    "SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions": "crate::trusted_types::trusted_html_parser_options",
     "TrustedHTMLOrDOMString": "crate::trusted_types::trusted_html",
     "TrustedScriptOrDOMString": "crate::trusted_types::trusted_script",
     "TrustedScriptURLOrUSVString": "crate::trusted_types::trusted_script_url",
@@ -545,6 +548,158 @@ def rust_module_path(idl_path: Path) -> str:
     return f"crate::{module}::{stem}"
 
 
+# The files of the Rust bindings crate that still take, keep and return script values without the brand of a wrapper
+# world, see Libraries/LibWeb/Bindings/Rust/src/bindings/world.rs. Meta/Linters/check_libweb_raw_script_values.py
+# keeps the list from growing.
+RAW_SCRIPT_VALUE_DEFINITIONS_PATH = Path(__file__).resolve().parent / "raw_script_value_definitions.txt"
+
+
+@lru_cache(maxsize=None)
+def raw_script_value_definitions() -> FrozenSet[str]:
+    lines = RAW_SCRIPT_VALUE_DEFINITIONS_PATH.read_text(encoding="utf-8").splitlines()
+    return frozenset(line.strip() for line in lines if line.strip() and not line.startswith("#"))
+
+
+# The definitions on the list of RAW_SCRIPT_VALUE_DEFINITIONS_PATH that take, return or hold a script value, which
+# check_raw_script_value_definitions() requires of each.
+_raw_script_value_definitions_in_use: Set[str] = set()
+
+
+def brands_script_values(definition_name: str, idl_types: Iterable[IDLType]) -> bool:
+    """Whether the hand-written implementation of the interface or the dictionary takes, returns and holds the script
+    values of the types with the brand of the wrapper world of the call, which those of every definition do that is
+    not on the list of RAW_SCRIPT_VALUE_DEFINITIONS_PATH."""
+    if definition_name not in raw_script_value_definitions():
+        return True
+    if any(is_branded_type(idl_type) or holds_branded_type(idl_type) for idl_type in idl_types):
+        _raw_script_value_definitions_in_use.add(definition_name)
+    return False
+
+
+def check_raw_script_value_definitions() -> None:
+    """Raises if a definition on the list of RAW_SCRIPT_VALUE_DEFINITIONS_PATH takes, returns and holds no script value
+    any more, and could leave it, once all the bindings are written."""
+    unused = sorted(raw_script_value_definitions() - _raw_script_value_definitions_in_use)
+    if unused:
+        raise UnsupportedByRustBindings(
+            f"{', '.join(unused)} take, return and hold no script values of the types any, object or a promise type "
+            f"in Rust; remove them from {RAW_SCRIPT_VALUE_DEFINITIONS_PATH.name}"
+        )
+
+
+def is_branded_type(idl_type: IDLType) -> bool:
+    """Whether a value of the type is a script value that a definition that brands_script_values() takes or returns
+    with the brand of a wrapper world: any, object, or a promise type."""
+    return idl_type.name in ("any", "object") or is_promise_type(idl_type)
+
+
+def is_stored_collection_type(idl_type: IDLType) -> bool:
+    """Whether the type is a sequence or a frozen array of the type any or object, or a record of promises, whose
+    elements the bindings of a member that brands its script values pass as StoredValue or StoredPromise, see
+    stored_script_values(): a value of any world, which loads for the world of a call."""
+    if not isinstance(idl_type, IDLParameterizedType) or idl_type.nullable:
+        return False
+    if idl_type.name == "record":
+        return is_promise_type(idl_type.parameters[1])
+    return (
+        idl_type.name in ("sequence", "FrozenArray")
+        and not isinstance(idl_type.parameters[0], (IDLParameterizedType, IDLUnionType))
+        and idl_type.parameters[0].name in ("any", "object")
+    )
+
+
+def holds_branded_type(idl_type: IDLType) -> bool:
+    """Whether a value of the type holds a script value of a branded type deeper than the bindings brand it so far: in a
+    sequence, a record or a union."""
+    # NB: The type of the value of a promise is not one of the values that the implementation takes or returns.
+    if is_promise_type(idl_type):
+        return False
+    if isinstance(idl_type, IDLUnionType):
+        # NB: The member object of a union holds the object as a StoredValue, see write_union_from_js().
+        return any(
+            (is_branded_type(member_type) and member_type.name != "object") or holds_branded_type(member_type)
+            for member_type in idl_type.flattened_member_types()
+        )
+    return any(is_branded_type(child) or holds_branded_type(child) for child in idl_type.child_types())
+
+
+def holds_raw_script_value(
+    idl_type: IDLType, context: Optional[GenerationContext], enclosing_dictionary_names: FrozenSet[str] = frozenset()
+) -> bool:
+    """Whether a value of the type holds a script value that reaches the implementation raw, deeper than the bindings
+    brand it so far: see holds_branded_type(), or in a member of a dictionary on the list of
+    RAW_SCRIPT_VALUE_DEFINITIONS_PATH, also through a sequence, a record, a union or a nullable type, and through the
+    members and the inherited dictionaries of any dictionary. A dictionary that is not on the list holds its own members
+    of a branded type as StoredValue, see stored_script_values(), and so does a sequence of them, see
+    is_stored_collection_type()."""
+    if holds_branded_type(idl_type) and not is_stored_collection_type(idl_type):
+        return True
+    if context is None or is_promise_type(idl_type):
+        return False
+    for nested_type in idl_type.nested_types():
+        dictionary = context.dictionary(nested_type)
+        if dictionary is None or dictionary.name in enclosing_dictionary_names:
+            continue
+        names = enclosing_dictionary_names | {dictionary.name}
+        for inherited in context.dictionary_inheritance_stack(dictionary):
+            is_listed = inherited.name in raw_script_value_definitions()
+            for member in inherited.members:
+                if is_listed and is_branded_type(member.type):
+                    return True
+                if holds_raw_script_value(member.type, context, names):
+                    return True
+    return False
+
+
+def check_branded_types_are_supported(
+    idl_types: Iterable[IDLType], what: str, context: Optional[GenerationContext] = None
+) -> None:
+    """Raises if one of the types holds a script value deeper than the bindings brand it so far, see
+    holds_raw_script_value(). A dictionary that is not on the list holds its script values as StoredValue, see
+    stored_script_values()."""
+    for idl_type in idl_types:
+        if holds_raw_script_value(idl_type, context):
+            raise UnsupportedByRustBindings(
+                f"{what} has the type {idl_type}, which holds script values of a wrapper world that the Rust bindings "
+                "do not brand yet"
+            )
+
+
+# Whether the bindings being written are those of a dictionary that brands_script_values(), whose members of the types
+# any and object hold StoredValues, see stored_script_values().
+_stores_script_values = False
+
+
+@contextmanager
+def stored_script_values(enabled: bool = True) -> Iterator[None]:
+    """Within this, the Rust type of the IDL values of the types any and object is StoredValue: the dictionaries that
+    brands_script_values() keep the script values of their members as StoredValue, which needs no brand, as other code
+    than the bindings creates them too, and as the objects that take them keep them."""
+    global _stores_script_values
+    previous = _stores_script_values
+    _stores_script_values = enabled
+    try:
+        yield
+    finally:
+        _stores_script_values = previous
+
+
+def stores_script_values() -> bool:
+    return _stores_script_values
+
+
+def dictionary_stores_script_values(dictionary: Dictionary, context: GenerationContext) -> bool:
+    """Whether the struct of the dictionary keeps the script values of its members as StoredValue, which it does unless
+    the dictionary is on the list of brands_script_values()."""
+    if rust_definition_is_generated():
+        return False
+    member_types = [member.type for member in dictionary.members]
+    if not brands_script_values(dictionary.name, member_types):
+        return False
+    check_branded_types_are_supported(member_types, f"the dictionary {dictionary.name}", context)
+    return True
+
+
 def cpp_interface(idl_type: IDLType, context: GenerationContext) -> Optional[Interface]:
     """The interface that the type names, if LibWeb implements it in C++."""
     if isinstance(idl_type, (IDLParameterizedType, IDLUnionType)):
@@ -561,6 +716,28 @@ def is_window_proxy(idl_type: IDLType) -> bool:
     """Whether the type is WindowProxy, which no IDL file defines. Rust holds its values as the objects that scripts
     see."""
     return not isinstance(idl_type, (IDLParameterizedType, IDLUnionType)) and idl_type.name == "WindowProxy"
+
+
+def typed_callback_return_type(idl_type: IDLType, context: GenerationContext) -> Optional[IDLType]:
+    """The return type of the callback function, or of the operation of the callback interface, that the type names, if
+    its values are plain data. The implementation gets such a callback as a TypedCallbackFunction or a
+    TypedCallbackInterface, which converts the result to the return type in the realm of the callback, before it
+    crosses into the world of the caller, and has no method that returns a script value."""
+    if isinstance(idl_type, (IDLParameterizedType, IDLUnionType)):
+        return None
+    callback_function = context.callback_function(idl_type)
+    if callback_function is not None:
+        return_type = callback_function.return_type
+    elif is_callback_interface(idl_type, context):
+        operations = context.interfaces[idl_type.name].regular_operations
+        if len(operations) != 1:
+            return None
+        return_type = operations[0].return_type
+    else:
+        return None
+    if isinstance(return_type, (IDLParameterizedType, IDLUnionType)) or return_type.name == "undefined":
+        return None
+    return return_type if return_type.name in PLAIN_DATA_TYPES else None
 
 
 def is_callback_interface(idl_type: IDLType, context: GenerationContext) -> bool:
@@ -864,7 +1041,7 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
                 return f"MarkedVec<'_, {element}>"
             return f"Vec<{element}>"
         if name == "Promise":
-            return "WebIdlPromise"
+            return "crate::bindings::world::StoredPromise" if stores_script_values() else "WebIdlPromise"
         if name == "record":
             key_type, value_type = idl_type.parameters
             if key_type.name not in ("ByteString", "DOMString", "USVString"):
@@ -880,6 +1057,8 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
         return "Utf16FlyString" if is_result else "Utf16String"
     if name in PLAIN_DATA_TYPES:
         return PLAIN_DATA_TYPES[name]
+    if name in ("any", "object") and stores_script_values():
+        return "StoredValue"
     if name == "any":
         return "Value"
     if name == "object":
@@ -894,11 +1073,17 @@ def rust_type(idl_type: IDLType, context: GenerationContext, what: str, is_resul
         #     returns is a function that it created.
         if is_result:
             return "Gc<FunctionObject>"
+        return_type = typed_callback_return_type(idl_type, context)
+        if return_type is not None:
+            return f"crate::bindings::callback::TypedCallbackFunction<{rust_type(return_type, context, what)}>"
         return "PromiseCallbackFunction" if is_promise_type(callback_function.return_type) else "CallbackFunction"
     if is_callback_interface(idl_type, context):
         # NB: A callback interface value that the implementation returns is the object that it represents.
         if is_result:
             return "Gc<Object>"
+        return_type = typed_callback_return_type(idl_type, context)
+        if return_type is not None and not _holds_dom_node_handles:
+            return f"crate::bindings::callback::TypedCallbackInterface<{rust_type(return_type, context, what)}>"
         return callback_interface_rust_type()
     interface = rust_interface(idl_type, context)
     if interface is not None:

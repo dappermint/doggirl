@@ -13,6 +13,7 @@
 use ak::Utf16StringUnits;
 
 use crate::dom::element_core::DATA_LIST_INPUT_NOTIFICATION_QUEUED;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
 use crate::dom::hooks::DataListStep;
 use crate::dom::hooks::IsSubtreeRoot;
@@ -82,7 +83,12 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, data_list: NodeR
 }
 
 /// The children changed steps of datalist elements.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, data_list: NodeRef, _: Option<NodeRef>) {
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    data_list: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     notify_inputs_using_this_as_suggestions_source(main_thread, data_list);
 }
 
@@ -133,8 +139,6 @@ pub(crate) fn attribute_change_steps(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_data_list_input_notification_ran(data_list: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let data_list = unsafe { NodeRef::from_cell(data_list, &main_thread) };
+    let (_, data_list) = unsafe { main_thread_and_node(data_list) };
     set_input_notification_queued(data_list, false);
 }

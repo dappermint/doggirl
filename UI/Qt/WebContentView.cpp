@@ -14,6 +14,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/LexicalPath.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Types.h>
 #include <AK/kmalloc.h>
@@ -99,6 +100,11 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWindow>
+
+#if __has_include(<QtGui/private/qkeymapper_p.h>)
+#    define LADYBIRD_QT_HAS_KEY_MAPPER
+#    include <QtGui/private/qkeymapper_p.h>
+#endif
 
 template<>
 constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
@@ -292,6 +298,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             request_accessibility_tree();
             return;
         }
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+        announce_accessibility_objects_arriving();
+#endif
         did_update_accessibility_tree(removed_ids.release_value());
     };
 
@@ -320,6 +329,12 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         }
 #endif
     };
+
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
+    m_accessibility_manager->before_applying_delta = [this](auto const& delta, auto const& node_after, auto const& parent_after) {
+        announce_accessibility_objects_leaving(delta, node_after, parent_after);
+    };
+#endif
 
 #if defined(Q_OS_MACOS)
     m_accessibility_manager->on_live_region_changed = [](auto text, auto live_value) {
@@ -401,8 +416,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
     };
 
     m_select_dropdown = new SelectDropdown(this);
-    m_select_dropdown->on_closed = [this](Optional<u32> const& selected_item_id) {
-        select_dropdown_closed(selected_item_id);
+    m_select_dropdown->on_closed = [this](u64 request_id, Optional<u32> const& selected_item_id) {
+        select_dropdown_closed(request_id, selected_item_id);
     };
 
     on_show_validation_message = [this](Gfx::IntPoint position, Utf16String const& message) {
@@ -410,18 +425,34 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             show_tooltip(map_point_to_global_position(position), qstring_from_utf16_string(message), *this);
     };
 
-    on_request_select_dropdown = [this](Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
         // NB: Showing the dropdown runs a nested event loop, which may destroy this view along with this callback. So it
         //     runs with nothing of the request on the stack.
-        QTimer::singleShot(0, m_select_dropdown, [this, content_position, minimum_width, items = AK::move(items), crash_count = m_select_dropdown_crash_count] {
-            // NB: A request from a page that crashed since doesn't open.
+        QTimer::singleShot(0, m_select_dropdown, [this, request_id, content_position, minimum_width, items = AK::move(items), crash_count = m_select_dropdown_crash_count, refreshes_showing_menu = m_select_dropdown->isVisible() && m_select_dropdown_closes_queued == 0] {
+            // NB: A request from a page that crashed since doesn't open, and neither do new options for a menu the user
+            //     has closed since. The page hears that the request closed without a choice, as it can be another
+            //     select's.
             if (crash_count != m_select_dropdown_crash_count)
                 return;
+            if (refreshes_showing_menu && !m_select_dropdown->isVisible()) {
+                select_dropdown_closed(request_id, {});
+                return;
+            }
             // NB: The view has a native window of its own, which Qt refuses as the transient parent of a popup. The
             //     dropdown opens from the top-level window instead, which can change when the tab moves to another one.
             if (m_select_dropdown->parentWidget() != this->window())
                 m_select_dropdown->setParent(this->window(), m_select_dropdown->windowFlags());
-            m_select_dropdown->open(map_point_to_global_position(content_position), minimum_width, items);
+            m_select_dropdown->open(request_id, map_point_to_global_position(content_position), minimum_width, items);
+        });
+    };
+
+    // NB: The close comes after any request still queued above, so it closes the menu that request shows. And a request
+    //     that comes after it is for a menu of its own, not new options for the menu it closes.
+    on_close_select_dropdown = [this] {
+        ++m_select_dropdown_closes_queued;
+        QTimer::singleShot(0, m_select_dropdown, [this] {
+            --m_select_dropdown_closes_queued;
+            m_select_dropdown->close_without_reporting();
         });
     };
 }
@@ -558,7 +589,7 @@ static Web::ScrollGesturePhase scroll_gesture_phase_from_qt_event(QWheelEvent co
     return Web::ScrollGesturePhase::None;
 }
 
-static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
 {
     struct Mapping {
         constexpr Mapping(Qt::Key q, Web::UIEvents::KeyCode s)
@@ -608,6 +639,8 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Colon, Web::UIEvents::Key_Colon },
         { Qt::Key_Comma, Web::UIEvents::Key_Comma },
         { Qt::Key_Control, Web::UIEvents::Key_LeftControl },
+        { Qt::Key_Copy, Web::UIEvents::Key_Copy },
+        { Qt::Key_Cut, Web::UIEvents::Key_Cut },
         { Qt::Key_D, Web::UIEvents::Key_D },
         { Qt::Key_Delete, Web::UIEvents::Key_Delete },
         { Qt::Key_Dollar, Web::UIEvents::Key_Dollar },
@@ -656,6 +689,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_PageUp, Web::UIEvents::Key_PageUp },
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
+        { Qt::Key_Paste, Web::UIEvents::Key_Paste },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },
@@ -688,6 +722,16 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Z, Web::UIEvents::Key_Z },
     };
 
+    for (auto const& mapping : mappings) {
+        if (key == mapping.qt_key)
+            return mapping.serenity_key;
+    }
+    return Web::UIEvents::Key_Invalid;
+}
+
+static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& event)
+{
+
 #if defined(AK_OS_MACOS)
     // Qt reports the Command key as Key_Control and the Control key as Key_Meta on macOS, just as it swaps their
     // modifiers (see get_modifiers_from_qt_keyboard_modifiers()), so swap them back.
@@ -697,11 +741,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         return Web::UIEvents::Key_LeftControl;
 #endif
 
-    for (auto const& mapping : mappings) {
-        if (event.key() == mapping.qt_key)
-            return mapping.serenity_key;
-    }
-    return Web::UIEvents::Key_Invalid;
+    return get_keycode_from_qt_key(static_cast<Qt::Key>(event.key()));
 }
 
 static bool is_menu_bar_mnemonic(QKeyEvent const& event, QWidget const& window)
@@ -1971,7 +2011,7 @@ private:
 
 }
 
-void WebContentView::add_floating_surface(QWidget& surface)
+void WebContentView::add_floating_surface(QWidget& surface, FloatingSurfaceStay stay)
 {
     if (any_of(m_floating_surfaces, [&](auto const& floating) { return floating.surface == &surface; }))
         return;
@@ -1979,7 +2019,7 @@ void WebContentView::add_floating_surface(QWidget& surface)
         if (view)
             view->schedule_repaint();
     });
-    m_floating_surfaces.append({ .surface = &surface, .watcher = watcher });
+    m_floating_surfaces.append({ .surface = &surface, .watcher = watcher, .stay = stay });
 
     // A surface that already shows gets no event of being shown over this view.
     if (surface.isVisible())
@@ -2009,6 +2049,16 @@ void WebContentView::set_suggestions_over_page(bool suggestions_over_page)
 bool WebContentView::has_floating_surface_over_page() const
 {
     return m_suggestions_over_page || any_of(m_floating_surfaces, [](auto const& floating) { return floating.surface && floating.surface->isVisible(); });
+}
+
+// Qt paints the page itself while something covers it, which is fastest from CPU memory. Switching costs the page all
+// its backing stores, so a page under a floating surface that comes and goes quickly keeps them, and Qt reads its
+// frames back from GPU memory meanwhile.
+bool WebContentView::presents_from_cpu_memory_while_covered() const
+{
+    return is_page_covered_by_overlay() || any_of(m_floating_surfaces, [](auto const& floating) {
+        return floating.stay == FloatingSurfaceStay::UntilDismissed && floating.surface && floating.surface->isVisible();
+    });
 }
 
 // Overlays are painted by Qt, underneath whatever presents the page on some platforms, which has to step aside for them.
@@ -2228,6 +2278,15 @@ void WebContentView::deregister_accessibility_interfaces()
     for (auto it = m_accessibility_elements.begin(); it != m_accessibility_elements.end(); ++it)
         QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(it.value()));
     m_accessibility_elements.clear();
+    m_accessibility_node_ids.clear();
+}
+
+AccessibilityInterface* WebContentView::take_accessibility_interface(i64 node_id)
+{
+    auto* iface = m_accessibility_elements.take(node_id);
+    if (iface)
+        m_accessibility_node_ids.remove(iface);
+    return iface;
 }
 #endif
 
@@ -2379,6 +2438,304 @@ void WebContentView::notify_accessibility_focus_on_document_root()
     }
 }
 
+// Qt's AT-SPI2 bridge sends children-changed only for ObjectDestroyed and ObjectCreated. An object that leaves needs its
+// event while it still has its old parent, so these go out before the delta is applied, and those for arrivals after.
+void WebContentView::announce_accessibility_objects_leaving(WebView::AccessibilityTreeDelta const& delta,
+    WebView::AccessibilityTreeManager::NodeAfterChange const& node_after, WebView::AccessibilityTreeManager::ParentAfterChange const& parent_after)
+{
+    m_accessibility_objects_arriving.clear();
+    if (!QAccessible::isActive() || !isVisible())
+        return;
+
+    auto const& manager = *m_accessibility_manager;
+    auto node_before = [&](i64 id) { return manager.node(id); };
+    auto parent_before = [&](i64 id) {
+        auto const* data = manager.node(id);
+        return data ? data->parent_id : -1;
+    };
+
+    struct Placement {
+        bool exposed { false };
+        i64 parent { -1 };
+    };
+    auto placement = [](i64 id, auto const& node_of, auto const& parent_of) {
+        Placement result;
+        result.exposed = AccessibilityInterface::is_exposed(node_of(id));
+        if (!result.exposed)
+            return result;
+        for (auto parent = parent_of(id); parent != -1; parent = parent_of(parent)) {
+            auto const* data = node_of(parent);
+            if (!data)
+                break;
+            if (!AccessibilityInterface::is_unnamed_container(*data)) {
+                result.parent = parent;
+                break;
+            }
+        }
+        return result;
+    };
+
+    Vector<i64> candidates;
+    HashTable<i64> seen;
+    auto add_candidate = [&](i64 id) {
+        if (seen.set(id) == HashSetResult::InsertedNewEntry)
+            candidates.append(id);
+    };
+    // A walk that's given the nodes it already expanded skips them, as everything under them has been added.
+    auto add_exposed_descendants = [&](i64 id, auto const& node_of, auto const& add, HashTable<i64>* expanded = nullptr) {
+        Vector<i64> stack;
+        auto push_children = [&](i64 parent_id, WebView::AccessibilityNodeData const& data) {
+            if (expanded && expanded->set(parent_id) != HashSetResult::InsertedNewEntry)
+                return;
+            for (size_t i = data.child_ids.size(); i > 0; --i)
+                stack.append(data.child_ids[i - 1]);
+        };
+        if (auto const* data = node_of(id))
+            push_children(id, *data);
+        while (!stack.is_empty()) {
+            auto child_id = stack.take_last();
+            auto const* child = node_of(child_id);
+            if (AccessibilityInterface::is_exposed(child))
+                add(child_id);
+            else if (child && AccessibilityInterface::is_unnamed_container(*child))
+                push_children(child_id, *child);
+        }
+    };
+
+    // An object's place changes only with the children of a node around it, or with whether a node is exposed or an
+    // unnamed container. A change to anything else (bounds, names, states) can't move one.
+    auto can_move_objects = [&](WebView::AccessibilityNodeData const& node) {
+        auto const* before = node_before(node.id);
+        return !before
+            || before->parent_id != node.parent_id
+            || before->child_ids != node.child_ids
+            || AccessibilityInterface::is_exposed(before) != AccessibilityInterface::is_exposed(&node)
+            || AccessibilityInterface::is_unnamed_container(*before) != AccessibilityInterface::is_unnamed_container(node);
+    };
+    HashTable<i64> expanded_before;
+    HashTable<i64> expanded_after;
+    for (auto const& node : delta.changed_nodes) {
+        if (!can_move_objects(node))
+            continue;
+        add_candidate(node.id);
+        add_exposed_descendants(node.id, node_before, add_candidate, &expanded_before);
+        add_exposed_descendants(node.id, node_after, add_candidate, &expanded_after);
+    }
+    for (auto id : delta.removed_ids)
+        add_candidate(id);
+    if (candidates.is_empty())
+        return;
+
+    HashMap<i64, Placement> leaving;
+    HashTable<i64> arriving;
+    Vector<i64> arriving_in_order;
+    auto mark_moved = [&](i64 id, Placement before) {
+        add_candidate(id);
+        leaving.set(id, before);
+        arriving.set(id);
+        arriving_in_order.append(id);
+    };
+    HashTable<i64> parents_keeping_children;
+    HashMap<i64, Placement> placement_before;
+    HashMap<i64, Placement> placement_after;
+    auto placement_before_of = [&](i64 id) {
+        return placement_before.ensure(id, [&] { return placement(id, node_before, parent_before); });
+    };
+    auto placement_after_of = [&](i64 id) {
+        return placement_after.ensure(id, [&] { return node_after(id) ? placement(id, node_after, parent_after) : Placement {}; });
+    };
+    for (auto id : candidates) {
+        auto before = placement_before_of(id);
+        auto after = placement_after_of(id);
+        if (before.exposed && after.exposed && before.parent == after.parent) {
+            parents_keeping_children.set(before.parent);
+            continue;
+        }
+        if (before.exposed)
+            leaving.set(id, before);
+        if (after.exposed) {
+            arriving.set(id);
+            arriving_in_order.append(id);
+        }
+    }
+
+    // libatspi keeps a parent's children in the order it was told, so objects that stay with their parent but change
+    // places among themselves have to be moved too. The ones that keep their order are the longest run of them that's
+    // in order both before and after; every other one moves. That takes all the children that stay, as one that the
+    // delta didn't touch can still trade places with one that it did.
+    auto exposed_children = [&](i64 parent_id, auto const& node_of) {
+        Vector<i64> children;
+        add_exposed_descendants(parent_id, node_of, [&](i64 id) { children.append(id); });
+        return children;
+    };
+    for (auto parent_id : parents_keeping_children) {
+        if (parent_id == -1)
+            continue;
+        HashTable<i64> children_before;
+        for (auto id : exposed_children(parent_id, node_before))
+            children_before.set(id);
+        HashMap<i64, size_t> position_after;
+        for (auto id : exposed_children(parent_id, node_after)) {
+            if (children_before.contains(id) && !leaving.contains(id))
+                position_after.set(id, position_after.size());
+        }
+        Vector<i64> in_old_order;
+        bool kept_their_order = true;
+        for (auto id : exposed_children(parent_id, node_before)) {
+            if (auto position = position_after.get(id); position.has_value()) {
+                kept_their_order &= *position == in_old_order.size();
+                in_old_order.append(id);
+            }
+        }
+        if (kept_their_order)
+            continue;
+
+        // The longest increasing run of new positions, in old order (patience sorting).
+        Vector<size_t> tails;
+        Vector<size_t> tail_index;
+        Vector<Optional<size_t>> previous;
+        for (size_t i = 0; i < in_old_order.size(); ++i) {
+            auto position = position_after.get(in_old_order[i]).value();
+            size_t low = 0;
+            size_t high = tails.size();
+            while (low < high) {
+                auto middle = (low + high) / 2;
+                if (tails[middle] < position)
+                    low = middle + 1;
+                else
+                    high = middle;
+            }
+            previous.append(low > 0 ? Optional<size_t> { tail_index[low - 1] } : Optional<size_t> {});
+            if (low == tails.size()) {
+                tails.append(position);
+                tail_index.append(i);
+            } else {
+                tails[low] = position;
+                tail_index[low] = i;
+            }
+        }
+        HashTable<i64> keeps_order;
+        for (auto i = tail_index.is_empty() ? Optional<size_t> {} : Optional<size_t> { tail_index.last() }; i.has_value(); i = previous[*i])
+            keeps_order.set(in_old_order[*i]);
+        for (auto id : in_old_order) {
+            if (!keeps_order.contains(id))
+                mark_moved(id, placement_before_of(id));
+        }
+    }
+
+    // An object inside another whose own event went out goes with it. But one the client was given directly, through a
+    // focus event, can leave inside an ancestor it never saw, and that still needs its own.
+    HashMap<i64, bool> reported;
+    auto is_reported = [&](i64 id) {
+        Vector<i64> chain;
+        for (auto current = id; leaving.contains(current) && !reported.contains(current); current = leaving.get(current)->parent)
+            chain.append(current);
+        for (size_t i = chain.size(); i > 0; --i) {
+            auto current = chain[i - 1];
+            auto parent = leaving.get(current)->parent;
+            bool covered = leaving.contains(parent) && reported.get(parent).value();
+            bool sends = !covered && m_accessibility_elements.contains(current);
+            if (sends) {
+                QAccessibleEvent event(m_accessibility_elements.value(current), QAccessible::ObjectDestroyed);
+                QAccessible::updateAccessibility(&event);
+            }
+            reported.set(current, covered || sends);
+        }
+        return reported.get(id).value_or(false);
+    };
+    for (auto id : candidates) {
+        if (leaving.contains(id))
+            (void)is_reported(id);
+    }
+
+    // libatspi caches an object's parent, and Qt's bridge never reports a new one. So an object that stays but leaves its
+    // place gets a new identity, as does everything inside it, and the client asks the new objects for their parents.
+    auto focused_id = manager.focused_node_id();
+    HashTable<i64> retired;
+    for (auto const& entry : leaving) {
+        if (!node_after(entry.key))
+            continue;
+        Vector<i64> stack { entry.key };
+        while (!stack.is_empty()) {
+            auto current = stack.take_last();
+            if (retired.set(current) != HashSetResult::InsertedNewEntry)
+                continue;
+            if (auto* iface = take_accessibility_interface(current)) {
+                QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(iface));
+                if (focused_id.has_value() && *focused_id == current)
+                    m_accessibility_focus_needs_new_identity = true;
+            }
+            if (auto const* data = node_before(current))
+                stack.extend(data->child_ids);
+        }
+    }
+
+    // Whether an object arrives or sits inside one that does: Everything inside an arrival reaches the client with it.
+    HashMap<i64, bool> arrives_with_ancestor;
+    auto arrives_inside_arrival = [&](i64 id) {
+        Vector<i64> chain;
+        bool result = false;
+        for (auto parent = placement_after_of(id).parent; parent != -1; parent = placement_after_of(parent).parent) {
+            if (arriving.contains(parent)) {
+                result = true;
+                break;
+            }
+            if (auto known = arrives_with_ancestor.get(parent); known.has_value()) {
+                result = *known;
+                break;
+            }
+            chain.append(parent);
+        }
+        for (auto parent : chain)
+            arrives_with_ancestor.set(parent, result);
+        return result;
+    };
+    for (auto id : arriving_in_order) {
+        if (!arrives_inside_arrival(id))
+            m_accessibility_objects_arriving.append(id);
+    }
+}
+
+void WebContentView::announce_accessibility_objects_arriving()
+{
+    // Qt's bridge sends each one with its index in its parent, and libatspi inserts it there, so a parent's arrivals
+    // have to go in the order of their indexes to land in the right places.
+    struct Arrival {
+        QAccessibleInterface* iface { nullptr };
+        QAccessibleInterface* parent { nullptr };
+        int index { -1 };
+    };
+    Vector<Arrival> arrivals;
+    for (auto id : m_accessibility_objects_arriving) {
+        auto* iface = accessibility_interface_for_node(id);
+        if (!iface)
+            continue;
+        auto* parent = iface->parent();
+        arrivals.append({ iface, parent, parent ? parent->indexOfChild(iface) : -1 });
+    }
+    m_accessibility_objects_arriving.clear();
+    quick_sort(arrivals, [](auto const& a, auto const& b) {
+        return a.parent != b.parent ? a.parent < b.parent : a.index < b.index;
+    });
+    for (auto const& arrival : arrivals) {
+        QAccessibleEvent event(arrival.iface, QAccessible::ObjectCreated);
+        QAccessible::updateAccessibility(&event);
+    }
+
+    // A screen reader keeps following the identity it was last given the focus on, so a focused object that got a new
+    // one has to be given the focus again.
+    if (m_accessibility_focus_needs_new_identity) {
+        m_accessibility_focus_needs_new_identity = false;
+        // A view without the focus leaves this to focusInEvent(), since the screen reader is following something else.
+        if (auto focused_id = m_accessibility_manager->focused_node_id(); focused_id.has_value() && isVisible() && hasFocus()) {
+            if (auto* iface = accessibility_interface_for_node(*focused_id)) {
+                QAccessibleEvent event(iface, QAccessible::Focus);
+                QAccessible::updateAccessibility(&event);
+            }
+        }
+    }
+}
+
 // Tell Orca where the focus is: on the DOM element that holds it, or else on the document root.
 void WebContentView::announce_accessibility_focus()
 {
@@ -2434,7 +2791,7 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
         }
     }
     for (auto id : stale_ids) {
-        auto* iface = m_accessibility_elements.take(id);
+        auto* iface = take_accessibility_interface(id);
         QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(iface));
     }
 
@@ -2660,7 +3017,7 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 return;
             }
             auto const& bitmap = *image_cursor.bitmap.bitmap();
-            auto qimage = QImage { bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), QImage::Format_ARGB32 };
+            auto qimage = image_borrowing_bitmap(bitmap);
             if (qimage.isNull()) {
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
@@ -2983,13 +3340,27 @@ static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const
 #endif
 }
 
+static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent const& event)
+{
+#ifdef LADYBIRD_QT_HAS_KEY_MAPPER
+    // The first combination the key mapper lists is the key's character without modifiers, with the event's modifiers.
+    auto combinations = QKeyMapper::possibleKeys(&event);
+    auto modifiers = event.modifiers() & ~(Qt::KeypadModifier | Qt::GroupSwitchModifier);
+    if (!combinations.isEmpty() && combinations.first().keyboardModifiers() == modifiers)
+        return get_keycode_from_qt_key(combinations.first().key());
+#else
+    (void)event;
+#endif
+    return Web::UIEvents::Key_Invalid;
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
     auto modifiers = get_modifiers_from_qt_key_event(event);
 
     auto text = event.text();
-    auto code_point = text.isEmpty() ? 0u : event.text()[0].unicode();
+    auto code_point = first_code_point_of_qstring(text);
     auto should_insert_text = type == Web::KeyEvent::Type::KeyDown && !text.isEmpty();
 
     auto to_web_event = [&]() -> Web::KeyEvent {
@@ -3008,6 +3379,7 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
 
     auto web_event = to_web_event();
     web_event.physical_key = get_physical_key_from_qt_key_event(event);
+    web_event.unmodified_key = get_unmodified_key_from_qt_key_event(event);
 #ifdef AK_OS_MACOS
     if (type == Web::KeyEvent::Type::KeyDown) {
         auto binding = m_native_text_editing_bindings.commands_for_key_event(event);
@@ -3047,7 +3419,16 @@ QAccessibleInterface* WebContentView::accessibility_interface_for_node(i64 node_
 
     auto* iface = new AccessibilityInterface(node_id, m_accessibility_manager.ptr(), this);
     m_accessibility_elements.insert(node_id, iface);
+    m_accessibility_node_ids.insert(iface, node_id);
     return iface;
+}
+
+Optional<i64> WebContentView::accessibility_node_id_of(QAccessibleInterface const* iface) const
+{
+    auto it = m_accessibility_node_ids.constFind(iface);
+    if (it == m_accessibility_node_ids.constEnd())
+        return {};
+    return it.value();
 }
 #endif
 

@@ -43,11 +43,15 @@ pub mod jit;
 pub mod marked_values;
 pub mod memory;
 pub mod ranges;
+#[cfg(wasm_interpreter)]
+mod stack_walk;
 #[cfg(wasm_suspendable_calls)]
 pub mod suspension;
 #[cfg(not(wasm_suspendable_calls))]
 #[path = "no_suspension.rs"]
 pub mod suspension;
+#[cfg(all(test, any(wasm_suspendable_calls, all(wasm_interpreter, unix))))]
+mod test_backtrace;
 
 use crate::abi::{
     EntryRecord, ExecutionContext, FRAME_HEADER_SIZE, FUNCTION_KIND_HOST, FUNCTION_KIND_WASM,
@@ -243,6 +247,28 @@ pub enum HostOutcome {
 pub trait HostFunction {
     /// Get the arguments, in the function type's order, and say what the call comes to.
     fn call(&self, store: &mut Store, arguments: &[Value]) -> Result<HostOutcome, Trap>;
+
+    /// Whether calls of the function go through `call_with_slots()` instead of `call()`.
+    fn takes_slots(&self) -> bool {
+        false
+    }
+
+    /// Like `call()`, for a function that takes its arguments and gives its results as the operand stack holds them:
+    /// the first value in the highest slot. Only called if `takes_slots()` is true. Such a function never suspends
+    /// the call.
+    ///
+    /// # Safety
+    ///
+    /// `arguments` must have the function's parameter slots and `results` room for its result slots. They may
+    /// overlap, so the function must read every argument before it writes a result.
+    unsafe fn call_with_slots(
+        &self,
+        _store: &mut Store,
+        _arguments: *const u64,
+        _results: *mut u64,
+    ) -> Result<(), Trap> {
+        unreachable!("only a function that takes slots is called with them")
+    }
 
     /// Visit the cells the function refers to, which its function keeps alive.
     #[cfg(feature = "libgc")]
@@ -457,6 +483,8 @@ impl Store {
     fn create(heap: heap::Heap) -> Self {
         interpreter::check_cpu_features();
         interpreter::install_fault_handler();
+        #[cfg(wasm_interpreter)]
+        stack_walk::install();
         Self {
             context: Box::new(ExecutionContext {
                 stack_limit: AtomicU64::new(0),
@@ -1378,6 +1406,17 @@ impl Store {
         arguments: *const u64,
         results: *mut u64,
     ) -> Result<(), Trap> {
+        let FunctionKind::Host(callback) = &self.function(address).kind else {
+            unreachable!("only host functions are called as host functions")
+        };
+        // OPTIMIZATION: A function that takes the slots as they are needs no list of values for its results.
+        if callback.takes_slots() {
+            let callback = callback.clone();
+            // NB: The closure owns the reference, as the one in `call_host_function()` does.
+            return self.host_function_on_thread_stack(move |store| unsafe {
+                callback.call_with_slots(store, arguments, results)
+            });
+        }
         let parameter_slots = self.function(address).header.param_slots as usize;
         let slots = unsafe { ak::slice_from_raw_parts(arguments, parameter_slots) };
         let outcome = self.call_host_function_with_slots(address, slots);

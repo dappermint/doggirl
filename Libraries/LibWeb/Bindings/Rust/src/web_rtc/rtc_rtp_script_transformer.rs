@@ -12,14 +12,15 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{
     Interface, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, implementation_if_wrapper, wrap,
 };
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::structured_deserialize_with_transfer;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
@@ -64,11 +65,11 @@ impl EmbedderValue for ReadableSourceSteps {
 }
 
 impl TransformSteps for ReadableSourceSteps {
-    fn transform(&self, _: &CallContext, _: Ref<TransformStream>, _: Value) -> WebIdlResult<()> {
+    fn transform(&self, _: &BrandedCallContext<'_>, _: Ref<TransformStream>, _: Value) -> WebIdlResult<()> {
         Ok(())
     }
 
-    fn flush(&self, _: &CallContext, _: Ref<TransformStream>) -> WebIdlResult<()> {
+    fn flush(&self, _: &BrandedCallContext<'_>, _: Ref<TransformStream>) -> WebIdlResult<()> {
         Ok(())
     }
 }
@@ -82,7 +83,7 @@ pub(crate) struct RTCRtpScriptTransformer {
     /// stage of the pipeline. The host sets it right after creating the transformer.
     write_encoded_data: GcRefCell<Option<CppCell>>,
     // [[options]]
-    options: Value,
+    options: StoredValue,
     /// The TransformStream whose readable side is [[readable]].
     readable_source: Ref<TransformStream>,
     // [[readable]]
@@ -115,7 +116,7 @@ impl GetTheParent for RTCRtpScriptTransformer {
 
 impl RTCRtpScriptTransformer {
     // https://w3c.github.io/webrtc-encoded-transform/#create-an-rtcrtpscripttransformer
-    fn create(cx: &CallContext, options: Value) -> Ref<RTCRtpScriptTransformer> {
+    fn create(cx: &BrandedCallContext<'_>, options: Value) -> Ref<RTCRtpScriptTransformer> {
         // 1. Let transformer be a new RTCRtpScriptTransformer with:
         //    [[frameSource]] = undefined (set later via set_write_encoded_data_algorithm)
         //    [[options]] = options
@@ -135,7 +136,7 @@ impl RTCRtpScriptTransformer {
             event_target: CppEventTarget::new(),
             realm: cx.realm(),
             write_encoded_data: GcRefCell::new(None),
-            options,
+            options: options.into(),
             readable_source,
             readable: readable_source.readable_stream(),
             writable,
@@ -162,7 +163,7 @@ impl RTCRtpScriptTransformer {
     }
 
     /// The writeAlgorithm of [[writable]], which runs writeEncodedData given the frame.
-    pub(crate) fn write_algorithm(&self, cx: &CallContext, frame: Value) -> WebIdlPromise {
+    pub(crate) fn write_algorithm(&self, cx: &BrandedCallContext<'_>, frame: Value) -> StoredPromise {
         // writeEncodedData step: hand the transformed frame to [[frameSource]] for
         // continued pipeline processing (decode, playback, or send-out for senders).
         let write_encoded_data = self.write_encoded_data.borrow().clone();
@@ -179,7 +180,7 @@ impl RTCRtpScriptTransformer {
             // SAFETY: The algorithm is a live WriteEncodedDataAlgorithm, and the frame is null or live.
             unsafe { web_rtc_rtp_script_transformer_write_encoded_data(write_encoded_data.as_ptr(), kind, cell) };
         }
-        create_resolved_promise(cx.vm(), self.realm, Value::UNDEFINED)
+        StoredPromise::create_resolved(cx.vm(), self.realm, world::Value::UNDEFINED)
     }
 
     /// The realm of the transformer, in which the frames that enter its script transform are created.
@@ -190,7 +191,7 @@ impl RTCRtpScriptTransformer {
     /// Enqueues a frame from [[frameSource]], whose wrapper is created in the realm of the transformer, into
     /// [[readable]], returning whether that did not throw.
     pub(crate) fn enqueue_encoded_frame<T: Interface>(&self, vm: &Vm, frame: Ref<T>) -> bool {
-        let wrapper = wrap(&CallContext::new(vm, self.realm), frame);
+        let wrapper = with_call_context(vm, self.realm, |cx| wrap(cx, frame));
         self.enqueue_frame(vm, Value::from_object(wrapper)).is_ok()
     }
 
@@ -215,16 +216,16 @@ impl RTCRtpScriptTransformer {
         Ok(())
     }
 
-    pub(crate) fn readable(&self, _: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn readable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         Ok(self.readable)
     }
 
-    pub(crate) fn writable(&self, _: &mut CallContext) -> WebIdlResult<Ref<WritableStream>> {
+    pub(crate) fn writable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WritableStream>> {
         Ok(self.writable)
     }
 
-    pub(crate) fn options(&self, _: &mut CallContext) -> WebIdlResult<Value> {
-        Ok(self.options)
+    pub(crate) fn options<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
+        Ok(self.options.load(cx))
     }
 }
 
@@ -241,15 +242,16 @@ pub unsafe extern "C" fn web_rust_rtc_rtp_script_transformer_create(
 ) -> *mut c_void {
     let vm = Vm::of_this_thread();
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    let cx = CallContext::new(vm, realm);
-    // SAFETY: The caller lends the record.
-    let record = TransferRecord::from_cpp(vm, unsafe { SerializedTransferRecord::from_raw(serialized_options) });
-    let deserialized = structured_deserialize_with_transfer(&cx, record).map(|record| record.deserialized);
-    TransferRecord::discard(record);
-    match deserialized {
-        Ok(options) => cell_into_abi(RTCRtpScriptTransformer::create(&cx, options)),
-        Err(_) => core::ptr::null_mut(),
-    }
+    with_call_context(vm, realm, |cx| {
+        // SAFETY: The caller lends the record.
+        let record = TransferRecord::from_cpp(vm, unsafe { SerializedTransferRecord::from_raw(serialized_options) });
+        let deserialized = structured_deserialize_with_transfer(cx, record).map(|record| record.deserialized);
+        TransferRecord::discard(record);
+        match deserialized {
+            Ok(options) => cell_into_abi(RTCRtpScriptTransformer::create(cx, options)),
+            Err(_) => core::ptr::null_mut(),
+        }
+    })
 }
 
 /// Sets [[frameSource]] to the WriteEncodedDataAlgorithm, or to nothing if it is null.

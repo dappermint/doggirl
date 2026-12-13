@@ -26,7 +26,9 @@ use crate::layout::quote_depth::QuoteDepthCursor;
 use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork, UnplacedLayoutNode};
 use crate::layout::tree_plan::planner::StaleSubtreeScope;
-use crate::layout::tree_plan::table_fixup::{AnonymousTableBoxKind, display_for_table_fixup, is_tabular_container};
+use crate::layout::tree_plan::table_fixup::{
+    AnonymousTableBoxKind, child_list_change_fixes_table_up_again, display_for_table_fixup, is_tabular_container,
+};
 use crate::layout::tree_update_marks::layout_tree_update_reuse_reason;
 use crate::layout::{ComputedValuesView, FfiDisplay};
 use crate::painting::paint_read::PaintRead;
@@ -36,6 +38,9 @@ use ak::unicode_utils::{code_point_at, code_unit_length_for_code_point};
 mod driver;
 mod list_unit;
 mod planned_build;
+
+pub(crate) use driver::PendingBuildChildLists;
+pub(in crate::layout) use driver::pending_build_keeps_boxes_of;
 
 type LayoutNode = NodeSlotId;
 
@@ -823,26 +828,6 @@ pub struct PseudoElementFacts {
     pub marker_position_is_inside: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FfiGeneratedImageKind {
-    /// An `<image>` in the pseudo-element's `content` list.
-    ContentImage,
-    /// A marker box's `list-style-image`.
-    ListStyleImage,
-}
-
-/// The image a generated image box shows.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiGeneratedImage {
-    pub kind: FfiGeneratedImageKind,
-    /// For `ContentImage`: the image's index in the `content` list.
-    pub content_index: usize,
-    /// For `ListStyleImage`: the marker box whose `list-style-image` it is.
-    pub marker: NodeSlotId,
-}
-
 /// Whether the pseudo-element `facts` describe gets a box, and of what sort; a `::marker` whose originating element's box
 /// is a list item box when `has_originating_list_box`.
 pub(crate) fn pseudo_element_decision(
@@ -1029,18 +1014,6 @@ fn create_generated_image(
     image: crate::layout::tree_plan::GeneratedImage,
     style_box: NodeSlotId,
 ) -> NodeSlotId {
-    let image = match image {
-        crate::layout::tree_plan::GeneratedImage::Content(content_index) => FfiGeneratedImage {
-            kind: FfiGeneratedImageKind::ContentImage,
-            content_index: content_index as usize,
-            marker: NodeSlotId::INVALID,
-        },
-        crate::layout::tree_plan::GeneratedImage::ListStyleImage => FfiGeneratedImage {
-            kind: FfiGeneratedImageKind::ListStyleImage,
-            content_index: 0,
-            marker: style_box,
-        },
-    };
     // https://drafts.csswg.org/css-content-3/#content-property
     // For <image>, this is an inline anonymous replaced element.
     let style_box_record = host.arena().node_style_record(style_box);
@@ -1056,14 +1029,8 @@ fn create_generated_image(
     host.arena_mut().stamp_anonymous_box(slot, NodeKind::ImageBox, derived);
     host.arena_mut()
         .set_node_generated_for(slot, generated_for_of(pseudo_element), Some(generator));
-    host.arena_mut().owe_image_resources(
-        slot,
-        OwedImageResources::GeneratedImage {
-            generator,
-            pseudo_element,
-            image,
-        },
-    );
+    host.arena_mut()
+        .owe_image_resources(slot, OwedImageResources::GeneratedImage { generator, image });
     slot
 }
 
@@ -1089,8 +1056,7 @@ impl FirstLetterTarget {
 }
 
 #[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiCodePointCategoryFacts {
+pub struct CodePointCategoryFacts {
     pub is_space_separator: bool,
     pub is_punctuation: bool,
     pub is_letter: bool,
@@ -1101,7 +1067,40 @@ pub struct FfiCodePointCategoryFacts {
 }
 
 unsafe extern "C" {
-    pub(crate) safe fn ladybird_layout_code_point_category_facts(code_point: u32) -> FfiCodePointCategoryFacts;
+    safe fn unicode_layout_general_category(code_point: u32) -> u8;
+}
+
+// NB: The values of ICU's UCharCategory, which LibUnicode hands back.
+mod general_category {
+    pub const UPPERCASE_LETTER: u8 = 1;
+    pub const OTHER_LETTER: u8 = 5;
+    pub const DECIMAL_DIGIT_NUMBER: u8 = 9;
+    pub const OTHER_NUMBER: u8 = 11;
+    pub const SPACE_SEPARATOR: u8 = 12;
+    pub const DASH_PUNCTUATION: u8 = 19;
+    pub const START_PUNCTUATION: u8 = 20;
+    pub const OTHER_PUNCTUATION: u8 = 23;
+    pub const MATH_SYMBOL: u8 = 24;
+    pub const OTHER_SYMBOL: u8 = 27;
+    pub const INITIAL_PUNCTUATION: u8 = 28;
+    pub const FINAL_PUNCTUATION: u8 = 29;
+}
+
+pub(crate) fn code_point_category_facts(code_point: u32) -> CodePointCategoryFacts {
+    use general_category::*;
+    let category = unicode_layout_general_category(code_point);
+    CodePointCategoryFacts {
+        is_space_separator: category == SPACE_SEPARATOR,
+        is_punctuation: matches!(
+            category,
+            DASH_PUNCTUATION..=OTHER_PUNCTUATION | INITIAL_PUNCTUATION | FINAL_PUNCTUATION
+        ),
+        is_letter: matches!(category, UPPERCASE_LETTER..=OTHER_LETTER),
+        is_number: matches!(category, DECIMAL_DIGIT_NUMBER..=OTHER_NUMBER),
+        is_symbol: matches!(category, MATH_SYMBOL..=OTHER_SYMBOL),
+        is_open_punctuation: category == START_PUNCTUATION,
+        is_dash_punctuation: category == DASH_PUNCTUATION,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1126,11 +1125,6 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
     !node_facts::kind_is_text(kind) && !matches!(kind, NodeKind::Unset | NodeKind::Node)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_node_kind_is_replaced_box(kind: NodeKind) -> bool {
-    node_facts::kind_is_replaced_box(kind)
-}
-
 /// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
 /// whose kind its display decided can't show a display that asks for another kind of box: the layout tree update that
 /// the display change marks replaces it, and until then it keeps the style it was built for.
@@ -1148,11 +1142,6 @@ pub extern "C" fn layout_box_can_show_style(
         ComputedValuesView::of_record_groups(style).display(),
     );
     node_kind_for_display(built_for) != Some(kind) || node_kind_for_display(style) == Some(kind)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_node_kind_is_svg_box(kind: NodeKind) -> bool {
-    node_facts::kind_is_svg_box(kind)
 }
 
 fn node_is_inline_outside(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
@@ -1500,7 +1489,7 @@ pub(crate) fn find_first_letter_in_text(
     text: &[u16],
     preserves_segment_breaks: bool,
     next_grapheme_boundary: impl Fn(usize) -> usize,
-    code_point_facts: impl Fn(u32) -> FfiCodePointCategoryFacts,
+    code_point_facts: impl Fn(u32) -> CodePointCategoryFacts,
 ) -> FirstLetterTarget {
     // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* (P-(Ps|Pd))?)?
 
@@ -1610,7 +1599,7 @@ fn find_first_letter_in_layout_text(host: &TreeBuilderHost<'_>, node: LayoutNode
         &text,
         preserves_segment_breaks,
         |index| segmenter.next_boundary(index, false).unwrap_or(text.len()),
-        |code_point| ladybird_layout_code_point_category_facts(code_point),
+        code_point_category_facts,
     );
     if target.found {
         target.text_layout_node = node;
@@ -2083,7 +2072,7 @@ mod tests {
     use crate::css::style::bridge::element_adjustment_fact;
     use crate::layout::node_data::NodeSlotId;
     use crate::layout::tree_builder::{
-        ComputedContentType, ElementLayoutKind, FfiCodePointCategoryFacts, FfiPseudoElement, PseudoElementDecision,
+        CodePointCategoryFacts, ComputedContentType, ElementLayoutKind, FfiPseudoElement, PseudoElementDecision,
         PseudoElementFacts, display_contents_text_needs_style_wrapper, element_layout_kind, find_first_letter_in_text,
         pseudo_element_decision,
     };
@@ -2144,8 +2133,8 @@ mod tests {
             .destroy_shells_and_invoke_callbacks(&main_thread);
     }
 
-    fn code_point_facts(code_point: u32) -> FfiCodePointCategoryFacts {
-        FfiCodePointCategoryFacts {
+    fn code_point_facts(code_point: u32) -> CodePointCategoryFacts {
+        CodePointCategoryFacts {
             is_space_separator: code_point == b' ' as u32,
             is_punctuation: matches!(code_point, 0x21 | 0x22 | 0x27..=0x2f | 0x3a | 0x3b | 0x3f | 0x40),
             is_letter: matches!(code_point, 0x41..=0x5a | 0x61..=0x7a),

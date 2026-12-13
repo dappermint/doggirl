@@ -3799,13 +3799,37 @@ mod direct_calls {
     }
 
     fn compile_caller(target: DirectCallTarget) -> (Snapshot, CompiledCode) {
-        compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
+        compile_direct_call(&caller(), target)
+    }
+
+    fn compile_direct_call(program: &Program, target: DirectCallTarget) -> (Snapshot, CompiledCode) {
+        compile_program_with(program, caller_layout(), &[], |snapshot| {
             snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
                 target: Some(target.function.function),
                 direct_call: Some(target),
                 ..CallFeedbackSnapshot::default()
             }]);
         })
+    }
+
+    #[test]
+    fn direct_call_fallbacks_keep_the_callers_live_values() {
+        let callee = Callee::new();
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::Mov {
+                    dst: l(0),
+                    src: argument(1),
+                },
+                call(r(5), argument(0), argument(2), vec![argument(1), c(1)]),
+                Instruction::Return { value: l(0) },
+            ]
+        });
+        let (_, compiled) = compile_direct_call(&program, callee.target(true, false));
+        assert!(compiled.artifact().sites().any(|site| {
+            site.kind() == SiteKind::Leave && site.frame(0).values().any(|(slot, _)| slot == l(0).raw())
+        }));
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -4620,10 +4644,33 @@ mod direct_calls {
             }
         }
 
+        /// `fake_native()` as a raw native function that gives its result through a pointer, by the C calling
+        /// convention of the host.
+        extern "C" fn fake_native_through_pointer(result: *mut JitResult, vm: *mut u64) {
+            // SAFETY: The caller passes room for the result.
+            unsafe { result.write(fake_native(vm)) };
+        }
+
         #[test]
         fn dynamic_calls_call_raw_native_functions_in_their_frame() {
+            use crate::snapshot::RawNativeResult;
+
             const RAW_NATIVE_FLAG: u16 = 1 << 7;
-            for through_call in [false, true] {
+            let cases = [false, true].into_iter().flat_map(|through_call| {
+                [
+                    (
+                        through_call,
+                        RawNativeResult::Registers,
+                        fake_native as *const () as u64,
+                    ),
+                    (
+                        through_call,
+                        RawNativeResult::Memory,
+                        fake_native_through_pointer as *const () as u64,
+                    ),
+                ]
+            });
+            for (through_call, raw_native_result, native_entry) in cases {
                 let mut callee = DynamicCallee::new(0, 0);
                 let realm = fake_heap::cell(&[0]).as_ptr() as u64;
                 let shape = fake_heap::cell(&[fake_heap::compressed(realm)]);
@@ -4633,7 +4680,7 @@ mod direct_calls {
                     u64::from(RAW_NATIVE_FLAG),
                     0x1_0001,
                 ]);
-                let table = vec![0, 0, fake_native as *const () as u64, 0];
+                let table = vec![0, 0, native_entry, 0];
                 let native_value = (u64::from(value::OBJECT_TAG) << 48) | native.as_ptr() as u64;
                 let call_function = fake_heap::object_value(call_function_cell());
                 // `a0.call(a2, a1, 10)`: with Function.prototype.call in a0,
@@ -4646,6 +4693,7 @@ mod direct_calls {
                 let (snapshot, compiled) = compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
                     dynamic_runtime(&mut snapshot.runtime, &callee);
                     snapshot.runtime.raw_native_exception = 1;
+                    snapshot.runtime.raw_native_result = raw_native_result;
                     let layout = &mut snapshot.runtime.dynamic_calls;
                     layout.object_flag_is_raw_native_function = RAW_NATIVE_FLAG;
                     layout.raw_native_function_index = 16;

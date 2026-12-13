@@ -76,7 +76,7 @@ impl ListBeingPlaced<'_> {
         placed
             .reads_by_effect
             .resize_with(self.tree.effect_nodes.len(), Vec::new);
-        for (i, &(run, _)) in self.runs.iter().enumerate() {
+        for (i, run) in self.list.runs().enumerate() {
             let mut reader = nearest_reader(run.context.effect);
             while let Some(effect) = reader {
                 let indices = &mut placed.reads_by_effect[effect.0 as usize];
@@ -171,7 +171,7 @@ impl ListBeingPlaced<'_> {
                     Reach::Anywhere
                 } else if runs
                     .clone()
-                    .any(|i| self.context_moves_within_space(self.run(i).context, space))
+                    .any(|i| self.context_moves_within_space(self.list.run(i).context, space))
                 {
                     filter_read_reach_in_device_pixels(
                         &backdrop_filter.filter,

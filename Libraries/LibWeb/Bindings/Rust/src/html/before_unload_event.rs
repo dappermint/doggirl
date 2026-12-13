@@ -14,10 +14,11 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#beforeunloadevent
@@ -56,7 +57,7 @@ impl BeforeUnloadEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-beforeunloadevent-returnvalue
-    pub(crate) fn return_value(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn return_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.return_value.borrow().clone())
     }
 
@@ -71,7 +72,7 @@ impl BeforeUnloadEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-beforeunloadevent-returnvalue
-    pub(crate) fn set_return_value(&self, _: &mut CallContext, return_value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_return_value(&self, _: &BrandedCallContext<'_>, return_value: Utf16String) -> WebIdlResult<()> {
         *self.return_value.borrow_mut() = return_value;
         Ok(())
     }
@@ -98,14 +99,8 @@ pub extern "C" fn web_rust_before_unload_event_create(
 }
 
 /// The Event of a new BeforeUnloadEvent whose type is the empty string, for createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_before_unload_event_create_for_create_event(time_stamp: f64) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let event_init = EventInit {
-        bubbles: false,
-        cancelable: false,
-        composed: false,
-    };
+pub(crate) fn create_before_unload_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
+    let event_init = EventInit::default();
     BeforeUnloadEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), &event_init)
         .event()
         .as_ptr()

@@ -16,16 +16,13 @@
 //!
 //! Nothing of this is created for script of the world of the stored values, so the main world pays for none of it.
 
-use libjs_rust::api::{
-    Gc, NativeFunction, Object, Promise, PromiseCapability, PromiseState, PropertyKey, Realm, Value, Vm, WeakMap,
-    wrappable_of,
-};
+use libjs_rust::api::{Gc, NativeFunction, Object, Promise, PromiseState, PropertyKey, Value, Vm, wrappable_of};
 
 use crate::bindings::CallContext;
 use crate::bindings::conversions::{window_proxy_from_object, window_proxy_to_js};
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{WebIdlPromise, create_promise, promise_object, reject_promise};
-use crate::bindings::realm_data::{realm_data, wrapper_world_if_set_up};
+use crate::bindings::realm_data::{is_of_another_world, realm_data, weak_map_in};
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
@@ -35,32 +32,11 @@ use crate::bindings::generated::wrapper_of_rust_interface_object_in_realm;
 
 /// Without the generated bindings there are no wrappers of interfaces implemented in Rust.
 #[cfg(not(web_idl_bindings))]
-fn wrapper_of_rust_interface_object_in_realm(_: &CallContext, _: Gc<Object>) -> Option<Gc<Object>> {
+fn wrapper_of_rust_interface_object_in_realm(
+    _: &crate::bindings::world::BrandedCallContext<'_>,
+    _: Gc<Object>,
+) -> Option<Gc<Object>> {
     None
-}
-
-/// Whether script of the realm is of another wrapper world than the realm of a stored value.
-pub(crate) fn is_of_another_world(vm: &Vm, realm: Gc<Realm>, value_realm: Gc<Realm>) -> bool {
-    if value_realm == realm {
-        return false;
-    }
-    match (
-        wrapper_world_if_set_up(vm, realm),
-        wrapper_world_if_set_up(vm, value_realm),
-    ) {
-        (Some(world), Some(value_world)) => world != value_world,
-        _ => false,
-    }
-}
-
-/// The weak map of the realm in the slot, which the first use creates.
-pub(crate) fn weak_map_in(vm: &Vm, realm: Gc<Realm>, slot: &core::cell::Cell<Option<Gc<WeakMap>>>) -> Gc<WeakMap> {
-    if let Some(map) = slot.get() {
-        return map;
-    }
-    let map = WeakMap::create(vm, realm);
-    slot.set(Some(map));
-    map
 }
 
 /// The wrapper in the world of the realm of the call of the object that the platform object wraps, if it is a
@@ -68,13 +44,13 @@ pub(crate) fn weak_map_in(vm: &Vm, realm: Gc<Realm>, slot: &core::cell::Cell<Opt
 /// is a WindowProxy.
 fn same_platform_object_in_realm_of_call(cx: &CallContext, object: Gc<Object>) -> Option<Gc<Object>> {
     if let Some(window_proxy) = window_proxy_from_object(object) {
-        return Some(window_proxy_to_js(cx, window_proxy).as_object());
+        return Some(cx.with_brand(|cx| window_proxy_to_js(cx, window_proxy)).as_object());
     }
     if let Some(wrappable) = wrappable_of(&object) {
         // SAFETY: A platform object holds a live Bindings::Wrappable, and the realm of a call is a realm of LibWeb.
         return Some(unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) });
     }
-    wrapper_of_rust_interface_object_in_realm(cx, object)
+    cx.with_brand(|cx| wrapper_of_rust_interface_object_in_realm(cx, object))
 }
 
 /// The value that an object stored, as script of the realm of the call may see it: the value itself if it is no object
@@ -99,11 +75,15 @@ pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;
     }
-    let clone = structured_serialize_with_transfer(cx, value, &[]).map_or(Value::NULL, |serialized| {
-        let deserialized = structured_deserialize_with_transfer(cx, serialized);
-        TransferRecord::discard(serialized);
-        deserialized.map_or(Value::NULL, |record| record.deserialized)
-    });
+    let clone = cx
+        .with_brand(|cx| structured_serialize_with_transfer(cx, value, &[] as &[Gc<Object>]))
+        .map_or(Value::NULL, |serialized| {
+            let deserialized = cx.with_brand(|cx| {
+                structured_deserialize_with_transfer(cx, serialized).map_or(Value::NULL, |record| record.deserialized)
+            });
+            TransferRecord::discard(serialized);
+            deserialized
+        });
     // NB: Serializing the value runs the getters of its objects, which may have read the same value through here.
     if let Some(clone) = clones.weak_map_get(value.as_cell()) {
         return clone;
@@ -112,46 +92,75 @@ pub(crate) fn value_for_world_of_call(cx: &CallContext, value: Value) -> Value {
     clone
 }
 
-/// The promise that an object stored, as script of the realm of the call may see it: the promise itself if it is of a
-/// realm of the world of the call, and else the promise of the realm of the call that mirrors it.
-pub(crate) fn promise_for_world_of_call(cx: &CallContext, promise: WebIdlPromise) -> WebIdlPromise {
-    let stored = promise_object(promise);
-    let promise_for_world = promise_object_for_world_of_call(cx, stored);
-    if promise_for_world == stored {
-        return promise;
-    }
-    // NB: The bindings only take the promise of the capability that a getter returns.
-    PromiseCapability::create_for_promise_without_resolving_functions(cx.vm(), cx.realm(), promise_for_world)
-}
-
-/// The same for the Promise object that the C++ steps of an attribute return.
-pub(crate) fn promise_value_for_world_of_call(cx: &CallContext, promise: Value) -> Value {
-    let stored = promise
-        .as_object()
-        .downcast::<Promise>()
-        .expect("an attribute of a promise type returns a Promise");
-    Value::from_object(promise_object_for_world_of_call(cx, stored).upcast::<Object>())
-}
-
-pub(crate) fn promise_object_for_world_of_call(cx: &CallContext, stored: Gc<Promise>) -> Gc<Promise> {
+/// Makes `value` what value_for_world_of_call() gives script of the realm of the call for `stored` from now on, which
+/// must be a value of another world that it found no clone of, so that a getter that stands in for it with an object
+/// of its own returns the same object every time.
+pub(crate) fn set_value_for_world_of_call(cx: &CallContext, stored: Value, value: Value) {
     let vm = cx.vm();
     let realm = cx.realm();
-    if !is_of_another_world(vm, realm, stored.shape().realm()) {
-        return stored;
+    let clones = weak_map_in(vm, realm, &realm_data(vm, realm).world_value_clones);
+    assert!(
+        clones
+            .weak_map_get(stored.as_cell())
+            .is_some_and(|clone| clone.is_null()),
+        "only a value of another world without a clone gets a value of its own"
+    );
+    clones.weak_map_set(vm, stored.as_cell(), value);
+}
+
+/// The promise that an object stored, as script of the realm of the call may see it: the promise itself if it is of a
+/// realm of the world of the call, and else the promise of the realm of the call that mirrors it.
+pub(crate) fn promise_object_for_world_of_call(cx: &CallContext, stored: Gc<Promise>) -> Gc<Promise> {
+    mirror_promise_for_world_of_call(cx, stored, Mirror::OfStoredPromise)
+}
+
+/// The Promise object that the C++ steps of an operation return, which is for the call alone, as script of the realm of
+/// the call may see it: the promise itself if it is of a realm of the world of the call, and else the promise of the
+/// realm of the call that mirrors it. No script of the world of the promise sees it then, so it is handled, and a
+/// rejection of the mirror that script of the world of the call does not handle is reported to that world instead.
+pub(crate) fn operation_promise_object_for_world_of_call(cx: &CallContext, promise: Gc<Promise>) -> Gc<Promise> {
+    mirror_promise_for_world_of_call(cx, promise, Mirror::OfOperationResult)
+}
+
+/// What a mirror stands in for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mirror {
+    /// A promise that script of its own world may see as well, whose rejection that world reports if it does not
+    /// handle it, but not the world of the mirror.
+    OfStoredPromise,
+    /// The promise of an operation, which only script of the world of the mirror sees, which reports its rejection if
+    /// it does not handle it.
+    OfOperationResult,
+}
+
+fn mirror_promise_for_world_of_call(cx: &CallContext, promise: Gc<Promise>, kind: Mirror) -> Gc<Promise> {
+    let vm = cx.vm();
+    let realm = cx.realm();
+    if !is_of_another_world(vm, realm, promise.shape().realm()) {
+        return promise;
     }
 
     let data = realm_data(vm, realm);
     let mirrors = weak_map_in(vm, realm, &data.world_promise_mirrors);
-    let key = Value::from_object(stored.upcast::<Object>()).as_cell();
+    let key = Value::from_object(promise.upcast::<Object>()).as_cell();
     if let Some(mirror) = mirrors.weak_map_get(key) {
         return mirror.as_object().downcast::<Promise>().expect("a mirror is a Promise");
     }
 
     let mirror = create_promise(vm, realm);
     mirrors.weak_map_set(vm, key, Value::from_object(mirror.promise()));
-    match stored.state() {
-        PromiseState::Fulfilled => settle_mirror(vm, mirror, PromiseState::Fulfilled, stored.result()),
-        PromiseState::Rejected => settle_mirror(vm, mirror, PromiseState::Rejected, stored.result()),
+    // NB: Reading a stored promise in another world must not report a rejection that its own world does not.
+    if kind == Mirror::OfStoredPromise {
+        promise_object(mirror).set_is_handled();
+    }
+    match promise.state() {
+        PromiseState::Fulfilled => settle_mirror(vm, mirror, PromiseState::Fulfilled, promise.result()),
+        PromiseState::Rejected => {
+            if kind == Mirror::OfOperationResult {
+                promise.mark_handled(vm);
+            }
+            settle_mirror(vm, mirror, PromiseState::Rejected, promise.result());
+        }
         PromiseState::Pending => {
             // NB: The reactions run in the realm of the mirror, which they capture.
             let name = PropertyKey::from_utf8("");
@@ -181,21 +190,27 @@ pub(crate) fn promise_object_for_world_of_call(cx: &CallContext, stored: Gc<Prom
                 None,
                 None,
             );
-            // NB: Reading the promise in another world must not change what script of its own world observes, so the
-            //     reactions leave the stored promise unhandled if it was, and its world still reports its rejection.
-            stored.perform_then_on_pending_without_handling(
-                vm,
+            let (on_fulfilled, on_rejected) = (
                 Value::from_object(on_fulfilled.upcast::<Object>()),
                 Value::from_object(on_rejected.upcast::<Object>()),
             );
+            match kind {
+                // NB: Reading the promise in another world must not change what script of its own world observes, so
+                //     the reactions leave the stored promise unhandled if it was, and its world still reports its
+                //     rejection.
+                Mirror::OfStoredPromise => {
+                    promise.perform_then_on_pending_without_handling(vm, on_fulfilled, on_rejected);
+                }
+                Mirror::OfOperationResult => {
+                    promise.perform_then(vm, on_fulfilled, on_rejected, None);
+                }
+            }
         }
     }
     promise_object(mirror)
 }
 
-/// Settles the mirror as the stored promise settled, with the value or the reason as script of the realm of the mirror
-/// sees it. A rejected mirror is handled, as reading the stored promise in another world must not report a rejection
-/// that its own world does not.
+/// Settles the mirror as the promise settled, with the value or the reason as script of the realm of the mirror sees it.
 fn settle_mirror(vm: &Vm, mirror: WebIdlPromise, state: PromiseState, result: Value) {
     let realm = mirror.promise().shape().realm();
     with_temporary_execution_context(realm, || {
@@ -206,7 +221,6 @@ fn settle_mirror(vm: &Vm, mirror: WebIdlPromise, state: PromiseState, result: Va
             //     then() of the value, which script of the world of the mirror could define.
             promise_object(mirror).fulfill(vm, result);
         } else {
-            promise_object(mirror).set_is_handled();
             reject_promise(vm, mirror, result);
         }
     });

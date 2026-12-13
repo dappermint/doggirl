@@ -14,6 +14,7 @@ use super::{
     ArenaChange, ArenaFacts, ChangeQueue, EngineFacts, ForcedRead, Landing, Moves, NoFrameInFlight, Owed, RenderState,
     RenderWait, RowWrite, StateFacts, on_render_side, post_to_render_side,
 };
+use crate::cow_map::CowSet;
 use crate::css::style::rule_writes::{PublishedRules, RuleWrite};
 use crate::css::style::style_job::{SealedStyleInputs, StyleJobAnswer};
 use crate::css::style::tree::StyleNodeID;
@@ -83,6 +84,9 @@ pub struct DocumentHost {
     compositor_animations: RefCell<Vec<VisualAnimation>>,
     /// Whether the visual context tree currently holds any published compositor animations.
     has_published_compositor_animations: Cell<bool>,
+    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out with
+    /// position options.
+    scrolled_since_layout_update: Cell<bool>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -230,6 +234,7 @@ impl DocumentHost {
             absolute_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
+            scrolled_since_layout_update: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_images: RefCell::default(),
@@ -514,12 +519,34 @@ impl DocumentHost {
     /// from it stale.
     pub(super) fn note_render_state_write(&self) {
         self.paint_preparation_is_current.set(false);
-        self.paint_preparation.cached_visual_context_tree.borrow_mut().take();
     }
 
     /// Writes `write` to the document's style sheets in its style engine, behind the writes queued before it.
     pub(crate) fn write_rules(&self, write: RuleWrite) {
-        self.queue_change(ArenaChange::Rule(write));
+        let may_move_selectors = !self.knows_selectors_ask_the_same_after(&write);
+        self.queue_change(ArenaChange::Rule {
+            write,
+            may_move_selectors,
+        });
+    }
+
+    /// Whether the host knows what the engine's selectors ask of it, and that they ask the same once the engine has
+    /// applied `write`.
+    ///
+    /// OPTIMIZATION: Only the selector lists the engine publishes add to what its selectors ask, by what each asks. The
+    ///               sheets of a component often ask nothing new, so the host that publishes them as the first instance
+    ///               arrives still knows which attributes nothing reads for the instances that follow.
+    fn knows_selectors_ask_the_same_after(&self, write: &RuleWrite) -> bool {
+        let Some(facts) = self.facts_where(|moves| !moves.selectors) else {
+            return false;
+        };
+        !write.may_ask_more_of_selectors_than(&crate::css::style::selector_analysis::KnownSelectorAsks {
+            tested_attribute_names: &self.selector_tested_attribute_names.borrow(),
+            attribute_value_text_names: &self.selector_value_text_names.borrow(),
+            test_local_link: facts.selectors_test_local_link,
+            test_validity: facts.selectors_test_validity,
+            relational_arrival_keys: &self.relational_arrival_keys.borrow(),
+        })
     }
 
     /// Takes the writes the host queued, for a frame that flies with them to the render owner. The style writes queued
@@ -929,14 +956,14 @@ impl DocumentHost {
     }
 
     /// Where the engine's selectors' requirements of attribute value text are, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_selector_attribute_value_text_requirements_version(&self) -> Option<u64> {
         self.selector_facts_known()
             .map(|facts| facts.selector_attribute_value_text_requirements_version)
     }
 
     /// What an arrival has to carry to reach a `:has()` anchor, with where it is, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_relational_arrival_keys(
         &self,
     ) -> Option<(u64, std::sync::Arc<crate::css::style::RelationalArrivalKeys>)> {
@@ -1216,6 +1243,12 @@ impl DocumentHost {
             !self.frame_flies(),
             "a layout node the host holds finds its document's frame taken in"
         );
+        &self.begun_read
+    }
+
+    /// The read the host began, which a script call that needs a current answer spends as C++'s scope of a forced read
+    /// does, for the entries it calls about its document.
+    pub(crate) fn begun_read_of_script_call(&self, _: super::ScriptForcedRead) -> &BegunRead {
         &self.begun_read
     }
 
@@ -1536,11 +1569,11 @@ impl DocumentHost {
     }
 
     /// Answers `read` from the rows as of every write the host made, as [`Self::read_rows`] does, handing it the text
-    /// rows that do not carry the text they render as well, by slot index.
+    /// rows that do not yet carry the text they render.
     pub(crate) fn read_rows_with_rendered_text<R>(
         &self,
         wait: impl RenderWait,
-        read: impl FnOnce(&PaintSource<'_>, &[NodeSlotId]) -> R,
+        read: impl FnOnce(&PaintSource<'_>, &CowSet<NodeSlotId>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
         read(
@@ -1679,13 +1712,6 @@ impl DocumentHost {
         self.style_update.borrow().as_ref()?.transition_length_inputs()
     }
 
-    /// Invalidates cached transition length inputs for the current style update transaction.
-    pub(crate) fn invalidate_transition_length_inputs(&self) {
-        if let Some(answer) = self.style_update.borrow().as_ref() {
-            answer.invalidate_transition_length_inputs_if_document_element(None);
-        }
-    }
-
     /// Answers the sample `input` from the transaction's first sample of the transitions the step the host read last
     /// started, where it is the host's sample of them, and has the engine keep the timing each was sampled with.
     pub(crate) fn answer_fresh_transition_sample(
@@ -1732,6 +1758,20 @@ impl DocumentHost {
     /// Ends the current update pass of the document's compositor animations, answering what its effects published.
     pub(crate) fn take_compositor_animations(&self) -> Vec<VisualAnimation> {
         self.compositor_animations.take()
+    }
+
+    pub(crate) fn note_scrolled_since_layout_update(&self) {
+        if self
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+        {
+            return;
+        }
+        self.scrolled_since_layout_update.set(true);
+    }
+
+    pub(crate) fn take_scrolled_since_layout_update(&self) -> bool {
+        self.scrolled_since_layout_update.take()
     }
 
     pub(crate) fn has_published_compositor_animations(&self) -> bool {
@@ -2079,16 +2119,8 @@ mod tests {
     #[test]
     fn clearing_paint_facts_the_rows_never_held_queues_nothing() {
         let (host, viewport) = host_with_fresh_layout();
-        // SAFETY: The host is live, on its document's thread.
-        unsafe {
-            crate::painting::paint_changes::render_state_set_layer_image_paint_facts(
-                &host,
-                viewport,
-                std::ptr::null(),
-                0,
-            );
-            crate::painting::paint_changes::render_state_clear_search_text(&host);
-        }
+        crate::painting::paint_changes::set_layer_image_paint_facts(&host, viewport, Vec::new());
+        crate::painting::paint_changes::render_state_clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
     }

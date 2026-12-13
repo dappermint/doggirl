@@ -211,6 +211,11 @@ public:
     [[nodiscard]] bool keepalive() const { return m_keepalive; }
     void set_keepalive(bool keepalive) { m_keepalive = keepalive; }
 
+    // NB: A random ID that the request keeps across its redirects, and that its clones share, so that the requests of
+    //     one redirect chain are known as one after they leave the process.
+    [[nodiscard]] u64 redirect_chain_id() const { return m_redirect_chain_id; }
+    void set_redirect_chain_id(u64 id) { m_redirect_chain_id = id; }
+
     [[nodiscard]] Optional<InitiatorType> const& initiator_type() const { return m_initiator_type; }
     void set_initiator_type(Optional<InitiatorType> initiator_type) { m_initiator_type = move(initiator_type); }
 
@@ -448,6 +453,8 @@ private:
     // "embed", "fetch", "font", "frame", "iframe", "image", "img", "input", "link", "object", "ping", "script",
     // "track", "video", "xmlhttprequest", or "other". Unless stated otherwise it is null. [RESOURCE-TIMING]
     Optional<InitiatorType> m_initiator_type;
+
+    u64 m_redirect_chain_id { 0 };
 
     // https://fetch.spec.whatwg.org/#request-service-workers-mode
     // A request has an associated service-workers mode, that is "all" or "none". Unless stated otherwise it is "all".

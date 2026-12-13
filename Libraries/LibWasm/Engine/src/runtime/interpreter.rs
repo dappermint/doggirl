@@ -32,6 +32,8 @@ unsafe extern "sysv64" {
 #[cfg(wasm_interpreter)]
 unsafe extern "C" {
     static wasm_interpreter_end: u8;
+    /// Where the interpreter's code between its entry point and its exit starts and ends.
+    static wasm_interpreter_body: [usize; 2];
     static wasm_interpreter_dispatch_table: [usize; 256];
 }
 
@@ -53,11 +55,20 @@ pub unsafe fn enter(record: &mut EntryRecord) {
 }
 
 #[cfg(wasm_interpreter)]
-fn interpreter_code_range() -> (usize, usize) {
+pub(super) fn interpreter_code_range() -> (usize, usize) {
     (
         wasm_interpreter as *const () as usize,
         &raw const wasm_interpreter_end as usize,
     )
+}
+
+/// Whether the code at `address` runs in a frame with an interpreted function's header, as the interpreter's code
+/// between its entry point and its exit does. The entry point and the exit run in a native frame: the header is not
+/// there yet in the one, and may be overwritten in the other. Async-signal-safe.
+#[cfg(wasm_interpreter)]
+pub fn runs_in_interpreted_frame(address: usize) -> bool {
+    let [start, end] = unsafe { wasm_interpreter_body };
+    (start..end).contains(&address)
 }
 
 /// The handler of a primary opcode.
@@ -325,4 +336,63 @@ mod fault {
 pub fn install_fault_handler() {
     #[cfg(wasm_interpreter)]
     fault::install();
+}
+
+// The unwind codes of Windows have no way to follow the links between the interpreter's frames.
+#[cfg(all(test, wasm_interpreter, unix))]
+mod tests {
+    use crate::runtime::test_backtrace::functions_of_frames;
+    use crate::runtime::{ExternValue, FunctionAddress, MarkedValues, Store, Trap, Value};
+    use crate::types::FuncType;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[inline(never)]
+    fn enter(store: &mut Store, function: FunctionAddress) {
+        assert_eq!(store.invoke(function, &[]), Ok(MarkedValues::default()));
+    }
+
+    #[test]
+    fn a_backtrace_from_below_the_interpreter_reaches_the_code_that_entered_it() {
+        let mut store = Store::new();
+        store.disable_jit();
+
+        let outer: Rc<Cell<Option<FunctionAddress>>> = Rc::default();
+        let entries_left = Cell::new(1);
+        let reached_enter = Rc::new(Cell::new(false));
+        let host = {
+            let outer = outer.clone();
+            let reached_enter = reached_enter.clone();
+            move |store: &mut Store, _: &[Value]| -> Result<MarkedValues, Trap> {
+                // Enter the interpreter once more from below it, so that the backtrace has two entries to get past.
+                if entries_left.get() > 0 {
+                    entries_left.set(entries_left.get() - 1);
+                    store.invoke(outer.get().unwrap(), &[])?;
+                    return Ok(MarkedValues::default());
+                }
+                let enter = enter as fn(&mut Store, FunctionAddress) as usize;
+                reached_enter.set(functions_of_frames().contains(&enter));
+                Ok(MarkedValues::default())
+            }
+        };
+        let host_type = FuncType {
+            params: vec![],
+            results: vec![],
+        };
+        let host = store.allocate_host_function(host_type, Rc::new(host));
+
+        // The module's `outer` calls the host function.
+        let module = crate::compile(include_bytes!("../../tests/fixtures/nested_traps.wasm")).unwrap();
+        let instance = store
+            .instantiate(Arc::new(module), &[ExternValue::Function(host)])
+            .unwrap();
+        let Some(ExternValue::Function(function)) = store.instance(instance).export("outer") else {
+            panic!("no function export outer");
+        };
+        outer.set(Some(function));
+
+        enter(&mut store, function);
+        assert!(reached_enter.get());
+    }
 }

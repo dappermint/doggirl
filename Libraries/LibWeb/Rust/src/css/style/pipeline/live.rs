@@ -76,7 +76,7 @@ pub(in super::super) struct Live {
     /// Entries that died from `index` since `invalidation` was last updated.
     pending_invalidation_died: Vec<u32>,
     /// First entry index in `index` not yet added to `invalidation`.
-    pending_invalidation_arrived_from: Option<usize>,
+    pending_invalidation_arrived_from: Option<u32>,
     pub(super) initial: Arc<InitialStyle>,
     /// What `initial` was computed from, which it is computed again for where it moves.
     initial_inputs: InitialStyleInputs,
@@ -171,8 +171,6 @@ struct LiveScratch {
     matched_declarations_inputs: Option<MatchedDeclarationsInputs>,
     /// Substituted values shared across threads and kept between passes.
     substitutions: super::custom_properties::SharedSubstitutionCache,
-    /// `(in_quirks_mode, custom_property_registration_generation)` that `substitutions` was built under.
-    substitutions_inputs: Option<(bool, u64)>,
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
@@ -489,7 +487,6 @@ impl Live {
                 .trim();
         }
         self.scratch.substitutions.trim();
-        self.scratch.substitutions_inputs = None;
         self.scratch.invalidate = InvalidateScratch::default();
         self.scratch.install = Default::default();
         self.scratch.replaced = Default::default();
@@ -579,7 +576,10 @@ impl Live {
         }
         let invalidation = Arc::make_mut(&mut self.invalidation);
         let entries = self.index.entries.len();
-        let first_arrived = self.pending_invalidation_arrived_from.take().unwrap_or(entries);
+        let first_arrived = self
+            .pending_invalidation_arrived_from
+            .take()
+            .map_or(entries, |entry| entry as usize);
         let died = std::mem::take(&mut self.pending_invalidation_died);
         invalidation.update(&self.index, &died, first_arrived..entries);
     }
@@ -626,7 +626,6 @@ impl Live {
         }
         if transaction.restyles_everything || !transaction.environment.is_empty() {
             self.scratch.substitutions.clear();
-            self.scratch.substitutions_inputs = None;
         }
         let changes = state.projection.changes();
         if transaction.restyles_everything {
@@ -947,7 +946,6 @@ impl Live {
         }
         self.scratch.matched_declarations.forget();
         self.scratch.substitutions.trim();
-        self.scratch.substitutions_inputs = None;
         let raw: HashSet<usize> = names.iter().map(ak::Utf16FlyString::raw_identity).collect();
         self.kept_hidden_records.forget();
         let texts: Vec<std::borrow::Cow<'_, [u16]>> = names.iter().map(ak::Utf16FlyString::to_utf16).collect();
@@ -1287,6 +1285,11 @@ impl Live {
                             for reader in readers {
                                 self.hints.add(reader, RESTYLE_SELF);
                             }
+                            // A style() query read the attributes of this element as a container: the elements below
+                            // it that read their containers read them anew.
+                            if state.style_queries_read_attributes_of(node) {
+                                self.hints.add(node, CONTAINERS_MOVED);
+                            }
                         }
                         LocalFeatureKey::CustomState(state) => {
                             add_trigger(by_element, node, Trigger::CustomState(state));
@@ -1318,8 +1321,10 @@ impl Live {
                 }
             }
         }
+        // An element's own declarations change the cascade. Selectors that read the attribute
+        // itself get their own invalidation hints, which may still ask us to rematch.
         for &node in &transaction.declarations {
-            self.hints.add(node, RESTYLE_SELF);
+            self.hints.mark(node, RESTYLE_SELF | RECOMPUTE_SELF);
         }
         for &(node, input) in &transaction.style_inputs {
             // No selector reads a font: an element whose font environment moved, and nothing else
@@ -2039,6 +2044,7 @@ impl Live {
                         .into_iter()
                         .all(|name| name.is_none() || untested(Trigger::Attribute(name)))
                         && self.attribute_readers(state, node).next().is_none()
+                        && !state.style_queries_read_attributes_of(node)
                 }
                 LocalFeatureKey::CustomState(custom_state) => untested(Trigger::CustomState(custom_state)),
                 LocalFeatureKey::Emptiness => untested(Trigger::Emptiness),
@@ -2324,20 +2330,20 @@ impl Live {
         {
             self.kept_hidden_records.forget();
         }
+        // Both caches are populated by the same pass. Substitutions depend on only two of its inputs.
+        if self.scratch.matched_declarations_inputs.is_none_or(|previous| {
+            previous.in_quirks_mode != matched_declarations_inputs.in_quirks_mode
+                || previous.custom_property_registration_generation
+                    != matched_declarations_inputs.custom_property_registration_generation
+        }) {
+            self.scratch.substitutions.clear();
+        }
         if rebuilds_index
             || !changed_rule_contents.is_empty()
             || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
         {
             self.scratch.matched_declarations.forget();
             self.scratch.matched_declarations_inputs = Some(matched_declarations_inputs);
-        }
-        let substitutions_inputs = (
-            matched_declarations_inputs.in_quirks_mode,
-            matched_declarations_inputs.custom_property_registration_generation,
-        );
-        if self.scratch.substitutions_inputs != Some(substitutions_inputs) {
-            self.scratch.substitutions.clear();
-            self.scratch.substitutions_inputs = Some(substitutions_inputs);
         }
         if rebuilds_index {
             self.rebuild_index(state);
@@ -2416,20 +2422,17 @@ impl Live {
                 self.pending_invalidation_died.clear();
                 self.pending_invalidation_arrived_from = None;
             } else if !self.invalidation_needs_rebuild && (changes.any_died() || changes.arrived_entries > 0) {
-                let pending_arrived = self.pending_invalidation_arrived_from.unwrap_or(usize::MAX);
+                let pending_arrived = self.pending_invalidation_arrived_from;
                 self.pending_invalidation_died.extend(
                     changes
                         .died()
                         .iter()
                         .copied()
-                        .filter(|&entry| (entry as usize) < pending_arrived),
+                        .filter(|&entry| pending_arrived.is_none_or(|first| entry < first)),
                 );
-                if let Some(first_arrived) = changes.first_arrived_entry {
-                    let first = first_arrived as usize;
-                    self.pending_invalidation_arrived_from = Some(
-                        self.pending_invalidation_arrived_from
-                            .map_or(first, |prev| prev.min(first)),
-                    );
+                if let Some(first) = changes.first_arrived_entry {
+                    self.pending_invalidation_arrived_from =
+                        Some(pending_arrived.map_or(first, |prev| prev.min(first)));
                 }
             }
         }
@@ -4098,7 +4101,18 @@ impl<'a> Follower<'a> {
                     }
                 }
             }
-            ReachCombinator::HostOfBackingElement => reached.extend(tree.shadow_host_of(node)),
+            // The elements of the host's shadow tree that back its pseudo-elements.
+            ReachCombinator::HostOfBackingElement => {
+                reached.extend(
+                    tree.shadow_root_of(node)
+                        .into_iter()
+                        .flat_map(|root| tree.preorder(root).skip(1))
+                        .filter(|&element| {
+                            tree.facts(element)
+                                .is_some_and(|facts| tree.backing_pseudo_kind(facts).is_some())
+                        }),
+                );
+            }
             ReachCombinator::Child
             | ReachCombinator::Descendant
             | ReachCombinator::NextSibling
@@ -4482,19 +4496,7 @@ impl<'a> Follower<'a> {
                 }
                 any(self, &mut hosts.into_iter())
             }
-            ReachCombinator::HostOfBackingElement => {
-                let backing: SmallVec<[StyleNodeID; 4]> = projection
-                    .shadow_root_of(element)
-                    .into_iter()
-                    .flat_map(|root| projection.preorder(root).skip(1))
-                    .filter(|&node| {
-                        projection
-                            .facts(node)
-                            .is_some_and(|facts| projection.backing_pseudo_kind(facts).is_some())
-                    })
-                    .collect();
-                any(self, &mut backing.into_iter())
-            }
+            ReachCombinator::HostOfBackingElement => any(self, &mut projection.shadow_host_of(element).into_iter()),
             ReachCombinator::Subtree | ReachCombinator::ParentSubtree => {
                 unreachable!("the end of a chain has nothing left of it")
             }

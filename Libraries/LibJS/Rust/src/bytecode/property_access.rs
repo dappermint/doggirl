@@ -45,6 +45,14 @@ pub enum Strict {
     Yes,
 }
 
+/// Whether `value`, which a property lookup cache led to, is a shared accessor (see NativeAccessor). The entry was made
+/// by a lookup in another object of the same shape then, and this one's property has no accessor of its own yet, which
+/// the lookup without the cache gives it. So the cache misses for such a value.
+#[inline(always)]
+pub fn is_shared_accessor(value: Value) -> bool {
+    value.is_accessor() && value.as_accessor().is_shared()
+}
+
 pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> ThrowCompletionOr<Value> {
     if !value.is_accessor() {
         return Ok(value);
@@ -52,7 +60,7 @@ pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> Th
 
     // https://tc39.es/ecma262/#sec-ordinaryget
     // If _getter_ is *undefined*, return *undefined*.
-    let Some(getter) = value.as_accessor().getter() else {
+    let Some(getter) = value.as_accessor().getter(vm) else {
         return Ok(Value::UNDEFINED);
     };
     call_function_object(vm, getter, accessor_this_value(&getter, this_value), &[])
@@ -128,7 +136,8 @@ pub fn get_by_value_with_keyed_cache(
             remember_keyed_lookup(site_cache, site_cache_key, entry, getter);
         }
     };
-    if let Some((entry, cached_getter)) = keyed_property_lookup_cache.lookup_with_getter(entry_index, shape, property_name)
+    if let Some((entry, cached_getter)) =
+        keyed_property_lookup_cache.lookup_with_getter(entry_index, shape, property_name)
         && entry.shape_key() == Some(ShapeKey::of(shape))
     {
         let prototype_chain_validity_is_valid = entry
@@ -136,14 +145,18 @@ pub fn get_by_value_with_keyed_cache(
             .is_some_and(|validity| validity.is_valid());
         match entry.entry_type {
             PropertyLookupCacheEntryType::GetOwnProperty => {
-                remember(&entry, cached_getter);
-                return get_cached_property_value(vm, base_object.get_direct(entry.property_offset), this_value);
+                let value = base_object.get_direct(entry.property_offset);
+                if !is_shared_accessor(value) {
+                    remember(&entry, cached_getter);
+                    return get_cached_property_value(vm, value, this_value);
+                }
             }
             PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                if prototype_chain_validity_is_valid {
+                let prototype = entry.prototype.expect("an inherited property has a holder");
+                let value = prototype.get_direct(entry.property_offset);
+                if prototype_chain_validity_is_valid && !is_shared_accessor(value) {
                     remember(&entry, cached_getter);
-                    let prototype = entry.prototype.expect("an inherited property has a holder");
-                    return get_cached_property_value(vm, prototype.get_direct(entry.property_offset), this_value);
+                    return get_cached_property_value(vm, value, this_value);
                 }
             }
             PropertyLookupCacheEntryType::GetMissingProperty
@@ -195,7 +208,7 @@ pub fn get_by_value_with_keyed_cache(
             if this_value == Value::from_object(base_object) {
                 let slot_value = base_object.get_direct(entry.property_offset);
                 if slot_value.is_accessor()
-                    && let Some(getter) = slot_value.as_accessor().getter()
+                    && let Some(getter) = slot_value.as_accessor().getter_if_made()
                     && getter.upcast::<Object>().is_direct_getter_function()
                 {
                     validated_getter = Some(getter);
@@ -215,7 +228,7 @@ pub fn get_by_value_with_keyed_cache(
             {
                 let slot_value = prototype.get_direct(entry.property_offset);
                 if slot_value.is_accessor()
-                    && let Some(getter) = slot_value.as_accessor().getter()
+                    && let Some(getter) = slot_value.as_accessor().getter_if_made()
                     && getter.upcast::<Object>().is_direct_getter_function()
                 {
                     validated_getter = Some(getter);
@@ -417,19 +430,22 @@ pub fn cached_property_slot_and_getter_validated(
             PropertyLookupCacheEntryType::GetOwnProperty
             | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
                 let value = match entry.prototype.get() {
+                    None => object.get_direct(entry.property_offset.get()),
                     Some(prototype) => {
                         if !prototype_chain_is_valid() {
                             continue;
                         }
                         prototype.get_direct(entry.property_offset.get())
                     }
-                    None => object.get_direct(entry.property_offset.get()),
                 };
+                if is_shared_accessor(value) {
+                    continue;
+                }
                 let direct_getter_validated = value.is_accessor()
                     && entry
                         .getter
                         .get()
-                        .is_some_and(|cached_getter| value.as_accessor().getter() == Some(cached_getter));
+                        .is_some_and(|cached_getter| value.as_accessor().getter_if_made() == Some(cached_getter));
                 return Some((value, direct_getter_validated));
             }
             _ => continue,
@@ -466,16 +482,22 @@ pub fn lookup_vm_keyed_cache_and_remember(
         PropertyLookupCacheEntryType::GetOwnProperty => {
             remember_keyed_lookup(site_cache, 0, &entry, cached_getter);
             let value = base_object.get_direct(entry.property_offset);
+            if is_shared_accessor(value) {
+                return None;
+            }
             let direct_getter_validated = value.is_accessor()
-                && cached_getter.is_some_and(|getter| value.as_accessor().getter() == Some(getter));
+                && cached_getter.is_some_and(|getter| value.as_accessor().getter_if_made() == Some(getter));
             Some((value, direct_getter_validated))
         }
         PropertyLookupCacheEntryType::GetPropertyInPrototypeChain if prototype_chain_validity_is_valid => {
             remember_keyed_lookup(site_cache, 0, &entry, cached_getter);
             let prototype = entry.prototype.expect("an inherited property has a holder");
             let value = prototype.get_direct(entry.property_offset);
+            if is_shared_accessor(value) {
+                return None;
+            }
             let direct_getter_validated = value.is_accessor()
-                && cached_getter.is_some_and(|getter| value.as_accessor().getter() == Some(getter));
+                && cached_getter.is_some_and(|getter| value.as_accessor().getter_if_made() == Some(getter));
             Some((value, direct_getter_validated))
         }
         PropertyLookupCacheEntryType::GetMissingProperty
@@ -521,7 +543,7 @@ pub fn record_validated_direct_getter(
                     None => object,
                 };
                 let value = holder.get_direct(entry.property_offset.get());
-                if value.is_accessor() && value.as_accessor().getter() == Some(getter) {
+                if value.is_accessor() && value.as_accessor().getter_if_made() == Some(getter) {
                     entry.getter.set(Some(getter));
                     break;
                 }
@@ -742,8 +764,11 @@ pub fn put_by_property_key(
                                 .is_some_and(|validity| validity.is_valid())
                             {
                                 let value_in_prototype = cached_prototype.get_direct(slot.property_offset.get());
+                                if is_shared_accessor(value_in_prototype) {
+                                    continue;
+                                }
                                 if value_in_prototype.is_accessor() {
-                                    let Some(setter) = value_in_prototype.as_accessor().setter() else {
+                                    let Some(setter) = value_in_prototype.as_accessor().setter(vm) else {
                                         continue;
                                     };
                                     cached_put = Some(CachedPut::CallSetter(setter));
@@ -758,8 +783,11 @@ pub fn put_by_property_key(
 
                             let property_offset = slot.property_offset.get();
                             let value_in_object = object.get_direct(property_offset);
+                            if is_shared_accessor(value_in_object) {
+                                continue;
+                            }
                             if value_in_object.is_accessor() {
-                                let Some(setter) = value_in_object.as_accessor().setter() else {
+                                let Some(setter) = value_in_object.as_accessor().setter(vm) else {
                                     continue;
                                 };
                                 cached_put = Some(CachedPut::CallSetter(setter));

@@ -48,9 +48,10 @@ use super::web_gl_texture::WebGLTexture;
 use super::web_gl_transform_feedback::WebGLTransformFeedback;
 use super::web_gl_uniform_location::WebGLUniformLocation;
 use super::web_gl_vertex_array_object::WebGLVertexArrayObject;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ArrayBufferView;
 use crate::bindings::interface::{Inherits, Ref};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 
 pub(crate) enum Uint32List {
     Uint32Array(Gc<TypedArrayBase>),
@@ -76,7 +77,7 @@ fn clear_value_count(buffer: u32) -> Option<usize> {
 impl RenderingContext<WebGL2> {
     pub(crate) fn copy_buffer_sub_data(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         read_target: u32,
         write_target: u32,
         read_offset: i64,
@@ -104,7 +105,7 @@ impl RenderingContext<WebGL2> {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.3
     pub(crate) fn get_buffer_sub_data(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         src_byte_offset: i64,
         dst_buffer: ArrayBufferView,
@@ -133,7 +134,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn blit_framebuffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         src_x0: i32,
         src_y0: i32,
         src_x1: i32,
@@ -154,7 +155,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn framebuffer_texture_layer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         attachment: u32,
         texture: Option<Ref<WebGLTexture>>,
@@ -175,7 +176,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn invalidate_framebuffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         attachments: Vec<u32>,
     ) -> WebIdlResult<()> {
@@ -185,13 +186,13 @@ impl RenderingContext<WebGL2> {
         };
         self.proxy
             .invalidate_framebuffer(target, attachment_count, bytes_of(&attachments));
-        self.did_update_canvas_content();
+        self.did_draw_into_framebuffer_bound_to(target);
         Ok(())
     }
 
     pub(crate) fn invalidate_sub_framebuffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         attachments: Vec<u32>,
         x: i32,
@@ -205,18 +206,30 @@ impl RenderingContext<WebGL2> {
         };
         self.proxy
             .invalidate_sub_framebuffer(target, attachment_count, bytes_of(&attachments), x, y, width, height);
-        self.did_update_canvas_content();
+        self.did_draw_into_framebuffer_bound_to(target);
         Ok(())
     }
 
-    pub(crate) fn read_buffer(&self, _: &mut CallContext, src: u32) -> WebIdlResult<()> {
+    pub(crate) fn read_buffer(&self, _: &BrandedCallContext<'_>, src: u32) -> WebIdlResult<()> {
         self.proxy.read_buffer(src);
         Ok(())
     }
 
-    pub(crate) fn get_internalformat_parameter(
+    pub(crate) fn get_internalformat_parameter<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
+        target: u32,
+        internalformat: u32,
+        pname: u32,
+    ) -> WebIdlResult<world::Value<'w>> {
+        Ok(self
+            .get_internalformat_parameter_steps(cx, target, internalformat, pname)?
+            .to_world_value(cx))
+    }
+
+    fn get_internalformat_parameter_steps(
+        &self,
+        cx: &BrandedCallContext<'_>,
         target: u32,
         internalformat: u32,
         pname: u32,
@@ -251,7 +264,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn renderbuffer_storage_multisample(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         samples: i32,
         internalformat: u32,
@@ -265,7 +278,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_storage2d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         levels: i32,
         internalformat: u32,
@@ -281,7 +294,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_storage3d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         levels: i32,
         internalformat: u32,
@@ -299,7 +312,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_image3d_with_source(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: i32,
@@ -332,7 +345,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_image3d(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: i32,
@@ -381,7 +394,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_image3d_with_offset(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: i32,
@@ -429,7 +442,7 @@ impl RenderingContext<WebGL2> {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#TEXIMAGE3D_SERVER_SIDE
     pub(crate) fn tex_image3d_from_pixel_unpack_buffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: i32,
@@ -465,7 +478,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_sub_image3d_with_source(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -493,7 +506,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn tex_sub_image3d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -539,7 +552,7 @@ impl RenderingContext<WebGL2> {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#TEXSUBIMAGE3D_SERVER_SIDE
     pub(crate) fn tex_sub_image3d_from_pixel_unpack_buffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -567,7 +580,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn copy_tex_sub_image3d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -587,7 +600,7 @@ impl RenderingContext<WebGL2> {
     }
     pub(crate) fn compressed_tex_image3d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: u32,
@@ -633,7 +646,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn compressed_tex_sub_image3d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -673,7 +686,7 @@ impl RenderingContext<WebGL2> {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
     pub(crate) fn compressed_tex_image3d_from_pixel_unpack_buffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         internalformat: u32,
@@ -708,7 +721,7 @@ impl RenderingContext<WebGL2> {
     /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
     pub(crate) fn compressed_tex_sub_image3d_from_pixel_unpack_buffer(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         level: i32,
         xoffset: i32,
@@ -736,7 +749,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform1ui(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         v0: u32,
     ) -> WebIdlResult<()> {
@@ -752,7 +765,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform2ui(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         v0: u32,
         v1: u32,
@@ -769,7 +782,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform3ui(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         v0: u32,
         v1: u32,
@@ -787,7 +800,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform4ui(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         v0: u32,
         v1: u32,
@@ -806,7 +819,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform1uiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         data: Uint32List,
         src_offset: u64,
@@ -818,7 +831,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform2uiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         data: Uint32List,
         src_offset: u64,
@@ -830,7 +843,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform3uiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         data: Uint32List,
         src_offset: u64,
@@ -842,7 +855,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform4uiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         data: Uint32List,
         src_offset: u64,
@@ -854,7 +867,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix3x2fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -876,7 +889,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix4x2fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -898,7 +911,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix2x3fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -920,7 +933,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix4x3fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -942,7 +955,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix2x4fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -964,7 +977,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_matrix3x4fv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         location: Option<Ref<WebGLUniformLocation>>,
         transpose: bool,
         data: Float32List,
@@ -986,7 +999,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn vertex_attrib_i4i(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         index: u32,
         x: i32,
         y: i32,
@@ -998,7 +1011,12 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn vertex_attrib_i4iv(&self, _: &mut CallContext, index: u32, values: Int32List) -> WebIdlResult<()> {
+    pub(crate) fn vertex_attrib_i4iv(
+        &self,
+        _: &BrandedCallContext<'_>,
+        index: u32,
+        values: Int32List,
+    ) -> WebIdlResult<()> {
         let Some(values) = copy_of_first_numbers(&values, 4) else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
@@ -1010,7 +1028,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn vertex_attrib_i4ui(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         index: u32,
         x: u32,
         y: u32,
@@ -1022,7 +1040,12 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn vertex_attrib_i4uiv(&self, _: &mut CallContext, index: u32, values: Uint32List) -> WebIdlResult<()> {
+    pub(crate) fn vertex_attrib_i4uiv(
+        &self,
+        _: &BrandedCallContext<'_>,
+        index: u32,
+        values: Uint32List,
+    ) -> WebIdlResult<()> {
         let Some(values) = copy_of_first_numbers(&values, 4) else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
@@ -1034,7 +1057,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn vertex_attrib_i_pointer(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         index: u32,
         size: i32,
         r#type: u32,
@@ -1051,14 +1074,19 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn vertex_attrib_divisor(&self, _: &mut CallContext, index: u32, divisor: u32) -> WebIdlResult<()> {
+    pub(crate) fn vertex_attrib_divisor(
+        &self,
+        _: &BrandedCallContext<'_>,
+        index: u32,
+        divisor: u32,
+    ) -> WebIdlResult<()> {
         self.proxy.vertex_attrib_divisor(index, divisor);
         Ok(())
     }
 
     pub(crate) fn draw_arrays_instanced(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         mode: u32,
         first: i32,
         count: i32,
@@ -1071,7 +1099,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn draw_elements_instanced(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         mode: u32,
         count: i32,
         r#type: u32,
@@ -1086,7 +1114,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn draw_range_elements(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         mode: u32,
         start: u32,
         end: u32,
@@ -1099,7 +1127,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn draw_buffers(&self, _: &mut CallContext, buffers: Vec<u32>) -> WebIdlResult<()> {
+    pub(crate) fn draw_buffers(&self, _: &BrandedCallContext<'_>, buffers: Vec<u32>) -> WebIdlResult<()> {
         let Ok(buffer_count) = i32::try_from(buffers.len()) else {
             self.set_error(GL_INVALID_VALUE);
             return Ok(());
@@ -1134,7 +1162,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn clear_bufferfv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         buffer: u32,
         drawbuffer: i32,
         values: Float32List,
@@ -1146,7 +1174,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn clear_bufferiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         buffer: u32,
         drawbuffer: i32,
         values: Int32List,
@@ -1158,7 +1186,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn clear_bufferuiv(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         buffer: u32,
         drawbuffer: i32,
         values: Uint32List,
@@ -1170,7 +1198,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn clear_bufferfi(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         buffer: u32,
         drawbuffer: i32,
         depth: f32,
@@ -1181,13 +1209,13 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn create_query(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WebGLQuery>> {
+    pub(crate) fn create_query(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WebGLQuery>> {
         let mut handle = [0];
         self.proxy.gen_queries(&mut handle);
         Ok(WebGLQuery::create(cx.vm(), self, handle[0]))
     }
 
-    pub(crate) fn is_query(&self, _: &mut CallContext, query: Option<Ref<WebGLQuery>>) -> WebIdlResult<bool> {
+    pub(crate) fn is_query(&self, _: &BrandedCallContext<'_>, query: Option<Ref<WebGLQuery>>) -> WebIdlResult<bool> {
         let Some(query) = query else {
             return Ok(false);
         };
@@ -1197,7 +1225,7 @@ impl RenderingContext<WebGL2> {
         Ok(self.proxy.is_query(handle))
     }
 
-    pub(crate) fn delete_query(&self, _: &mut CallContext, query: Option<Ref<WebGLQuery>>) -> WebIdlResult<()> {
+    pub(crate) fn delete_query(&self, _: &BrandedCallContext<'_>, query: Option<Ref<WebGLQuery>>) -> WebIdlResult<()> {
         let Some(query) = query else {
             return Ok(());
         };
@@ -1217,7 +1245,12 @@ impl RenderingContext<WebGL2> {
         }
     }
 
-    pub(crate) fn begin_query(&self, _: &mut CallContext, target: u32, query: Ref<WebGLQuery>) -> WebIdlResult<()> {
+    pub(crate) fn begin_query(
+        &self,
+        _: &BrandedCallContext<'_>,
+        target: u32,
+        query: Ref<WebGLQuery>,
+    ) -> WebIdlResult<()> {
         let Some(query_handle) = self.handle_of(query) else {
             return Ok(());
         };
@@ -1228,7 +1261,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn end_query(&self, _: &mut CallContext, target: u32) -> WebIdlResult<()> {
+    pub(crate) fn end_query(&self, _: &BrandedCallContext<'_>, target: u32) -> WebIdlResult<()> {
         if let Some(active_query_binding) = self.active_query_binding(target) {
             active_query_binding.set(None);
         }
@@ -1238,7 +1271,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn get_query(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         pname: u32,
     ) -> WebIdlResult<Option<Ref<WebGLQuery>>> {
@@ -1253,9 +1286,18 @@ impl RenderingContext<WebGL2> {
         Ok(active_query_binding.get())
     }
 
-    pub(crate) fn get_query_parameter(
+    pub(crate) fn get_query_parameter<'w>(
         &self,
-        _: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
+        query: Ref<WebGLQuery>,
+        pname: u32,
+    ) -> WebIdlResult<world::Value<'w>> {
+        Ok(self.get_query_parameter_steps(cx, query, pname)?.to_world_value(cx))
+    }
+
+    fn get_query_parameter_steps(
+        &self,
+        _: &BrandedCallContext<'_>,
         query: Ref<WebGLQuery>,
         pname: u32,
     ) -> WebIdlResult<Value> {
@@ -1273,13 +1315,17 @@ impl RenderingContext<WebGL2> {
         })
     }
 
-    pub(crate) fn create_sampler(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WebGLSampler>> {
+    pub(crate) fn create_sampler(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WebGLSampler>> {
         let mut handle = [0];
         self.proxy.gen_samplers(&mut handle);
         Ok(WebGLSampler::create(cx.vm(), self, handle[0]))
     }
 
-    pub(crate) fn is_sampler(&self, _: &mut CallContext, sampler: Option<Ref<WebGLSampler>>) -> WebIdlResult<bool> {
+    pub(crate) fn is_sampler(
+        &self,
+        _: &BrandedCallContext<'_>,
+        sampler: Option<Ref<WebGLSampler>>,
+    ) -> WebIdlResult<bool> {
         let Some(sampler) = sampler else {
             return Ok(false);
         };
@@ -1289,7 +1335,11 @@ impl RenderingContext<WebGL2> {
         Ok(self.proxy.is_sampler(handle))
     }
 
-    pub(crate) fn delete_sampler(&self, cx: &mut CallContext, sampler: Option<Ref<WebGLSampler>>) -> WebIdlResult<()> {
+    pub(crate) fn delete_sampler(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        sampler: Option<Ref<WebGLSampler>>,
+    ) -> WebIdlResult<()> {
         let Some(sampler) = sampler else {
             return Ok(());
         };
@@ -1304,7 +1354,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn bind_sampler(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         unit: u32,
         sampler: Option<Ref<WebGLSampler>>,
     ) -> WebIdlResult<()> {
@@ -1343,7 +1393,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn sampler_parameteri(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         sampler: Ref<WebGLSampler>,
         pname: u32,
         param: i32,
@@ -1361,7 +1411,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn sampler_parameterf(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         sampler: Ref<WebGLSampler>,
         pname: u32,
         param: f32,
@@ -1379,7 +1429,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn fence_sync(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         condition: u32,
         flags: u32,
     ) -> WebIdlResult<Option<Ref<WebGLSync>>> {
@@ -1387,7 +1437,7 @@ impl RenderingContext<WebGL2> {
         Ok(Some(WebGLSync::create(cx.vm(), self, sync_handle)))
     }
 
-    pub(crate) fn delete_sync(&self, _: &mut CallContext, sync: Option<Ref<WebGLSync>>) -> WebIdlResult<()> {
+    pub(crate) fn delete_sync(&self, _: &BrandedCallContext<'_>, sync: Option<Ref<WebGLSync>>) -> WebIdlResult<()> {
         let Some(sync) = sync else {
             return Ok(());
         };
@@ -1404,7 +1454,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn client_wait_sync(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         sync: Ref<WebGLSync>,
         flags: u32,
         timeout: u64,
@@ -1418,7 +1468,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn wait_sync(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         sync: Ref<WebGLSync>,
         flags: u32,
         timeout: i64,
@@ -1432,9 +1482,18 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn get_sync_parameter(
+    pub(crate) fn get_sync_parameter<'w>(
         &self,
-        _: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
+        sync: Ref<WebGLSync>,
+        pname: u32,
+    ) -> WebIdlResult<world::Value<'w>> {
+        Ok(self.get_sync_parameter_steps(cx, sync, pname)?.to_world_value(cx))
+    }
+
+    fn get_sync_parameter_steps(
+        &self,
+        _: &BrandedCallContext<'_>,
         sync: Ref<WebGLSync>,
         pname: u32,
     ) -> WebIdlResult<Value> {
@@ -1448,7 +1507,10 @@ impl RenderingContext<WebGL2> {
         Ok(Value::from_i32(result))
     }
 
-    pub(crate) fn create_transform_feedback(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WebGLTransformFeedback>> {
+    pub(crate) fn create_transform_feedback(
+        &self,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Ref<WebGLTransformFeedback>> {
         let mut handle = [0];
         self.proxy.gen_transform_feedbacks(&mut handle);
         Ok(WebGLTransformFeedback::create(cx.vm(), self, handle[0]))
@@ -1456,7 +1518,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn is_transform_feedback(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         tf: Option<Ref<WebGLTransformFeedback>>,
     ) -> WebIdlResult<bool> {
         let Some(tf) = tf else {
@@ -1470,7 +1532,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn delete_transform_feedback(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         tf: Option<Ref<WebGLTransformFeedback>>,
     ) -> WebIdlResult<()> {
         let Some(transform_feedback) = tf else {
@@ -1500,7 +1562,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn bind_transform_feedback(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         target: u32,
         tf: Option<Ref<WebGLTransformFeedback>>,
     ) -> WebIdlResult<()> {
@@ -1522,7 +1584,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn begin_transform_feedback(&self, _: &mut CallContext, primitive_mode: u32) -> WebIdlResult<()> {
+    pub(crate) fn begin_transform_feedback(&self, _: &BrandedCallContext<'_>, primitive_mode: u32) -> WebIdlResult<()> {
         let was_active = self.transform_feedback_activity(|activity| activity.active.get());
         self.proxy.begin_transform_feedback(primitive_mode);
         // NB: Whether GL begins depends on the current program and the bound buffers, so we ask GL.
@@ -1532,7 +1594,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn end_transform_feedback(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn end_transform_feedback(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // NB: GL ends transform feedback that is active, paused or not, and refuses otherwise.
         self.transform_feedback_activity(|activity| activity.reset());
         self.proxy.end_transform_feedback();
@@ -1547,7 +1609,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn transform_feedback_varyings(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         varyings: Vec<Utf16String>,
         buffer_mode: u32,
@@ -1562,7 +1624,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn pause_transform_feedback(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn pause_transform_feedback(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // NB: GL pauses transform feedback that is active and not paused, and refuses otherwise.
         self.transform_feedback_activity(|activity| {
             if activity.active.get() {
@@ -1573,7 +1635,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn resume_transform_feedback(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn resume_transform_feedback(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         let was_paused = self.transform_feedback_activity(|activity| activity.paused.get());
         self.proxy.resume_transform_feedback();
         // NB: Whether GL resumes depends on the current program and the bound buffers, so we ask GL.
@@ -1659,7 +1721,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn bind_buffer_base(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         target: u32,
         index: u32,
         buffer: Option<Ref<WebGLBuffer>>,
@@ -1676,7 +1738,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn bind_buffer_range(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         target: u32,
         index: u32,
         buffer: Option<Ref<WebGLBuffer>>,
@@ -1695,7 +1757,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn get_uniform_indices(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_names: Vec<Utf16String>,
     ) -> WebIdlResult<Option<Vec<u32>>> {
@@ -1710,9 +1772,21 @@ impl RenderingContext<WebGL2> {
         Ok(Some(uniform_indices))
     }
 
-    pub(crate) fn get_active_uniforms(
+    pub(crate) fn get_active_uniforms<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
+        program: Ref<WebGLProgram>,
+        uniform_indices: Vec<u32>,
+        pname: u32,
+    ) -> WebIdlResult<world::Value<'w>> {
+        Ok(self
+            .get_active_uniforms_steps(cx, program, uniform_indices, pname)?
+            .to_world_value(cx))
+    }
+
+    fn get_active_uniforms_steps(
+        &self,
+        cx: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_indices: Vec<u32>,
         pname: u32,
@@ -1756,7 +1830,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn get_uniform_block_index(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_block_name: Utf16String,
     ) -> WebIdlResult<u32> {
@@ -1768,9 +1842,21 @@ impl RenderingContext<WebGL2> {
             .get_uniform_block_index(program_handle, &utf8_bytes(&uniform_block_name)))
     }
 
-    pub(crate) fn get_active_uniform_block_parameter(
+    pub(crate) fn get_active_uniform_block_parameter<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
+        program: Ref<WebGLProgram>,
+        uniform_block_index: u32,
+        pname: u32,
+    ) -> WebIdlResult<world::Value<'w>> {
+        Ok(self
+            .get_active_uniform_block_parameter_steps(cx, program, uniform_block_index, pname)?
+            .to_world_value(cx))
+    }
+
+    fn get_active_uniform_block_parameter_steps(
+        &self,
+        cx: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_block_index: u32,
         pname: u32,
@@ -1834,7 +1920,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn get_active_uniform_block_name(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_block_index: u32,
     ) -> WebIdlResult<Option<Utf16String>> {
@@ -1868,7 +1954,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn uniform_block_binding(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         program: Ref<WebGLProgram>,
         uniform_block_index: u32,
         uniform_block_binding: u32,
@@ -1881,7 +1967,7 @@ impl RenderingContext<WebGL2> {
         Ok(())
     }
 
-    pub(crate) fn create_vertex_array(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WebGLVertexArrayObject>> {
+    pub(crate) fn create_vertex_array(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WebGLVertexArrayObject>> {
         let mut handle = [0];
         self.proxy.gen_vertex_arrays(&mut handle);
         Ok(WebGLVertexArrayObject::create(cx.vm(), self, handle[0]))
@@ -1889,7 +1975,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn delete_vertex_array(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         vertex_array: Option<Ref<WebGLVertexArrayObject>>,
     ) -> WebIdlResult<()> {
         let Some(vertex_array) = vertex_array else {
@@ -1912,7 +1998,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn is_vertex_array(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         vertex_array: Option<Ref<WebGLVertexArrayObject>>,
     ) -> WebIdlResult<bool> {
         let Some(vertex_array) = vertex_array else {
@@ -1926,7 +2012,7 @@ impl RenderingContext<WebGL2> {
 
     pub(crate) fn bind_vertex_array(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         array: Option<Ref<WebGLVertexArrayObject>>,
     ) -> WebIdlResult<()> {
         let mut array_handle = 0;

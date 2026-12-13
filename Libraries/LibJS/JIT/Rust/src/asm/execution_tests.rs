@@ -168,7 +168,7 @@ fn integer_arithmetic_and_logic() {
     );
 }
 
-const IMMEDIATES: [i64; 12] = [
+const IMMEDIATES: [i64; 13] = [
     0,
     1,
     -1,
@@ -178,6 +178,7 @@ const IMMEDIATES: [i64; 12] = [
     -0x8000_0000,
     0xffff_ffff,
     0x1_0000_0000,
+    0x7_ffff_ffff,
     0x1234_5678_9abc,
     i64::MAX,
     i64::MIN,
@@ -553,6 +554,32 @@ fn compares_and_branches() {
                 let expected = u64::from(evaluate_comparison(condition, Width::W32, a, imm as u64));
                 assert_eq!(branch32(a, 0), expected, "branch32_imm {condition:?} {a:#x} {imm:#x}");
             }
+        }
+    }
+}
+
+#[test]
+fn byte_tests_in_memory() {
+    type Test = extern "sysv64" fn(*const u8) -> u64;
+    for condition in [Condition::Zero, Condition::NonZero] {
+        let code = assemble(|masm| {
+            let taken = masm.new_label();
+            masm.branch_test8_memory(condition, &Address::new(RDI, 1), taken);
+            masm.move_imm32(RAX, 0);
+            masm.ret();
+            masm.bind(taken);
+            masm.move_imm32(RAX, 1);
+            masm.ret();
+        });
+        // SAFETY: The code implements `Test` and reads the second byte of the array.
+        let test: Test = unsafe { code.function() };
+        for byte in [0, 1, 0x80, 0xff] {
+            let mut bytes = [0xff; 9];
+            bytes[1] = byte;
+            assert_eq!(
+                test(bytes.as_ptr()),
+                u64::from((byte == 0) == (condition == Condition::Zero))
+            );
         }
     }
 }

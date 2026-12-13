@@ -52,7 +52,6 @@ void style_engine_set_slot_assigned_nodes(DocumentHost const*, StyleNodeID slot,
 void style_engine_set_top_layer_elements(DocumentHost const*, ReadonlySpan<StyleNodeID> members);
 void style_engine_set_node_dom_paint_facts(DocumentHost const*, StyleNodeID node, u8 facts);
 void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
-void style_engine_set_element_table_spans(DocumentHost const*, StyleNodeID node, u32 column_span, u32 row_span);
 void style_engine_set_shadow_root(DocumentHost const*, StyleNodeID shadow_host, StyleNodeID shadow_root);
 void style_engine_record_environment_change(DocumentHost const*, u8 changes);
 void style_engine_record_custom_property_registration_change(DocumentHost const*);
@@ -354,6 +353,8 @@ public:
     // The style nodes whose style depends on the axes of the viewport moved_axes names, as DOM::StyleEnvironmentChange bits.
     [[nodiscard]] Vector<StyleNodeID> viewport_dependent_style_nodes(Layout::BegunRead const& read, u8 moved_axes);
     [[nodiscard]] bool has_recorded_input() const;
+    void defer_element_validity_states(DOM::Element&);
+    void record_deferred_validity_states();
     // Nodes that connected without taking an identity yet count as recorded input: they arrive when the input is
     // next submitted.
     void note_pending_arrivals(size_t count);
@@ -506,6 +507,7 @@ private:
 
     HashTable<StyleNodeID> m_parents_whose_children_changed_beside_flown_transaction;
     size_t m_pending_arrival_count { 0 };
+    HashTable<StyleNodeID> m_nodes_with_deferred_validity_states;
     // NB: The list holds the nodes weakly: a node that left the tree and was collected arrives nowhere.
     Vector<GC::Weak<DOM::Node>> m_listed_arrivals;
     bool m_arrivals_unlisted { false };

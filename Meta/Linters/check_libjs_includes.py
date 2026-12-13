@@ -21,18 +21,10 @@ ALLOWED_HEADERS = {
     "LibJS/Forward.h",
     "LibJS/Heap/Cell.h",
     "LibJS/HostClassBuilder.h",
-    "LibJS/HostObjectABI.h",
-    "LibJS/Runtime/ArrayBuffer.h",
     "LibJS/Runtime/ConsoleObject.h",
-    "LibJS/Runtime/DataView.h",
     "LibJS/Runtime/ExternalMemory.h",
     "LibJS/Runtime/GlobalObject.h",
-    "LibJS/Runtime/HostObject.h",
     "LibJS/Runtime/Object.h",
-    "LibJS/Runtime/PrimitiveString.h",
-    "LibJS/Runtime/PropertyDescriptor.h",
-    "LibJS/Runtime/PropertyKey.h",
-    "LibJS/Runtime/Realm.h",
     "LibJS/Runtime/TypedArray.h",
     "LibJS/Runtime/Value.h",
     "LibJS/Runtime/VM.h",
@@ -60,13 +52,15 @@ PUBLIC_HEADERS_IN_ENGINE_INTERNAL_DIRECTORIES = {
     "LibJS/Heap/Cell.h",
 }
 
-# LibJS and its own tests, the clang plugin tests, which model LibJS's own classes, and the code that still embeds the
-# engine the old way and moves to the embedding API's headers when it is ported.
+# LibJS and its own tests, the clang plugin tests, which model LibJS's own classes, the crash report test that runs a
+# native function under generated code to crash in, and the code that still embeds the engine the old way and moves to
+# the embedding API's headers when it is ported.
 EXEMPT_PATHS = (
     "Libraries/LibJS/",
     "Meta/Fuzzers/FuzzJs.cpp",
     "Tests/ClangPlugins/",
     "Tests/LibJS/",
+    "Tests/LibWebView/TestCrashReportGeneratedCode.cpp",
 )
 
 CPP_SUFFIXES = {".c", ".cpp", ".h", ".ipc", ".mm"}

@@ -11,10 +11,12 @@
 //! validation message, in its rarer extras. Input and textarea elements work out what they are suffering from in C++,
 //! which the steps here reach through hooks::constraint_flags().
 
+use crate::dom::dispatch::{EVENT_INIT_CANCELABLE, INVALID, fire_an_event};
 use core::cell::Cell;
 
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
@@ -246,10 +248,7 @@ pub(crate) fn is_candidate_for_constraint_validation(main_thread: &MainThread<'_
         ancestor = node.parent();
     }
 
-    let read = element
-        .read(main_thread)
-        .as_element()
-        .expect("a submittable element is an element");
+    let read = as_element(main_thread, element);
     match element.class_id() {
         NodeClassId::HTMLInputElement => {
             let type_state = element
@@ -341,7 +340,7 @@ pub(crate) fn check_validity_steps(main_thread: &mut MainThread<'_>, element: No
     // 1. If element is a candidate for constraint validation and does not satisfy its constraints
     if is_invalid_candidate(main_thread, element) {
         // 1. Fire an event named invalid at element, with the cancelable attribute initialized to true
-        hooks::form_step(main_thread, element, FormStep::FireInvalidEvent, None, false);
+        fire_an_event(main_thread, element, INVALID, EVENT_INIT_CANCELABLE);
         // 2. Return false.
         return false;
     }
@@ -354,7 +353,7 @@ pub(crate) fn report_validity_steps(main_thread: &mut MainThread<'_>, element: N
     if is_invalid_candidate(main_thread, element) {
         // 1. Let report be the result of firing an event named invalid at element, with the cancelable attribute
         //    initialized to true.
-        let report = hooks::form_step(main_thread, element, FormStep::FireInvalidEvent, None, false);
+        let report = fire_an_event(main_thread, element, INVALID, EVENT_INIT_CANCELABLE);
 
         // 2. If report is true, then report the problems with the constraints of this element to the user. When
         //    reporting the problem with the constraints to the user, the user agent may run the focusing steps for
@@ -395,9 +394,7 @@ pub(crate) fn set_custom_validity(main_thread: &mut MainThread<'_>, element: Nod
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_candidate_for_constraint_validation(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     is_candidate_for_constraint_validation(&main_thread, element)
 }
 
@@ -409,9 +406,7 @@ pub unsafe extern "C" fn rust_html_is_candidate_for_constraint_validation(elemen
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_satisfies_its_constraints(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     satisfies_its_constraints(&mut main_thread, element)
 }
 
@@ -423,9 +418,7 @@ pub unsafe extern "C" fn rust_html_satisfies_its_constraints(element: &NodeCell)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_validation_message_to_show(element: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     if is_form_associated_custom_element(element) {
         return face_validation_message(element).into_raw();
     }

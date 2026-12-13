@@ -346,8 +346,18 @@ mod tests {
         graph.add_block(Block::default());
         let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
         let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32), 0);
-        let env_pub = graph.add(Op::LoadFunctionEnvironment { private: false }, &[a], Some(Repr::Tagged), 0);
-        let env_priv = graph.add(Op::LoadFunctionEnvironment { private: true }, &[a], Some(Repr::Tagged), 0);
+        let env_pub = graph.add(
+            Op::LoadFunctionEnvironment { private: false },
+            &[a],
+            Some(Repr::Tagged),
+            0,
+        );
+        let env_priv = graph.add(
+            Op::LoadFunctionEnvironment { private: true },
+            &[a],
+            Some(Repr::Tagged),
+            0,
+        );
         let eq = graph.add(Op::TaggedEquals { equal: true }, &[a, b], Some(Repr::Int32), 0);
         let ne = graph.add(Op::TaggedEquals { equal: false }, &[a, b], Some(Repr::Int32), 0);
         let empty = Replacements::new(&graph, crate::test_zone());
@@ -357,5 +367,43 @@ mod tests {
             node_hash(graph.node(env_priv), &empty)
         );
         assert_ne!(node_hash(graph.node(eq), &empty), node_hash(graph.node(ne), &empty));
+    }
+
+    #[test]
+    fn leaving_a_branch_restores_colliding_entries_from_its_dominators() {
+        let mut graph = Graph::default();
+        let entry = graph.add_block(Block::default());
+        let left = graph.add_block(Block::default());
+        let right = graph.add_block(Block::default());
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32), 0);
+        let common = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
+        let branch = graph.add(
+            Op::Branch {
+                condition: crate::ir::BranchCondition::Bool,
+                if_true: left,
+                if_false: right,
+            },
+            &[],
+            None,
+            0,
+        );
+        graph.blocks[entry.index()].body.push(common);
+        graph.blocks[entry.index()].control = Some(branch);
+        for block in [left, right] {
+            let local = graph.add(Op::BoxInt32, &[b], Some(Repr::Tagged), 0);
+            let duplicate = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
+            let returned = graph.add(Op::Return, &[duplicate], None, 0);
+            graph.blocks[block.index()].predecessors.push(entry);
+            graph.blocks[block.index()].body.assign(&[local, duplicate]);
+            graph.blocks[block.index()].control = Some(returned);
+        }
+        let mut dominators = CachedDominators::new_in(crate::test_zone());
+        run_with_hash(&mut graph, crate::test_zone(), &mut dominators, |_, _| 0);
+        for block in [left, right] {
+            assert_eq!(graph.block(block).body.len(), 1);
+            assert_eq!(graph.node(graph.block(block).body[0]).inputs, [b]);
+            assert_eq!(graph.control(block).inputs, [common]);
+        }
     }
 }

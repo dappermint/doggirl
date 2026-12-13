@@ -33,6 +33,7 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::slots;
 use crate::dom::strings::units_equal_ascii;
 use crate::html::input_state::type_state;
+use crate::html::option::next_in_subtree_skipping_children;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -61,7 +62,7 @@ fn has_auto_directionality(main_thread: &mut MainThread<'_>, element: NodeRef) -
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
-fn directionality(main_thread: &mut MainThread<'_>, element: NodeRef) -> Directionality {
+pub(crate) fn directionality(main_thread: &mut MainThread<'_>, element: NodeRef) -> Directionality {
     if let Some(directionality) = directionality_unless_from_parent(main_thread, element) {
         return directionality;
     }
@@ -116,7 +117,7 @@ fn directionality_unless_from_parent(main_thread: &mut MainThread<'_>, element: 
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality-form-associated-elements
-fn is_auto_directionality_form_associated_element(element: NodeRef) -> bool {
+pub(crate) fn is_auto_directionality_form_associated_element(element: NodeRef) -> bool {
     // The auto-directionality form-associated elements are:
     // input elements whose type attribute is in the Hidden, Text, Search, Telephone, URL, Email, Password, Submit Button, Reset Button, or Button state,
     // and textarea elements.
@@ -210,18 +211,6 @@ fn auto_directionality(main_thread: &mut MainThread<'_>, element: NodeRef) -> Op
     contained_text_auto_directionality(main_thread, element, false)
 }
 
-/// The node after `node` in tree order within `root`, past the descendants of `node`.
-fn next_skipping_children(node: NodeRef, root: NodeRef) -> Option<NodeRef> {
-    let mut current = node;
-    while current != root {
-        if let Some(next_sibling) = current.next_sibling() {
-            return Some(next_sibling);
-        }
-        current = current.parent()?;
-    }
-    None
-}
-
 fn is_bdi_element(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
     node.class_id().is_a(NodeClassId::HTMLElement)
         && node
@@ -263,7 +252,7 @@ fn contained_text_auto_directionality(
         //    then continue.
         // NOTE: "any ancestor element of descendant that is a descendant of element" will be iterated already.
         if is_one_of_the_filtered_elements(main_thread, descendant) || root_is_filtered {
-            next = next_skipping_children(descendant, element);
+            next = next_in_subtree_skipping_children(descendant, element);
             continue;
         }
 
@@ -324,9 +313,7 @@ fn parent_directionality(main_thread: &mut MainThread<'_>, element: NodeRef) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_directionality(element: &NodeCell) -> u8 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     directionality(&mut main_thread, element)
 }
 
@@ -339,8 +326,6 @@ pub unsafe extern "C" fn rust_html_directionality(element: &NodeCell) -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_directionality_unless_from_parent(element: &NodeCell) -> u8 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     directionality_unless_from_parent(&mut main_thread, element).unwrap_or(DIRECTIONALITY_NULL)
 }

@@ -9,15 +9,13 @@
 use ak::{Utf16FlyString, Utf16String};
 use core::cell::Cell;
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::parse_svg_angle;
 use libweb_rust::typed_om::serialize_a_number;
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::CppElement;
-
-unsafe extern "C" {
-    fn web_svg_angle_parse(input: usize, out_factor: *mut f32, out_unit: *mut u8) -> bool;
-}
 
 const SVG_ANGLETYPE_UNKNOWN: u16 = 0;
 const SVG_ANGLETYPE_UNSPECIFIED: u16 = 1;
@@ -81,16 +79,10 @@ struct AngleValue {
 
 /// Parses a value using the CSS syntax [ <number> | <angle> ].
 fn parse(input: &Utf16String) -> Option<AngleValue> {
-    let mut factor = 0.0;
-    let mut unit = 0;
-    // SAFETY: The input is lent for the call, and the factor and the unit outlive it.
-    if !unsafe { web_svg_angle_parse(input.raw_identity(), &raw mut factor, &raw mut unit) } {
-        return None;
-    }
-    // NB: LibWeb gives 0 for a <number>, or 1 more than the CSS::AngleUnit of an <angle>.
+    let (factor, unit) = parse_svg_angle(input.as_units())?;
     Some(AngleValue {
         factor,
-        unit: (unit != 0).then(|| AngleUnit::from_index(unit - 1)),
+        unit: unit.map(AngleUnit::from_index),
     })
 }
 
@@ -196,7 +188,7 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__unitType
-    pub(crate) fn unit_type(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn unit_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // 1. If the SVGAngle's value is a unitless <number> or a <length> with a deg, rad or grad unit, then return the
         //    corresponding constant value from the angle unit type table above.
         Ok(match self.internal_value().unit {
@@ -210,12 +202,12 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__value
-    pub(crate) fn value(&self, _: &mut CallContext) -> WebIdlResult<f32> {
+    pub(crate) fn value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f32> {
         Ok(self.degrees())
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__value
-    pub(crate) fn set_value(&self, _: &mut CallContext, value: f32) -> WebIdlResult<()> {
+    pub(crate) fn set_value(&self, _: &BrandedCallContext<'_>, value: f32) -> WebIdlResult<()> {
         // 1. If the SVGAngle object is read only, then throw a NoModificationAllowedError.
         self.ensure_not_read_only()?;
 
@@ -230,7 +222,7 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueInSpecifiedUnits
-    pub(crate) fn value_in_specified_units(&self, _: &mut CallContext) -> WebIdlResult<f32> {
+    pub(crate) fn value_in_specified_units(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f32> {
         // 1. Let value be the SVGAngle's value.
         // 2. If value is a <number>, return that number.
         // 3. Otherwise, value is an <angle> value. Return the numeric factor before its unit.
@@ -238,7 +230,7 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueInSpecifiedUnits
-    pub(crate) fn set_value_in_specified_units(&self, _: &mut CallContext, value: f32) -> WebIdlResult<()> {
+    pub(crate) fn set_value_in_specified_units(&self, _: &BrandedCallContext<'_>, value: f32) -> WebIdlResult<()> {
         // 1. If the SVGAngle object is read only, then throw a NoModificationAllowedError.
         self.ensure_not_read_only()?;
 
@@ -255,13 +247,13 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueAsString
-    pub(crate) fn value_as_string(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn value_as_string(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // 1. Let value be the SVGAngle's value.
         Ok(serialize(self.internal_value()))
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueAsString
-    pub(crate) fn set_value_as_string(&self, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_value_as_string(&self, _: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
         // 1. If the SVGAngle object is read only, then throw a NoModificationAllowedError.
         self.ensure_not_read_only()?;
 
@@ -286,7 +278,7 @@ impl SVGAngle {
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__newValueSpecifiedUnits
     pub(crate) fn new_value_specified_units(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         unit_type: u16,
         value_in_specified_units: f32,
     ) -> WebIdlResult<()> {
@@ -313,7 +305,7 @@ impl SVGAngle {
     }
 
     // https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__convertToSpecifiedUnits
-    pub(crate) fn convert_to_specified_units(&self, _: &mut CallContext, unit_type: u16) -> WebIdlResult<()> {
+    pub(crate) fn convert_to_specified_units(&self, _: &BrandedCallContext<'_>, unit_type: u16) -> WebIdlResult<()> {
         // 1. If the SVGAngle object is read only, then throw a NoModificationAllowedError.
         self.ensure_not_read_only()?;
 

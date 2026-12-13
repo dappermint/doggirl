@@ -28,6 +28,7 @@
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/DefaultBrowser.h>
+#include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HistoryVisitTransition.h>
 #include <LibWebView/SessionHistory.h>
@@ -37,6 +38,32 @@
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ViewImplementation.h>
+
+[ExistingCpp]
+struct WebView::TabMove {
+    u64 view_id;
+    u64 window_key;
+    u32 index;
+}
+
+[ExistingCpp]
+struct WebView::WindowRequest {
+    WebView::WindowRequest::Kind kind;
+    u64 id;
+    Vector<WebView::TabMove> moves;
+    Optional<u64> view_id;
+    u64 window_key;
+    bool pinned;
+    Vector<URL::URL> urls;
+    Optional<bool> focused;
+    Optional<WebView::WindowState> state;
+    bool is_popup;
+    Optional<i32> left;
+    Optional<i32> top;
+    Optional<i32> width;
+    Optional<i32> height;
+    bool draw_attention;
+}
 
 [ExistingCpp]
 struct WebView::BlockedResource {
@@ -91,6 +118,7 @@ struct WebView::SitePermissionRow {
 [ExistingCpp]
 struct WebView::ViewImplementation::InputMethodState {
     bool is_enabled;
+    bool is_sensitive;
     i32 cursor_position;
     i32 anchor_position;
     Utf16String text_before_cursor;
@@ -120,6 +148,61 @@ struct Hub::DownloadState {
     bool is_waiting_to_retry;
     UnixDateTime created_time;
     Vector<WebView::FileDownloader::SegmentProgress> segments;
+}
+
+// What the toolbar button of an extension shows, with its texts as the UI may show them.
+struct Hub::ExtensionActionState {
+    // The tooltip of the button.
+    String title;
+    // The icon of the button, once it is decoded, if the extension has one.
+    Optional<Gfx::ShareableBitmap> icon;
+    // The text of the badge over the icon, if any, and its colors, if the extension set them. Otherwise they are the
+    // UI's own.
+    String badge_text;
+    Optional<Gfx::Color> badge_background_color;
+    Optional<Gfx::Color> badge_text_color;
+    // Whether a click on the button does anything.
+    bool enabled;
+}
+
+// What the toolbar button of an extension shows for a tab, as the extension set it.
+struct Hub::ExtensionActionTab {
+    u64 tab_id;
+    Hub::ExtensionActionState state;
+}
+
+// The toolbar button of an extension, with the extension's name as the UI may show it.
+struct Hub::ExtensionAction {
+    String extension_id;
+    String display_name;
+    // What the button shows for any tab that is not one of the tabs.
+    Hub::ExtensionActionState state;
+    Vector<Hub::ExtensionActionTab> tabs;
+    // Whether the button shows in the toolbar, rather than only in the extensions menu.
+    bool pinned;
+    // Whether the button is a page action, which shows only for the tabs that it is enabled for.
+    bool is_page_action;
+}
+
+// A group of what an extension may do, with its heading. See LibWebView/ExtensionRegistry.h.
+struct Hub::ExtensionPermissionGroup {
+    String heading;
+    Vector<String> lines;
+}
+
+// What the user is asked before an extension is installed from a file, all of it plain text that the Hub words and
+// the UI lays out. See LibWebView/ExtensionRegistry.h.
+struct Hub::ExtensionInstallPrompt {
+    u64 request_id;
+    bool is_update;
+    String title;
+    String version_line;
+    String intro;
+    Vector<Hub::ExtensionPermissionGroup> groups;
+    Optional<String> kept_intro;
+    Vector<Hub::ExtensionPermissionGroup> kept_groups;
+    String notice;
+    bool replaces_folder_copy;
 }
 
 // What only the UI can tell, which the Hub needs from the start.
@@ -178,6 +261,23 @@ struct Hub::InitialState {
 }
 
 [ExistingCpp]
+struct WebView::ExtensionMenuItem {
+    u64 id;
+    Optional<u64> parent_id;
+    String type;
+    String title;
+    bool enabled;
+    bool checked;
+}
+
+[ExistingCpp]
+struct WebView::ExtensionMenu {
+    String extension_id;
+    String extension_name;
+    Vector<WebView::ExtensionMenuItem> items;
+}
+
+[ExistingCpp]
 struct WebView::ContextMenuRequest {
     WebView::ContextMenuKind kind;
     Gfx::IntPoint widget_position;
@@ -194,6 +294,7 @@ struct WebView::ContextMenuRequest {
     bool image_can_be_copied;
     Optional<String> image_mime_type;
     Optional<Web::MediaContextMenu> media;
+    Vector<WebView::ExtensionMenu> extension_menus;
 }
 
 [ExistingCpp]
@@ -268,6 +369,13 @@ endpoint HubClient
     pip_hide(u64 view_id) =|
     pip_set_video_size(u64 view_id, Gfx::IntSize video_size) =|
     pip_close(u64 view_id) =|
+    extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) =|
+    extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) =|
+    extension_popup_resize(u64 view_id, Gfx::IntSize size) =|
+    extension_popup_close(u64 view_id) =|
+    extension_install_prompt(Hub::ExtensionInstallPrompt prompt) =|
+    extension_notice(String title, String text) =|
+    choose_extension_to_install() =|
     notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) =|
     notification_close(u64 id) =|
     media_session_update(Optional<Web::MediaSession::MediaSessionState> state) =|
@@ -317,16 +425,18 @@ endpoint HubClient
     app_did_disable_devtools() =|
     app_gpu_painting_changed(bool gpu_painting_enabled) =|
     app_open_urls_in_new_tabs(Vector<URL::URL> urls) =|
-    app_activate_or_open_tab_with_url(URL::URL url) =|
     app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) =|
+    // A request of extensions for the UI's tabs and windows. See LibWebView/ExtensionTabs.h.
+    window_request(WebView::WindowRequest request) =|
     app_display_error_dialog(String message) =|
     app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) =|
-    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger) =|
+    app_display_update_check_result(WebView::UpdateCheckResult::Kind kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod install_method, WebView::UpdateCheckTrigger trigger) =|
     app_display_download_confirmation_dialog(String download_name, ByteString path) =|
     app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type) =|
     app_read_clipboard_item(u64 request_id) =|
     app_ask_user_for_download_path(u64 request_id, ByteString file) =|
     settings_changed(ByteString settings_json, u64 last_applied_change_id) =|
+    private_host_settings_forgotten() =|
     web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) =|
     web_ui_message(u64 web_ui_id, String name, JsonValue data) =|
     web_ui_closed(u64 web_ui_id) =|
@@ -335,7 +445,7 @@ endpoint HubClient
     view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) =|
     view_visited_page_title_change(u64 view_id, URL::URL url, String title) =|
     view_did_make_link_to_highlight(u64 view_id, Optional<URL::URL> url) =|
-    view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon) =|
+    view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL> icon_url, Vector<URL::URL> redirect_sources) =|
     view_request_before_unload(u64 view_id, u64 answer_id, String source) =|
     view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) =|
     view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) =|
@@ -373,6 +483,7 @@ endpoint HubClient
     view_load_start(u64 view_id) =|
     view_load_finish(u64 view_id, URL::URL url) =|
     view_activate_tab(u64 view_id) =|
+    view_activate_tab_and_window(u64 view_id) =|
     view_close(u64 view_id) =|
     view_discard(u64 view_id) =|
     view_link_hover(u64 view_id, URL::URL url) =|
@@ -414,7 +525,8 @@ endpoint HubClient
     view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) =|
     view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) =|
     view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) =|
-    view_request_select_dropdown(u64 view_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
+    view_close_select_dropdown(u64 view_id) =|
+    view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
     view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control) =|
     view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) =|
     view_page_background_color_change(u64 view_id, Gfx::Color color) =|

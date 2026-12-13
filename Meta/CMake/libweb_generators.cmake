@@ -152,15 +152,6 @@ function (generate_html_implementation)
     set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
 
     invoke_py_generator(
-        "NamedCharacterReferences.cpp"
-        "generate_libweb_html_named_character_references.py"
-        "${LIBWEB_INPUT_FOLDER}/HTML/Parser/Entities.json"
-        "HTML/Parser/NamedCharacterReferences.h"
-        "HTML/Parser/NamedCharacterReferences.cpp"
-        arguments -j "${LIBWEB_INPUT_FOLDER}/HTML/Parser/Entities.json"
-    )
-
-    invoke_py_generator(
         "MediaControlsDOM.cpp"
         "generate_dom_tree.py"
         "${LIBWEB_INPUT_FOLDER}/HTML/MediaControls.html"
@@ -181,7 +172,6 @@ function (generate_html_implementation)
     )
 
     set(HTML_GENERATED_HEADERS
-       "HTML/Parser/NamedCharacterReferences.h"
        "HTML/MediaControlsDOM.h"
     )
     list(TRANSFORM HTML_GENERATED_HEADERS PREPEND "${CMAKE_CURRENT_BINARY_DIR}/")
@@ -190,6 +180,18 @@ function (generate_html_implementation)
     endif()
     list(APPEND LIBWEB_ALL_GENERATED_HEADERS ${HTML_GENERATED_HEADERS})
     set(LIBWEB_ALL_GENERATED_HEADERS ${LIBWEB_ALL_GENERATED_HEADERS} PARENT_SCOPE)
+endfunction()
+
+function (generate_web_extensions_implementation)
+    set(LIBWEB_INPUT_FOLDER "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    embed_as_string(
+        "ExtensionAPISurfaceScriptSource.cpp"
+        "${LIBWEB_INPUT_FOLDER}/WebExtensions/ExtensionAPI.js"
+        "WebExtensions/ExtensionAPISurfaceScriptSource.cpp"
+        "extension_api_surface_script_source"
+        NAMESPACE "Web::WebExtensions"
+    )
 endfunction()
 
 function (generate_picture_in_picture_implementation)

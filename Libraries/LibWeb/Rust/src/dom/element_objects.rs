@@ -827,12 +827,13 @@ pub(super) fn clone_element(
     }
 
     // 1. Let registry be node's custom element registry.
-    // 2. If registry is null, then set registry to fallbackRegistry.
+    // 2. If registry is null and node's keep custom element registry null is false, then set registry to
+    //    fallbackRegistry.
     // 3. If registry is a global custom element registry, then set registry to document's effective global custom
     //    element registry.
-    // NB: The registry of an element without rare data is null, or its node document's registry, which is then global.
-    //     Its copy's registry is then the document's registry where that is global, and null otherwise, unless the
-    //     fallback registry stands in for a null one.
+    // NB: The registry of an element without rare data is null, or its node document's registry, which is then global,
+    //     and its keep custom element registry null is false. Its copy's registry is then the document's registry where
+    //     that is global, and null otherwise, unless the fallback registry stands in for a null one.
     let uses_document_global_registry =
         element.core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0;
     if !uses_document_global_registry && uses_fallback_registry {
@@ -848,6 +849,8 @@ pub(super) fn clone_element(
     //    namespace prefix, node's is value, false, and registry.
     // NB: Without a definition, which only a name with a hyphen or an is value looks up, creating the element gives it
     //     the interface that the class of node is, and the state "uncustomized".
+    // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
+    // NB: It is false for both.
     let name = attributes::hold_qualified_name(name.parts());
     Some(create_element(
         main_thread,
@@ -857,6 +860,40 @@ pub(super) fn clone_element(
         flags,
         CUSTOM_ELEMENT_STATE_UNCUSTOMIZED,
     ))
+}
+
+unsafe extern "C" {
+    /// Constructs the payload of `element`, a new element of the class `class_id` whose prefix Rust made with the custom
+    /// element state `custom_element_state`, over that prefix, and initializes the element. Runs no script.
+    fn web_dom_construct_element_payload(element: NonNull<NodeCell>, class_id: NodeClassId, custom_element_state: u8);
+}
+
+/// A new element of the class `class_id` with the node document `document`, named `name`, with the ELEMENT_* flags
+/// `flags` and the custom element state `custom_element_state`, and otherwise as the constructors of the class make it.
+pub(super) fn create_element_of_class(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    class_id: NodeClassId,
+    name: &QualifiedNameImpl,
+    flags: u8,
+    custom_element_state: u8,
+) -> NodeRef {
+    let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
+    assert!(index != u8::MAX, "Rust defines the objects of every class of elements");
+    let name = attributes::hold_qualified_name(name);
+    let element = create_element(
+        main_thread,
+        document,
+        usize::from(index),
+        name,
+        flags,
+        custom_element_state,
+    );
+    if class_id.facts().flags & NODE_OBJECT_HAS_PAYLOAD != 0 {
+        // SAFETY: The element is new, and only its prefix is made.
+        unsafe { web_dom_construct_element_payload(NonNull::from(element.cell()), class_id, custom_element_state) };
+    }
+    element
 }
 
 /// A new element of the class `class_id`, whose objects Rust defines, with the node document `document`, named `name`,
@@ -878,9 +915,7 @@ pub unsafe extern "C" fn rust_dom_create_element(
     custom_element_state: u8,
 ) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let index = RUST_OWNED_ELEMENT_CLASS_INDICES[class_id.index()];
     debug_assert!(index != u8::MAX, "Rust defines the objects of the class");
     let name = attributes::hold_qualified_name(name);

@@ -18,7 +18,8 @@ pub(crate) use libweb_rust::dom::bindings::SelectionMode;
 use crate::bindings::conversions::{CppInterface, UsvString};
 use crate::bindings::dom_node::{DomNode, dom_exception, wrap_wrappable};
 use crate::bindings::interface::{Ref, cell_from_abi};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::dom_token_list::DOMTokenList;
 use crate::dom::element::CppElement;
 
@@ -67,52 +68,49 @@ impl CppHTMLFormElement {
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
-pub(crate) fn action(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Utf16String> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::form_element_action(this.cell()) })
+pub(crate) fn action(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(dom_bindings::form_element_action(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
-pub(crate) fn set_action(this: &DomNode, _: &mut CallContext, value: UsvString) -> WebIdlResult<()> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    unsafe { dom_bindings::set_form_element_action(this.cell(), value.into()) };
+pub(crate) fn set_action(this: &DomNode, cx: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<()> {
+    dom_bindings::set_form_element_action(cx, this.cell(), value.into());
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
-pub(crate) fn rel_list(this: &DomNode, _: &mut CallContext) -> WebIdlResult<Ref<DOMTokenList>> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    let list = unsafe { dom_bindings::form_element_rel_list(this.cell()) };
+pub(crate) fn rel_list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
+    let list = dom_bindings::form_element_rel_list(cx, this.cell());
     // SAFETY: The element keeps the DOMTokenList, a cell of an interface implemented in Rust, alive.
     Ok(unsafe { cell_from_abi(list.as_ptr()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-pub(crate) fn elements(this: &DomNode, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    let collection = unsafe { dom_bindings::form_element_elements(this.cell()) };
+pub(crate) fn elements(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+    let collection = dom_bindings::form_element_elements(cx, this.cell());
     // SAFETY: The form keeps the collection alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of an
     //         HTMLFormControlsCollection.
     Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, collection)) })
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-length
-pub(crate) fn length(this: &DomNode, _: &mut CallContext) -> WebIdlResult<u32> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::form_element_length(this.cell()) })
+pub(crate) fn length(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
+    Ok(dom_bindings::form_element_length(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit
-pub(crate) fn submit(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    unsafe { dom_bindings::form_element_submit(this.cell()) };
+pub(crate) fn submit(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    dom_bindings::form_element_submit(cx, this.cell());
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-requestsubmit
-pub(crate) fn request_submit(this: &DomNode, _: &mut CallContext, submitter: Option<DomNode>) -> WebIdlResult<()> {
-    // SAFETY: The node is a live form element, the submitter a live node, and the bindings run on the main thread.
-    match unsafe { dom_bindings::form_element_request_submit(this.cell(), submitter.as_ref().map(DomNode::cell)) } {
+pub(crate) fn request_submit(
+    this: &DomNode,
+    cx: &BrandedCallContext<'_>,
+    submitter: Option<DomNode>,
+) -> WebIdlResult<()> {
+    match dom_bindings::form_element_request_submit(cx, this.cell(), submitter.as_ref().map(DomNode::cell)) {
         Ok(()) => Ok(()),
         Err(RequestSubmitError::NotASubmitButton) => Err(Exception::type_error("The submitter is not a submit button")),
         Err(RequestSubmitError::NotOwnedByForm) => Err(dom_exception(
@@ -123,20 +121,17 @@ pub(crate) fn request_submit(this: &DomNode, _: &mut CallContext, submitter: Opt
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-reset
-pub(crate) fn reset(this: &DomNode, _: &mut CallContext) -> WebIdlResult<()> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    unsafe { dom_bindings::form_element_reset(this.cell()) };
+pub(crate) fn reset(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    dom_bindings::form_element_reset(cx, this.cell());
     Ok(())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-checkvalidity
-pub(crate) fn check_validity(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::form_element_check_validity(this.cell()) })
+pub(crate) fn check_validity(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(dom_bindings::form_element_check_validity(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-reportvalidity
-pub(crate) fn report_validity(this: &DomNode, _: &mut CallContext) -> WebIdlResult<bool> {
-    // SAFETY: The node is a live form element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::form_element_report_validity(this.cell()) })
+pub(crate) fn report_validity(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(dom_bindings::form_element_report_validity(cx, this.cell()))
 }

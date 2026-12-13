@@ -7,14 +7,18 @@
 //! The value of textarea elements, https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element
 //!
 //! A textarea element keeps its raw value in its TextControlCore, see html/text_control.rs, and its API value, where
-//! that differs from the raw value, in its TextAreaCore. C++ shows the value in the shadow tree of the element.
+//! that differs from the raw value, in its TextAreaCore, along with the value before the first user edit that no change
+//! event has committed yet. C++ shows the value in the shadow tree of the element.
 
+use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
 use core::ptr::NonNull;
 
 use libwebcommon_rust::infra::strings::normalize_newlines;
 
+use crate::dom::character_data;
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
+use crate::dom::element::as_element;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
 use crate::dom::hooks::TextAreaStep;
@@ -36,6 +40,7 @@ use crate::html::presentational_hints::has_attribute;
 use crate::html::text_control::SELECTION_DIRECTION_NONE;
 use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_AREA_API_VALUE_DIFFERS;
+use crate::html::text_control::TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
@@ -56,6 +61,9 @@ pub struct TextAreaCore {
     /// the empty string otherwise.
     /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-api-value
     pub api_value: StringField,
+    /// The API value of the element before the first user edit that no change event has committed yet, where
+    /// TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT tells that there is one, and the empty string otherwise.
+    pub value_before_first_user_edit: StringField,
 }
 
 /// The size of the FormAssociatedTextControlElement base of HTMLTextAreaElement, which comes right after its HTMLElement
@@ -89,6 +97,90 @@ impl TextAreaCore {
         //         sets the value.
         unsafe { self.api_value.replace(value) };
     }
+
+    /// Sets the value before the first uncommitted user edit to `value`, and answers the value it replaced.
+    #[inline(always)]
+    fn replace_value_before_first_user_edit(&self, value: ak::Utf16String) -> ak::Utf16String {
+        // SAFETY: C++ holds a live AK::Utf16String in the field, and nothing borrows its code units across a call that
+        //         sets the value.
+        unsafe { self.value_before_first_user_edit.replace(value) }
+    }
+}
+
+/// Takes the value of `text_area` before the first user edit that no change event has committed yet, if it has such an
+/// edit, which it no longer has after this.
+fn take_value_before_first_user_edit(text_area: NodeRef) -> Option<ak::Utf16String> {
+    let core = text_control_core(&text_area);
+    if !core.has(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT) {
+        return None;
+    }
+    core.set(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT, false);
+    Some(text_area_core(&text_area).replace_value_before_first_user_edit(ak::Utf16String::default()))
+}
+
+/// Notes that a user edit changed the value of `text_area` from `previous_value`, so that it has a pending change.
+pub(crate) fn record_user_edit(text_area: NodeRef, previous_value: &ak::Utf16String) {
+    // NB: set_range_text() already updated the raw value, so callers supply the pre-edit value.
+    // NB: An edit that brings the value back to what it was is still interaction, so the pending edit stays.
+    let core = text_control_core(&text_area);
+    if core.has(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT) {
+        return;
+    }
+    core.set(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT, true);
+    text_area_core(&text_area).replace_value_before_first_user_edit(previous_value.clone());
+}
+
+/// What a textarea element does with the user edit that no change event has committed yet as it loses focus.
+fn commit_user_edit(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
+    // NB: Consume the pending edit before dispatch, including removal, so reentrant focus changes cannot commit it again.
+    let Some(value_before_first_user_edit) = take_value_before_first_user_edit(text_area) else {
+        return;
+    };
+    if !text_area.is_connected() {
+        return;
+    }
+
+    // INTEROP: The spec never sets the user validity of a textarea, but other engines count any edit that the user
+    //          made as interaction, even one that left the value as it was, like they do for an input element.
+    crate::html::text_control::set_user_validity(main_thread, text_area, true);
+    if value_before_first_user_edit == api_value(text_area) {
+        return;
+    }
+
+    // The change event fires when the value is committed, if that makes sense for the control,
+    // or else when the control loses focus
+    fire_an_event(main_thread, text_area, CHANGE, EVENT_INIT_BUBBLES);
+}
+
+/// https://w3c.github.io/webdriver/#dfn-clear-algorithm
+pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, text_area: NodeRef) {
+    let core = text_control_core(&text_area);
+
+    // The clear algorithm for textarea elements is to set the dirty value flag back to false,
+    core.set(TEXT_CONTROL_DIRTY_VALUE, false);
+
+    // and set the raw value of element to an empty string.
+    if !core.has(TEXT_AREA_HAS_UNCOMMITTED_USER_EDIT) {
+        record_user_edit(text_area, &api_value(text_area));
+    }
+    set_raw_value(
+        main_thread,
+        text_area,
+        ak::Utf16String::default(),
+        CarriageReturns::Absent,
+    );
+    if text_area_core(&text_area)
+        .value_before_first_user_edit
+        .to_utf16_string()
+        == api_value(text_area)
+    {
+        take_value_before_first_user_edit(text_area);
+    }
+    hooks::text_area_step(main_thread, text_area, TextAreaStep::ShowClearedValue);
+
+    // Unlike their associated reset algorithms, changes made to form controls as part of these algorithms do count as
+    // changes caused by the user (and thus, e.g. do cause input events to fire).
+    hooks::text_area_step(main_thread, text_area, TextAreaStep::FireClearInputEvent);
 }
 
 const CR: u16 = b'\r' as u16;
@@ -115,16 +207,45 @@ pub(crate) fn api_value_length(text_area: NodeRef) -> usize {
     core.value.units().len()
 }
 
+/// What the caller that sets a raw value knows of the carriage returns in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CarriageReturns {
+    /// The value may hold a CR.
+    Possible,
+    /// The value holds no CR, so it is its own API value.
+    Absent,
+}
+
+/// Whether `units` hold a CR.
+fn hold_carriage_return(units: &ak::Utf16StringUnits<'_>) -> bool {
+    match units {
+        ak::Utf16StringUnits::Utf16(units) => units.contains(&CR),
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => units.contains(&b'\r'),
+    }
+}
+
 /// Sets the raw value of `text_area` to `value`.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#concept-textarea-raw-value
-pub(crate) fn set_raw_value(main_thread: &mut MainThread<'_>, text_area: NodeRef, value: ak::Utf16String) {
+fn set_raw_value(
+    main_thread: &mut MainThread<'_>,
+    text_area: NodeRef,
+    value: ak::Utf16String,
+    carriage_returns: CarriageReturns,
+) {
     let core = text_control_core(&text_area);
-    let api_value = match value.as_units() {
-        ak::Utf16StringUnits::Utf16(units) if units.contains(&CR) => Some(normalize_newlines(units)),
-        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) if units.contains(&b'\r') => {
-            Some(normalize_newlines(&value.to_utf16()))
-        }
-        _ => None,
+    // OPTIMIZATION: An edit sets the raw value to the data of the text node, which is the string that the raw value
+    //               already is where the element showed its value there, so there is nothing to work out again.
+    if value.raw_identity() == core.value.raw() {
+        return;
+    }
+    debug_assert!(carriage_returns == CarriageReturns::Possible || !hold_carriage_return(&value.as_units()));
+    let api_value = if carriage_returns == CarriageReturns::Possible && hold_carriage_return(&value.as_units()) {
+        Some(match value.as_units() {
+            ak::Utf16StringUnits::Utf16(units) => normalize_newlines(units),
+            ak::Utf16StringUnits::Ascii(_) | ak::Utf16StringUnits::Latin1(_) => normalize_newlines(&value.to_utf16()),
+        })
+    } else {
+        None
     };
     let old_value = core.replace_value(value);
     core.set(TEXT_AREA_API_VALUE_DIFFERS, api_value.is_some());
@@ -134,15 +255,29 @@ pub(crate) fn set_raw_value(main_thread: &mut MainThread<'_>, text_area: NodeRef
     }
 }
 
+/// Sets the raw value of `text_area` to `data`, the data of its text node, which a user edit changed.
+pub(crate) fn set_raw_value_to_edited_data(
+    main_thread: &mut MainThread<'_>,
+    text_area: NodeRef,
+    data: ak::Utf16String,
+) {
+    set_raw_value(main_thread, text_area, data, CarriageReturns::Possible);
+}
+
 /// The steps of the value setter but the last: sets the raw value and the dirty value flag, and shows the value.
 /// Answers whether the API value changed.
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
-pub(crate) fn replace_value(main_thread: &mut MainThread<'_>, text_area: NodeRef, value: ak::Utf16String) -> bool {
+fn replace_value(
+    main_thread: &mut MainThread<'_>,
+    text_area: NodeRef,
+    value: ak::Utf16String,
+    carriage_returns: CarriageReturns,
+) -> bool {
     // 1. Let oldAPIValue be this element's API value.
     let old_api_value = api_value(text_area);
 
     // 2. Set this element's raw value to the new value.
-    set_raw_value(main_thread, text_area, value);
+    set_raw_value(main_thread, text_area, value, carriage_returns);
 
     // 3. Set this element's dirty value flag to true.
     text_control_core(&text_area).set(TEXT_CONTROL_DIRTY_VALUE, true);
@@ -153,13 +288,36 @@ pub(crate) fn replace_value(main_thread: &mut MainThread<'_>, text_area: NodeRef
     true
 }
 
+/// Replaces `count` code units of the API value of `text_area` from `offset` on with `replacement`, and sets the value
+/// to the outcome, as [`replace_value`] does. Answers whether the API value changed.
+pub(crate) fn replace_range_of_api_value(
+    main_thread: &mut MainThread<'_>,
+    text_area: NodeRef,
+    offset: usize,
+    count: usize,
+    replacement: &ak::Utf16StringUnits<'_>,
+) -> bool {
+    let old_api_value = api_value(text_area);
+    let value = character_data::replaced_data(&old_api_value.as_units(), offset, count, replacement);
+    drop(old_api_value);
+
+    // OPTIMIZATION: The API value holds no CR, so the new value only holds one where the replacement does. This spares
+    //               a search of the whole new value.
+    let carriage_returns = if hold_carriage_return(replacement) {
+        CarriageReturns::Possible
+    } else {
+        CarriageReturns::Absent
+    };
+    replace_value(main_thread, text_area, value, carriage_returns)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
 pub(crate) fn set_value(main_thread: &mut MainThread<'_>, text_area: NodeRef, value: ak::Utf16String) {
     // INTEROP: Browsers forget the undo history of a text control when a script sets its value.
     hooks::text_area_step(main_thread, text_area, TextAreaStep::ForgetUndoHistory);
 
     set_value_was_last_changed_by_user_edit(main_thread, text_area, false);
-    if !replace_value(main_thread, text_area, value) {
+    if !replace_value(main_thread, text_area, value, CarriageReturns::Possible) {
         return;
     }
 
@@ -215,11 +373,11 @@ pub(crate) fn reset_algorithm(main_thread: &mut MainThread<'_>, text_area: NodeR
     core.set(TEXT_CONTROL_USER_VALIDITY, false);
     core.set(TEXT_CONTROL_DIRTY_VALUE, false);
     set_value_was_last_changed_by_user_edit(main_thread, text_area, false);
-    hooks::text_area_step(main_thread, text_area, TextAreaStep::ForgetUserEdit);
+    take_value_before_first_user_edit(text_area);
 
     // and the raw value to its child text content.
     let value = child_text_content(main_thread, text_area);
-    set_raw_value(main_thread, text_area, value);
+    set_raw_value(main_thread, text_area, value, CarriageReturns::Possible);
 
     // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
     hooks::text_area_step(main_thread, text_area, TextAreaStep::ShowResetValue);
@@ -255,23 +413,16 @@ pub(crate) fn cloning_steps(
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
-fn is_mutable(main_thread: &MainThread<'_>, text_area: NodeRef) -> bool {
+pub(crate) fn is_mutable(main_thread: &MainThread<'_>, text_area: NodeRef) -> bool {
     // A textarea element is mutable if it is neither disabled nor has a readonly attribute specified.
-    !is_disabled_form_control(main_thread, text_area) && !has_attribute(element(main_thread, text_area), "readonly")
-}
-
-fn element<'a>(main_thread: &'a MainThread<'_>, text_area: NodeRef) -> crate::dom::element::Element<'a> {
-    text_area
-        .read(main_thread)
-        .as_element()
-        .expect("a textarea element is an element")
+    !is_disabled_form_control(main_thread, text_area) && !has_attribute(as_element(main_thread, text_area), "readonly")
 }
 
 /// What `text_area` is suffering from among the VALIDITY_* bits in `wanted` of html/constraint_validation.rs.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 pub(crate) fn validity_flags(main_thread: &MainThread<'_>, text_area: NodeRef, wanted: u16) -> u16 {
     let core = text_control_core(&text_area);
-    let element = element(main_thread, text_area);
+    let element = as_element(main_thread, text_area);
     let mut flags = 0;
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element%3Asuffering-from-being-missing
@@ -328,9 +479,7 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, text_area: NodeRef, w
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_text_area_api_value(text_area: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let text_area = unsafe { NodeRef::from_cell(text_area, &main_thread) };
+    let (_, text_area) = unsafe { main_thread_and_node(text_area) };
     api_value(text_area).into_raw()
 }
 
@@ -343,10 +492,20 @@ pub unsafe extern "C" fn rust_html_text_area_api_value(text_area: &NodeCell) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_text_area_set_raw_value(text_area: &NodeCell, value: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let text_area = unsafe { NodeRef::from_cell(text_area, &main_thread) };
+    let (mut main_thread, text_area) = unsafe { main_thread_and_node(text_area) };
     // SAFETY: Guaranteed by the caller.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
-    set_raw_value(&mut main_thread, text_area, value);
+    set_raw_value(&mut main_thread, text_area, value, CarriageReturns::Possible);
+}
+
+/// Commits the user edit of `text_area` that no change event has committed yet, if any, as it loses focus, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_text_area_commit_user_edit(text_area: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, text_area) = unsafe { main_thread_and_node(text_area) };
+    commit_user_edit(&mut main_thread, text_area);
 }

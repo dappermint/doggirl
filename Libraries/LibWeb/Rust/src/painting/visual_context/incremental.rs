@@ -4,9 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::box_build::{
-    AnchorScrollShiftResolver, BoxBuildEnvironment, PaintableVisualContextAssignment, build_box_visual_context_nodes,
-};
+use super::box_build::{BoxBuildEnvironment, build_box_visual_context_nodes};
 use super::delta::VisualContextTreeDelta;
 use super::dirty::{BoxDirtyBits, VisualContextBoxDirtyKind, VisualContextDirtySet, VisualContextUpdateScope};
 use super::reconcile::BoxNodeWriter;
@@ -34,13 +32,8 @@ impl ChildCascade {
     }
 }
 
-pub(crate) struct IncrementalUpdateOutcome {
-    pub delta: VisualContextTreeDelta,
-    pub assignments: Vec<PaintableVisualContextAssignment>,
-}
-
 pub(crate) enum IncrementalUpdateResult {
-    Applied(Box<IncrementalUpdateOutcome>),
+    Applied(VisualContextTreeDelta),
     NeedsFullBuild(VisualContextUpdateScope),
 }
 
@@ -152,13 +145,6 @@ struct WorkPlan {
     dirty_children_by_parent: HashMap<NodeSlotId, DirtyChildren>,
 }
 
-fn is_hidden_by_collapsed_columns(layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) -> bool {
-    layout_arena
-        .node_kind_if_live(slot)
-        .is_some_and(|kind| !crate::layout::node_facts::kind_is_svg_box(kind))
-        && crate::painting::paintable_geometry::committed_hidden_by_collapsed_columns(layout_arena, slot)
-}
-
 fn insert_dirty_child_ancestors(
     layout_arena: &impl PaintableRowsRead,
     dirty_children_by_parent: &mut HashMap<NodeSlotId, DirtyChildren>,
@@ -185,6 +171,7 @@ fn expand_dirty_entries(
     layout_arena: &impl PaintableRowsRead,
     state: &VisualContextState,
     root_background_source: crate::painting::host::RootBackgroundSource,
+    force_dark: bool,
 ) -> Result<WorkPlan, VisualContextUpdateScope> {
     let dirty = &state.dirty_boxes;
     let mut work: HashMap<NodeSlotId, BoxDirtyBits> =
@@ -238,39 +225,48 @@ fn expand_dirty_entries(
     // Only style and tree changes can change a stacking context's blending descendants.
     // A dirty box is already rebuilt. Start at its parent since the box's own blend, or a change in whether it
     // establishes a stacking context, can change its enclosing group's isolation too.
-    // When no box in the document has ever carried a non-normal `mix-blend-mode`, no stacking context needs isolation.
-    if layout_arena.may_have_non_normal_mix_blend_mode() {
-        let mut changed: Vec<NodeSlotId> = Vec::new();
-        for (slot, bits) in &work {
-            if bits.contains(VisualContextBoxDirtyKind::NewRow)
+    let changed: Vec<_> = work
+        .iter()
+        .filter_map(|(slot, bits)| {
+            (bits.contains(VisualContextBoxDirtyKind::NewRow)
                 || bits.contains(VisualContextBoxDirtyKind::RecommittedInPlace)
                 || bits.contains(VisualContextBoxDirtyKind::ReattachedInLayoutTree)
                 || bits.contains(VisualContextBoxDirtyKind::StyleValueChange)
-                || bits.contains(VisualContextBoxDirtyKind::StyleStructuralChange)
+                || bits.contains(VisualContextBoxDirtyKind::StyleStructuralChange))
+            .then(|| layout_arena.node_parent_if_live(*slot))
+            .flatten()
+        })
+        .chain(revalidate_children_of.iter().copied())
+        .collect();
+    let mut visited = HashSet::default();
+    let mut visited_for_backdrop_root = HashSet::default();
+    for slot in changed {
+        let mut ancestor = Some(slot);
+        while let Some(parent) = ancestor {
+            if !visited.insert(parent) {
+                break;
+            }
+            if crate::painting::style_queries::establishes_stacking_context(layout_arena, parent) {
+                work.entry(parent)
+                    .or_default()
+                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
+                // A backdrop-filter reads the backdrop up to the nearest Backdrop Root, which isolates itself while it
+                // has one below. That root can lie past this stacking context.
+                mark_enclosing_backdrop_root(layout_arena, &mut work, &mut visited_for_backdrop_root, parent);
+                break;
+            }
+            // A blended box that isn't a stacking context (an SVG group, e.g.) can be isolated under force-dark for
+            // the blending inside it.
+            if force_dark
+                && layout_arena.node_style_if_live(parent).is_some_and(|style| {
+                    style.effects().mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
+                })
             {
-                if let Some(parent) = layout_arena.node_parent_if_live(*slot) {
-                    changed.push(parent);
-                }
+                work.entry(parent)
+                    .or_default()
+                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
             }
-        }
-        changed.extend(revalidate_children_of.iter().copied());
-        if !changed.is_empty() {
-            let mut visited = HashSet::default();
-            for slot in changed {
-                let mut ancestor = Some(slot);
-                while let Some(parent) = ancestor {
-                    if !visited.insert(parent) {
-                        break;
-                    }
-                    if crate::painting::style_queries::establishes_stacking_context(layout_arena, parent) {
-                        work.entry(parent)
-                            .or_default()
-                            .insert(VisualContextBoxDirtyKind::StyleValueChange);
-                        break;
-                    }
-                    ancestor = layout_arena.node_parent_if_live(parent);
-                }
-            }
+            ancestor = layout_arena.node_parent_if_live(parent);
         }
     }
     // The offset transform of a box with an offset path depends on the geometry and style of its containing block,
@@ -385,6 +381,33 @@ impl WorkPlan {
                 break;
             }
         }
+    }
+}
+
+/// Marks the nearest Backdrop Root at or above `stacking_context`, as a change below it can change its isolation.
+fn mark_enclosing_backdrop_root(
+    layout_arena: &impl PaintableRowsRead,
+    work: &mut HashMap<NodeSlotId, BoxDirtyBits>,
+    visited: &mut HashSet<NodeSlotId>,
+    stacking_context: NodeSlotId,
+) {
+    let mut ancestor = Some(stacking_context);
+    while let Some(slot) = ancestor {
+        if !visited.insert(slot) {
+            return;
+        }
+        if layout_arena
+            .node_style_if_live(slot)
+            .is_some_and(crate::painting::style_queries::is_backdrop_root)
+        {
+            if slot != stacking_context {
+                work.entry(slot)
+                    .or_default()
+                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
+            }
+            return;
+        }
+        ancestor = layout_arena.node_parent_if_live(slot);
     }
 }
 
@@ -685,35 +708,6 @@ struct DeferredAnchorPositionedBox {
     anchor: NodeSlotId,
 }
 
-struct WalkAnchorScrollShiftResolver<'a, Arena> {
-    layout_arena: &'a Arena,
-    assignments: &'a [PaintableVisualContextAssignment],
-    assignment_index_by_slot: &'a HashMap<NodeSlotId, usize>,
-}
-
-impl<Arena: PaintableRowsRead> AnchorScrollShiftResolver for WalkAnchorScrollShiftResolver<'_, Arena> {
-    fn default_scroll_shift_anchor(&self, slot: NodeSlotId) -> NodeSlotId {
-        self.layout_arena.default_scroll_shift_anchor(slot)
-    }
-
-    fn spatial_node_index(&self, slot: NodeSlotId) -> SpatialNodeIndex {
-        if let Some(&index) = self.assignment_index_by_slot.get(&slot) {
-            return self.assignments[index].accumulated_visual_context.spatial;
-        }
-        // A box this pass has not rebuilt keeps the record of the tree being updated. A fresh
-        // tree dropped every record; a box reached there before its own build is only reachable
-        // through a malformed anchor chain and contributes no scroll shift.
-        if self.layout_arena.paintable_visual_context_record(slot).is_some() {
-            self.layout_arena
-                .paintable_data(slot)
-                .accumulated_visual_context
-                .spatial
-        } else {
-            VISUAL_VIEWPORT_NODE_INDEX
-        }
-    }
-}
-
 fn anchor_is_awaiting_build(
     layout_arena: &impl PaintableRowsRead,
     anchor_node: NodeSlotId,
@@ -761,7 +755,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
     let mut plan = if scope.rebuilds_every_box() {
         WorkPlan::default()
     } else {
-        match expand_dirty_entries(&*layout_arena, state, root_background_source) {
+        match expand_dirty_entries(&*layout_arena, state, root_background_source, tree_inputs.force_dark) {
             Ok(plan) => plan,
             Err(reason) => return IncrementalUpdateResult::NeedsFullBuild(reason),
         }
@@ -827,14 +821,6 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         std::sync::Arc::make_mut(state.tree.as_mut().expect("the tree exists throughout the pass"))
             .set_visual_viewport_transform(super::node_values::visual_viewport_transform_data(&tree_inputs));
     }
-    let initial_capacity = if scope.rebuilds_every_box() {
-        layout_arena.paintable_row_count()
-    } else {
-        plan.work.len()
-    };
-    let mut assignments: Vec<PaintableVisualContextAssignment> = Vec::with_capacity(initial_capacity);
-    let mut assignment_index_by_slot: HashMap<NodeSlotId, usize> =
-        HashMap::with_capacity_and_hasher(initial_capacity, Default::default());
     let mut stack: Vec<PendingBox> = Vec::new();
     let push_children = |layout_arena: &Arena,
                          stack: &mut Vec<PendingBox>,
@@ -855,7 +841,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         } else if let Some(entry) = plan.dirty_children_by_parent.get(&parent) {
             match *entry {
                 DirtyChildren::One(child) => {
-                    if !is_hidden_by_collapsed_columns(layout_arena, child) {
+                    if !crate::painting::paintable_geometry::committed_hidden_from_display(layout_arena, child) {
                         stack.push(PendingBox {
                             slot: child,
                             input: input_for_children,
@@ -968,6 +954,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
             let environment = BoxBuildEnvironment {
                 layout_arena: &*layout_arena,
                 pixel_ratio: tree_inputs.device_pixels_per_css_pixel,
+                force_dark: tree_inputs.force_dark,
                 root_background_source,
             };
             let mut assignment = build_box_visual_context_nodes(
@@ -976,11 +963,6 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
                 slot,
                 input,
                 &mut state.positioned_descendants,
-                &WalkAnchorScrollShiftResolver {
-                    layout_arena: &*layout_arena,
-                    assignments: &assignments,
-                    assignment_index_by_slot: &assignment_index_by_slot,
-                },
             );
             let (handles, reconcile) = writer.finish();
             if keeps_no_node {
@@ -1074,23 +1056,18 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
             if assignment.record.subtree_may_own_geometry_dependent_nodes {
                 let mut ancestor = paint_order::paint_parent(&*layout_arena, slot);
                 while let Some(current) = ancestor {
-                    let ancestor_was_flagged = if let Some(&index) = assignment_index_by_slot.get(&current) {
-                        let flagged = assignments[index].record.subtree_may_own_geometry_dependent_nodes;
-                        assignments[index].record.subtree_may_own_geometry_dependent_nodes = true;
-                        flagged
-                    } else {
-                        layout_arena
-                            .mark_paintable_subtree_may_own_geometry_dependent_nodes(current)
-                            .unwrap_or(true)
-                    };
+                    let ancestor_was_flagged = layout_arena
+                        .mark_paintable_subtree_may_own_geometry_dependent_nodes(current)
+                        .unwrap_or(true);
                     if ancestor_was_flagged {
                         break;
                     }
                     ancestor = paint_order::paint_parent(&*layout_arena, current);
                 }
             }
-            assignment_index_by_slot.insert(slot, assignments.len());
-            assignments.push(assignment);
+            // Parents and scroll-shift anchors precede their dependents. Publish each box
+            // as we go so the rest of the walk can read the current contexts from its row.
+            assignment.apply(layout_arena);
             let cascade = ChildCascade {
                 input_changed: previous_output != Some(new_output),
                 clip_reparented: pending.cascade.clip_reparented
@@ -1184,7 +1161,7 @@ pub(crate) fn update_visual_context_tree<Arena: PaintableRowsWrite>(
         tree.clear_visual_animations();
     }
     state.needs_to_refresh_scroll_state = true;
-    IncrementalUpdateResult::Applied(Box::new(IncrementalUpdateOutcome { delta, assignments }))
+    IncrementalUpdateResult::Applied(delta)
 }
 
 #[cfg(debug_assertions)]

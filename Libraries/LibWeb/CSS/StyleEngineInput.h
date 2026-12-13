@@ -19,6 +19,12 @@ struct DocumentHost;
 
 }
 
+namespace Web::Animations::RustFFI {
+
+struct KeyframeSet;
+
+}
+
 namespace Web::CSS::StyleEngineFFI {
 
 enum class FfiElementDeclarationKind : u8;
@@ -167,7 +173,7 @@ WEB_API bool record_element_presentational_hint_properties(DOM::Element&, Readon
 WEB_API void republish_presentational_hints(DOM::Element&);
 // Called where an effect takes keyframes or a target: ahead of the read that samples it, as an attr() in the keyframes
 // needs the attributes it names handed over before then.
-WEB_API void record_attr_names_read_by_keyframes(DOM::Element&, Animations::KeyframeSetView const&);
+WEB_API void record_attr_names_read_by_keyframes(DOM::Element&, Animations::RustFFI::KeyframeSet const*);
 
 // Report that a child of an element arrived, left, or changed in a way that can move whether the
 // element is empty. `counted_before` and `counts_after` say whether that child is one `:empty` counts:
@@ -182,6 +188,7 @@ WEB_API bool can_record_element_state_change(DOM::Element&);
 // Whether nothing reads the validity of the element, which notes it as withheld from the engine.
 WEB_API bool element_validity_is_withheld(DOM::Element&);
 WEB_API void record_element_state_changed(DOM::Element&, PseudoClass, bool new_value);
+WEB_API void defer_validity_states(DOM::Element&);
 
 // Called before each style flush. The user-agent and user origins have no sheet list to announce
 // themselves from, so the engine is told about them from here.

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! What the unit tests of the layer planner, of the wire form of its plans and of tile keying build their pages from.
+//! What the unit tests of the layer planner and tile keying build their pages from.
 
 use crate::display_list::builder::DisplayListBuilder;
 use crate::display_list::commands::{
@@ -63,7 +63,6 @@ pub fn raster_settings_hash_by_layer(stack: &LayerStack) -> Vec<ContentHash> {
         raster_space_identity: 0,
         clear_color: Color::TRANSPARENT,
         root_group_color: Color::TRANSPARENT,
-        viewport_to_raster_transform: FloatMatrix4x4::identity(),
         allows_lcd_text: false,
     };
     vec![raster_settings.content_hash(); stack.layers().len()]
@@ -311,6 +310,8 @@ impl ListOfOneChunk {
             tree,
             scroll_offsets,
             viewport_rect: VIEWPORT,
+            scrollers_in_use: &tree.compositor_scroll_table().scrollers_a_wheel_can_scroll(),
+            still_canvases: &[],
         })
     }
 

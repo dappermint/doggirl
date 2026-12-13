@@ -34,7 +34,6 @@ use crate::stage::MainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// What an argument of the methods that take nodes and strings is.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeOrStringKind {
     /// The value is a pointer to a live node.
@@ -65,7 +64,6 @@ impl NodeOrString {
 }
 
 /// The method of the ParentNode or ChildNode mixin that insert_nodes_or_strings() runs.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodesOrStringsMethod {
     Prepend,
@@ -486,9 +484,7 @@ pub unsafe extern "C" fn rust_dom_insert_adjacent_text(
     list: &RootedNodeListCore,
 ) -> PreInsertValidity {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The strings are live for the call.
     let (where_, data) = unsafe { (BorrowedString::from_raw(where_), BorrowedString::from_raw(data)) };
     // SAFETY: The list lives for the call, and only this code uses it.

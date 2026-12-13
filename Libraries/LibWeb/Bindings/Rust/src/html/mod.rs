@@ -68,6 +68,8 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod chrome_object;
+#[cfg(not(test))]
 pub(crate) mod close_event;
 #[cfg(not(test))]
 pub(crate) mod close_watcher;
@@ -75,6 +77,8 @@ pub(crate) mod close_watcher;
 pub(crate) mod command_event;
 #[cfg(not(test))]
 pub(crate) mod console_input_completion;
+#[cfg(not(test))]
+pub(crate) mod create_image_bitmap;
 #[cfg(not(test))]
 pub(crate) mod cross_origin;
 #[cfg(not(test))]
@@ -94,6 +98,8 @@ pub(crate) mod data_transfer_item_list;
 #[cfg(not(test))]
 pub(crate) mod debug_output;
 #[cfg(not(test))]
+pub(crate) mod decoded_image_data;
+#[cfg(not(test))]
 pub(crate) mod dedicated_worker_global_scope;
 #[cfg(not(test))]
 pub(crate) mod devtools_console;
@@ -107,6 +113,8 @@ pub(crate) mod dom_parser;
 pub(crate) mod dom_string_list;
 #[cfg(not(test))]
 pub(crate) mod dom_string_map;
+#[cfg(not(test))]
+pub(crate) mod drag_and_drop;
 #[cfg(not(test))]
 pub(crate) mod drag_data_store;
 #[cfg(not(test))]
@@ -177,6 +185,8 @@ pub(crate) mod html_iframe_element;
 pub(crate) mod html_image_element;
 #[cfg(not(test))]
 pub(crate) mod html_input_element;
+#[cfg(not(test))]
+pub(crate) mod html_insertion;
 #[cfg(not(test))]
 pub(crate) mod html_label_element;
 #[cfg(not(test))]
@@ -343,6 +353,8 @@ pub(crate) mod script_registry;
 pub(crate) mod scripts;
 #[cfg(not(test))]
 pub(crate) mod session_history_entry;
+#[cfg(not(test))]
+pub(crate) mod shared_resource_request;
 #[cfg(not(test))]
 pub(crate) mod shared_worker;
 #[cfg(not(test))]

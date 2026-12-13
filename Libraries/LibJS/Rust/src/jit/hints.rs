@@ -44,7 +44,7 @@ use crate::bytecode::executable::{Executable, PropertyLookupCache, PropertyLooku
 use crate::bytecode::feedback::{ExecutableFeedback, call_feedback_flags, keyed_feedback_bits, tier_up_costs};
 use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
-use crate::jit_hints::{self, JitHint, MAX_MEGAMORPHIC_CACHES, RefusalReason, function_key, is_instruction_start};
+use crate::jit_hints::{self, JitHint, MAX_MEGAMORPHIC_CACHES, RefusalReason, function_key};
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 
@@ -298,7 +298,8 @@ fn start(vm: &Vm, executable: &Executable, shared_data: &SharedFunctionInstanceD
 fn fits(executable: &Executable, stored: &JitHint) -> bool {
     let bytecode = executable.bytecode();
     stored.fits(
-        |pc, kind| exit_kind_from_portable(kind).is_some() && is_instruction_start(bytecode, pc),
+        bytecode,
+        |kind| exit_kind_from_portable(kind).is_some(),
         executable.property_lookup_caches().len(),
     )
 }
@@ -311,9 +312,9 @@ fn read(vm: &Vm, executable: &Executable, hint: &ExecutableHint, stored: &JitHin
         let Some(kind) = exit_kind_from_portable(portable_kind) else {
             continue;
         };
-        executable.add_jit_exit_site((pc, kind));
+        executable.add_jit_exit_site((pc, kind), None);
         if kind == ExitKind::BadShape {
-            executable.note_hinted_shape_exit(pc);
+            executable.note_hinted_shape_exit(pc, stored.seen(pc, portable_kind));
         }
         seed_seen_feedback(executable, pc, kind, stored.seen(pc, portable_kind));
     }
@@ -340,6 +341,7 @@ fn read(vm: &Vm, executable: &Executable, hint: &ExecutableHint, stored: &JitHin
     let unhinted_budget = executable.head.tier_up_budget.get();
     let budget = stored.profiling_budget(
         options.warmup,
+        options.callee_boost,
         options.threshold,
         unhinted_budget,
         tier_up_costs::FUNCTION_ENTRY,
@@ -521,8 +523,8 @@ fn exit_kind_from_portable(kind: u8) -> Option<ExitKind> {
     portable_exit_kind(kind).map(|_| kind)
 }
 
-/// Notes that code exited `executable` at a site it had not exited at before.
-pub(crate) fn note_exit_site(executable: &Executable, (pc, kind): (u32, ExitKind)) {
+/// Notes a new exit site or a shape check that failed with more shapes than before.
+pub(crate) fn note_exit_site(executable: &Executable, (pc, kind): (u32, ExitKind), failed_size: Option<u8>) {
     let Some(hint) = hint_of(executable) else {
         return;
     };
@@ -531,6 +533,11 @@ pub(crate) fn note_exit_site(executable: &Executable, (pc, kind): (u32, ExitKind
     };
     write(Vm::of_cell(executable), executable, hint, |stored| {
         stored.add_exit_site(pc, kind);
+        // NB: For a bad shape the observation byte records only how many shapes the failed check tried.
+        //     Shape identities themselves belong to the current run.
+        if let Some(size) = failed_size {
+            stored.set_seen(pc, kind, size.max(stored.seen(pc, kind)));
+        }
         note_observations(executable, stored);
     });
 }
@@ -652,11 +659,9 @@ impl SeenSlot<'_> {
     }
 }
 
-/// The feedback of the instruction at `pc` of `bytecode`, in `feedback`, that tells what a failed speculation of `kind`
-/// there met, if that is a fact about types that the feedback keeps and the instruction has such feedback. The other
-/// kinds keep only their site: what a shape, a value folded to a constant, a slow path, an index into the arguments,
-/// an uninitialized binding, a hoisted check or a read of the legacy arguments met is no such fact, a value that was no
-/// object tells nothing about which object to expect, and an instruction without feedback met nothing.
+/// The feedback slot that records the types, element kinds or callees that a failed speculation met,
+/// if the instruction has one for this kind of exit. A bad shape has no such slot. `note_exit_site()`
+/// records the number of shapes the check tried directly in the hint.
 fn seen_slot<'f>(feedback: &'f ExecutableFeedback, bytecode: &[u8], pc: u32, kind: ExitKind) -> Option<SeenSlot<'f>> {
     // NB: Every kind is listed, so that a new one gets decided on here.
     match kind {

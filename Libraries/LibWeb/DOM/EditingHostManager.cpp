@@ -12,11 +12,9 @@
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/ClipboardSanitizer.h>
-#include <LibWeb/Editing/CommandNames.h>
-#include <LibWeb/Editing/VisiblePosition.h>
+#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/Selection/SelectionModifier.h>
 #include <LibWeb/UIEvents/InputTypes.h>
 
 namespace Web::DOM {
@@ -46,10 +44,20 @@ Array<u64, 2> EditingHostManager::content_versions(Document const& document)
 }
 
 // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
-void EditingHostManager::did_run_user_edit(Document& document, WebIDL::ExceptionOr<bool>& editing_result, Array<u64, 2> content_versions_before)
+void EditingHostManager::did_run_user_edit(Document& document, RustFFI::EditingCommandResult editing_result, Array<u64, 2> content_versions_before)
 {
-    if (!editing_result.is_exception() && editing_result.value() && content_versions(document) != content_versions_before)
+    if (editing_result == RustFFI::EditingCommandResult::True && content_versions(document) != content_versions_before)
         document.did_make_user_edit();
+}
+
+// Runs the command as the user's edit, as execCommand() does from the check whether the document is an HTML document on.
+static RustFFI::EditingCommandResult run_user_edit_command(Document& document, RustFFI::EditingCommand command, Utf16View value, Utf16FlyString const* input_type, StaticRange* deletion_range = nullptr, DocumentFragment* pasted_fragment = nullptr)
+{
+    auto value_string = Utf16String::from_utf16(value);
+    auto result = RustFFI::rust_editing_run_user_edit_command(&document, command, value_string.raw_identity(), input_type ? input_type->raw_identity() : 0, Editing::editing_services(&document), deletion_range, pasted_fragment);
+    if (result == RustFFI::EditingCommandResult::NotAnHtmlDocument)
+        dbgln("Editing resulted in exception: execCommand is only supported on HTML documents");
+    return result;
 }
 
 void EditingHostManager::handle_insert(Utf16FlyString const& input_type, Utf16View value)
@@ -64,11 +72,7 @@ void EditingHostManager::handle_insert(Utf16FlyString const& input_type, Utf16Vi
     // NB: The user's input type is passed along so pastes fire an input event with inputType "insertFromPaste" and
     //     form their own undo unit, even though they run the insertText command.
     auto content_versions_before = content_versions(*m_document);
-    auto editing_result = m_document->exec_command_internal(Editing::CommandNames::insertText, false, value, Document::DispatchInputEvent::Yes, input_type);
-    if (editing_result.is_exception()) {
-        dbgln("handle_insert(): editing resulted in exception: {}", editing_result.exception());
-        WebIDL::discard_exception(editing_result.exception());
-    }
+    auto editing_result = run_user_edit_command(*m_document, RustFFI::EditingCommand::InsertText, value, &input_type);
     did_run_user_edit(*m_document, editing_result, content_versions_before);
 }
 
@@ -85,7 +89,7 @@ void EditingHostManager::handle_insert_from_clipboard(Utf16FlyString const& inpu
     }
 
     auto fragment = Editing::sanitize_clipboard_html(*range, *html);
-    if (fragment.is_exception() || !fragment.value()->has_children()) {
+    if (!fragment || !fragment->has_children()) {
         handle_insert(input_type, plain_text);
         return;
     }
@@ -95,11 +99,7 @@ void EditingHostManager::handle_insert_from_clipboard(Utf16FlyString const& inpu
     // NB: insertHTML inserts the sanitized fragment itself. Serializing and reparsing it could produce a different
     //     tree from the one the sanitizer inspected.
     auto content_versions_before = content_versions(*m_document);
-    auto editing_result = m_document->exec_command_internal(Editing::CommandNames::insertHTML, false, {}, Document::DispatchInputEvent::Yes, input_type, nullptr, fragment.value());
-    if (editing_result.is_exception()) {
-        dbgln("handle_insert_from_clipboard(): editing resulted in exception: {}", editing_result.exception());
-        WebIDL::discard_exception(editing_result.exception());
-    }
+    auto editing_result = run_user_edit_command(*m_document, RustFFI::EditingCommand::InsertHTML, {}, &input_type, nullptr, fragment.ptr());
     did_run_user_edit(*m_document, editing_result, content_versions_before);
 }
 
@@ -107,8 +107,9 @@ void EditingHostManager::select_all()
 {
     if (!m_active_contenteditable_element)
         return;
-    auto selection = m_document->get_selection();
-    Selection::SelectionModifier(*selection).select_all();
+    if (!m_document->get_selection())
+        return;
+    RustFFI::rust_selection_select_all(m_document.ptr());
 }
 
 void EditingHostManager::set_selection_anchor(GC::Ref<DOM::Node> anchor_node, size_t anchor_offset, TextAffinity affinity)
@@ -155,7 +156,7 @@ void EditingHostManager::move_cursor_to_start(CollapseSelection collapse)
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Backward, Selection::SelectionGranularity::LineBoundary);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Backward, RustFFI::SelectionGranularity::LineBoundary);
 }
 
 void EditingHostManager::move_cursor_to_end(CollapseSelection collapse)
@@ -163,25 +164,25 @@ void EditingHostManager::move_cursor_to_end(CollapseSelection collapse)
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Forward, Selection::SelectionGranularity::LineBoundary);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Forward, RustFFI::SelectionGranularity::LineBoundary);
 }
 
 void EditingHostManager::move_cursor_to_start_of_paragraph(CollapseSelection collapse)
 {
     if (auto selection = get_selection_for_navigation(collapse))
-        Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Backward, Selection::SelectionGranularity::ParagraphBoundary);
+        RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Backward, RustFFI::SelectionGranularity::ParagraphBoundary);
 }
 
 void EditingHostManager::move_cursor_to_end_of_paragraph(CollapseSelection collapse)
 {
     if (auto selection = get_selection_for_navigation(collapse))
-        Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Forward, Selection::SelectionGranularity::ParagraphBoundary);
+        RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Forward, RustFFI::SelectionGranularity::ParagraphBoundary);
 }
 
 void EditingHostManager::move_cursor_to_physical_line_boundary(bool left, CollapseSelection collapse)
 {
     if (auto selection = get_selection_for_navigation(collapse))
-        Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, left ? Selection::SelectionDirection::Backward : Selection::SelectionDirection::Forward, Selection::SelectionGranularity::PhysicalLineBoundary);
+        RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, left ? RustFFI::SelectionDirection::Backward : RustFFI::SelectionDirection::Forward, RustFFI::SelectionGranularity::PhysicalLineBoundary);
 }
 
 void EditingHostManager::move_cursor_to_start_of_document(CollapseSelection collapse)
@@ -189,7 +190,7 @@ void EditingHostManager::move_cursor_to_start_of_document(CollapseSelection coll
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Backward, Selection::SelectionGranularity::DocumentBoundary);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Backward, RustFFI::SelectionGranularity::DocumentBoundary);
 }
 
 void EditingHostManager::move_cursor_to_end_of_document(CollapseSelection collapse)
@@ -197,7 +198,7 @@ void EditingHostManager::move_cursor_to_end_of_document(CollapseSelection collap
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Forward, Selection::SelectionGranularity::DocumentBoundary);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Forward, RustFFI::SelectionGranularity::DocumentBoundary);
 }
 
 void EditingHostManager::move_cursor_to_previous_page(CollapseSelection collapse)
@@ -205,7 +206,7 @@ void EditingHostManager::move_cursor_to_previous_page(CollapseSelection collapse
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Backward, Selection::SelectionGranularity::Page);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Backward, RustFFI::SelectionGranularity::Page);
 }
 
 void EditingHostManager::move_cursor_to_next_page(CollapseSelection collapse)
@@ -213,7 +214,7 @@ void EditingHostManager::move_cursor_to_next_page(CollapseSelection collapse)
     auto selection = get_selection_for_navigation(collapse);
     if (!selection)
         return;
-    Selection::SelectionModifier(*selection).modify(collapse == CollapseSelection::Yes ? Selection::SelectionAlteration::Move : Selection::SelectionAlteration::Extend, Selection::SelectionDirection::Forward, Selection::SelectionGranularity::Page);
+    RustFFI::rust_selection_modify(m_document.ptr(), collapse == CollapseSelection::Yes ? RustFFI::SelectionAlteration::Move : RustFFI::SelectionAlteration::Extend, RustFFI::SelectionDirection::Forward, RustFFI::SelectionGranularity::Page);
 }
 
 void EditingHostManager::increment_cursor_position_offset(CollapseSelection collapse)
@@ -272,29 +273,20 @@ GC::Ptr<StaticRange> EditingHostManager::deletion_target_range(Utf16FlyString co
     if (!range->collapsed())
         return host->heap().allocate<StaticRange>(range->start_container(), range->start_offset(), range->end_container(), range->end_offset());
 
-    using namespace Web::Selection;
-    auto backward = first_is_one_of(input_type, UIEvents::InputTypes::deleteContentBackward, UIEvents::InputTypes::deleteWordBackward);
-    auto direction = backward ? SelectionDirection::Backward : SelectionDirection::Forward;
+    using namespace RustFFI;
+    auto direction = first_is_one_of(input_type, UIEvents::InputTypes::deleteContentBackward, UIEvents::InputTypes::deleteWordBackward)
+        ? SelectionDirection::Backward
+        : SelectionDirection::Forward;
     auto granularity = SelectionGranularity::Character;
     if (first_is_one_of(input_type, UIEvents::InputTypes::deleteWordBackward, UIEvents::InputTypes::deleteWordForward))
         granularity = SelectionGranularity::Word;
     else if (input_type == UIEvents::InputTypes::deleteHardLineForward)
         granularity = SelectionGranularity::ParagraphBoundary;
-    auto origin = Editing::VisiblePosition::create(*m_document, range->start());
-    auto destination = origin.move(SelectionAlteration::Extend, direction, granularity);
-    if (input_type == UIEvents::InputTypes::deleteHardLineForward
-        && (!destination.has_value() || position_of_boundary_point_relative_to_other_boundary_point(destination->deep_equivalent(), origin.deep_equivalent()) == RelativeBoundaryPointPosition::Equal))
-        destination = origin.move(SelectionAlteration::Extend, direction, SelectionGranularity::Character);
-    if (!destination.has_value() || position_of_boundary_point_relative_to_other_boundary_point(destination->deep_equivalent(), origin.deep_equivalent()) == RelativeBoundaryPointPosition::Equal)
+    // NB: libweb_rust finds where the deletion ends, see Rust/src/selection/modifier.rs.
+    DeletionTargetRange target {};
+    if (!rust_editing_collapsed_deletion_target_range(m_document.ptr(), host.ptr(), range->start_container().ptr(), range->start_offset(), direction, granularity, &target))
         return nullptr;
-    auto boundary = destination->boundary();
-    if (boundary.node->editing_host() != host)
-        return nullptr;
-    auto start = backward ? boundary : range->start();
-    auto end = backward ? range->start() : boundary;
-    if (position_of_boundary_point_relative_to_other_boundary_point(start, end) != RelativeBoundaryPointPosition::Before)
-        return nullptr;
-    return host->heap().allocate<StaticRange>(start.node, start.offset, end.node, end.offset);
+    return host->heap().allocate<StaticRange>(*target.start.node, target.start.offset, *target.end.node, target.end.offset);
 }
 
 void EditingHostManager::handle_delete(Utf16FlyString const& input_type, [[maybe_unused]] DispatchInputEvent dispatch_input_event)
@@ -317,13 +309,9 @@ void EditingHostManager::handle_delete(Utf16FlyString const& input_type, [[maybe
             return;
     }
     auto forward = first_is_one_of(input_type, UIEvents::InputTypes::deleteContentForward, UIEvents::InputTypes::deleteWordForward, UIEvents::InputTypes::deleteHardLineForward);
-    auto command = forward ? Editing::CommandNames::forwardDelete : Editing::CommandNames::delete_;
+    auto command = forward ? RustFFI::EditingCommand::ForwardDelete : RustFFI::EditingCommand::Delete;
     auto content_versions_before = content_versions(*m_document);
-    auto editing_result = m_document->exec_command_internal(command, false, {}, Document::DispatchInputEvent::Yes, input_type, range.ptr());
-    if (editing_result.is_exception()) {
-        dbgln("handle_delete(): editing resulted in exception: {}", editing_result.exception());
-        WebIDL::discard_exception(editing_result.exception());
-    }
+    auto editing_result = run_user_edit_command(*m_document, command, {}, &input_type, range.ptr());
     did_run_user_edit(*m_document, editing_result, content_versions_before);
 }
 
@@ -339,19 +327,16 @@ EventResult EditingHostManager::handle_return_key(Utf16FlyString const& ui_input
     // current block, such as by pressing Shift-Enter or Option-Enter while the cursor is in an editable node, the user
     // agent must call execCommand("insertlinebreak") on the relevant document.
     auto command = ui_input_type == UIEvents::InputTypes::insertParagraph
-        ? Editing::CommandNames::insertParagraph
-        : Editing::CommandNames::insertLineBreak;
+        ? RustFFI::EditingCommand::InsertParagraph
+        : RustFFI::EditingCommand::InsertLineBreak;
     // NB: Use the internal entry point like the other user edits, so that a script that focuses a text control
     //     during the key press does not redirect this edit to that text control.
     auto content_versions_before = content_versions(*m_document);
-    auto editing_result = m_document->exec_command_internal(command, false, {}, Document::DispatchInputEvent::Yes);
-    if (editing_result.is_exception()) {
-        dbgln("handle_return_key(): editing resulted in exception: {}", editing_result.exception());
-        WebIDL::discard_exception(editing_result.exception());
+    auto editing_result = run_user_edit_command(*m_document, command, {}, nullptr);
+    if (editing_result == RustFFI::EditingCommandResult::NotAnHtmlDocument)
         return EventResult::Dropped;
-    }
     did_run_user_edit(*m_document, editing_result, content_versions_before);
-    return editing_result.value() ? EventResult::Handled : EventResult::Dropped;
+    return editing_result == RustFFI::EditingCommandResult::True ? EventResult::Handled : EventResult::Dropped;
 }
 
 bool EditingHostManager::is_within_active_contenteditable(Node const& node) const

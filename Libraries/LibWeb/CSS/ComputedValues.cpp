@@ -12,31 +12,13 @@
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/BackgroundSizeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CalculatedStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ColorSchemeStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ContentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CounterDefinitionsStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageSetStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/OpacityValueStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/RatioStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Page/Page.h>
@@ -82,19 +64,8 @@ static_assert(alignof(RustStyleValueHandle) == alignof(StyleValueFFI::StyleValue
 
 // The Rust border group's four leading side facts share BorderData's layout.
 static_assert(sizeof(Gfx::Color) == sizeof(u32));
-static_assert(sizeof(ShadowData) == sizeof(ComputedValuesFFI::ComputedShadow));
-static_assert(alignof(ShadowData) == alignof(ComputedValuesFFI::ComputedShadow));
-static_assert(offsetof(ShadowData, offset_x) == offsetof(ComputedValuesFFI::ComputedShadow, offset_x));
-static_assert(offsetof(ShadowData, offset_y) == offsetof(ComputedValuesFFI::ComputedShadow, offset_y));
-static_assert(offsetof(ShadowData, blur_radius) == offsetof(ComputedValuesFFI::ComputedShadow, blur_radius));
-static_assert(offsetof(ShadowData, spread_distance) == offsetof(ComputedValuesFFI::ComputedShadow, spread_distance));
-static_assert(offsetof(ShadowData, color) == offsetof(ComputedValuesFFI::ComputedShadow, color));
-static_assert(offsetof(ShadowData, color_syntax) == offsetof(ComputedValuesFFI::ComputedShadow, color_syntax));
-static_assert(offsetof(ShadowData, placement) == offsetof(ComputedValuesFFI::ComputedShadow, placement));
 static_assert(to_underlying(ColorSyntax::Legacy) == 0);
 static_assert(to_underlying(ColorSyntax::Modern) == 1);
-static_assert(to_underlying(ShadowPlacement::Outer) == 0);
-static_assert(to_underlying(ShadowPlacement::Inner) == 1);
 static_assert(to_underlying(MixBlendMode::Normal) == 0);
 static_assert(to_underlying(Isolation::Auto) == 0);
 static_assert(sizeof(LineStyle) == sizeof(u8));
@@ -236,10 +207,6 @@ static_assert(to_underlying(StyleGroupIndex::Count) == 22);
 static_assert(to_underlying(TransformBox::ViewBox) == 4);
 static_assert(to_underlying(TransformStyle::Flat) == 0);
 static_assert(to_underlying(BackfaceVisibility::Visible) == 0);
-static_assert(to_underlying(FilterStyleValue::Kind::Blur) == 0);
-static_assert(to_underlying(FilterStyleValue::Kind::DropShadow) == 1);
-static_assert(to_underlying(FilterStyleValue::Kind::HueRotate) == 2);
-static_assert(to_underlying(FilterStyleValue::Kind::Color) == 3);
 static_assert(to_underlying(ColorStyleValue::ColorType::RGB) == 0);
 static_assert(to_underlying(ColorStyleValue::ColorType::HSL) == 4);
 static_assert(to_underlying(ColorStyleValue::ColorType::HWB) == 5);
@@ -253,13 +220,6 @@ static_assert(to_underlying(PaintOrder::Fill) == 0);
 static_assert(to_underlying(PaintOrder::Stroke) == 1);
 static_assert(to_underlying(PaintOrder::Markers) == 2);
 
-static NonnullRefPtr<StyleValue const> animation_style_value(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
-{
-    VERIFY(handle.pointer);
-    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(
-        static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer)));
-}
-
 Gfx::FontCascadeList const& ComputedValues::FontValues::font_list_value() const
 {
     VERIFY(frozen_font_list.pointer);
@@ -270,7 +230,7 @@ FontStyleKeyword ComputedValues::FontValues::font_style_keyword() const
 {
     if (!font_style.pointer)
         return FontStyleKeyword::Normal;
-    return animation_style_value(font_style)->as_font_style().font_style();
+    return static_cast<FontStyleKeyword>(static_cast<StyleValueFFI::StyleValueData const*>(font_style.pointer)->font_style.font_style);
 }
 
 Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_name_value() const
@@ -282,81 +242,47 @@ Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_
     return css_string_from_rust(&value->custom_ident.custom_ident);
 }
 
-static StyleValueFFI::StyleValueData const* first_animation_item_data(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
+static bool is_image(StyleValueFFI::StyleValueData const* data)
 {
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer);
-    VERIFY(value);
-    if (value->tag == StyleValueFFI::StyleValueData::Tag::ValueList
-        && value->value_list.separator == to_underlying(StyleValueList::Separator::Comma)) {
-        VERIFY(value->value_list.values.length() > 0);
-        return static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[0].pointer);
-    }
-    return value;
+    VERIFY(data);
+    return AK::first_is_one_of(data->tag,
+        StyleValueFFI::StyleValueData::Tag::Image,
+        StyleValueFFI::StyleValueData::Tag::ImageSet,
+        StyleValueFFI::StyleValueData::Tag::LinearGradient,
+        StyleValueFFI::StyleValueData::Tag::ConicGradient,
+        StyleValueFFI::StyleValueData::Tag::RadialGradient);
 }
 
-static RefPtr<AbstractImageStyleValue const> abstract_image_value(StyleValueFFI::StyleValueData const* image_data)
+bool ComputedValues::InheritedListTableValues::has_list_style_image() const
 {
-    VERIFY(image_data);
-    if (!AK::first_is_one_of(image_data->tag,
-            StyleValueFFI::StyleValueData::Tag::Image,
-            StyleValueFFI::StyleValueData::Tag::ImageSet,
-            StyleValueFFI::StyleValueData::Tag::LinearGradient,
-            StyleValueFFI::StyleValueData::Tag::ConicGradient,
-            StyleValueFFI::StyleValueData::Tag::RadialGradient))
-        return nullptr;
-    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(image_data))->as_abstract_image();
-}
-
-// One entry per layer of a comma-separated image list, null where the layer has no image.
-static Vector<RefPtr<AbstractImageStyleValue const>> abstract_image_items(ComputedValuesFFI::ComputedStyleValueHandle const& handle)
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(handle.pointer);
-    VERIFY(value);
-    if (value->tag != StyleValueFFI::StyleValueData::Tag::ValueList
-        || value->value_list.separator != to_underlying(StyleValueList::Separator::Comma))
-        return { abstract_image_value(value) };
-    Vector<RefPtr<AbstractImageStyleValue const>> images;
-    images.ensure_capacity(value->value_list.values.length());
-    for (size_t i = 0; i < value->value_list.values.length(); ++i)
-        images.unchecked_append(abstract_image_value(static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[i].pointer)));
-    return images;
-}
-
-RefPtr<AbstractImageStyleValue const> ComputedValues::InheritedListTableValues::list_style_image_value() const
-{
-    auto value = animation_style_value(list_style_image);
-    if (!value->is_abstract_image())
-        return nullptr;
-    return value->as_abstract_image();
+    return is_image(static_cast<StyleValueFFI::StyleValueData const*>(list_style_image.pointer));
 }
 
 NonnullRefPtr<StyleValue const> ComputedValues::ContentValues::computed_content_value() const
 {
-    return animation_style_value(content);
+    VERIFY(content.pointer);
+    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(content.pointer)));
 }
 
 bool ComputedValues::ContentValues::content_is_normal() const
 {
-    auto value = animation_style_value(content);
-    return value->is_keyword() && value->to_keyword() == Keyword::Normal;
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(content.pointer);
+    VERIFY(value);
+    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::Normal;
 }
 
-RefPtr<AbstractImageStyleValue const> ComputedValues::BorderValues::border_image_source_value() const
+bool ComputedValues::BackgroundValues::has_background_image() const
 {
-    return abstract_image_value(static_cast<StyleValueFFI::StyleValueData const*>(border_image_source.pointer));
-}
-
-Vector<RefPtr<AbstractImageStyleValue const>> ComputedValues::BackgroundValues::background_images_value() const
-{
-    return abstract_image_items(background_image);
-}
-
-Optional<URL> ComputedValues::MaskValues::mask_url_value() const
-{
-    auto const* image = first_animation_item_data(mask_image);
-    if (image->tag == StyleValueFFI::StyleValueData::Tag::Url)
-        return url_from_rust_data(image->url._0->url, image->url._0->url_type, image->url._0->modifiers);
-    return {};
+    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(background_image.pointer);
+    VERIFY(value);
+    if (value->tag != StyleValueFFI::StyleValueData::Tag::ValueList
+        || value->value_list.separator != to_underlying(StyleValueList::Separator::Comma))
+        return is_image(value);
+    for (size_t i = 0; i < value->value_list.values.length(); ++i) {
+        if (is_image(static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[i].pointer)))
+            return true;
+    }
+    return false;
 }
 
 Optional<URL> ComputedValues::MaskValues::clip_path_value() const
@@ -366,16 +292,6 @@ Optional<URL> ComputedValues::MaskValues::clip_path_value() const
     if (value_data->tag == StyleValueFFI::StyleValueData::Tag::Url)
         return url_from_rust_data(value_data->url._0->url, value_data->url._0->url_type, value_data->url._0->modifiers);
     return {};
-}
-
-Vector<RefPtr<AbstractImageStyleValue const>> ComputedValues::MaskValues::mask_images_value() const
-{
-    return abstract_image_items(mask_image);
-}
-
-RefPtr<AbstractImageStyleValue const> ComputedValues::MaskValues::mask_border_source_value() const
-{
-    return abstract_image_value(static_cast<StyleValueFFI::StyleValueData const*>(mask_border_source.pointer));
 }
 
 ComputedValues::ComputedValues() = default;

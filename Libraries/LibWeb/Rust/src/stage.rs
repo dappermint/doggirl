@@ -92,6 +92,26 @@ pub(crate) unsafe fn from_hostless_ffi_entry(_: &impl FfiEntry) -> MainThread<'s
     }
 }
 
+/// A type whose values exist only on the main thread of the agent whose DOM they reach, such as a reference to the
+/// context of a call of the WebIDL bindings, which borrows the agent's VM. Holding one proves the call runs on that
+/// thread, so the entry points for the bindings take one in place of minting a main thread token on the caller's word.
+///
+/// # Safety
+///
+/// A value of the type must never exist on any other thread.
+pub unsafe trait OnMainThread: Copy {}
+
+impl MainThread<'static> {
+    /// The main thread token of a call made with `_on_main_thread`, which reaches no document host.
+    #[inline(always)]
+    pub(crate) fn of(_on_main_thread: impl OnMainThread) -> Self {
+        Self {
+            host: None,
+            not_send_or_sync: PhantomData,
+        }
+    }
+}
+
 /// Defines `MainThreadFfiEntry`, the marker of a module whose FFI entry points mint main thread tokens, which only that
 /// module can make, and `main_thread()`, which mints the token with it. The module's marker is listed below.
 /// With `without_host`, `main_thread()` takes no host and mints a token without one.
@@ -127,6 +147,23 @@ macro_rules! main_thread_ffi_entries {
             // SAFETY: Guaranteed by the caller.
             unsafe { $crate::stage::from_hostless_ffi_entry(&MainThreadFfiEntry { _private: () }) }
         }
+
+        /// The main thread token for one of this module's FFI entry points, and the node of `cell` as it holds it.
+        ///
+        /// # Safety
+        ///
+        /// As for [`crate::stage::from_ffi_entry`], and the node must be live.
+        #[allow(dead_code, reason = "not every module's entry points take a node")]
+        #[inline(always)]
+        unsafe fn main_thread_and_node(
+            cell: &$crate::dom::node::NodeCell,
+        ) -> ($crate::stage::MainThread<'static>, $crate::dom::node_ref::NodeRef) {
+            // SAFETY: Guaranteed by the caller.
+            let main_thread = unsafe { main_thread() };
+            // SAFETY: The node is live.
+            let node = unsafe { $crate::dom::node_ref::NodeRef::from_cell(cell, &main_thread) };
+            (main_thread, node)
+        }
     };
 }
 
@@ -140,7 +177,21 @@ macro_rules! ffi_entry {
 }
 
 ffi_entry!(crate::layout::ArenaMainThreadFfiEntry);
+ffi_entry!(crate::svg::filter::MainThreadFfiEntry);
+ffi_entry!(crate::svg::focus::MainThreadFfiEntry);
+ffi_entry!(crate::svg::geometry::MainThreadFfiEntry);
+ffi_entry!(crate::svg::animation::MainThreadFfiEntry);
+ffi_entry!(crate::dom::svg_graphics_element::MainThreadFfiEntry);
+ffi_entry!(crate::svg::style_references::MainThreadFfiEntry);
+ffi_entry!(crate::dom::user_select::MainThreadFfiEntry);
+ffi_entry!(crate::dom::highlight_states::MainThreadFfiEntry);
+ffi_entry!(crate::dom::box_description::MainThreadFfiEntry);
+ffi_entry!(crate::animations::compositor_update::MainThreadFfiEntry);
+ffi_entry!(crate::animations::named_timelines::MainThreadFfiEntry);
+ffi_entry!(crate::svg::view_box::MainThreadFfiEntry);
 ffi_entry!(crate::layout::UpdateMainThreadFfiEntry);
+ffi_entry!(crate::layout::generated_image::MainThreadFfiEntry);
+ffi_entry!(crate::layout::style_images::MainThreadFfiEntry);
 ffi_entry!(crate::painting::ffi::MainThreadFfiEntry);
 ffi_entry!(crate::painting::display_list::dump::MainThreadFfiEntry);
 ffi_entry!(crate::painting::layout_tree_dump::MainThreadFfiEntry);
@@ -150,6 +201,7 @@ ffi_entry!(crate::css::dom_selector_matching::MainThreadFfiEntry);
 ffi_entry!(crate::css::style::dom_inputs::MainThreadFfiEntry);
 ffi_entry!(crate::css::style::reaction_application::MainThreadFfiEntry);
 ffi_entry!(crate::dom::dispatch::MainThreadFfiEntry);
+ffi_entry!(crate::dom::event_handlers::MainThreadFfiEntry);
 ffi_entry!(crate::dom::event_listeners::MainThreadFfiEntry);
 ffi_entry!(crate::dom::links::MainThreadFfiEntry);
 ffi_entry!(crate::dom::pre_insert::MainThreadFfiEntry);
@@ -157,7 +209,6 @@ ffi_entry!(crate::dom::insert::MainThreadFfiEntry);
 ffi_entry!(crate::dom::remove::MainThreadFfiEntry);
 ffi_entry!(crate::dom::replace::MainThreadFfiEntry);
 ffi_entry!(crate::dom::clone::MainThreadFfiEntry);
-ffi_entry!(crate::dom::adopt::MainThreadFfiEntry);
 ffi_entry!(crate::dom::move_node::MainThreadFfiEntry);
 ffi_entry!(crate::dom::mutation_observers::MainThreadFfiEntry);
 ffi_entry!(crate::dom::range::MainThreadFfiEntry);
@@ -167,6 +218,7 @@ ffi_entry!(crate::dom::tree_version::MainThreadFfiEntry);
 ffi_entry!(crate::dom::collection::MainThreadFfiEntry);
 ffi_entry!(crate::dom::attributes::MainThreadFfiEntry);
 ffi_entry!(crate::dom::character_data::MainThreadFfiEntry);
+ffi_entry!(crate::selection::core::MainThreadFfiEntry);
 ffi_entry!(crate::dom::queries::MainThreadFfiEntry);
 ffi_entry!(crate::dom::node_interface::MainThreadFfiEntry);
 ffi_entry!(crate::dom::node_mixins::MainThreadFfiEntry);
@@ -176,31 +228,57 @@ ffi_entry!(crate::dom::slots::MainThreadFfiEntry);
 ffi_entry!(crate::dom::id_map::MainThreadFfiEntry);
 ffi_entry!(crate::dom::top_layer::MainThreadFfiEntry);
 ffi_entry!(crate::dom::fullscreen::MainThreadFfiEntry);
-ffi_entry!(crate::dom::xml_serialization::MainThreadFfiEntry);
-ffi_entry!(crate::dom::html_serialization::MainThreadFfiEntry);
 ffi_entry!(crate::dom::xpath::MainThreadFfiEntry);
-ffi_entry!(crate::html::attr_associated::MainThreadFfiEntry);
+ffi_entry!(crate::dom::element_tree_positions::MainThreadFfiEntry);
+ffi_entry!(crate::mathml::MainThreadFfiEntry);
+ffi_entry!(crate::html::custom_element_reactions::MainThreadFfiEntry);
+ffi_entry!(crate::html::custom_element_registry::MainThreadFfiEntry);
 ffi_entry!(crate::html::button::MainThreadFfiEntry);
 ffi_entry!(crate::html::close_watcher::MainThreadFfiEntry);
 ffi_entry!(crate::html::constraint_validation::MainThreadFfiEntry);
 ffi_entry!(crate::html::focus::MainThreadFfiEntry);
+ffi_entry!(crate::html::image_provider::MainThreadFfiEntry);
+ffi_entry!(crate::selection::caret_navigation::MainThreadFfiEntry);
+ffi_entry!(crate::selection::modifier::MainThreadFfiEntry);
+ffi_entry!(crate::selection::user_selection::MainThreadFfiEntry);
+ffi_entry!(crate::editing::algorithms::MainThreadFfiEntry);
+ffi_entry!(crate::editing::exec_command::MainThreadFfiEntry);
+ffi_entry!(crate::editing::commands::MainThreadFfiEntry);
+ffi_entry!(crate::editing::history::MainThreadFfiEntry);
+ffi_entry!(crate::editing::clipboard::MainThreadFfiEntry);
+ffi_entry!(crate::editing::document_editing::MainThreadFfiEntry);
+ffi_entry!(crate::editing::spelling::MainThreadFfiEntry);
+ffi_entry!(crate::editing::writing_suggestions::MainThreadFfiEntry);
 ffi_entry!(crate::html::input::MainThreadFfiEntry);
+ffi_entry!(crate::html::input_interaction::MainThreadFfiEntry);
 ffi_entry!(crate::html::input_state::MainThreadFfiEntry);
 ffi_entry!(crate::html::marquee::MainThreadFfiEntry);
 ffi_entry!(crate::html::text_area::MainThreadFfiEntry);
 ffi_entry!(crate::html::text_control::MainThreadFfiEntry);
+ffi_entry!(crate::html::the_end::MainThreadFfiEntry);
+ffi_entry!(crate::html::text_control_editing::MainThreadFfiEntry);
+ffi_entry!(crate::html::date_time_fields::MainThreadFfiEntry);
 ffi_entry!(crate::html::radio_button_group::MainThreadFfiEntry);
 ffi_entry!(crate::html::html_element::MainThreadFfiEntry);
+ffi_entry!(crate::html::drag_and_drop::MainThreadFfiEntry);
+ffi_entry!(crate::html::press_targets::MainThreadFfiEntry);
+ffi_entry!(crate::html::mouse_selection::MainThreadFfiEntry);
+ffi_entry!(crate::html::key_input::MainThreadFfiEntry);
 ffi_entry!(crate::html::inner_text::MainThreadFfiEntry);
+ffi_entry!(crate::html::text_directive::MainThreadFfiEntry);
 ffi_entry!(crate::html::data_list::MainThreadFfiEntry);
 ffi_entry!(crate::html::details::MainThreadFfiEntry);
 ffi_entry!(crate::html::dialog::MainThreadFfiEntry);
 ffi_entry!(crate::html::media::MainThreadFfiEntry);
 ffi_entry!(crate::html::script::MainThreadFfiEntry);
+ffi_entry!(crate::html::fragment_fast_path::MainThreadFfiEntry);
+ffi_entry!(crate::html::parser::MainThreadFfiEntry);
+ffi_entry!(crate::html::xml_parser::MainThreadFfiEntry);
 ffi_entry!(crate::html::form::MainThreadFfiEntry);
 ffi_entry!(crate::html::form_controls::MainThreadFfiEntry);
 ffi_entry!(crate::html::form_owner::MainThreadFfiEntry);
 ffi_entry!(crate::html::frameset::MainThreadFfiEntry);
+ffi_entry!(crate::html::table::MainThreadFfiEntry);
 ffi_entry!(crate::html::gauges::MainThreadFfiEntry);
 ffi_entry!(crate::html::hyperlink::MainThreadFfiEntry);
 ffi_entry!(crate::html::accessible_name::MainThreadFfiEntry);
@@ -210,12 +288,13 @@ ffi_entry!(crate::html::aria_role::MainThreadFfiEntry);
 ffi_entry!(crate::html::directionality::MainThreadFfiEntry);
 ffi_entry!(crate::html::autocomplete::MainThreadFfiEntry);
 ffi_entry!(crate::html::image::MainThreadFfiEntry);
-ffi_entry!(crate::html::offset_parent::MainThreadFfiEntry);
+ffi_entry!(crate::dom::cssom_view::MainThreadFfiEntry);
+ffi_entry!(crate::dom::observer_geometry::MainThreadFfiEntry);
 ffi_entry!(crate::html::label::MainThreadFfiEntry);
 ffi_entry!(crate::html::option::MainThreadFfiEntry);
 ffi_entry!(crate::html::options_collection::MainThreadFfiEntry);
 ffi_entry!(crate::html::popover::MainThreadFfiEntry);
-ffi_entry!(crate::html::select::MainThreadFfiEntry);
+ffi_entry!(crate::html::select_rendering::MainThreadFfiEntry);
 ffi_entry!(crate::html::selected_content::MainThreadFfiEntry);
 ffi_entry!(crate::html::source_set::MainThreadFfiEntry);
 ffi_entry!(crate::html::summary::MainThreadFfiEntry);
@@ -225,10 +304,11 @@ ffi_entry!(crate::dom::element_steps::MainThreadFfiEntry);
 ffi_entry!(crate::dom::element_kind_facts::MainThreadFfiEntry);
 ffi_entry!(crate::dom::qualified_name::MainThreadFfiEntry);
 ffi_entry!(crate::dom::element_core::MainThreadFfiEntry);
+ffi_entry!(crate::dom::document::MainThreadFfiEntry);
+ffi_entry!(crate::dom::element_factory::MainThreadFfiEntry);
 ffi_entry!(crate::dom::attr::MainThreadFfiEntry);
 ffi_entry!(crate::dom::node_objects::MainThreadFfiEntry);
 ffi_entry!(crate::dom::element_objects::MainThreadFfiEntry);
-ffi_entry!(crate::dom::bindings::MainThreadFfiEntry);
 
 #[cfg(test)]
 mod tests {

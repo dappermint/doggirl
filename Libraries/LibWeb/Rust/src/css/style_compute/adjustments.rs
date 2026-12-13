@@ -103,32 +103,6 @@ pub(crate) fn rust_box_type_transformation_input(
     }
 }
 
-/// The box-type transformation input of a style target's animated composition, which the host
-/// samples over the record the engine holds for it: the same input the engine drives the record
-/// against, read from the element's published facts and its parent's record. A target the engine
-/// does not know is transformed with no facts and no parent display.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_box_type_transformation_input(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-    node: u32,
-    pseudo_kind: u32,
-) -> FfiBoxTypeTransformationInput {
-    let pseudo_kind = pseudo_kind as u8;
-    match crate::css::style::tree::StyleNodeID::from_raw(node) {
-        Some(node) => crate::css::style::engine_calls::with_engine(read, host, |engine| {
-            engine.composition_box_type_transformation_input(node, pseudo_kind)
-        }),
-        None => rust_box_type_transformation_input(
-            0,
-            StyleAdjustmentTarget::Element,
-            false,
-            FfiDisplay::block(),
-            crate::css::css_enums::writing_mode::HORIZONTAL_TB,
-        ),
-    }
-}
-
 /// Result of the box type transformation: whether float must be reset to none,
 /// and the possibly replaced display.
 #[repr(C)]
@@ -525,24 +499,6 @@ pub(crate) fn resolve_effective_color_scheme(
     LIGHT
 }
 
-/// Resolves the used color scheme for a value that required C++ computation.
-///
-/// # Safety
-/// `input` must point at valid document inputs for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_resolve_effective_color_scheme(
-    value: &StyleValueData,
-    input: &FfiEffectiveColorSchemeInput,
-) -> u8 {
-    let StyleValueData::ColorScheme(color_scheme_payload) = value else {
-        unreachable!("computed color-scheme must have color-scheme data");
-    };
-    let ColorSchemePayload { scheme_codes, .. } = &**color_scheme_payload;
-    resolve_effective_color_scheme(scheme_codes.as_slice(), input.preferred_color_scheme, unsafe {
-        input.document_supported_schemes()
-    })
-}
-
 /// Result of the text-align adjustment: the replacement keyword and whether it
 /// counts as inherited.
 pub struct TextAlignAdjustment {
@@ -698,22 +654,54 @@ pub(super) fn finalize_animated_box_type(
     adjust(prop::OVERFLOW_Y, keyword(overflow.y_keyword));
 }
 
-/// Applies the box type transformation and element adjustments to the animated composition `animated_overlay` holds
-/// over the longhands of `record`, whose display before the box type transformation the host settled as
-/// `display_before_box_type_transformation`.
+/// Applies the box type transformation and element adjustments to the animated composition of `working_set` where it
+/// animates what they read. The composition of a target sampled over the record the engine holds for it is transformed
+/// against the input the engine drives that record against, read from the element's published facts and its parent's
+/// record; a target the engine does not know is transformed with no facts and no parent display.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_finalize_animated_box_type(
-    box_type: FfiBoxTypeTransformationInput,
-    record: &crate::css::style::pipeline::Record,
-    display_before_box_type_transformation: u32,
-    animated_overlay: &mut AnimatedOverlay,
-    input_line_height_metrics: Option<&FfiInputLineHeightMetrics>,
+    host: &crate::render_state::DocumentHost,
+    read: &crate::render_state::BegunRead,
+    node: u32,
+    pseudo_kind: u8,
+    working_set: &mut AnimationWorkingSet,
 ) {
+    if !working_set.requires_post_compute_adjustments() {
+        return;
+    }
+    let record = working_set.record().clone();
+    let longhands = crate::css::style::ViewLonghands::of_record(&record);
+    let display_before_box_type_transformation = working_set.display_before_box_type_transformation();
+    let animated_overlay = working_set.overlay_for_mutation();
+    let mut metrics = FfiInputLineHeightMetrics {
+        current_line_height: 0.0,
+        minimum_line_height: 0.0,
+    };
+    let box_type = match crate::css::style::tree::StyleNodeID::from_raw(node) {
+        Some(node) => crate::css::style::engine_calls::with_engine(read, host, |engine| {
+            let box_type = engine.composition_box_type_transformation_input(node, pseudo_kind);
+            if box_type.check_input_line_height
+                && let Some((current, minimum)) = engine.line_height_metrics(longhands, Some(animated_overlay), node)
+            {
+                metrics.current_line_height = current;
+                metrics.minimum_line_height = minimum;
+            }
+            box_type
+        }),
+        None => rust_box_type_transformation_input(
+            0,
+            StyleAdjustmentTarget::Element,
+            false,
+            FfiDisplay::block(),
+            crate::css::css_enums::writing_mode::HORIZONTAL_TB,
+        ),
+    };
     finalize_animated_box_type(
         box_type,
-        crate::css::style::ViewLonghands::of_record(record),
+        longhands,
         display_before_box_type_transformation,
         animated_overlay,
-        input_line_height_metrics,
+        Some(&metrics),
     );
+    working_set.release_empty_overlay();
 }

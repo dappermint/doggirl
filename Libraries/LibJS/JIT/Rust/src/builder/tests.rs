@@ -424,6 +424,45 @@ fn instructions_whose_feedback_is_empty_never_ran() {
 }
 
 #[test]
+fn no_feedback_exit_covers_the_rest_of_its_block_only() {
+    let program = assemble(|label| {
+        let add = |slot| Instruction::Add {
+            arith_feedback: slot,
+            dst: r(5),
+            lhs: a(0),
+            rhs: a(0),
+        };
+        vec![
+            add(0),
+            add(1),
+            Instruction::JumpIf {
+                condition: r(5),
+                true_target: label(3),
+                false_target: label(5),
+            },
+            add(2),
+            Instruction::Return { value: r(5) },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[0, 0, 0]);
+    snapshot.executables[0].exit_sites = snapshot.add(&[(program.offsets[0], crate::code::ExitKind::NoFeedback)]);
+    let graph = optimized_graph(&snapshot);
+    let exits = graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.op {
+            Op::Exit {
+                kind: crate::code::ExitKind::NoFeedback,
+            } => Some(node.pc),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exits, [program.offsets[3]]);
+}
+
+#[test]
 fn unsupported_instructions_fail_cleanly() {
     let program = assemble(|_| {
         vec![
@@ -496,27 +535,19 @@ fn nested_loops_get_phis_for_slots_slow_paths_assign() {
           [[V6]] = Phi (#0, [[V20]])
           EnsureFrameInitialized
           [[V8]]:int32 = CallSlowPath JumpLessThan @4 ([[V6]], [[V7]]) [[[FS0]]]
-          BranchOnPc @17 ([[V8]]) -> [[B3]], [[B4]]
-        [[B3]] <- [[B2]]:
-          Jump [[B6]]
-        [[B4]] <- [[B2]]:
-          Jump [[B5]]
-        [[B5]] (pc 55) <- [[B4]]:
+          BranchOnPc @17 ([[V8]]) -> [[B6]], [[B5]]
+        [[B5]] (pc 55) <- [[B2]]:
           Return ([[V6]])
-        [[B6]] (pc 17) <- [[B3]]:
+        [[B6]] (pc 17) <- [[B2]]:
           Jump [[B7]]
         [[B7]] (pc 20) <- [[B6]], [[B11]] loop:
           [[V14]] = Phi (#0, [[V22]])
           [[V15]]:int32 = CallSlowPath JumpLessThan @20 ([[V14]], [[V7]]) [[[FS1]]]
-          BranchOnPc @33 ([[V15]]) -> [[B8]], [[B9]]
-        [[B8]] <- [[B7]]:
-          Jump [[B11]]
-        [[B9]] <- [[B7]]:
-          Jump [[B10]]
-        [[B10]] (pc 44) <- [[B9]]:
+          BranchOnPc @33 ([[V15]]) -> [[B11]], [[B10]]
+        [[B10]] (pc 44) <- [[B7]]:
           [[V20]] = CallSlowPath Exp @44 ([[V6]], #10) [[[FS2]]]
           Jump [[B2]]
-        [[B11]] (pc 33) <- [[B8]]:
+        [[B11]] (pc 33) <- [[B7]]:
           [[V22]] = CallSlowPath Exp @33 ([[V14]], #10) [[[FS3]]]
           Jump [[B7]]
         frame states:
@@ -563,16 +594,34 @@ fn truthiness_values_and_tag_branches() {
           Jump [[B7]]
         [[B7]] <- [[B2]], [[B3]], [[B5]], [[B6]]:
           [[V11]] = Phi (#false, #true, #false, #true)
-          BranchNullish ([[V11]]) -> [[B8]], [[B9]]
-        [[B8]] <- [[B7]]:
-          Jump [[B11]]
-        [[B9]] <- [[B7]]:
-          Jump [[B10]]
-        [[B10]] (pc 15) <- [[B9]]:
+          BranchNullish ([[V11]]) -> [[B11]], [[B10]]
+        [[B10]] (pc 15) <- [[B7]]:
           Return ([[V1]])
-        [[B11]] (pc 13) <- [[B8]]:
+        [[B11]] (pc 13) <- [[B7]]:
           Return ([[V11]])
         ",
+    );
+}
+
+#[test]
+fn truthiness_fallback_calls_stay_in_loops() {
+    // `do { } while (a0)`, whose truthiness fallback calls the runtime.
+    let program = assemble(|label| {
+        vec![
+            Instruction::Mov { dst: l(0), src: c(0) },
+            Instruction::JumpIf {
+                condition: a(0),
+                true_target: label(1),
+                false_target: label(2),
+            },
+            Instruction::Return { value: a(0) },
+        ]
+    });
+    let text = dump(&optimized_graph(&snapshot_for(&program, test_layout())), &test_layout());
+    let header = text.find(" loop:").expect("the loop has a header");
+    assert!(
+        text.find("ToBoolean").is_some_and(|position| position > header),
+        "{text}"
     );
 }
 
@@ -715,12 +764,44 @@ fn strict_equality_of_identity_comparable_values_compares_bits() {
     let text = dump(&optimized_graph(&snapshot), &test_layout());
     assert!(text.contains("CheckIdentityComparable"), "{text}");
     assert!(text.contains("TaggedEquals"), "{text}");
-    // Numbers compare as numbers, other values in the slow path.
+    // Numbers compare as numbers, values of those kinds by their bits, other values in the slow path.
     snapshot.executables[0].feedback.arith = snapshot.add(&[(1 << 5) | (1 << 1)]);
     let text = dump(&optimized_graph(&snapshot), &test_layout());
     assert!(text.contains("Float64StrictlyEquals"), "{text}");
+    assert_eq!(text.matches("BranchIdentityComparable").count(), 1, "{text}");
     assert!(text.contains("CallSlowPath StrictlyEquals"), "{text}");
     assert!(!text.contains("CheckIdentityComparable"), "{text}");
+}
+
+#[test]
+fn loose_equality_with_null_tests_htmldda_objects_inline() {
+    // `return a0 == null`.
+    let program = assemble(|_| {
+        vec![
+            Instruction::LooselyEquals {
+                arith_feedback: 0,
+                dst: r(5),
+                lhs: a(0),
+                rhs: c(1),
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    let constants = snapshot.executables[0].constants;
+    snapshot[constants][1] = value::NULL;
+    snapshot.runtime.no_htmldda_objects = true;
+    let graph = optimized_graph(&snapshot);
+    let text = dump(&graph, &test_layout());
+    assert!(!text.contains("CallSlowPath"), "{text}");
+    assert_eq!(graph.dependencies, vec![crate::code::Dependency::NoHtmlDdaObjects]);
+    // Objects test for the [[IsHTMLDDA]] internal slot instead.
+    snapshot.runtime.no_htmldda_objects = false;
+    let graph = optimized_graph(&snapshot);
+    let text = dump(&graph, &test_layout());
+    assert!(text.contains("BranchHtmlDdaObject"), "{text}");
+    assert!(!text.contains("CallSlowPath"), "{text}");
+    assert!(graph.dependencies.is_empty());
 }
 
 #[test]
@@ -1790,6 +1871,19 @@ pub(crate) mod inlining {
                 Instruction::Return { value: r(5) },
             ]
         })
+    }
+
+    #[test]
+    fn inlining_a_polymorphic_call_does_not_embed_the_sample_closure() {
+        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let function = function(true, false);
+        let mut snapshot = snapshot_with_callee(&caller(), &identity, function);
+        let calls = snapshot.executables[0].feedback.call;
+        snapshot[calls][0].flags |= crate::snapshot::call_feedback_flags::POLYMORPHIC;
+        let graph = optimized_graph(&snapshot);
+        assert!(dump(&graph, &test_layout()).contains("CheckClosure"));
+        assert!(graph.embedded_cells.contains(&function.shared_data));
+        assert!(!graph.embedded_cells.contains(&function.function));
     }
 
     /// The IR of `return a0.value` whose cache entries call getters that
@@ -3124,9 +3218,14 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
     assert!(object_is_ir.contains("CallIntrinsic ObjectIs"), "{object_is_ir}");
     assert!(object_is_ir.contains("BoxBool"), "{object_is_ir}");
 
+    // With an argument the builder tests for an array inline and leaves proxies to the slow path.
+    let is_array_ir = build_intrinsic_call(Intrinsic::ArrayIsArray, 1);
+    assert!(is_array_ir.contains("BranchMagicalLength"), "{is_array_ir}");
+    assert!(is_array_ir.contains("BranchProxyObject"), "{is_array_ir}");
+    assert!(is_array_ir.contains("Exit SlowPath"), "{is_array_ir}");
+
     for (intrinsic, argc) in [
         (Intrinsic::ArrayIsArray, 0),
-        (Intrinsic::ArrayIsArray, 1),
         (Intrinsic::ArrayPrototypePop, 0),
         (Intrinsic::ArrayPrototypeShift, 0),
         (Intrinsic::ArrayPrototypeSlice, 0),
@@ -3180,7 +3279,10 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
         (Intrinsic::ReflectGet, 3),
     ] {
         let ir = build_intrinsic_call(intrinsic, argc);
-        assert!(ir.contains(&format!("CallIntrinsic {intrinsic:?}")), "{ir}");
+        assert!(
+            ir.contains(&format!("CallIntrinsic {intrinsic:?}")),
+            "{intrinsic:?} with {argc} arguments: {ir}"
+        );
     }
     let object_assign_5 = build_intrinsic_call(Intrinsic::ObjectAssign, 5);
     assert!(
@@ -3223,6 +3325,7 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
                 bound_this: 0,
                 bound_arguments_start: 0,
                 bound_argument_count: 0,
+                native_call: None,
             }),
             target_intrinsic: Some(Intrinsic::FunctionPrototypeCall),
             target_builtin: None,

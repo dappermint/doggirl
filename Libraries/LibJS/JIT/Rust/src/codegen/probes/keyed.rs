@@ -24,7 +24,6 @@ use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
 use crate::ir::NodeId;
 use crate::ir::value;
-use crate::snapshot::PropertyCacheKind;
 
 /// The name a lookup in a VM-wide keyed cache is for: the string in a
 /// register, or a name whose identity (the storage word of its fly string)
@@ -234,7 +233,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // The entry: the top bits of the Fibonacci hash of the shape and the name.
         let entry_size_log2 = layout.keyed_lookup_cache_entry_size.trailing_zeros();
         let bits = layout.keyed_lookup_cache_index_bits;
-        self.masm.xor32(scratch, shape, name);
+        // Fold in the last characters of inline strings, as KeyedPropertyLookupCache::entry_index_for does.
+        self.masm.shr64_imm(scratch, name, 32);
+        self.masm.xor32(scratch, scratch, name);
+        self.masm.xor32(scratch, scratch, shape);
         self.masm.mul32_imm(
             scratch,
             scratch,
@@ -247,119 +249,27 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let cache_entry = object;
         self.masm.move_imm64(cache_entry, entries);
         self.masm.add64(cache_entry, cache_entry, scratch);
-        self.masm.branch64_memory(
-            Condition::NotEqual,
-            &Address::new(cache_entry, layout.keyed_lookup_cache_name as i32),
-            name,
-            miss,
-        );
-        self.masm.branch64_memory(
-            Condition::NotEqual,
-            &Address::new(cache_entry, layout.keyed_lookup_cache_shape as i32),
-            shape,
-            miss,
-        );
+        self.emit_match_keyed_cache_entry(cache_entry, name, shape, miss);
         let expected = Address::new(cache_entry, layout.keyed_lookup_cache_dictionary_generation as i32);
         self.branch_unless_dictionary_generation_is(shape, expected, [scratch, name], miss);
         true
     }
 
-    /// Loads the entry of property lookup cache `cache_index` of a keyed
-    /// access for `key` and the shape of `object` into `entry`: the most
-    /// recently used entry, or another entry of a polymorphic or megamorphic
-    /// cache. Branches to
-    /// `miss` unless there is one, for an own property. Uses `shape` and the
-    /// scratch register.
-    #[allow(clippy::too_many_arguments)]
-    fn probe_keyed_cache_entry(
-        &mut self,
-        object: Gpr,
-        key: Gpr,
-        shape: Gpr,
-        entry: Gpr,
-        executable: u32,
-        cache_index: u32,
-        miss: Label,
-    ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
+    /// Match the primary slot or its neighbor before checking the dictionary generation.
+    pub(super) fn emit_match_keyed_cache_entry(&mut self, entry: Gpr, name: Gpr, shape: Gpr, miss: Label) {
         let layout = self.runtime.layout;
+        let other = self.masm.new_label();
         let found = self.masm.new_label();
-        let not_polymorphic = self.masm.new_label();
-        self.property_cache_address(entry, executable, cache_index)?;
-        self.masm.load64(entry, &Address::new(entry, 0));
-        let was_megamorphic = self.snapshot[self.snapshot.executables[executable as usize].property_caches]
-            .get(cache_index as usize)
-            .is_some_and(|cache| cache.kind == PropertyCacheKind::Megamorphic);
-        if was_megamorphic {
-            // NB: Caches that were megamorphic look in their hash tables
-            //     first, where the most recently used entry is too.
-            let not_megamorphic = self.masm.new_label();
-            self.masm.move64(scratch, entry);
-            self.masm
-                .and64_imm(scratch, scratch, !layout.property_lookup_cache_data_pointer_mask);
-            self.masm.branch64_imm(
-                Condition::NotEqual,
-                scratch,
-                layout.property_lookup_cache_megamorphic_tag as i64,
-                not_megamorphic,
-            );
-            self.masm
-                .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
-            self.emit_load_compressed_cell(shape, &Address::new(object, self.runtime.offsets.object_shape as i32));
-            self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, None, found, miss);
-            self.masm.bind(not_megamorphic);
-        }
-        self.masm.branch_test64(Condition::Zero, entry, u64::MAX, miss);
+        let key = Address::new(entry, layout.keyed_lookup_cache_name as i32);
+        let candidate = Address::new(entry, layout.keyed_lookup_cache_shape as i32);
+        self.masm.branch64_memory(Condition::NotEqual, &key, name, other);
+        self.masm.branch64_memory(Condition::Equal, &candidate, shape, found);
+        self.masm.bind(other);
         self.masm
-            .move_imm64(scratch, layout.property_lookup_cache_keyed_generic);
-        self.masm.branch64(Condition::Equal, entry, scratch, miss);
-        self.masm.move64(scratch, entry);
-        self.masm
-            .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
-        self.emit_load_compressed_cell(shape, &Address::new(object, self.runtime.offsets.object_shape as i32));
-        let entry_key = Address::new(entry, layout.property_lookup_cache_entry_key as i32);
-        for index in 0..layout.property_lookup_cache_polymorphic_entry_count {
-            let next = self.masm.new_label();
-            if index > 0 {
-                self.masm
-                    .add64_imm(entry, entry, i64::from(layout.property_lookup_cache_entry_size));
-            }
-            self.masm.branch64_memory(Condition::NotEqual, &entry_key, key, next);
-            self.branch_if_entry_shape(entry, shape, found);
-            self.masm.bind(next);
-            // The other entries of a polymorphic cache follow the most
-            // recently used one.
-            if index == 0 {
-                self.masm
-                    .and64_imm(scratch, scratch, !layout.property_lookup_cache_data_pointer_mask);
-                self.masm.branch64_imm(
-                    Condition::NotEqual,
-                    scratch,
-                    layout.property_lookup_cache_polymorphic_tag as i64,
-                    not_polymorphic,
-                );
-            }
-        }
-        self.masm.jump(miss);
-        // Megamorphic caches keep the other entries in hash tables.
-        self.masm.bind(not_polymorphic);
-        self.masm.branch64_imm(
-            Condition::NotEqual,
-            scratch,
-            layout.property_lookup_cache_megamorphic_tag as i64,
-            miss,
-        );
-        self.emit_megamorphic_cache_lookup(shape, entry, MegamorphicKey::Keyed { key }, None, found, miss);
+            .xor64_imm(entry, entry, u64::from(layout.keyed_lookup_cache_entry_size));
+        self.masm.branch64_memory(Condition::NotEqual, &key, name, miss);
+        self.masm.branch64_memory(Condition::NotEqual, &candidate, shape, miss);
         self.masm.bind(found);
-        let expected = Address::new(entry, layout.property_lookup_cache_entry_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(shape, expected, [shape, scratch], miss);
-        self.masm.branch64_memory_imm(
-            Condition::NotEqual,
-            &Address::new(entry, layout.property_lookup_cache_entry_prototype as i32),
-            0,
-            miss,
-        );
-        Ok(())
     }
 
     /// The address of the own named property of `object` that cache entry
@@ -431,16 +341,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let [cache, offset] = temps;
-        self.emit_unbox_cell(cache, keys);
         // NB: Both shapes are compressed.
         self.masm
             .load32(scratch, &Address::new(cell, self.runtime.offsets.object_shape as i32));
         self.masm
-            .load32(offset, &Address::new(cache, layout.property_iterator_shape as i32));
+            .load32(offset, &Address::new(keys, layout.property_iterator_shape as i32));
         self.masm.branch32(Condition::NotEqual, scratch, offset, miss);
         self.masm.load64(
             cache,
-            &Address::new(cache, layout.property_iterator_property_offsets as i32),
+            &Address::new(keys, layout.property_iterator_property_offsets as i32),
         );
         self.masm.branch64_imm(Condition::Equal, cache, 0, miss);
         // NB: Int32 values only have their low 32 bits defined.
@@ -485,7 +394,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(probe);
         }
         let lookup_cache = self.masm.new_label();
-        self.probe_keyed_cache_entry(object, key, shape, entry, executable, cache, lookup_cache)?;
+        let registers = CacheRegisters { object, shape, entry };
+        self.probe_cache_entry(
+            &registers,
+            executable,
+            cache,
+            MegamorphicKey::Keyed { key },
+            lookup_cache,
+        )?;
         let missing = self.masm.new_label();
         self.masm.branch32_memory_imm(
             Condition::Equal,
@@ -509,7 +425,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.jump(done);
 
         self.masm.bind(lookup_cache);
-        let registers = CacheRegisters { object, shape, entry };
         self.emit_keyed_lookup_cache_get(base, key, registers, output, fail, done);
         self.bind_probe_failure(output, value::EMPTY, failure, done);
         Ok(())
@@ -524,7 +439,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         executable: u32,
         cache: u32,
     ) -> Result<(), CompileFailure> {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let (base, key, source) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
         let output = self.output(node);
@@ -538,7 +452,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let fail = failure.0;
         self.unbox_object_or_branch(object, base, fail);
         let store_cache = self.masm.new_label();
-        self.probe_keyed_cache_entry(object, key, shape, entry, executable, cache, store_cache)?;
+        let registers = CacheRegisters { object, shape, entry };
+        self.probe_cache_entry(
+            &registers,
+            executable,
+            cache,
+            MegamorphicKey::Keyed { key },
+            store_cache,
+        )?;
         let add = self.masm.new_label();
         self.masm.branch32_memory_imm(
             Condition::Equal,
@@ -546,11 +467,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_lookup_cache_entry_type_add_own_property as i32,
             add,
         );
-        self.masm.load8(
-            scratch,
+        self.masm.branch_test8_memory(
+            Condition::Zero,
             &Address::new(entry, layout.property_lookup_cache_entry_writes_data_property as i32),
+            fail,
         );
-        self.masm.branch_test32(Condition::Zero, scratch, 0xFF, fail);
         // NB: The address uses the scratch register, so the tag check must not.
         let property = self.keyed_cache_property_address(object, entry, shape);
         self.masm.load64(entry, &property);
@@ -559,7 +480,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.jump(stored);
 
         self.masm.bind(add);
-        let registers = CacheRegisters { object, shape, entry };
         let fields = self.site_addition_entry_fields();
         self.emit_add_own_property(node, &registers, fields, source, storage, fail);
         self.masm.jump(stored);

@@ -6,8 +6,8 @@
 
 //! The values of an object's named properties beyond its inline slots, or of its indexed elements.
 //!
-//! Objects point at the first value, in a ValueStorage cell. The 8 bytes in front of it hold the capacity (u32) and the
-//! kind of the storage (u32), which is always a cell. The interpreter and JIT code read the capacity there. Storage
+//! Objects point at the first value in a ValueStorage cell. The runtime, interpreter and JIT read the capacity
+//! from the u32 immediately before that value, in the space left after the GC header. Storage
 //! beyond the largest size class is a large cell (see gc_allocator_set_large()), with blocks of its own.
 //!
 //! The object that owns the storage visits the values it uses and the ValueStorage cell, which visits nothing itself.
@@ -22,19 +22,11 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::INDEXED_ELEMENTS_HEADER_SIZE;
 use crate::layout::value::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum ValueStorageKind {
-    Cell = 1,
-}
-
 #[repr(C)]
 pub struct ValueStorage {
     header: CellHeader,
-    // NB: Keeps the capacity and the kind right in front of the values.
-    _padding: [u8; 5],
+    _padding: [u8; 1],
     capacity: u32,
-    kind: ValueStorageKind,
     values: [Value; 0],
 }
 
@@ -49,10 +41,10 @@ unsafe impl Trace for ValueStorage {
 pub const VALUES_OFFSET: usize = core::mem::offset_of!(ValueStorage, values);
 
 const _: () = {
-    assert!(INDEXED_ELEMENTS_HEADER_SIZE == 2 * size_of::<u32>());
+    assert!(INDEXED_ELEMENTS_HEADER_SIZE == size_of::<u32>());
     assert!(core::mem::offset_of!(ValueStorage, capacity) == VALUES_OFFSET - INDEXED_ELEMENTS_HEADER_SIZE);
-    assert!(core::mem::offset_of!(ValueStorage, kind) == VALUES_OFFSET - size_of::<u32>());
     assert!(VALUES_OFFSET == size_of::<ValueStorage>());
+    assert!(VALUES_OFFSET == 16);
 };
 
 /// Larger storage is a large cell.
@@ -100,9 +92,8 @@ pub const CAPACITY_OFFSET: usize = core::mem::offset_of!(ValueStorage, capacity)
 pub fn cell_header_template() -> [u64; VALUES_OFFSET / 8] {
     let storage = ValueStorage {
         header: CellHeader::for_class(ValueStorage::CLASS),
-        _padding: [0; 5],
+        _padding: [0; 1],
         capacity: 0,
-        kind: ValueStorageKind::Cell,
         values: [],
     };
     let mut words = [0; VALUES_OFFSET / 8];
@@ -169,9 +160,8 @@ pub fn allocate(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
         size_classes(heap)[index],
         |_| ValueStorage {
             header: CellHeader::for_class(ValueStorage::CLASS),
-            _padding: [0; 5],
+            _padding: [0; 1],
             capacity: SIZE_CLASS_CAPACITIES[index],
-            kind: ValueStorageKind::Cell,
             values: [],
         },
         fill,
@@ -203,9 +193,8 @@ pub fn allocate_from_slice_with_capacity(heap: &Heap, values: &[Value], capacity
             size_classes(heap)[index],
             |_| ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 5],
+                _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
-                kind: ValueStorageKind::Cell,
                 values: [],
             },
             |tail_start, tail_size| {
@@ -255,9 +244,8 @@ pub fn allocate_initialized_with(
             size_classes(heap)[index],
             |_| ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 5],
+                _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
-                kind: ValueStorageKind::Cell,
                 values: [],
             },
             |tail_start, tail_size| {
@@ -292,9 +280,8 @@ pub fn allocate_with_prefix_fill(heap: &Heap, prefix_len: u32, prefix_fill: Valu
             size_classes(heap)[index],
             |_| ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
-                _padding: [0; 5],
+                _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
-                kind: ValueStorageKind::Cell,
                 values: [],
             },
             |tail_start, tail_size| {
@@ -328,9 +315,8 @@ fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
         size,
         |_| ValueStorage {
             header: CellHeader::for_class(ValueStorage::CLASS),
-            _padding: [0; 5],
+            _padding: [0; 1],
             capacity,
-            kind: ValueStorageKind::Cell,
             values: [],
         },
         fill,

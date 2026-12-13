@@ -133,7 +133,7 @@ void StyleSheetState::disconnect_font_faces_in_rule(RustRule const& rule)
             face->disconnect_from_css_rule();
     }
     // NB: A rule is disconnected before it leaves this sheet, so the sheet still declares its feature values.
-    if (rule.type() == RustRule::Type::FontFeatureValues)
+    if (rule.type() == RustRule::Type::FontFeatureValues || rule.type() == RustRule::Type::FontPaletteValues)
         forget_font_feature_values();
     if (auto* children = Parser::ValueParserFFI::rust_rule_children(rule.handle()))
         disconnect_font_faces_in_rules(children);
@@ -148,7 +148,7 @@ void StyleSheetState::disconnect_font_faces_in_rules(Parser::ValueParserFFI::Nat
             if (auto face = sheet.css_connected_font_face(rule.identity()))
                 face->disconnect_from_css_rule();
         }
-        if (rule.type() == RustRule::Type::FontFeatureValues) {
+        if (rule.type() == RustRule::Type::FontFeatureValues || rule.type() == RustRule::Type::FontPaletteValues) {
             if (auto document = sheet.owning_document())
                 document->font_computer().forget_font_feature_values_declared_by(rule);
         }
@@ -369,7 +369,9 @@ void StyleSheetState::for_each_effective_rule_data(TraversalOrder order, Functio
 void StyleSheetState::add_owning_document_or_shadow_root(DOM::Node& document_or_shadow_root)
 {
     VERIFY(document_or_shadow_root.is_document() || document_or_shadow_root.is_shadow_root());
-    auto had_document_owner = has_document_owner();
+    // NB: Only a document that becomes an owner asks whether one was, so a sheet's thousandth shadow root does not
+    //     walk the owners before it.
+    auto had_document_owner = document_or_shadow_root.is_document() && has_document_owner();
     m_owning_documents_or_shadow_roots.set(document_or_shadow_root);
     document_or_shadow_root.document().note_style_sheet_set_change();
 
@@ -437,8 +439,13 @@ void StyleSheetState::set_disabled(bool disabled)
 
     // A disabled sheet contributes nothing, so its declarations have to be taken back wherever they
     // were winning, and given back when it comes round again.
-    for (auto& owner : owning_documents_or_shadow_roots())
-        record_stylesheet_conditions(*this, *owner, !disabled && native_media_list().matches());
+    GC::RootVector<GC::Ref<DOM::Node>> owners;
+    for (auto const& owner : owning_documents_or_shadow_roots())
+        owners.append(*owner);
+    for (auto const& owner : owners) {
+        if (owning_documents_or_shadow_roots().contains(owner))
+            record_stylesheet_conditions(*this, owner, !disabled && native_media_list().matches());
+    }
 
     if (!disabled) {
         if (document) {
@@ -477,6 +484,7 @@ StyleRuleCache const& StyleSheetState::rule_cache()
 
 void StyleSheetState::invalidate_owners()
 {
+    NonnullRefPtr protector { *this };
     auto previously_matched = m_native_sheet.media_state();
     m_native_sheet.reset_media_state();
     m_rule_cache = nullptr;
@@ -569,8 +577,13 @@ Optional<::URL::URL> StyleSheetState::style_resource_base_url() const
 // `invalidate_owners` resets that baseline first and compares for itself.
 void StyleSheetState::record_conditions_for_owners()
 {
-    for (auto& owner : owning_documents_or_shadow_roots())
-        record_stylesheet_conditions(*this, *owner, native_media_list().matches() && !disabled());
+    GC::RootVector<GC::Ref<DOM::Node>> owners;
+    for (auto const& owner : owning_documents_or_shadow_roots())
+        owners.append(*owner);
+    for (auto const& owner : owners) {
+        if (owning_documents_or_shadow_roots().contains(owner))
+            record_stylesheet_conditions(*this, owner, native_media_list().matches() && !disabled());
+    }
 }
 
 bool StyleSheetState::evaluate_media_queries(DOM::Document const& document)
@@ -592,6 +605,7 @@ StyleSheetState::DocumentMediaState::~DocumentMediaState()
 
 bool StyleSheetState::evaluate_media_queries(DOM::Document const& document, Parser::ValueParserFFI::NativeStyleSheetMediaEvaluation& result)
 {
+    NonnullRefPtr protector { *this };
     auto& mutable_document = const_cast<DOM::Document&>(document);
     mutable_document.flush_deferred_style_change_event();
     m_document_media_states.remove_all_matching([](auto const& state) { return !state->document; });

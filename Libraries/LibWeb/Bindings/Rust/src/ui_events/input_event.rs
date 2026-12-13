@@ -16,13 +16,19 @@ use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 
 use super::ui_event::UIEventInit;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use libweb_rust::dom::bindings::{InputType, PlatformInputEvent, UserInputEventType};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_ref::NodeRef;
+
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::static_range::create_static_range;
 use crate::html::data_transfer::DataTransfer;
 
 unsafe extern "C" {
@@ -83,7 +89,7 @@ impl InputEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: InputEventInit<'_>,
     ) -> WebIdlResult<Ref<Self>> {
@@ -131,28 +137,28 @@ impl InputEvent {
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.data.clone())
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
-    pub(crate) fn is_composing(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_composing(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.is_composing)
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-inputtype
-    pub(crate) fn input_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn input_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&self.input_type))
     }
 
-    pub(crate) fn data_transfer(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DataTransfer>>> {
+    pub(crate) fn data_transfer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
         Ok(self.data_transfer)
     }
 
     // https://w3c.github.io/input-events/#dom-inputevent-gettargetranges
     pub(crate) fn get_target_ranges<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         // getTargetRanges() returns an array of StaticRanges representing the content that the event will modify if it
         // is not canceled. The returned StaticRanges MUST cover only the code points that the browser would normally
@@ -193,4 +199,88 @@ pub(crate) extern "C" fn web_ui_events_initialize_input_event(
             unsafe { CppCell::from_raw(range.as_ptr()) }
         }),
     );
+}
+
+/// Creates the trusted input event of a user edit of `target`, a form control, whose inputType attribute is the
+/// interned string whose raw word is `input_type`, and whose data attribute is the string whose raw word is `data`,
+/// where `has_data`, and null otherwise, which the dispatch in libweb_rust calls through its event hooks.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn web_dom_create_input_event(
+    target: &NodeCell,
+    input_type: usize,
+    has_data: bool,
+    data: usize,
+) -> NonNull<c_void> {
+    let (event, _, is_composing) =
+        CppEvent::create_user_input_event(target, UserInputEventType::Input, InputType::InsertText, false);
+    let cell = NonNull::new(event.as_ptr()).expect("LibWeb returns an event");
+    let data = has_data.then(|| {
+        // SAFETY: libweb_rust keeps the data alive for the call.
+        unsafe { Utf16String::from_raw_borrowed(data) }
+    });
+    // SAFETY: libweb_rust keeps the interned string alive for the call.
+    let input_type = unsafe { Utf16FlyString::from_raw_borrowed(input_type) };
+    InputEvent::create(
+        // SAFETY: The event is live, as the CppEvent keeps it.
+        unsafe { vm_of_cell(cell.as_ptr()) },
+        event,
+        data,
+        // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
+        is_composing,
+        input_type,
+        None,
+        core::iter::empty(),
+    );
+    cell
+}
+
+/// Creates the trusted beforeinput event of user input `platform_event` that is to be fired at `target`, and sets the
+/// raw word of the interned name of its input type in it, which the dispatch in libweb_rust calls through its event
+/// hooks.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn web_dom_create_beforeinput_event(
+    target: &NodeCell,
+    platform_event: &mut PlatformInputEvent,
+) -> NonNull<c_void> {
+    let target_range = &platform_event.target_range;
+    let target_range = match (
+        Option::<NodeRef>::from(target_range.start_container),
+        Option::<NodeRef>::from(target_range.end_container),
+    ) {
+        (Some(start_container), Some(end_container)) => Some(create_static_range(
+            start_container.cell(),
+            target_range.start_offset,
+            end_container.cell(),
+            target_range.end_offset,
+        )),
+        _ => None,
+    };
+    let (event, input_type_name, _) = CppEvent::create_user_input_event(
+        target,
+        UserInputEventType::BeforeInput,
+        platform_event.input_type,
+        false,
+    );
+    platform_event.input_type_name = input_type_name;
+    let cell = NonNull::new(event.as_ptr()).expect("LibWeb returns an event");
+    let data = platform_event.has_data.then(|| {
+        // SAFETY: libweb_rust keeps the data alive for the call.
+        unsafe { Utf16String::from_raw_borrowed(platform_event.data) }
+    });
+    // SAFETY: The name of an input type lives as long as the process.
+    let input_type = unsafe { Utf16FlyString::from_raw_borrowed(input_type_name) };
+    InputEvent::create(
+        // SAFETY: The event is live, as the CppEvent keeps it.
+        unsafe { vm_of_cell(cell.as_ptr()) },
+        event,
+        data,
+        false,
+        input_type,
+        None,
+        target_range.into_iter().map(|range| {
+            // SAFETY: The StaticRange was just made, and the stack keeps it alive until the event does.
+            unsafe { CppCell::from_raw(range.as_ptr()) }
+        }),
+    );
+    cell
 }

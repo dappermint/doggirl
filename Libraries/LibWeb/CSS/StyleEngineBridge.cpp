@@ -11,6 +11,7 @@
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontResolution.h>
+#include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/SharedCompiledStyleSheet.h>
 #include <LibWeb/CSS/StyleComputer.h>
@@ -605,7 +606,24 @@ Vector<StyleNodeID> StyleEngine::viewport_dependent_style_nodes(Layout::BegunRea
 
 bool StyleEngine::has_recorded_input() const
 {
-    return m_pending_arrival_count > 0 || StyleEngineFFI::style_engine_has_staged_input(host());
+    return m_pending_arrival_count > 0 || !m_nodes_with_deferred_validity_states.is_empty() || StyleEngineFFI::style_engine_has_staged_input(host());
+}
+
+// A form's or fieldset's validity is a statement about each control under it, so recording it as each of its controls
+// moves would check every control of the form again for each one. The parser inserting a form's controls one by one
+// into a styled document would check them a quadratic number of times.
+void StyleEngine::defer_element_validity_states(DOM::Element& element)
+{
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    m_nodes_with_deferred_validity_states.set(element.style_node_id());
+}
+
+void StyleEngine::record_deferred_validity_states()
+{
+    for (auto node : exchange(m_nodes_with_deferred_validity_states, {})) {
+        if (auto element = m_style_computer->element_for_style_node(node))
+            Invalidation::record_validity_states(*element);
+    }
 }
 
 bool StyleEngine::pending_arrivals_cannot_affect_chain(Layout::BegunRead const& read, ReadonlySpan<u32> chain_style_nodes) const
@@ -645,8 +663,10 @@ bool StyleEngine::pending_arrivals_cannot_affect_chain(Layout::BegunRead const& 
 
 void StyleEngine::submit_recorded_input()
 {
-    if (m_style_computer)
+    if (m_style_computer) {
         m_style_computer->document().assign_slottables_if_needed();
+        record_deferred_validity_states();
+    }
     Layout::ForcedReadScope read { render_document() };
     if (m_style_computer) {
         take_in_and_publish_pending_style_arrivals(m_style_computer->document(), HiddenChildArrivals::MayWait, read);
@@ -1096,8 +1116,6 @@ void StyleEngine::publish_font_faces(FontComputer const& font_computer)
     if (m_published_font_environment_generation == font_computer.environment_generation())
         return;
     m_published_font_environment_generation = font_computer.environment_generation();
-    // The engine resolves against this table from here on, and nothing it named from an older one is read again.
-    font_computer.font_cascade_memo().release_retired();
     auto snapshot = font_computer.font_face_snapshot();
     auto shadow_scopes = snapshot->font_feature_values_shadow_scopes();
     StyleEngineFFI::style_engine_publish_font_faces(m_render_document->host(), &snapshot.leak_ref(), &NonnullRefPtr { font_computer.font_cascade_memo() }.leak_ref(), reinterpret_cast<u32 const*>(shadow_scopes.data()), shadow_scopes.size());

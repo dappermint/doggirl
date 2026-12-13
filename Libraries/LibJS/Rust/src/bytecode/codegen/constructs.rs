@@ -13,6 +13,7 @@ use libjs_abi::ClassElementKind;
 use crate::ast::BinaryOp;
 use crate::ast::ClassMethodKind;
 use crate::ast::DeclarationKind;
+use crate::ast::FunctionKind;
 use crate::ast::LocalType;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
@@ -242,11 +243,10 @@ impl Generator<'_> {
         let held = self.hold_registers();
         let environment = data.name.map(|name| self.begin_class_scope(name));
 
-        let raw_super_class = tree.extra_at(tree.node_b(class));
         let mut row = first_row;
-        let super_class = if raw_super_class != 0 {
-            let value = self.sweep_value(row, NodeId(raw_super_class))?;
-            row = raw_super_class as usize + 1;
+        let super_class = if let Some(super_class) = data.super_class {
+            let value = self.sweep_value(row, super_class)?;
+            row = super_class.index() + 1;
             let register = self.held_register();
             self.move_value_to(register, value);
             Some(register)
@@ -309,12 +309,11 @@ impl Generator<'_> {
             None => tree.extra_at(tree.node_b(class) + 5),
         };
         let constructor_sfd_index = self.register_function_of_class(constructor_row);
-        let source_start = data.source_text_start as usize;
         let blueprint_index = u32_from_usize(self.class_blueprints.len());
         self.class_blueprints.push(PendingClassBlueprint {
             name: data.name.map(|name| ak::Utf16String::from(tree.name_text(name))),
-            source_text_offset: source_start,
-            source_text_length: data.source_text_end as usize - source_start,
+            source_text_offset: data.source_text_start,
+            source_text_length: data.source_text_end - data.source_text_start,
             constructor_sfd_index,
             has_super_class: data.super_class.is_some(),
             has_name: data.name.is_some(),
@@ -460,7 +459,6 @@ impl Generator<'_> {
                     is_private,
                     identifier,
                     shared_function_data_index: Some(index),
-                    has_initializer: false,
                     literal_value: None,
                 }
             }
@@ -482,7 +480,6 @@ impl Generator<'_> {
                     is_private,
                     identifier,
                     shared_function_data_index,
-                    has_initializer: initializer.is_some(),
                     literal_value,
                 }
             }
@@ -495,7 +492,6 @@ impl Generator<'_> {
                     is_private: false,
                     identifier: None,
                     shared_function_data_index: Some(index),
-                    has_initializer: false,
                     literal_value: None,
                 }
             }
@@ -930,7 +926,7 @@ impl Generator<'_> {
             let saved_completion = self.save_completion();
             self.sweep_rows(row, finalizer.index() + 1)?;
             self.restore_completion(saved_completion);
-            self.finally_dispatch(finally, end_label);
+            self.finally_dispatch(finally, end_label, true);
         } else {
             self.set_handler(outer_handler);
         }
@@ -1452,6 +1448,10 @@ impl Generator<'_> {
                 let ident = self.identifier_of(Name(tree.node_a(target)));
                 if ident.is_local() {
                     self.mark_argument_initialized(index);
+                    // NB: A generator leaves its frame, and with it the arguments that the frame was called with.
+                    if tree.node_tag(parameter) == tag::REST && self.enclosing_function_kind == FunctionKind::Normal {
+                        self.context.stream.rest_parameter = Some(index);
+                    }
                 } else {
                     let identifier = self.intern_identifier(ident.name);
                     emit_initialize_lexical_binding(self, identifier, argument);
@@ -1889,11 +1889,6 @@ impl Generator<'_> {
             self.prepare_pattern_target(element, row, mode)?;
             let element_value = self.temporary();
             if is_rest {
-                let exhausted = self.new_label();
-                let end = self.new_label();
-                if index != 0 {
-                    self.jump_if(done, exhausted);
-                }
                 self.set_handler(outer_handler);
                 self.put(op::IteratorToArray {
                     dst: element_value,
@@ -1902,26 +1897,11 @@ impl Generator<'_> {
                     iterator_done_property: done,
                 });
                 self.pop_control();
-                if index != 0 {
-                    self.jump(end);
-                    self.bind_label(exhausted);
-                    self.put(op::NewArray {
-                        dst: element_value,
-                        element_count: 0,
-                        elements: &[],
-                    });
-                    self.bind_label(end);
-                }
                 self.bind_target(NodeId(tree.node_a(item)), row, element_value, mode)?;
                 break;
             }
-            let have_value = self.new_label();
-            if index != 0 {
-                let undefined = self.context.constants.add_undefined();
-                self.emit_mov(element_value, undefined);
-                self.jump_if(done, have_value);
-            }
             self.set_handler(outer_handler);
+            // OPTIMIZATION: IteratorNextUnpack checks [[Done]] and produces undefined for an exhausted iterator.
             self.put(op::IteratorNextUnpack {
                 dst_value: element_value,
                 iterator_object: object,
@@ -1929,7 +1909,6 @@ impl Generator<'_> {
                 iterator_done: done,
             });
             self.set_handler(element_handler);
-            self.bind_label(have_value);
             self.bind_pattern_element(item, row, element_value, mode)?;
             self.release_temporaries_from(first_temporary);
             row = item.index() + 1;

@@ -26,5 +26,12 @@ fn link_harfbuzz_if_asked() {
             ],
             "harfbuzz",
         );
+        // The static HarfBuzz archive includes its Core Text shaper. Cargo tests link it without the CMake target
+        // that normally supplies its framework dependencies.
+        if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+            println!("cargo::rustc-link-lib=framework=CoreText");
+            println!("cargo::rustc-link-lib=framework=CoreGraphics");
+            println!("cargo::rustc-link-lib=framework=CoreFoundation");
+        }
     }
 }

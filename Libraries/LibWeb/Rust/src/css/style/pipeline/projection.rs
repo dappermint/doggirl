@@ -38,10 +38,10 @@ use super::super::element_host_facts::HostFactSets;
 use super::super::fast_hash::FastMap as HashMap;
 use super::super::fast_hash::FastSet as HashSet;
 use super::super::index::{
-    AttributeFact, AttributeNameForms, DISPATCH_KIND_ATTRIBUTE_NAME, DISPATCH_KIND_CLASS,
-    DISPATCH_KIND_CUSTOM_STATE, DISPATCH_KIND_DIRECTIONALITY, DISPATCH_KIND_HEADING, DISPATCH_KIND_ID,
-    DISPATCH_KIND_PART, DISPATCH_KIND_ROOT, DISPATCH_KIND_STATE, DISPATCH_KIND_TAG_NAME, DISPATCH_KIND_UNIVERSAL,
-    DispatchKey, LocalFeatureKey, StateSet, StyleAtomID, dispatch_bloom_bit, subtree_key_bits,
+    AttributeFact, AttributeNameForms, DISPATCH_KIND_ATTRIBUTE_NAME, DISPATCH_KIND_CLASS, DISPATCH_KIND_CUSTOM_STATE,
+    DISPATCH_KIND_DIRECTIONALITY, DISPATCH_KIND_HEADING, DISPATCH_KIND_ID, DISPATCH_KIND_PART, DISPATCH_KIND_ROOT,
+    DISPATCH_KIND_STATE, DISPATCH_KIND_TAG_NAME, DISPATCH_KIND_UNIVERSAL, DispatchKey, LocalFeatureKey, StateSet,
+    StyleAtomID, dispatch_bloom_bit, subtree_key_bits,
 };
 use super::super::input_types::StateFact;
 use super::super::input_types::TransactionFactSide;
@@ -2112,36 +2112,48 @@ impl ChangePass {
     const ALL: [Self; 3] = [Self::Relations, Self::Facts, Self::States];
 }
 
-/// Visit what is in one of `a` and `b`, sorted lists, and not in the other.
-fn for_each_difference<T: Ord + Copy>(a: &[T], b: &[T], mut visit: impl FnMut(T)) {
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    loop {
-        match (a.peek(), b.peek()) {
-            (None, None) => return,
-            (Some(&&x), None) => {
-                visit(x);
-                a.next();
+/// Merge two lists sorted by key, visiting each added, removed or changed key once.
+fn for_each_difference<T: Copy + Eq>(
+    mut before: &[T],
+    mut after: &[T],
+    key: impl Fn(T) -> StyleAtomID,
+    mut visit: impl FnMut(StyleAtomID),
+) {
+    while let ([old, old_rest @ ..], [new, new_rest @ ..]) = (before, after) {
+        let old_key = key(*old);
+        let new_key = key(*new);
+        match old_key.cmp(&new_key) {
+            std::cmp::Ordering::Less => {
+                visit(old_key);
+                before = old_rest;
             }
-            (None, Some(&&y)) => {
-                visit(y);
-                b.next();
+            std::cmp::Ordering::Greater => {
+                visit(new_key);
+                after = new_rest;
             }
-            (Some(&&x), Some(&&y)) => match x.cmp(&y) {
-                std::cmp::Ordering::Less => {
-                    visit(x);
-                    a.next();
+            std::cmp::Ordering::Equal => {
+                if old != new {
+                    visit(old_key);
                 }
-                std::cmp::Ordering::Greater => {
-                    visit(y);
-                    b.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    a.next();
-                    b.next();
-                }
-            },
+                before = old_rest;
+                after = new_rest;
+            }
         }
     }
+    for &entry in before.iter().chain(after) {
+        visit(key(entry));
+    }
+}
+
+fn for_each_unsorted_difference(before: &[StyleAtomID], after: &[StyleAtomID], visit: impl FnMut(StyleAtomID)) {
+    if before == after {
+        return;
+    }
+    let mut before = SmallVec::<[StyleAtomID; 4]>::from_slice(before);
+    let mut after = SmallVec::<[StyleAtomID; 4]>::from_slice(after);
+    before.sort_unstable();
+    after.sort_unstable();
+    for_each_difference(&before, &after, std::convert::identity, visit);
 }
 
 /// Note what one pass over the elements of a transaction finds changed of `node` between its row
@@ -2192,45 +2204,24 @@ fn note_changes(
                     note(ElementChange::Id(was.id(), is.id()));
                 }
                 if was.classes() != is.classes() {
-                    for_each_difference(was.classes(), is.classes(), |class| {
+                    for_each_difference(was.classes(), is.classes(), std::convert::identity, |class| {
                         note(ElementChange::Feature(LocalFeatureKey::Class(class)));
                     });
                 }
-                if was.parts() != is.parts() {
-                    let mut parts: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(was.parts());
-                    parts.sort_unstable();
-                    let mut now: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(is.parts());
-                    now.sort_unstable();
-                    for_each_difference(&parts, &now, |part| {
-                        note(ElementChange::Feature(LocalFeatureKey::Part(part)));
-                    });
-                }
-                if was.custom_states() != is.custom_states() {
-                    let mut states: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(was.custom_states());
-                    states.sort_unstable();
-                    let mut now: SmallVec<[StyleAtomID; 4]> = SmallVec::from_slice(is.custom_states());
-                    now.sort_unstable();
-                    for_each_difference(&states, &now, |state| {
-                        note(ElementChange::Feature(LocalFeatureKey::CustomState(state)));
-                    });
-                }
-                if was.attributes() != is.attributes() {
-                    // An attribute whose value moved is one change, as one that came or went is.
-                    let names = |attributes: &[AttributeFact]| -> SmallVec<[StyleAtomID; 8]> {
-                        attributes.iter().map(|attribute| attribute.name).collect()
-                    };
-                    let (old_names, new_names) = (names(was.attributes()), names(is.attributes()));
-                    for_each_difference(&old_names, &new_names, |name| {
+                for_each_unsorted_difference(was.parts(), is.parts(), |part| {
+                    note(ElementChange::Feature(LocalFeatureKey::Part(part)));
+                });
+                for_each_unsorted_difference(was.custom_states(), is.custom_states(), |state| {
+                    note(ElementChange::Feature(LocalFeatureKey::CustomState(state)));
+                });
+                for_each_difference(
+                    was.attributes(),
+                    is.attributes(),
+                    |attribute| attribute.name,
+                    |name| {
                         note(ElementChange::Feature(LocalFeatureKey::Attribute(name)));
-                    });
-                    for attribute in was.attributes() {
-                        if let Ok(index) = new_names.binary_search(&attribute.name)
-                            && is.attributes()[index].value != attribute.value
-                        {
-                            note(ElementChange::Feature(LocalFeatureKey::Attribute(attribute.name)));
-                        }
-                    }
-                }
+                    },
+                );
                 if was.language() != is.language() {
                     note(ElementChange::Feature(LocalFeatureKey::Language));
                 }
@@ -3068,6 +3059,27 @@ mod tests {
             fork.test_writer.rows_version(),
             version,
             "an edit that changes nothing copies no chunk"
+        );
+    }
+
+    #[test]
+    fn attribute_changes_visit_each_changed_name_once() {
+        let mut projection = document();
+        let node = element(3);
+        let removed = StyleAtomID(12);
+        let unchanged = StyleAtomID(16);
+        let added = StyleAtomID(25);
+        projection.set_attribute(node, removed, HREF_VALUE, true);
+        projection.set_attribute(node, unchanged, HREF_VALUE, true);
+        projection.commit();
+
+        projection.set_attribute(node, removed, StyleAtomID::NONE, false);
+        projection.set_attribute(node, HREF, StyleAtomID(22), true);
+        projection.set_attribute(node, added, HREF_VALUE, true);
+        projection.commit();
+        assert_eq!(
+            projection.changes(),
+            [removed, HREF, added].map(|name| (node, ElementChange::Feature(LocalFeatureKey::Attribute(name))))
         );
     }
 

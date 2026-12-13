@@ -13,6 +13,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-stderr-gone.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-user-agent-preset-reaches-child-frames.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-webdriver-browser-crash-recovery.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-canvas-before-compositor.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-compositor-dies-as-a-process-connects.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-compositor-reconnect.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-crash-report.py ARGS $<TARGET_FILE:WebDriver>)
@@ -99,6 +100,7 @@ set(TEST_SOURCES
     TestHistoryStore.cpp
     TestHSTSStore.cpp
     TestIndexedDBStore.cpp
+    TestInternalPageInfo.cpp
     TestLingeringIndicator.cpp
     TestMediaSessionCoordinator.cpp
     TestNavigationLoader.cpp
@@ -182,6 +184,7 @@ if (NOT WIN32)
         TestBeforeUnload.cpp
         TestBrowserHistoryTraversal.cpp
         TestChildFrameReports.cpp
+        TestCompositorRelaunchFailure.cpp
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
@@ -202,6 +205,7 @@ if (NOT WIN32)
         TestNavigationFetch.cpp
         TestNavigationRequestServerClients.cpp
         TestNavigationStop.cpp
+        TestPasteShortcuts.cpp
         TestPictureInPictureUserActivation.cpp
         TestPictureInPictureWindowControls.cpp
         TestPictureInPictureWindowLifetime.cpp
@@ -254,6 +258,16 @@ if (LINUX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     add_dependencies(TestLibWebView CrashReportLateLibrary)
     set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_CRASH_REPORT_LATE_LIBRARY="$<TARGET_FILE:CrashReportLateLibrary>")
     target_link_libraries(TestLibWebView PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if (TARGET wasm_callback_test)
+    ladybird_test(TestCrashReportGeneratedCode.cpp LibWebView LIBS LibGC LibJS LibWebView wasm_callback_test)
+    # The reports name this executable's frames from its dynamic symbol table.
+    set_target_properties(TestCrashReportGeneratedCode PROPERTIES ENABLE_EXPORTS ON)
+    set_tests_properties(TestCrashReportGeneratedCode PROPERTIES TIMEOUT 120)
+    if (cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
+        target_compile_definitions(TestCrashReportGeneratedCode PRIVATE TEST_HAS_CPPTRACE=1)
+    endif()
 endif()
 
 if (APPLE OR LINUX)

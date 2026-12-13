@@ -68,13 +68,50 @@ impl<'w> Dominators<'w> {
         dominators
     }
 
-    /// Computes the dominators of `graph` with the iterative algorithm of Cooper,
-    /// Harvey and Kennedy, visiting blocks in reverse postorder. The lists then hold the dominators of `graph` as
-    /// it is now, and nothing of an earlier graph.
+    /// Rebuild the dominator tree, reusing the storage from the previous computation.
     pub fn compute(&mut self, graph: &Graph) {
         let count = graph.blocks.len();
         self.reachable.clear();
         self.reachable.resize(count, false);
+        self.idom.clear();
+        self.idom.resize(count, None);
+        if graph
+            .blocks
+            .iter()
+            .enumerate()
+            .all(|(index, block)| block.predecessors.iter().all(|predecessor| predecessor.index() < index))
+        {
+            self.compute_forward(graph);
+        } else {
+            self.compute_iterative(graph);
+        }
+        self.compute_children();
+        self.compute_tree_intervals();
+    }
+
+    /// With only forward edges the blocks are already in topological order. Each reachable predecessor's
+    /// dominators are final when we reach its successors, even with multiple entries.
+    fn compute_forward(&mut self, graph: &Graph) {
+        for entry in graph.entries() {
+            self.reachable[entry.index()] = true;
+        }
+        for (index, block) in graph.blocks.iter().enumerate() {
+            let mut predecessors = block.predecessors.iter().filter(|block| self.reachable[block.index()]);
+            let Some(first) = predecessors.next() else {
+                continue;
+            };
+            let mut common = Some(*first);
+            for predecessor in predecessors {
+                common = intersect(&self.idom, |block| block.0 + 1, common, Some(*predecessor));
+            }
+            self.reachable[index] = true;
+            self.idom[index] = common;
+        }
+    }
+
+    /// Cooper, Harvey and Kennedy's iterative algorithm visits blocks in reverse postorder.
+    fn compute_iterative(&mut self, graph: &Graph) {
+        let count = graph.blocks.len();
         self.order.clear();
         self.order.reserve(count);
         self.pending.clear();
@@ -182,28 +219,22 @@ impl<'w> Dominators<'w> {
             }
         }
 
-        self.idom.clear();
-        self.idom.resize(count, None);
         for (index, &block_id) in self.order.iter().enumerate() {
             let parent_rpo = self.idom_rpo[index + 1];
             if parent_rpo != 0 && parent_rpo != UNPROCESSED_RPO {
                 self.idom[block_id.index()] = Some(self.order[parent_rpo as usize - 1]);
             }
         }
-        self.compute_children();
-        self.compute_tree_intervals();
     }
 
     fn compute_children(&mut self) {
         let count = self.idom.len();
+        // Only the iterative solver populates order. The two solvers both leave unreachable blocks without an idom.
         self.children.begin_counts(count);
-        for &block in &self.order {
-            if let Some(idom) = self.idom[block.index()] {
-                self.children.count(idom.index());
-            }
+        for idom in self.idom.iter().flatten() {
+            self.children.count(idom.index());
         }
         self.children.end_counts(BlockId(0));
-        // NB: `self.idom` is `None` for unreachable blocks, and iterating `0..count` preserves linear child order.
         for block in 0..count {
             if let Some(idom) = self.idom[block] {
                 self.children.fill(idom.index(), BlockId::from_index(block));
@@ -218,9 +249,9 @@ impl<'w> Dominators<'w> {
         self.tree_intervals.resize(count, (0, 0));
         let mut time = 0;
         self.pending.clear();
-        for &block in &self.order {
-            if self.idom[block.index()].is_none() {
-                self.pending.push((block, false));
+        for block in 0..count {
+            if self.reachable[block] && self.idom[block].is_none() {
+                self.pending.push((BlockId::from_index(block), false));
             }
         }
         while let Some((block, leaving)) = self.pending.pop() {
@@ -361,16 +392,35 @@ fn intersect_rpo(idom_rpo: &[u32], mut a: u32, mut b: u32) -> u32 {
     a
 }
 
+/// The nearest common dominator of two blocks, `None` standing for the
+/// virtual root above every entry.
+fn intersect(
+    idom: &[Option<BlockId>],
+    block_rank: impl Fn(BlockId) -> u32,
+    mut a: Option<BlockId>,
+    mut b: Option<BlockId>,
+) -> Option<BlockId> {
+    let rank = |block: Option<BlockId>| block.map_or(0, &block_rank);
+    while a != b {
+        if rank(a) > rank(b) {
+            a = a.and_then(|block| idom[block.index()]);
+        } else {
+            b = b.and_then(|block| idom[block.index()]);
+        }
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::{Block, BranchCondition, Op};
 
     #[test]
-    fn cyclic_graphs_with_multiple_entries_match_dominator_sets() {
+    fn graphs_with_multiple_entries_match_dominator_sets() {
         let work = crate::test_work();
         let mut dominators = Dominators::new_in(&work);
-        for seed in 1..33u64 {
+        for (seed, forward) in (1..33u64).flat_map(|seed| [(seed, false), (seed, true)]) {
             let mut random = seed;
             let mut graph = Graph::default();
             let count = 24;
@@ -379,9 +429,15 @@ mod tests {
             }
             graph.osr_entries.push((0, BlockId(1)));
             for block in 0..count {
+                let first = if forward { (block + 1).max(2) } else { 2 };
+                if first == count {
+                    let control = graph.add(Op::Return, &[], None, 0);
+                    graph.blocks[block].control = Some(control);
+                    break;
+                }
                 let mut target = || {
                     random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    BlockId::from_index(2 + (random >> 32) as usize % (count - 2))
+                    BlockId::from_index(first + (random >> 32) as usize % (count - first))
                 };
                 let (a, b) = (target(), target());
                 let control = graph.add(
@@ -403,6 +459,18 @@ mod tests {
             }
             // NB: The tables of one graph serve the next one.
             dominators.compute(&graph);
+            let mut reachable = vec![false; count];
+            let mut pending = graph.entries().collect::<Vec<_>>();
+            while let Some(block) = pending.pop() {
+                if !reachable[block.index()] {
+                    reachable[block.index()] = true;
+                    graph
+                        .control(block)
+                        .op
+                        .for_each_successor(|successor| pending.push(successor));
+                }
+            }
+            assert_eq!(&*dominators.reachable, &reachable[..]);
             // NB: Independently solve the defining set equations: each
             //     block dominates itself and inherits the intersection of
             //     its predecessors' dominators.

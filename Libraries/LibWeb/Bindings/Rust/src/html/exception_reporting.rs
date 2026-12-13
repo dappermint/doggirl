@@ -16,7 +16,6 @@ use libjs_rust::api::{
     utf16_formatted, wrappable_of,
 };
 
-use crate::bindings::CallContext;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
@@ -24,6 +23,7 @@ use crate::bindings::event_target::{CppEventTarget, current_high_resolution_time
 use crate::bindings::global_object::is_dedicated_worker_global_scope;
 use crate::bindings::interface::{Ref, wrap};
 use crate::bindings::lent_string::LentUtf16String;
+use crate::bindings::world::{StoredValue, with_call_context};
 use crate::dom::event::EventInit;
 use crate::html::error_event::{ErrorEvent, ErrorEventInit};
 use crate::html::module_loading::web_html_script_settings_object;
@@ -59,7 +59,7 @@ unsafe extern "C" {
 pub(crate) struct ErrorInformation {
     pub(crate) message: Utf16String,
     pub(crate) filename: Utf16String,
-    pub(crate) error: Value,
+    pub(crate) error: StoredValue,
     pub(crate) lineno: u32,
     pub(crate) colno: u32,
 }
@@ -168,7 +168,7 @@ pub(crate) fn extract_error_information(vm: &Vm, exception: Value) -> ErrorInfor
     let mut attributes = ErrorInformation {
         message,
         filename: Utf16String::default(),
-        error: exception,
+        error: exception.into(),
         lineno: 0,
         colno: 0,
     };
@@ -347,7 +347,7 @@ pub(crate) fn report_an_exception(
         //    errorInfo[message] to "Script error.", errorInfo[filename] to the empty string, errorInfo[lineno] to
         //    0, and errorInfo[colno] to 0.
         if muted_errors {
-            error_info.error = Value::NULL;
+            error_info.error = StoredValue::NULL;
             error_info.message = Utf16String::from_utf8("Script error.");
             error_info.filename = Utf16String::default();
             error_info.lineno = 0;
@@ -357,7 +357,7 @@ pub(crate) fn report_an_exception(
 
     // 5. If omitError is true, then set errorInfo[error] to null.
     if omit_error == OmitError::Yes {
-        error_info.error = Value::NULL;
+        error_info.error = StoredValue::NULL;
     }
 
     // 6. If global is not in error reporting mode:
@@ -372,6 +372,10 @@ pub(crate) fn report_an_exception(
         //    error at global, using ErrorEvent, with the cancelable attribute initialized to true, and
         //    additional attributes initialized according to errorInfo.
         let event = error_info.create_error_event(vm, realm, "error", true);
+        // NB: The global is that of the realm of the script whose exception this is, and the event is dispatched only
+        //     to the listeners of the wrapper world of that realm: script of another world must not see what that
+        //     script threw, nor where.
+        event.set_for_world_of(realm);
         // SAFETY: LibWeb returns the live EventTarget of the global object.
         not_handled = unsafe { CppEventTarget::from_raw(event_target) }.dispatch_event(event.event());
 
@@ -388,7 +392,7 @@ pub(crate) fn report_an_exception(
         error_reporting_steps(vm, &settings_object, exception);
 
         // 1. Set errorInfo[error] to null.
-        error_info.error = Value::NULL;
+        error_info.error = StoredValue::NULL;
 
         // 2. If global implements DedicatedWorkerGlobalScope, queue a global task on the DOM manipulation
         //    task source with the global's associated Worker's relevant global object to run these steps:
@@ -484,7 +488,7 @@ pub unsafe extern "C" fn web_html_fire_worker_error_event(
     let mut error_info = ErrorInformation {
         message: message.to_utf16_string(),
         filename: filename.to_utf16_string(),
-        error: Value::NULL,
+        error: StoredValue::NULL,
         lineno,
         colno,
     };
@@ -498,8 +502,8 @@ pub unsafe extern "C" fn web_html_fire_worker_error_event(
     // 3. If notHandled is true, then report exception for workerObject's relevant global object with omitError set
     //    to true.
     if not_handled {
-        let wrapped_error = Value::from_object(wrap(&CallContext::new(vm, realm), event));
-        error_info.error = wrapped_error;
+        let wrapped_error = Value::from_object(with_call_context(vm, realm, |cx| wrap(cx, event)));
+        error_info.error = wrapped_error.into();
         report_an_exception(
             vm,
             settings.global_object(),

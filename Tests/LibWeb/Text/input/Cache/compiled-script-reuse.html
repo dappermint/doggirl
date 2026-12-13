@@ -61,6 +61,46 @@
         println(`Second realm runs: ${second.calledFirst() + second.neverCalledBefore() + second.outer()() + second.iife()}`);
     }
 
+    function testInlineScripts() {
+        function loadInline(source) {
+            const frame = newFrame();
+            const script = frame.document.createElement("script");
+            script.textContent = source;
+            frame.document.head.appendChild(script);
+            return frame;
+        }
+        const source = "function getValue() { return globalThis.value; }";
+        const first = loadInline(source);
+        const changed = loadInline("function getValue() { return 3; }");
+        const second = loadInline(source);
+        first.value = 1;
+        second.value = 2;
+        println(`Matching inline scripts share code: ${internals.functionsShareCode(first.getValue, second.getValue)}`);
+        println(`Inline scripts run in their own realm: ${first.getValue()}, ${second.getValue()}, ${changed.getValue()}`);
+    }
+
+    async function testPropertyCachesAcrossRealms(server) {
+        const url = await server.createEcho("GET", "/compiled-script-reuse/property-caches", {
+            status: 200,
+            headers: CACHEABLE,
+            body: `function increment(counter) { counter.value = counter.value + 1; }
+                   function updateCounter(seed) {
+                       const counter = seed % 2 ? { value: seed, other: 0 } : { other: 0, value: seed };
+                       for (let i = 0; i < 10000; ++i)
+                           increment(counter);
+                       return counter.value;
+                   }`,
+        });
+
+        // Reuse the same script with the property in different slots in successive frames.
+        const first = await loadInNewFrame(url);
+        const results = [first.updateCounter(1)];
+        const second = await loadInNewFrame(url);
+        println(`Counter code is shared: ${internals.functionsShareCode(first.updateCounter, second.updateCounter)}`);
+        results.push(second.updateCounter(2), first.updateCounter(3), second.updateCounter(4));
+        println(`Counters in alternating realms: ${results.join(", ")}`);
+    }
+
     async function testRealmBoundState(server) {
         const url = await server.createEcho("GET", "/compiled-script-reuse/realm-bound", {
             status: 200,
@@ -259,6 +299,8 @@
         const server = httpTestServer();
 
         await testHitsAcrossRealms(server);
+        testInlineScripts();
+        await testPropertyCachesAcrossRealms(server);
         await testRealmBoundState(server);
         await testToString(server);
         await testFilenames(server);

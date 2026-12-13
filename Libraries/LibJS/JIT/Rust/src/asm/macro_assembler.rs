@@ -19,9 +19,9 @@ use super::GprSet;
 use super::Label;
 use super::NegativeZero;
 use super::relocation::CellConstant;
-use super::relocation::CellId;
 use super::relocation::CompressedCell;
 use super::relocation::EmbeddedCells;
+use super::relocation::ExecutableAddress;
 use super::relocation::RelocationKind;
 use ak::Column;
 use ak::Zone;
@@ -149,12 +149,11 @@ pub trait PortableMacroAssembler: Sized {
     /// data they load (a constant pool) begins. Fails if a referenced label is unbound, a branch does not reach, or the
     /// code holds a cell as plain bits (see `forbid_untyped_cells()`).
     fn finish(self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError>;
-    /// Like `finish()`, and also adds `(offset, callee_executable)` for every direct-call entry pool slot emitted by
-    /// `move_direct_call_entry()`.
-    fn finish_with_direct_calls(
+    /// Like `finish()`, also recording the pool slots that must be rebound for a different executable.
+    fn finish_with_executable_addresses(
         self,
         cells: &mut impl Extend<(u32, RelocationKind)>,
-        direct_call_entries: &mut impl Extend<(u32, CellId)>,
+        executable_addresses: &mut impl Extend<(u32, ExecutableAddress)>,
     ) -> Result<usize, AsmError>;
     /// Has `finish()` fail if a 64-bit immediate of an operation that takes plain bits is one of `cells`, as an address
     /// or as a value: the runtime would not patch it when the cell moves. Such an immediate is almost always a cell
@@ -172,9 +171,8 @@ pub trait PortableMacroAssembler: Sized {
     fn move_imm64(&mut self, dst: Gpr, imm: u64);
     /// Moves `cell`, which the code holds where `finish()` lists it.
     fn move_cell(&mut self, dst: Gpr, cell: CellConstant);
-    /// Moves the direct-call JIT entry table slot address `entry` for `executable` from a dedicated constant-pool slot
-    /// so cross-realm template relinking can patch it without runtime overhead.
-    fn move_direct_call_entry(&mut self, dst: Gpr, executable: CellId, entry: u64);
+    /// Loads an executable-specific address from a pool slot identified by `reference`.
+    fn move_executable_address(&mut self, dst: Gpr, reference: ExecutableAddress, address: u64);
     /// Zero-extends.
     fn move_imm32(&mut self, dst: Gpr, imm: u32);
     fn sign_extend32_to_64(&mut self, dst: Gpr, src: Gpr);
@@ -325,8 +323,12 @@ pub trait PortableMacroAssembler: Sized {
     /// Compares `lhs` with `compressed`, the compressed pointer of a cell, which the code holds where `finish()` lists
     /// it.
     fn branch32_cell(&mut self, condition: Condition, lhs: Gpr, compressed: CompressedCell, target: Label);
+    /// Branches if the byte at `address` is zero or nonzero.
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label);
     /// Compares the 16-bit value at `address`, zero-extended, with `imm`.
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label);
+    /// Compares the 32-bit value at `address` with `rhs`.
+    fn branch32_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label);
     /// Compares the 64-bit value at `address` with `rhs`.
     fn branch64_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label);
     /// Compares the 64-bit value at `address` with `imm`.
@@ -363,6 +365,19 @@ pub trait PortableMacroAssembler: Sized {
     fn call_register(&mut self, target: Gpr);
     /// Calls an absolute address (through a scratch register).
     fn call_absolute(&mut self, address: u64);
+    /// Calls the function at the address in `target` by the C calling convention of the host, with a pointer to two
+    /// words of stack, which the function fills in, and then `argument`, and leaves the two words in `RETURN_GPRS`.
+    /// `target` and `argument` are callee-saved registers.
+    fn call_with_result_pointer(&mut self, target: Gpr, argument: Gpr) {
+        let [pointer, second] = [Self::ARGUMENT_GPRS[0], Self::ARGUMENT_GPRS[1]];
+        self.allocate_stack(16);
+        self.load_effective_address(pointer, &Address::new(Self::STACK_POINTER, 0));
+        self.move64(second, argument);
+        self.call_register(target);
+        self.load64(Self::RETURN_GPRS[1], &Address::new(Self::STACK_POINTER, 8));
+        self.load64(Self::RETURN_GPRS[0], &Address::new(Self::STACK_POINTER, 0));
+        self.add64_imm(Self::STACK_POINTER, Self::STACK_POINTER, 16);
+    }
     fn ret(&mut self);
 
     // Doubles.

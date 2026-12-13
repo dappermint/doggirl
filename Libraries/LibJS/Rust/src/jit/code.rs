@@ -903,17 +903,22 @@ impl UncountedDiscard {
     }
 }
 
+/// How many shapes a property check already failed with here and in earlier runs of the script.
+/// A hint leaves `failed_size` unset until the first installation, regardless of `hinted_size`.
+struct ShapeExit {
+    pc: u32,
+    failed_size: Option<u8>,
+    hinted_size: u8,
+}
+
 /// The JIT state of an executable that the interpreter and JIT code do not read: they read the fields of its head.
 #[derive(Default)]
 pub struct ExecutableJitState {
     /// Places where JIT code exited. Recompiles never repeat a speculation of the same kind at the same pc, but for
     /// shapes of a property lookup cache that learned more of them since (see `jit_exit_sites_for_recompile()`).
     exit_sites: RefCell<Vec<(u32, ExitKind)>>,
-    /// For the pcs of `exit_sites` where JIT code exited with `ExitKind::BadShape` at an instruction whose property
-    /// lookup cache it speculated on: the size the cache had when the last code that exited there was compiled. A site
-    /// that a hint gave has none until the first code of the executable is installed (see
-    /// `note_hinted_shape_exit()`).
-    shape_exit_cache_sizes: RefCell<Vec<(u32, Option<u8>)>>,
+    /// The property lookup caches that failed a shape check at a site in `exit_sites`.
+    shape_exit_cache_sizes: RefCell<Vec<ShapeExit>>,
     /// Places in builtins written in JavaScript where the executable's JIT code exited while running them inlined,
     /// by the builtin's executable. Builtins are inlined into all their callers, so these are kept per caller: what
     /// failed in one caller says nothing about the others.
@@ -1090,8 +1095,7 @@ impl Executable {
         if self.jit_compile_state() != CompileState::Installed {
             return true;
         }
-        self.jit_code(vm)
-            .is_none_or(JitCode::has_exited_or_interpreted_frames)
+        self.jit_code(vm).is_none_or(JitCode::has_exited_or_interpreted_frames)
     }
 
     /// The executable's attached JIT code, if any. `vm` is the VM whose heap the executable lives in.
@@ -1153,7 +1157,7 @@ impl Executable {
         let local_sites_guard = local_state.map(|state| state.exit_sites.borrow());
         let local_sizes_guard = local_state.map(|state| state.shape_exit_cache_sizes.borrow());
         let local_sites: &[(u32, ExitKind)] = local_sites_guard.as_deref().map_or(&[], Vec::as_slice);
-        let local_sizes: &[(u32, Option<u8>)] = local_sizes_guard.as_deref().map_or(&[], Vec::as_slice);
+        let local_sizes: &[ShapeExit] = local_sizes_guard.as_deref().map_or(&[], Vec::as_slice);
 
         if local_sites.is_empty() && shared_sites.is_empty() {
             return Vec::new();
@@ -1177,7 +1181,8 @@ impl Executable {
                 if kind != ExitKind::BadShape {
                     return true;
                 }
-                let local_entry = local_sizes.iter().find(|(site, _)| *site == pc).map(|&(_, size)| size);
+                let local_exit = local_sizes.iter().find(|exit| exit.pc == pc);
+                let local_entry = local_exit.map(|exit| exit.failed_size);
                 let shared_size = shared_sizes.iter().find(|(site, _)| *site == pc).map(|&(_, size)| size);
                 let failed_size = match (local_entry, shared_size) {
                     (Some(None), _) => None,
@@ -1189,8 +1194,13 @@ impl Executable {
                 if failed_size.is_some_and(|size| size >= 2) {
                     return true;
                 }
-                self.speculated_property_lookup_cache(pc)
-                    .is_none_or(|cache| keeps_shape_exit(failed_size, speculated_cache_size(cache)))
+                self.speculated_property_lookup_cache(pc).is_none_or(|cache| {
+                    keeps_shape_exit(
+                        failed_size,
+                        local_exit.map_or(0, |exit| exit.hinted_size),
+                        speculated_cache_size(cache),
+                    )
+                })
             })
             .collect()
     }
@@ -1205,20 +1215,24 @@ impl Executable {
     /// Notes that a hint gave the executable the exit site `(pc, ExitKind::BadShape)` (see `jit::hints`). The first
     /// code of the executable leaves the speculation there out, whatever the property lookup cache at `pc` learned
     /// before it was compiled, and its install takes the size the cache had then as the size of a failed speculation
-    /// (see `measure_hinted_shape_exits()`), so that later code speculates there again once the cache learned more.
-    pub fn note_hinted_shape_exit(&self, pc: u32) {
+    /// (see `measure_hinted_shape_exits()`), so that later code waits for the cache to grow past both sizes.
+    pub fn note_hinted_shape_exit(&self, pc: u32, hinted_size: u8) {
         let mut sizes = self.jit_state().shape_exit_cache_sizes.borrow_mut();
-        if !sizes.iter().any(|(site, _)| *site == pc) {
-            sizes.push((pc, None));
+        if !sizes.iter().any(|exit| exit.pc == pc) {
+            sizes.push(ShapeExit {
+                pc,
+                failed_size: None,
+                hinted_size,
+            });
         }
     }
 
     /// Gives each bad shape exit site from a hint that has no size yet the size of its property lookup cache in
     /// `cache_sizes`, the sizes the caches had when the code that is being installed was compiled.
     fn measure_hinted_shape_exits(&self, cache_sizes: &[u8]) {
-        for (pc, failed_size) in self.jit_state().shape_exit_cache_sizes.borrow_mut().iter_mut() {
-            if failed_size.is_none() {
-                *failed_size = speculated_property_lookup_cache_index(self.bytecode(), *pc)
+        for exit in self.jit_state().shape_exit_cache_sizes.borrow_mut().iter_mut() {
+            if exit.failed_size.is_none() {
+                exit.failed_size = speculated_property_lookup_cache_index(self.bytecode(), exit.pc)
                     .and_then(|index| cache_sizes.get(index as usize).copied());
             }
         }
@@ -1234,16 +1248,19 @@ impl Executable {
             return (false, None);
         };
         let mut sizes = self.jit_state().shape_exit_cache_sizes.borrow_mut();
-        let learned = match sizes.iter_mut().find(|(site, _)| *site == pc) {
-            Some((_, Some(recorded))) if *recorded >= size => false,
-            Some((_, recorded)) => {
-                *recorded = Some(size);
-                true
+        let learned = if let Some(exit) = sizes.iter_mut().find(|exit| exit.pc == pc) {
+            let learned = exit.failed_size.is_none_or(|recorded| recorded < size);
+            if learned {
+                exit.failed_size = Some(size);
             }
-            None => {
-                sizes.push((pc, Some(size)));
-                true
-            }
+            learned
+        } else {
+            sizes.push(ShapeExit {
+                pc,
+                failed_size: Some(size),
+                hinted_size: 0,
+            });
+            true
         };
         (learned, Some(size))
     }
@@ -1254,15 +1271,18 @@ impl Executable {
     }
 
     /// Records a site where JIT code exited, and returns its index among the sites.
-    pub fn add_jit_exit_site(&self, site: (u32, ExitKind)) -> usize {
+    pub fn add_jit_exit_site(&self, site: (u32, ExitKind), failed_size: Option<u8>) -> usize {
         let mut sites = self.jit_state().exit_sites.borrow_mut();
-        if let Some(index) = sites.iter().position(|recorded| *recorded == site) {
-            return index;
-        }
-        sites.push(site);
-        let index = sites.len() - 1;
+        let index = match sites.iter().position(|recorded| *recorded == site) {
+            Some(index) if failed_size.is_none() => return index,
+            Some(index) => index,
+            None => {
+                sites.push(site);
+                sites.len() - 1
+            }
+        };
         drop(sites);
-        super::hints::note_exit_site(self, site);
+        super::hints::note_exit_site(self, site, failed_size);
         index
     }
 

@@ -159,11 +159,13 @@ pub extern "C" fn web_bindings_structured_serialize_with_transfer_for_testing(
         );
     }
     let cx = CallContext::new(vm, settings_object.realm());
-    let result = structured_serialize_with_transfer(&cx, value, &transfer_list.values());
-    completed_normally(
-        &cx,
-        result.map(|record| *out_record = TransferRecord::into_cpp(record, vm).into_raw()),
-    )
+    let result = cx.with_brand(|cx| structured_serialize_with_transfer(cx, value, &transfer_list.values()));
+    cx.with_brand(|cx| {
+        completed_normally(
+            cx,
+            result.map(|record| *out_record = TransferRecord::into_cpp(record, vm).into_raw()),
+        )
+    })
 }
 
 /// StructuredDeserializeWithTransfer of the record that C++ lends, in the realm of the settings object, which defines a
@@ -185,11 +187,8 @@ pub unsafe extern "C" fn web_bindings_structured_deserialize_with_transfer_for_t
     let cx = CallContext::new(vm, realm);
     // SAFETY: Guaranteed by the caller.
     let record = TransferRecord::from_cpp(vm, unsafe { SerializedTransferRecord::from_raw(record) });
-    let result = structured_deserialize_with_transfer(&cx, record);
-    TransferRecord::discard(record);
-    completed_normally(
-        &cx,
-        result.map(|deserialize_record| {
+    let result = cx.with_brand(|cx| {
+        structured_deserialize_with_transfer(cx, record).map(|deserialize_record| {
             let values = MarkedVec::with_capacity(vm, deserialize_record.transferred_values.len());
             for value in deserialize_record.transferred_values.values().iter() {
                 values.push(Value::from_object(*value));
@@ -197,8 +196,10 @@ pub unsafe extern "C" fn web_bindings_structured_deserialize_with_transfer_for_t
             *out_count = values.len();
             let array = Array::create_from_list(vm, realm, &values);
             define_global(vm, realm, &name, array.upcast::<Object>());
-        }),
-    )
+        })
+    });
+    TransferRecord::discard(record);
+    cx.with_brand(|cx| completed_normally(cx, result))
 }
 
 /// StructuredSerialize, or StructuredSerializeForStorage if `record_is_for_storage`, in the realm of the settings
@@ -276,8 +277,8 @@ pub unsafe extern "C" fn web_bindings_structured_deserialize_for_testing(
     // SAFETY: Guaranteed by the caller.
     let deserialized: WebIdlResult<Value> = unsafe {
         match storage_bytes.as_ref() {
-            Some(bytes) => structured_deserialize_storage_bytes(&cx, bytes.as_slice()),
-            None => structured_deserialize_ipc_record(&cx, record),
+            Some(bytes) => cx.with_brand(|cx| structured_deserialize_storage_bytes(cx, bytes.as_slice())),
+            None => cx.with_brand(|cx| structured_deserialize_ipc_record(cx, record)),
         }
     };
     clean_up_after_running_script(vm, &settings_object);
@@ -313,7 +314,7 @@ pub extern "C" fn web_bindings_define_shared_array_buffer_constructor_global_for
 /// Writes the exception, thrown in the realm of the call context, to `result`, with the wrappable that it wraps if it
 /// is a platform object.
 fn write_thrown(cx: &CallContext, exception: crate::bindings::Exception, result: &mut ScriptResultForTestingAbi) {
-    let thrown = exception.throw(cx).value();
+    let thrown = cx.with_brand(|cx| exception.throw(cx)).value();
     write_result(Ok(thrown), result);
     result.result_type = ScriptResultType::Throw as u8;
     if result.string == 0 {
@@ -489,7 +490,7 @@ pub extern "C" fn web_bindings_define_rtc_encoded_audio_frame_global_for_testing
         sequence_number,
     };
     let frame = create_frame(vm, realm, payload, &packet);
-    let wrapper = wrap(&CallContext::new(vm, realm), frame);
+    let wrapper = CallContext::new(vm, realm).with_brand(|cx| wrap(cx, frame));
     define_global(vm, realm, &name, wrapper);
 }
 

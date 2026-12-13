@@ -164,10 +164,6 @@ pub(crate) struct SvgPayload {
     /// The cells of the characters of a <text> or <tspan>'s own text nodes, without those of the elements inside it,
     /// which it's hit-tested by.
     pub(crate) text_own_character_cells: Option<std::sync::Arc<Vec<svg_formatting_context::FfiSvgTextCharacterCell>>>,
-    /// Whether this SVG element's committed fragment subtree depends only on its own subtree and the
-    /// enclosing SVG viewport, so it can be reused directly when its committed fragment link is still
-    /// current and the enclosing viewport has not changed.
-    pub(crate) subtree_is_reusable_in_same_viewport: bool,
 }
 
 pub(crate) struct CommittedSvgPath {
@@ -545,6 +541,8 @@ pub(crate) struct ParentShowFacts {
     /// For table cells: whether every column the cell spans has 'visibility: collapse', which removes the cell from
     /// the display along with the columns (CSS 2.2 §17.5.5).
     pub(crate) hidden_by_collapsed_columns: bool,
+    /// For an absolutely positioned box: whether its position-visibility hides it, which hides its contents too.
+    pub(crate) hidden_by_position_visibility: bool,
     /// Whether the box lies after the clamp point of a line-clamp container, which hides it.
     pub(crate) is_invisible_for_line_clamp: bool,
     /// The physical clip an ancestor's layout puts on the box and its contents, relative to the box's border box: empty
@@ -604,6 +602,7 @@ struct RareLinkPlacement {
     table_column_index: u32,
     table_column_span: u32,
     hidden_by_collapsed_columns: bool,
+    hidden_by_position_visibility: bool,
     is_invisible_for_line_clamp: bool,
     clip_decided_by_parent: Option<CssPixelRect>,
     /// Shared, as the inputs are larger than the rest of the link, and layout run cache entries keep copies of links.
@@ -651,6 +650,7 @@ impl LinkPlacement {
             table_column_index: shown_as.facts.table_column_index,
             table_column_span: shown_as.facts.table_column_span,
             hidden_by_collapsed_columns: shown_as.facts.hidden_by_collapsed_columns,
+            hidden_by_position_visibility: shown_as.facts.hidden_by_position_visibility,
             is_invisible_for_line_clamp: shown_as.facts.is_invisible_for_line_clamp,
             clip_decided_by_parent: shown_as.facts.clip_decided_by_parent,
             abspos_layout_inputs,
@@ -712,6 +712,7 @@ impl LinkPlacement {
             table_column_index: rare.map_or(0, |rare| rare.table_column_index),
             table_column_span: rare.map_or(0, |rare| rare.table_column_span),
             hidden_by_collapsed_columns: rare.is_some_and(|rare| rare.hidden_by_collapsed_columns),
+            hidden_by_position_visibility: rare.is_some_and(|rare| rare.hidden_by_position_visibility),
             is_invisible_for_line_clamp: rare.is_some_and(|rare| rare.is_invisible_for_line_clamp),
             clip_decided_by_parent: rare.and_then(|rare| rare.clip_decided_by_parent),
             block_end_margin_collapsed_in_flow: self.block_end_margin_collapsed_in_flow(),
@@ -732,6 +733,12 @@ impl LinkPlacement {
 
     pub(crate) fn hidden_by_collapsed_columns(&self) -> bool {
         self.rare.as_ref().is_some_and(|rare| rare.hidden_by_collapsed_columns)
+    }
+
+    pub(crate) fn hidden_by_position_visibility(&self) -> bool {
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.hidden_by_position_visibility)
     }
 
     pub(crate) fn clip_decided_by_parent(&self) -> Option<CssPixelRect> {
@@ -1236,6 +1243,8 @@ impl FragmentLink {
             paint_order_link_inputs_changed: previous.is_none_or(|previous| {
                 previous.placement.containing_block != self.placement.containing_block
                     || previous.placement.hidden_by_collapsed_columns() != self.placement.hidden_by_collapsed_columns()
+                    || previous.placement.hidden_by_position_visibility()
+                        != self.placement.hidden_by_position_visibility()
                     || previous.fragment.collapsed_table_borders().is_some()
                         != fragment.collapsed_table_borders().is_some()
             }),
@@ -1395,6 +1404,46 @@ fn sort_in_tree_order(entries: &mut [abspos_inputs::PendingAbsposChild], pass: &
         } else {
             std::cmp::Ordering::Greater
         }
+    });
+}
+
+/// https://drafts.csswg.org/css-anchor-position-1/#acceptable-anchor-element
+/// Sorts `entries` so that the boxes of a containing block come after those of the containing blocks inside it, and in
+/// tree order otherwise.
+/// NB: An anchor must be laid out before the box that refers to it, and an absolutely positioned anchor may be in a
+///     containing block inside the box's own: a relatively positioned inline box, whose boxes are laid out with those
+///     of the block around it. Boxes in containing blocks neither of which is inside the other cannot refer to each
+///     other.
+fn sort_nested_containing_blocks_first(entries: &mut [abspos_inputs::PendingAbsposChild], pass: &LayoutPass<'_>) {
+    use std::cmp::Ordering;
+    let in_tree_order = |left: Node, right: Node| {
+        if left == right {
+            Ordering::Equal
+        } else if pass.is_before(left, right) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    };
+    let containing_block = |entry: &abspos_inputs::PendingAbsposChild| {
+        let inline_containing_block = entry.inline_containing_block();
+        if inline_containing_block.is_invalid() {
+            entry.containing_block()
+        } else {
+            inline_containing_block
+        }
+    };
+    entries.sort_by(|left, right| {
+        let (left_block, right_block) = (containing_block(left), containing_block(right));
+        if left_block != right_block {
+            if pass.is_ancestor(left_block, right_block, Node::INVALID) {
+                return Ordering::Greater;
+            }
+            if pass.is_ancestor(right_block, left_block, Node::INVALID) {
+                return Ordering::Less;
+            }
+        }
+        in_tree_order(left.child_box, right.child_box)
     });
 }
 
@@ -2526,7 +2575,7 @@ impl RunFragmentBuilder {
             }
             taken
         });
-        sort_in_tree_order(&mut taken, pass);
+        sort_nested_containing_blocks_first(&mut taken, pass);
         taken
     }
 

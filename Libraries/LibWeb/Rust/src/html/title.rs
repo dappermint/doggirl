@@ -10,8 +10,11 @@ use core::cell::UnsafeCell;
 
 use ak::Utf16StringUnits;
 
+use crate::dom::cssom_view::document_element;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::insert::insert;
 use crate::dom::node::NodeCell;
@@ -26,6 +29,7 @@ use crate::dom::queries::descendant_text_content;
 use crate::dom::replace::replace;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::BorrowedString;
+use crate::html::html_element::the_html_element;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::strings::strip_and_collapse_ascii_whitespace;
 
@@ -81,7 +85,12 @@ pub(crate) fn removing_steps(
 }
 
 /// The children changed steps of a title element.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef, _: Option<NodeRef>) {
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     // NB: A disconnected title element isn't the document's title element, so changing its text changes nothing.
     if title_text_replacement(main_thread) != Some(element) && element.is_connected() {
         report_title_change_to_page(main_thread, element);
@@ -97,24 +106,44 @@ pub(crate) fn text(main_thread: &MainThread<'_>, element: NodeRef) -> ak::Utf16S
 /// https://html.spec.whatwg.org/multipage/semantics.html#dom-title-text
 pub(crate) fn set_text(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString) {
     // The text attribute's setter must string replace all with the given value within this title element.
-    // NB: Replacing the children removes the old text before it inserts the new one. The page hears the title once,
-    //     after both steps, rather than an empty title in between.
+    replace_text_reporting_once(main_thread, element, value);
+    report_title_change_to_page(main_thread, element);
+}
+
+// NB: Replacing the children removes the old text before it inserts the new one. The page hears the title once, after
+//     both steps, rather than an empty title in between.
+fn replace_text_reporting_once(main_thread: &mut MainThread<'_>, element: NodeRef, value: BorrowedString) {
     let replacement = title_text_replacement(main_thread);
     set_title_text_replacement(main_thread, Some(element));
     // SAFETY: The list lives for the call.
     unsafe { with_rooted_node_list(|list| string_replace_all(main_thread, element, value, list)) };
     set_title_text_replacement(main_thread, replacement);
-    report_title_change_to_page(main_thread, element);
+}
+
+fn report_svg_title_change_to_page(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let document_element = document_element(element.document());
+    if document_element.is_some_and(|document_element| {
+        element.parent() == Some(document_element) && document_element.class_id().is_a(NodeClassId::SVGElement)
+    }) {
+        report_title_change_to_page(main_thread, element);
+    }
+}
+
+/// The children changed steps of an SVG title element.
+pub(crate) fn svg_title_children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
+    if title_text_replacement(main_thread) != Some(element) {
+        report_svg_title_change_to_page(main_thread, element);
+    }
 }
 
 /// The first child of `node` for which `predicate` holds, if any.
 fn first_child_where(node: NodeRef, predicate: impl Fn(NodeRef) -> bool) -> Option<NodeRef> {
-    core::iter::successors(node.first_child(), |child| child.next_sibling()).find(|&child| predicate(child))
-}
-
-/// https://dom.spec.whatwg.org/#document-element
-fn document_element(document: NodeRef) -> Option<NodeRef> {
-    first_child_where(document, NodeRef::is_element)
+    node.children().find(|&child| predicate(child))
 }
 
 /// The first SVG title element that is a child of `element`, if any.
@@ -136,7 +165,7 @@ pub(crate) fn title_element(document: NodeRef) -> Option<NodeRef> {
 fn head_element(document: NodeRef) -> Option<NodeRef> {
     // The head element of a document is the first head element that is a child of the html element, if there is one,
     // or null otherwise.
-    let html = document_element(document).filter(|element| element.class_id().is_a(NodeClassId::HTMLHtmlElement))?;
+    let html = the_html_element(document)?;
     first_child_where(html, |child| child.class_id().is_a(NodeClassId::HTMLHeadElement))
 }
 
@@ -189,7 +218,7 @@ pub(crate) fn set_document_title(
             None => {
                 // 1. Let element be the result of creating an element given the document element's node document,
                 //    "title", and the SVG namespace.
-                let element = hooks::create_html_element(main_thread, document, CreatedElementName::SvgTitle);
+                let element = element_factory::create_html_element(main_thread, document, CreatedElementName::SvgTitle);
 
                 // 2. Insert element as the first child of the document element.
                 insert(
@@ -205,7 +234,8 @@ pub(crate) fn set_document_title(
         };
 
         // 3. String replace all with the given value within element.
-        hooks::svg_title_element_set_text(main_thread, element, value);
+        replace_text_reporting_once(main_thread, element, value);
+        report_svg_title_change_to_page(main_thread, element);
         return Ok(());
     }
 
@@ -228,7 +258,7 @@ pub(crate) fn set_document_title(
         (None, Some(head_element)) => {
             // 1. Let element be the result of creating an element given the document element's node document, "title",
             //    and the HTML namespace.
-            let element = hooks::create_html_element(main_thread, document, CreatedElementName::Title);
+            let element = element_factory::create_html_element(main_thread, document, CreatedElementName::Title);
 
             // 2. Append element to the head element.
             match pre_insert(main_thread, element, head_element, None, &[element]) {
@@ -248,7 +278,7 @@ pub(crate) fn set_document_title(
 pub(crate) fn body_element(document: NodeRef) -> Option<NodeRef> {
     // The body element of a document is the first of the html element's children that is either a body element or a
     // frameset element, or null if there is no such element.
-    let html = document_element(document).filter(|element| element.class_id().is_a(NodeClassId::HTMLHtmlElement))?;
+    let html = the_html_element(document)?;
     first_child_where(html, is_body_or_frameset)
 }
 
@@ -305,9 +335,7 @@ pub(crate) fn set_document_body(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_document_title(document: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
     document_title(&main_thread, document).into_raw()
 }
 
@@ -320,9 +348,7 @@ pub unsafe extern "C" fn rust_html_document_title(document: &NodeCell) -> usize 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_document_title_element(document: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (_, document) = unsafe { main_thread_and_node(document) };
     title_element(document).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }
 
@@ -335,8 +361,6 @@ pub unsafe extern "C" fn rust_html_document_title_element(document: &NodeCell) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_document_body_element(document: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (_, document) = unsafe { main_thread_and_node(document) };
     body_element(document).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
 }

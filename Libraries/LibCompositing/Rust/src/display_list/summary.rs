@@ -10,11 +10,10 @@
 
 use super::builder::{for_each_command, read_command};
 use super::commands::*;
-use super::nested_records::{for_each_nested_record_span, span_bytes};
+use super::nested_records::{for_each_command_including_nested, for_each_nested_record_span, span_bytes};
 use super::storage::{ChunkIndexInList, ListPosition};
 use libgfx_rust::CompositingAndBlendingOperator;
 use libgfx_rust::filter::Filter;
-use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashSet;
 
 /// A top-level record, by the index of its run among the runs of its list and its position in the list. In the summary
@@ -35,7 +34,7 @@ impl IndexedRecord {
 }
 
 /// Content that changes under the list's immutable commands. A record that draws it can be a layer of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiveContent {
     Canvas(CanvasId),
     VideoFrame(VideoSinkHandle),
@@ -57,6 +56,10 @@ impl LiveContent {
     pub fn is_drawn_by_its_record(self) -> bool {
         matches!(self, LiveContent::Caret | LiveContent::ScrollBar { .. })
     }
+
+    pub fn is_shown_from_surface_of_its_layer(self) -> bool {
+        self.is_drawn_by_its_record() || matches!(self, LiveContent::CompositedContext(_))
+    }
 }
 
 /// A top-level record that draws live content, itself or in a record nested in it.
@@ -64,6 +67,8 @@ impl LiveContent {
 pub struct LiveContentRecord {
     pub record: IndexedRecord,
     pub content: LiveContent,
+    /// Where the draw begins within the top-level record. Zero for a draw of the record itself.
+    pub(crate) draw_offset_in_record: u32,
 }
 
 /// A top-level record that declares the content of a mask, with the effect of the mask.
@@ -83,17 +88,11 @@ pub struct DisplayListSummary {
     pub composited_context_ids: Vec<u64>,
     pub live_content_records: Vec<LiveContentRecord>,
     pub mask_declarations: Vec<MaskDeclarationRecord>,
-    /// The distinct innermost effects named by the runs.
+    /// The innermost effects named by the runs, in paint order with adjacent repeats removed.
     pub(crate) effects_of_runs: Vec<EffectNodeIndex>,
 }
 
-/// The subset of a display list summary needed for layer planning and replay: live content
-/// and mask declarations, without merging/sorting the six resource ID sets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlanningRecordsSummary {
-    pub live_content_records: Vec<LiveContentRecord>,
-    pub mask_declarations: Vec<MaskDeclarationRecord>,
-}
+
 
 #[derive(Default)]
 struct ReferencedIds {
@@ -223,17 +222,9 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         | T::Canvas2DClipPath
         | T::Canvas2DReset
         | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => {}
+        | T::Canvas2DPutImageFrame
+        | T::Canvas2DPutPixels => {}
     }
-}
-
-fn for_each_record_including_nested(records: &[u8], visit: &mut impl FnMut(DisplayListCommandType, &[u8])) {
-    for_each_command(records, |header, _, payload| {
-        visit(header.command_type, payload);
-        for_each_nested_record_span(header.command_type, payload, |_, span| {
-            for_each_record_including_nested(span_bytes(payload, span), visit);
-        });
-    });
 }
 
 fn sorted(ids: HashSet<u64>) -> Vec<u64> {
@@ -263,26 +254,25 @@ pub fn summarize(tape: &[u8], command_runs: &[DisplayListCommandRun]) -> Display
                     mask_effect: read_command::<DeclareMaskContent>(payload).effect,
                 });
             }
-            note_referenced_ids(header.command_type, payload, &mut ids);
-            let mut note_live_content = |command_type, payload: &[u8]| {
+            let mut note_command = |command_type, draw_offset_in_record, payload: &[u8]| {
+                note_referenced_ids(command_type, payload, &mut ids);
                 if let Some(content) = live_content_of(command_type, payload) {
                     summary.live_content_records.push(LiveContentRecord {
                         record: indexed_record,
                         content,
+                        draw_offset_in_record,
                     });
                 }
             };
-            note_live_content(header.command_type, payload);
+            note_command(header.command_type, 0, payload);
             for_each_nested_record_span(header.command_type, payload, |_, span| {
-                for_each_record_including_nested(span_bytes(payload, span), &mut |command_type, payload| {
-                    note_referenced_ids(command_type, payload, &mut ids);
-                    note_live_content(command_type, payload);
+                for_each_command_including_nested(span_bytes(payload, span), &mut |command_type, offset, payload| {
+                    // The distance between payloads is also the distance between their fixed-size headers.
+                    note_command(command_type, span.offset + offset as u32, payload);
                 });
             });
         });
     }
-    summary.effects_of_runs.sort_unstable();
-    summary.effects_of_runs.dedup();
     summary.font_ids = sorted(ids.fonts);
     summary.image_frame_ids = sorted(ids.image_frames);
     summary.video_sink_handles = sorted(ids.video_sinks);
@@ -308,7 +298,7 @@ pub fn summary_of_pieces<'a>(
                     .iter()
                     .map(|live_content_record| LiveContentRecord {
                         record: shift_into_list(&live_content_record.record),
-                        content: live_content_record.content,
+                        ..*live_content_record
                     }),
             );
         summary
@@ -340,7 +330,7 @@ pub fn summary_of_pieces<'a>(
             .composited_context_ids
             .extend_from_slice(&chunk_summary.composited_context_ids);
     }
-    summary.effects_of_runs.sort_unstable();
+    // The last effect of a chunk can be the first effect of the next one.
     summary.effects_of_runs.dedup();
     for ids in [
         &mut summary.font_ids,
@@ -353,37 +343,6 @@ pub fn summary_of_pieces<'a>(
         if ids.len() > 1 {
             ids.sort_unstable();
             ids.dedup();
-        }
-    }
-    summary
-}
-
-/// Merges only the per-record planning facts (live content and mask declarations)
-/// across chunk summaries without copying or sorting the resource ID tables.
-pub fn planning_records_of_pieces<'a>(
-    pieces: impl IntoIterator<Item = (&'a DisplayListSummary, u32, ChunkIndexInList)>,
-) -> PlanningRecordsSummary {
-    let mut summary = PlanningRecordsSummary::default();
-    for (chunk_summary, first_run_index_of_chunk, chunk_index) in pieces {
-        let shift_into_list = |record: &IndexedRecord| record.shifted_into_list(first_run_index_of_chunk, chunk_index);
-        if !chunk_summary.live_content_records.is_empty() {
-            summary.live_content_records.extend(
-                chunk_summary
-                    .live_content_records
-                    .iter()
-                    .map(|live_content_record| LiveContentRecord {
-                        record: shift_into_list(&live_content_record.record),
-                        content: live_content_record.content,
-                    }),
-            );
-        }
-        if !chunk_summary.mask_declarations.is_empty() {
-            summary
-                .mask_declarations
-                .extend(chunk_summary.mask_declarations.iter().map(|declaration| MaskDeclarationRecord {
-                    record: shift_into_list(&declaration.record),
-                    mask_effect: declaration.mask_effect,
-                }));
         }
     }
     summary
@@ -462,7 +421,8 @@ fn destination_blend(command_type: DisplayListCommandType, payload: &[u8]) -> Op
         | T::Canvas2DClipPath
         | T::Canvas2DReset
         | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => None,
+        | T::Canvas2DPutImageFrame
+        | T::Canvas2DPutPixels => None,
     }
 }
 
@@ -504,7 +464,7 @@ pub fn vector_image_records_require_direct_replay(records: &[u8]) -> bool {
             return;
         }
         for_each_nested_record_span(header.command_type, payload, |_, span| {
-            for_each_record_including_nested(span_bytes(payload, span), &mut |command_type, _| {
+            for_each_command_including_nested(span_bytes(payload, span), &mut |command_type, _, _| {
                 requires_direct_replay |= draws_live_content(command_type);
             });
         });

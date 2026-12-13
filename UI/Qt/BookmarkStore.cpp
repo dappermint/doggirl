@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Base64.h>
 #include <AK/Enumerate.h>
 #include <AK/JsonArray.h>
@@ -13,6 +14,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/FaviconStore.h>
+#include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/BookmarkStore.h>
 
@@ -26,6 +28,7 @@ static constexpr auto URL_KEY = "url"sv;
 static constexpr auto TITLE_KEY = "title"sv;
 static constexpr auto FAVICON_KEY = "favicon"sv;
 static constexpr auto FAVICON_HASH_KEY = "faviconHash"sv;
+static constexpr auto FAVICON_IS_SITE_FALLBACK_KEY = "faviconIsSiteFallback"sv;
 static constexpr auto CHILDREN_KEY = "children"sv;
 static constexpr auto DATE_ADDED_KEY = "dateAdded"sv;
 static constexpr auto LAST_MODIFIED_KEY = "lastModified"sv;
@@ -77,6 +80,7 @@ static Vector<BookmarkItem> parse_bookmark_items(JsonArray const& array)
                     .url = url.release_value(),
                     .title = title.map([](auto title) { return title; }),
                     .favicon_hash = move(favicon_hash),
+                    .favicon_is_site_fallback = object.get_bool(FAVICON_IS_SITE_FALLBACK_KEY).value_or(false),
                 });
         } else if (type == TYPE_FOLDER) {
             Vector<BookmarkItem> children;
@@ -114,6 +118,8 @@ static JsonObject serialize_bookmark_item(BookmarkItem const& item, BookmarkStor
 
             if (bookmark.favicon_hash.has_value()) {
                 object.set(FAVICON_HASH_KEY, *bookmark.favicon_hash);
+                if (bookmark.favicon_is_site_fallback)
+                    object.set(FAVICON_IS_SITE_FALLBACK_KEY, true);
 
                 if (read_favicon) {
                     if (auto favicon_png = read_favicon(*bookmark.favicon_hash); favicon_png.has_value()) {
@@ -260,7 +266,7 @@ static Vector<BookmarkItem>& find_target_folder(Vector<BookmarkItem>& items, Opt
     return items;
 }
 
-void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id)
+void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id, bool favicon_is_site_fallback)
 {
     if (favicon_hash.has_value())
         cache_favicon(*favicon_hash);
@@ -273,6 +279,7 @@ void BookmarkStore::add_bookmark(URL::URL url, Optional<String> title, Optional<
             .url = move(url),
             .title = move(title),
             .favicon_hash = move(favicon_hash),
+            .favicon_is_site_fallback = favicon_is_site_fallback,
         },
     };
 
@@ -325,13 +332,20 @@ void BookmarkStore::import_items(JsonArray const& items_array)
     notify_observers();
 }
 
-void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title)
+void BookmarkStore::edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback)
 {
     auto item = find_mutable_item_by_id(id);
     if (!item.has_value() || !item->is_bookmark())
         return;
 
     auto& bookmark = item->bookmark();
+    if (!bookmark.url.equals(url, URL::ExcludeFragment::Yes)) {
+        if (favicon_hash.has_value())
+            cache_favicon(*favicon_hash);
+        bookmark.favicon_hash = move(favicon_hash);
+        bookmark.favicon_is_site_fallback = favicon_is_site_fallback;
+    }
+
     bookmark.url = move(url);
     bookmark.title = move(title);
     item->last_modified = UnixDateTime::now();
@@ -434,24 +448,60 @@ void BookmarkStore::move_item(StringView id, Optional<String const&> target_fold
     notify_observers();
 }
 
-void BookmarkStore::update_favicon(URL::URL const& url, String favicon_hash)
+static void for_each_bookmark(Vector<BookmarkItem>& items, auto const& callback)
 {
-    auto item = find_bookmark_by_url(url);
-    if (!item.has_value() && !favicon_hashes().contains(favicon_hash))
+    for (auto& item : items) {
+        if (item.is_folder())
+            for_each_bookmark(item.folder().children, callback);
+        else
+            callback(item);
+    }
+}
+
+void BookmarkStore::update_favicon(URL::URL const& page_url, String const& favicon_hash, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources)
+{
+    auto normalized_page_url = WebView::favicon_page_url(page_url);
+    Optional<String> root_site;
+    if (icon_url.has_value() && WebView::is_root_favicon(page_url, *icon_url))
+        root_site = WebView::favicon_site_key(page_url);
+
+    bool favicon_is_referenced = false;
+    bool bookmarks_changed = false;
+    for_each_bookmark(m_items, [&](BookmarkItem& item) {
+        auto& bookmark = item.bookmark();
+        favicon_is_referenced |= bookmark.favicon_hash == favicon_hash;
+
+        auto normalized_bookmark_url = WebView::favicon_page_url(bookmark.url);
+        auto matches_page = normalized_bookmark_url.equals(normalized_page_url, URL::ExcludeFragment::Yes)
+            || any_of(redirect_sources, [&](auto const& source) {
+                   return normalized_bookmark_url.equals(WebView::favicon_page_url(source), URL::ExcludeFragment::Yes);
+               });
+        auto matches_site = root_site.has_value() && root_site == WebView::favicon_site_key(bookmark.url);
+        if (!matches_page) {
+            if (!matches_site)
+                return;
+            if (!bookmark.favicon_is_site_fallback && bookmark.favicon_hash.has_value() && m_favicons.contains(*bookmark.favicon_hash))
+                return;
+        }
+
+        favicon_is_referenced = true;
+        if (bookmark.favicon_hash == favicon_hash && bookmark.favicon_is_site_fallback == matches_site)
+            return;
+
+        bookmark.favicon_hash = favicon_hash;
+        bookmark.favicon_is_site_fallback = matches_site;
+        item.last_modified = UnixDateTime::now();
+        bookmarks_changed = true;
+    });
+
+    if (!favicon_is_referenced)
         return;
 
     auto favicon_became_available = cache_favicon(favicon_hash);
-    auto hash_changed = item.has_value() && item->bookmark().favicon_hash != favicon_hash;
-
-    if (hash_changed) {
-        auto& bookmark = const_cast<BookmarkItem::Bookmark&>(item->bookmark());
-        bookmark.favicon_hash = move(favicon_hash);
-        const_cast<BookmarkItem&>(*item).last_modified = UnixDateTime::now();
-
+    if (bookmarks_changed)
         persist_bookmarks();
-    }
 
-    if (hash_changed || favicon_became_available)
+    if (bookmarks_changed || favicon_became_available)
         notify_observers();
 }
 

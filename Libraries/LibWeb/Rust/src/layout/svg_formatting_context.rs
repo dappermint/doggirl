@@ -5,7 +5,7 @@
  */
 
 use super::*;
-use crate::css::style::fast_hash::FastMap;
+use crate::dom::node_ref::NodeRef;
 use crate::layout::used_transform;
 use ak::unicode_utils::{
     code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
@@ -114,18 +114,6 @@ struct ShapedSvgText {
 }
 
 impl ShapedSvgText {
-    fn shift_glyphs_uniform(&mut self, shift: FfiFloatPoint) {
-        if shift.x == 0.0 && shift.y == 0.0 {
-            return;
-        }
-        for run in &mut self.runs {
-            run.glyphs.update_positions(|_, x, y| {
-                *x += shift.x;
-                *y += shift.y;
-            });
-        }
-    }
-
     fn shift_glyphs(&mut self, shifts: &[FfiFloatPoint]) {
         let mut run_offset = 0;
         for run in &mut self.runs {
@@ -336,17 +324,6 @@ pub const SVG_LENGTH_KIND_NONE: u8 = 0;
 pub const SVG_LENGTH_KIND_NUMBER: u8 = 1;
 pub const SVG_LENGTH_KIND_LENGTH: u8 = 2;
 pub const SVG_LENGTH_KIND_PERCENTAGE: u8 = 3;
-
-/// The values an SVG box resolves from its own computed style and the viewport it sits in. They
-/// are not element data - an ancestor's viewBox feeds a descendant's percentage basis - so the
-/// pass computes them rather than reading them from a publication.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct SvgElementFacts {
-    is_document_element: bool,
-    document_is_decoded_svg: bool,
-    additional_element_transform: FfiAffineTransform,
-    visible_stroke_width: f32,
-}
 
 /// The SVG attributes one element parses, as the document last published them under
 /// its style node. They are element data, not layout output: the document writes them when the
@@ -779,7 +756,7 @@ fn view_box_transform(
 /// What laying out a <text>, a <tspan>, or an <a> inside one yields.
 #[derive(Default)]
 struct SvgTextBoxContents {
-    /// The glyph outlines of the element's own text nodes, lazily materialized when one contour path suffices.
+    /// The glyph outlines of the element's own text nodes.
     path: fragment_tree::CommittedSvgPath,
     /// Those outlines split by the child elements between them, where text follows a child element.
     segments: Option<Vec<fragment_tree::SvgTextSegment>>,
@@ -788,8 +765,7 @@ struct SvgTextBoxContents {
     /// The glyph cell of each character in the element's subtree, in document order.
     character_cells: Vec<FfiSvgTextCharacterCell>,
     /// The glyph cell of each character of the element's own text nodes, in document order.
-    /// Kept `None` while the element has no child text-content elements, so `character_cells` can be shared.
-    own_character_cells: Option<Vec<FfiSvgTextCharacterCell>>,
+    own_character_cells: Vec<FfiSvgTextCharacterCell>,
     /// The union of the boxes of the element's text content child elements.
     children_bounding_box: SvgCssPixelRect,
 }
@@ -1252,24 +1228,23 @@ pub(super) struct SvgFormattingContext<'pass> {
     /// How far 'text-anchor' moved the chunk in user units, independent of its glyph scale.
     text_anchor_shift: f32,
     /// Each explicitly sized text content element's adjustment and the extent and advance of its adjusted subtree.
-    text_length_adjustments: RefCell<FastMap<Node, SvgResolvedTextLength>>,
-    text_positions: RefCell<FastMap<Node, Vec<SvgTextPosition>>>,
-    text_chunks: RefCell<FastMap<(Node, usize), SvgTextChunkMeasurement>>,
-    first_text_runs: RefCell<FastMap<Node, Option<Node>>>,
+    text_length_adjustments: RefCell<std::collections::HashMap<Node, SvgResolvedTextLength>>,
+    text_positions: RefCell<std::collections::HashMap<Node, Vec<SvgTextPosition>>>,
+    text_chunks: RefCell<std::collections::HashMap<(Node, usize), SvgTextChunkMeasurement>>,
+    first_text_runs: RefCell<std::collections::HashMap<Node, Option<Node>>>,
     /// The characters each text node of the text content elements laid out so far renders.
-    processed_svg_text: RefCell<FastMap<Node, std::sync::Arc<[u16]>>>,
+    processed_svg_text: RefCell<std::collections::HashMap<Node, std::sync::Arc<[u16]>>>,
     /// Where text-transform changed the characters of a text node in `processed_svg_text`, how its characters map to
     /// those it had before the transform.
-    svg_text_transform_edits: RefCell<FastMap<Node, Vec<super::rendered_text::RenderedTextEdit>>>,
+    svg_text_transform_edits: RefCell<std::collections::HashMap<Node, Vec<super::rendered_text::RenderedTextEdit>>>,
     /// The glyph outlines, laid along the path, and the character cells of each text content element inside the
     /// <textPath> laid out last, which that element paints in its own style.
-    text_on_path_glyphs: RefCell<FastMap<Node, (libgfx_rust::path::Path, Vec<FfiSvgTextCharacterCell>)>>,
+    text_on_path_glyphs:
+        RefCell<std::collections::HashMap<Node, (libgfx_rust::path::Path, Vec<FfiSvgTextCharacterCell>)>>,
     /// The glyph cells of the text content element laid out last: those of its whole subtree, in document order.
     last_text_subtree_cells: Option<std::sync::Arc<Vec<FfiSvgTextCharacterCell>>>,
     /// The stretches of text in the subtree of the <text>, <tspan>, or <a> laid out last, in document order.
     last_text_subtree_spans: Vec<SvgTextRunSpan>,
-    /// Whether we are currently laying out a descendant inside an enclosing SVG text content box.
-    inside_text_box: bool,
     /// What the run's root, where this is the context of the root, hands the root's fragment.
     root_payload: RefCell<fragment_tree::PendingPayload>,
 }
@@ -1308,16 +1283,15 @@ impl<'pass> SvgFormattingContext<'pass> {
             percentage_block_insets_of_run_root_children_have_definite_basis,
             current_text_position: FfiFloatPoint::default(),
             text_anchor_shift: 0.0,
-            text_length_adjustments: RefCell::new(FastMap::default()),
-            text_positions: RefCell::new(FastMap::default()),
-            text_chunks: RefCell::new(FastMap::default()),
-            first_text_runs: RefCell::new(FastMap::default()),
-            processed_svg_text: RefCell::new(FastMap::default()),
-            svg_text_transform_edits: RefCell::new(FastMap::default()),
-            text_on_path_glyphs: RefCell::new(FastMap::default()),
+            text_length_adjustments: RefCell::new(std::collections::HashMap::new()),
+            text_positions: RefCell::new(std::collections::HashMap::new()),
+            text_chunks: RefCell::new(std::collections::HashMap::new()),
+            first_text_runs: RefCell::new(std::collections::HashMap::new()),
+            processed_svg_text: RefCell::new(std::collections::HashMap::new()),
+            svg_text_transform_edits: RefCell::new(std::collections::HashMap::new()),
+            text_on_path_glyphs: RefCell::new(std::collections::HashMap::new()),
             last_text_subtree_cells: None,
             last_text_subtree_spans: Vec::new(),
-            inside_text_box: false,
             root_payload: RefCell::new(fragment_tree::PendingPayload::default()),
         }
     }
@@ -1425,6 +1399,7 @@ impl SvgShapeGeometry {
     }
 
     fn svg_rect_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
+        let mut path = libgfx_rust::path::Path::new();
         let computed_width = style.width();
         let computed_height = style.height();
         // NB: The geometry is in user units, which a transform can scale up a lot, as objectBoundingBox content units
@@ -1449,13 +1424,12 @@ impl SvgShapeGeometry {
         // Non-positive dimensions disable rendering. In particular, a negative width or height is
         // an invalid geometry value rather than a rectangle extending in the opposite direction.
         if width <= 0.0 || height <= 0.0 {
-            return libgfx_rust::path::Path::new();
+            return path;
         }
 
         let (rx, ry) = Self::svg_rect_corner_radii(style, width as f32, height as f32);
         let radii = FloatSize { width: rx, height: ry };
         let corner = (rx > 0.0) && (ry > 0.0);
-        let mut path = libgfx_rust::path::Path::with_capacity(if corner { 9 } else { 5 }, if corner { 12 } else { 4 });
         let x_axis_rotation = 0.0;
         let large_arc_flag = false;
         let sweep_flag = true;
@@ -1549,6 +1523,7 @@ impl SvgShapeGeometry {
     }
 
     fn svg_circle_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
+        let mut path = libgfx_rust::path::Path::new();
         let svg_reset = style.svg_reset();
         let cx = user_units_of(&svg_reset.cx, self.viewport_width);
         let cy = user_units_of(&svg_reset.cy, self.viewport_height);
@@ -1561,10 +1536,9 @@ impl SvgShapeGeometry {
         let r = user_units_of(&svg_reset.r, normalized_diagonal);
 
         // A zero radius disables rendering.
-        if r <= 0.0 {
-            return libgfx_rust::path::Path::new();
+        if r == 0.0 {
+            return path;
         }
-        let mut path = libgfx_rust::path::Path::with_capacity(5, 9);
         let large_arc = false;
         let sweep = true;
         // 1. A move-to command to the point cx+r,cy;
@@ -1581,6 +1555,7 @@ impl SvgShapeGeometry {
     }
 
     fn svg_ellipse_path(&self, style: StyleValues<'_>) -> libgfx_rust::path::Path {
+        let mut path = libgfx_rust::path::Path::new();
         let svg_reset = style.svg_reset();
         let computed_rx = &svg_reset.rx;
         let computed_ry = &svg_reset.ry;
@@ -1615,21 +1590,53 @@ impl SvgShapeGeometry {
             ry = rx;
         }
         if rx <= 0.0 || ry <= 0.0 {
-            return libgfx_rust::path::Path::new();
+            return path;
         }
-        let mut path = libgfx_rust::path::Path::with_capacity(5, 9);
-        path.append_full_ellipse(
-            FloatPoint { x: cx, y: cy },
-            FloatSize { width: rx, height: ry },
-            0.0,
-            0.0,
-            false,
+        let radii = FloatSize { width: rx, height: ry };
+
+        let x_axis_rotation = 0.0;
+        let large_arc = false;
+        // NB: Spec says sweep should be false, but it's wrong. https://github.com/w3c/svgwg/issues/765
+        let sweep = true;
+        // 1. A move-to command to the point cx+rx,cy;
+        path.move_to(FloatPoint { x: cx + rx, y: cy });
+        // 2. arc to cx,cy+ry;
+        path.elliptical_arc_to(
+            FloatPoint { x: cx, y: cy + ry },
+            radii,
+            x_axis_rotation,
+            large_arc,
+            sweep,
+        );
+        // 3. arc to cx-rx,cy;
+        path.elliptical_arc_to(
+            FloatPoint { x: cx - rx, y: cy },
+            radii,
+            x_axis_rotation,
+            large_arc,
+            sweep,
+        );
+        // 4. arc to cx,cy-ry;
+        path.elliptical_arc_to(
+            FloatPoint { x: cx, y: cy - ry },
+            radii,
+            x_axis_rotation,
+            large_arc,
+            sweep,
+        );
+        // 5. arc with a segment-completing close path operation.
+        path.elliptical_arc_to(
+            FloatPoint { x: cx + rx, y: cy },
+            radii,
+            x_axis_rotation,
+            large_arc,
+            sweep,
         );
         path
     }
 
     fn svg_line_path(&self, attributes: &FfiSvgAttributeFacts) -> libgfx_rust::path::Path {
-        let mut path = libgfx_rust::path::Path::with_capacity(2, 2);
+        let mut path = libgfx_rust::path::Path::new();
         let viewport_width = self.viewport_width.to_float();
         let viewport_height = self.viewport_height.to_float();
         // 1. perform an absolute moveto operation to absolute location (x1,y1)
@@ -1646,10 +1653,10 @@ impl SvgShapeGeometry {
     }
 
     fn svg_poly_path(points: Option<&[FfiFloatPoint]>, close: bool) -> libgfx_rust::path::Path {
+        let mut path = libgfx_rust::path::Path::new();
         let Some(points) = points.filter(|points| !points.is_empty()) else {
-            return libgfx_rust::path::Path::new();
+            return path;
         };
-        let mut path = libgfx_rust::path::Path::with_capacity(points.len() + usize::from(close), points.len());
         // 1. perform an absolute moveto operation to the first coordinate pair in the list of points
         path.move_to(FloatPoint {
             x: points[0].x,
@@ -1669,11 +1676,11 @@ impl SvgShapeGeometry {
 
     /// The geometry a shape element draws, in the user units of this viewport, from the shape its
     /// attributes name and its computed style.
-    fn path(
+    fn path<P: core::ops::Deref<Target = [FfiFloatPoint]>>(
         &self,
         attributes: &FfiSvgAttributeFacts,
         style: StyleValues<'_>,
-        points: Option<&[FfiFloatPoint]>,
+        points: impl FnOnce() -> Option<P>,
     ) -> libgfx_rust::path::Path {
         match attributes.geometry_kind {
             SVG_GEOMETRY_KIND_PATH => self.svg_path_element_path(style),
@@ -1681,8 +1688,8 @@ impl SvgShapeGeometry {
             SVG_GEOMETRY_KIND_CIRCLE => self.svg_circle_path(style),
             SVG_GEOMETRY_KIND_ELLIPSE => self.svg_ellipse_path(style),
             SVG_GEOMETRY_KIND_LINE => self.svg_line_path(attributes),
-            SVG_GEOMETRY_KIND_POLYLINE => Self::svg_poly_path(points, false),
-            SVG_GEOMETRY_KIND_POLYGON => Self::svg_poly_path(points, true),
+            SVG_GEOMETRY_KIND_POLYLINE => Self::svg_poly_path(points().as_deref(), false),
+            SVG_GEOMETRY_KIND_POLYGON => Self::svg_poly_path(points().as_deref(), true),
             _ => libgfx_rust::path::Path::new(),
         }
     }
@@ -1707,18 +1714,20 @@ impl SvgShapeGeometry {
         )
     }
 
-    fn committed_path(
+    fn committed_path<P: core::ops::Deref<Target = [FfiFloatPoint]>>(
         &self,
         attributes: &FfiSvgAttributeFacts,
         style: StyleValues<'_>,
-        points: Option<&[FfiFloatPoint]>,
+        points: impl FnOnce() -> Option<P>,
     ) -> std::sync::Arc<fragment_tree::CommittedSvgPath> {
         if attributes.geometry_kind == SVG_GEOMETRY_KIND_PATH {
             return self.svg_path_element_committed_path(style).unwrap_or_else(|| {
                 std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(libgfx_rust::path::Path::new()))
             });
         }
-        std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(self.path(attributes, style, points)))
+        std::sync::Arc::new(fragment_tree::CommittedSvgPath::new(
+            self.path(attributes, style, points),
+        ))
     }
 
     /// The `d` property's path. It is already a shared, immutable blob on the computed style, so
@@ -1729,39 +1738,39 @@ impl SvgShapeGeometry {
     }
 }
 
-/// A shape element whose geometry the DOM measures: the shape `geometry` names, the computed style in `payloads`, the
-/// points of a polyline or polygon, and the size of the viewport the element sits in. Only the `geometry_kind` and
-/// `line_*` fields of `geometry` are read.
-#[derive(Clone, Copy)]
+/// A shape element whose geometry the DOM measures: the element, whose attributes name its shape, the computed style in
+/// `style`, and the size of the viewport the element sits in.
 #[repr(C)]
 pub struct FfiSvgGeometryElementShape {
-    pub geometry: FfiSvgAttributeFacts,
+    pub element: NodeRef,
     pub style: *const c_void,
-    pub points: *const FfiFloatPoint,
-    pub point_count: usize,
     pub viewport_size: FfiCssPixelSize,
 }
 
 impl FfiSvgGeometryElementShape {
     /// What `measure` answers of the geometry the element draws, in the user units of its viewport, built by the same
-    /// shape builders layout uses, and of the element's style.
+    /// shape builders layout uses, of the element's style, and of what its attributes give its geometry.
     ///
     /// # Safety
-    /// `style` must point at the groups of a live style record, and `points` to `point_count` points.
-    unsafe fn measure<R>(&self, measure: impl FnOnce(&libgfx_rust::path::Path, StyleValues<'_>) -> R) -> R {
+    /// `element` must be live, `style` must point at the groups of a live style record, and the call must be made on
+    /// the main thread.
+    unsafe fn measure<R>(
+        &self,
+        measure: impl FnOnce(&libgfx_rust::path::Path, StyleValues<'_>, &FfiSvgAttributeFacts) -> R,
+    ) -> R {
         // SAFETY: Guaranteed by the caller.
         let style = unsafe { crate::layout::node_data::LayoutStyleRef::from_raw(self.style) }
             .expect("an SVG geometry element's style record is not null");
         // SAFETY: Guaranteed by the caller.
-        let points = unsafe { ak::slice_from_raw_parts(self.points, self.point_count) };
+        let (geometry, points) = unsafe { crate::svg::geometry::shape_of(self.element) };
         let shape_geometry = SvgShapeGeometry {
             viewport_width: self.viewport_size.width,
             viewport_height: self.viewport_size.height,
         };
         // SAFETY: Guaranteed by the caller.
         let style = StyleValues::new(unsafe { style.view() });
-        let committed = shape_geometry.committed_path(&self.geometry, style, Some(points));
-        measure(committed.as_path(), style)
+        let committed = shape_geometry.committed_path(&geometry, style, || Some(points));
+        measure(committed.as_path(), style, &geometry)
     }
 }
 
@@ -1774,17 +1783,9 @@ pub struct FfiPathVertex {
     pub direction: FfiFloatPoint,
 }
 
-/// Calls `push` once with the vertices of polylines through `path`, as close to its curves as its length is measured.
-///
-/// # Safety
-/// `context` must be valid for `push` for the duration of this call.
-unsafe fn push_path_vertices(
-    path: &libgfx_rust::path::Path,
-    context: *mut c_void,
-    push: unsafe extern "C" fn(*mut c_void, *const FfiPathVertex, usize),
-) {
-    let vertices: Vec<FfiPathVertex> = path
-        .vertices()
+/// The vertices of polylines through `path`, as close to its curves as its length is measured.
+pub(crate) fn path_vertices(path: &libgfx_rust::path::Path) -> Vec<FfiPathVertex> {
+    path.vertices()
         .into_iter()
         .map(|vertex| FfiPathVertex {
             point: FfiFloatPoint {
@@ -1797,9 +1798,7 @@ unsafe fn push_path_vertices(
                 y: vertex.direction.y,
             },
         })
-        .collect();
-    // SAFETY: Guaranteed by the caller.
-    unsafe { push(context, vertices.as_ptr(), vertices.len()) };
+        .collect()
 }
 
 /// Whether the point is inside the geometry of a shape element, as the winding rule its `fill-rule` names counts it.
@@ -1815,7 +1814,7 @@ pub unsafe extern "C" fn svg_geometry_element_fill_contains(
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
     unsafe {
-        shape.measure(|path, style| {
+        shape.measure(|path, style, _| {
             let winding_rule = if style.inherited_svg().fill_rule == crate::css::css_enums::fill_rule::EVENODD {
                 libgfx_rust::WindingRule::EvenOdd
             } else {
@@ -1833,7 +1832,7 @@ pub unsafe extern "C" fn svg_geometry_element_fill_contains(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn svg_geometry_element_total_length(shape: &FfiSvgGeometryElementShape) -> f32 {
     // SAFETY: Guaranteed by the caller.
-    unsafe { shape.measure(|path, _| path.length()) }
+    unsafe { shape.measure(|path, _, _| path.length()) }
 }
 
 /// Writes the point at `distance` along the geometry of a shape element to `point`, with the distance clamped to the
@@ -1848,15 +1847,14 @@ pub unsafe extern "C" fn svg_geometry_element_point_at_length(
     point: &mut FfiFloatPoint,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let Some([x, y, _, _]) = (unsafe { shape.measure(|path, _| path.point_at_length(distance)) }) else {
+    let Some([x, y, _, _]) = (unsafe { shape.measure(|path, _, _| path.point_at_length(distance)) }) else {
         return false;
     };
     *point = FfiFloatPoint { x, y };
     true
 }
 
-/// Calls `push` once with the vertices of polylines through the geometry of a shape element (see
-/// [`push_path_vertices`]).
+/// Calls `push` once with the vertices of polylines through the geometry of a shape element (see [`path_vertices`]).
 ///
 /// # Safety
 /// As for [`FfiSvgGeometryElementShape::measure`]. `context` must be valid for `push` for the duration of this call.
@@ -1867,33 +1865,23 @@ pub unsafe extern "C" fn svg_geometry_element_vertices(
     push: unsafe extern "C" fn(*mut c_void, *const FfiPathVertex, usize),
 ) {
     // SAFETY: Guaranteed by the caller.
-    unsafe { shape.measure(|path, _| push_path_vertices(path, context, push)) }
-}
-
-/// Calls `push` once with the vertices of polylines through the path that `path` draws (see [`push_path_vertices`]).
-///
-/// # Safety
-/// `context` must be valid for `push` for the duration of this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn svg_path_data_vertices(
-    path: &crate::svg::ParsedPath,
-    context: *mut c_void,
-    push: unsafe extern "C" fn(*mut c_void, *const FfiPathVertex, usize),
-) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { push_path_vertices(&path.to_gfx_path(), context, push) }
+    unsafe {
+        shape.measure(|path, _, _| {
+            let vertices = path_vertices(path);
+            push(context, vertices.as_ptr(), vertices.len());
+        });
+    }
 }
 
 /// Whether the point is inside the area that stroking the geometry of a shape element covers, with the stroke drawn
-/// from the element's computed style. Distances along the path are scaled by the dash scale. The host scale is the
-/// scale from the element's user space to its host coordinate space, in which a non-scaling stroke is drawn.
+/// from the element's computed style. The host scale is the scale from the element's user space to its host coordinate
+/// space, in which a non-scaling stroke is drawn.
 ///
 /// # Safety
 /// As for [`FfiSvgGeometryElementShape::measure`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn svg_geometry_element_stroke_contains(
     shape: &FfiSvgGeometryElementShape,
-    dash_scale: f32,
     host_scale: f32,
     x: f32,
     y: f32,
@@ -1901,7 +1889,18 @@ pub unsafe extern "C" fn svg_geometry_element_stroke_contains(
     let viewport_size = shape.viewport_size;
     // SAFETY: Guaranteed by the caller.
     unsafe {
-        shape.measure(|path, style| {
+        shape.measure(|path, style, geometry| {
+            // https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute
+            // The user agent will scale all distance-along-a-path computations by the ratio of ‘pathLength’ to the
+            // user agent's own computed value for total path length.
+            // A value of zero is valid and must be treated as a scaling factor of infinity.
+            let dash_scale = if !geometry.has_path_length || geometry.path_length < 0.0 {
+                1.0
+            } else if geometry.path_length == 0.0 {
+                f32::INFINITY
+            } else {
+                path.length() / geometry.path_length
+            };
             let stroke = crate::svg::stroke_style::svg_stroke_style_for_percentage_basis(
                 &style,
                 crate::svg::stroke_style::percentage_basis(viewport_size),
@@ -1953,16 +1952,13 @@ impl<'pass> SvgFormattingContext<'pass> {
     }
 
     /// The geometry a shape element draws, in the user units of the viewport it sits in.
-    fn svg_geometry_committed_path(&self, node: Node) -> std::sync::Arc<fragment_tree::CommittedSvgPath> {
-        let attributes = self.svg_attributes(node);
-        let points = matches!(
-            attributes.geometry_kind,
-            SVG_GEOMETRY_KIND_POLYLINE | SVG_GEOMETRY_KIND_POLYGON
-        )
-        .then(|| self.run.pass.arena().svg_points(node))
-        .flatten();
+    fn svg_geometry_committed_path(
+        &self,
+        node: Node,
+        attributes: &FfiSvgAttributeFacts,
+    ) -> std::sync::Arc<fragment_tree::CommittedSvgPath> {
         self.shape_geometry()
-            .committed_path(attributes, self.style(node), points.as_deref())
+            .committed_path(attributes, self.style(node), || self.run.pass.arena().svg_points(node))
     }
 
     /// The pixel value one of the text positioning attributes resolves to. A relative length is
@@ -2034,28 +2030,6 @@ impl<'pass> SvgFormattingContext<'pass> {
             }
             root = parent;
         }
-        // Fast path: standalone <text> with a single direct Text child, no coordinate-list attributes, and no
-        // text-transform/text-security (the overwhelming case for SVG chart labels and ticks).
-        if root == self.parent(text_node)
-            && self.first_child(root) == text_node
-            && self.next_sibling(text_node).is_invalid()
-            && self.run.pass.arena().svg_text_positions(root).is_none()
-        {
-            let style = self.style(root);
-            let inherited_text = style.inherited_text();
-            if inherited_text.text_transform == crate::css::css_enums::text_transform::NONE
-                || inherited_text.text_security != crate::css::css_enums::text_security::NONE
-            {
-                let mut source = Vec::new();
-                self.append_svg_source_text(text_node, &mut source);
-                let mut text = Vec::with_capacity(source.len());
-                let sources = [(source.as_slice(), style.white_space_collapse())];
-                for_each_processed_svg_text_code_unit(&sources, |_, _, unit| text.push(unit));
-                let arc: std::sync::Arc<[u16]> = std::sync::Arc::from(text);
-                self.processed_svg_text.borrow_mut().insert(text_node, arc.clone());
-                return arc;
-            }
-        }
         let mut text_nodes = Vec::new();
         self.for_each_svg_text_node(root, |node| text_nodes.push(node));
         let sources: Vec<(Vec<u16>, u8)> = text_nodes
@@ -2071,7 +2045,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             .map(|(source, white_space_collapse)| (source.as_slice(), *white_space_collapse))
             .collect();
         let mut processed_text = self.processed_svg_text.borrow_mut();
-        let mut element_offsets = FastMap::<Node, usize>::default();
+        let mut element_offsets = std::collections::HashMap::<Node, usize>::new();
         for (node, text) in text_nodes.iter().zip(process_svg_text_white_space(&borrowed_sources)) {
             let mut positions = vec![SvgTextPosition::default(); text.len()];
             let mut element = self.parent(*node);
@@ -2278,9 +2252,6 @@ impl<'pass> SvgFormattingContext<'pass> {
         cells: &[FfiSvgTextCharacterCell],
     ) -> (Vec<SvgTextPosition>, FfiFloatPoint) {
         let mut positions = self.svg_text_run_positions(node);
-        if positions.is_empty() {
-            return (positions, FfiFloatPoint::default());
-        }
         let mut pending = FfiFloatPoint::default();
         for (position, cell) in positions.iter_mut().zip(cells) {
             if cell.starts_typographic_character {
@@ -2320,30 +2291,16 @@ impl<'pass> SvgFormattingContext<'pass> {
     }
 
     /// Positions typographic characters without separating the glyphs that shaping assigned to one character.
-    fn position_svg_text_run(&mut self, node: Node, shaped: &mut ShapedSvgText, text_length_spacing: f32) {
+    fn position_svg_text_run(&mut self, node: Node, shaped: &mut ShapedSvgText) {
         let (positions, trailing_shift) = self.svg_text_character_positions(node, &shaped.character_cells);
-        let text_box = self.parent(node);
-        let glyph_scale = self.svg_text_glyph_scale(text_box);
-        // Fast path: a standalone <text> element with a single text node child and a single chunk avoids
-        // re-shaping the run or allocating a HashMap for `self.text_chunks`.
-        let single_chunk = self.prepare_svg_text_chunks_for_run(
-            node,
-            text_box,
-            &shaped.character_cells,
-            &positions,
-            trailing_shift,
-            text_length_spacing,
-            glyph_scale,
-        );
+        let glyph_scale = self.svg_text_glyph_scale(self.parent(node));
         let origin = self.current_text_position;
         let mut shift = FfiFloatPoint::default();
-        let mut first_shift: Option<FfiFloatPoint> = None;
-        let mut shifts: Option<Vec<FfiFloatPoint>> = None;
-        let cell_count = shaped.character_cells.len();
+        let mut shifts = Vec::with_capacity(shaped.character_cells.len());
         shaped.glyph_cells = SvgCssPixelRect::default();
         for (index, cell) in shaped.character_cells.iter_mut().enumerate() {
             if cell.starts_typographic_character {
-                let position = positions.get(index).copied().unwrap_or_default();
+                let position = positions[index];
                 self.current_text_position = FfiFloatPoint {
                     x: cell.x + shift.x,
                     y: origin.y + shift.y,
@@ -2359,11 +2316,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                         dx * self.svg_text_dx_scale(node, index, position.x.is_some()) / glyph_scale;
                 }
                 self.current_text_position.y += position.dy.unwrap_or(0.0);
-                let chunk = match single_chunk {
-                    Some((chunk_index, measurement)) => (index == chunk_index).then_some(measurement),
-                    None => self.text_chunks.borrow().get(&(node, index)).copied(),
-                };
-                if let Some(chunk) = chunk {
+                if let Some(chunk) = self.svg_text_chunk(node, index) {
                     // NB: 'text-anchor' shifts the characters of one chunk only, so a chunk that starts without an
                     //     'x' continues from where the characters before it end without the shift of their chunk.
                     if position.x.is_none() {
@@ -2381,18 +2334,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 shift.x = self.current_text_position.x - cell.x;
                 shift.y = self.current_text_position.y - origin.y;
             }
-            if let Some(shifts) = &mut shifts {
-                shifts.push(shift);
-            } else if let Some(first) = first_shift {
-                if shift != first {
-                    let mut per_cell = Vec::with_capacity(cell_count);
-                    per_cell.resize(index, first);
-                    per_cell.push(shift);
-                    shifts = Some(per_cell);
-                }
-            } else {
-                first_shift = Some(shift);
-            }
+            shifts.push(shift);
             cell.x += shift.x;
             cell.y += shift.y;
             cell.alignment_point_y = origin.y + shift.y;
@@ -2403,11 +2345,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 cell.height,
             )));
         }
-        if let Some(shifts) = shifts {
-            shaped.shift_glyphs(&shifts);
-        } else if let Some(shift) = first_shift {
-            shaped.shift_glyphs_uniform(shift);
-        }
+        shaped.shift_glyphs(&shifts);
         if trailing_shift.x != 0.0 {
             shift.x += trailing_shift.x * self.svg_text_dx_scale(node, positions.len(), false) / glyph_scale;
         }
@@ -2471,19 +2409,8 @@ impl<'pass> SvgFormattingContext<'pass> {
         if text.is_empty() {
             return;
         }
-        let frozen_font_list = style.frozen_font_list();
-        // Fast path: when every code unit is ASCII and resolved in text presentation by the primary font,
-        // emit the entire text as a single font run without per-codepoint emoji or fallback checks.
-        if let Some((font, ascii_mask)) =
-            frozen_font_list.first_font_and_ascii_code_points_it_resolves_in_text_presentation()
-            && text
-                .iter()
-                .all(|&unit| unit < 128 && (ascii_mask & (1u128 << unit)) != 0)
-        {
-            run(font, text);
-            return;
-        }
         const ZERO_WIDTH_JOINER: u32 = 0x200d;
+        let frozen_font_list = style.frozen_font_list();
         // https://drafts.csswg.org/css-fonts-4/#font-variant-emoji-prop
         // FIXME: Take 'font-variant-emoji' into account.
         let presentation_at = |offset: usize| {
@@ -2554,6 +2481,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         text: &[u16],
         baseline_start: FfiFloatPoint,
         text_length_spacing: f32,
+        language: libgfx_rust::text_layout::ShapingLanguage,
     ) -> ShapedSvgText {
         let mut shaped_text = ShapedSvgText {
             runs: Vec::new(),
@@ -2574,6 +2502,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 run_start_x,
                 letter_spacing,
                 word_spacing,
+                language,
             );
             // https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
             // The full glyph cell must have width equal to the horizontal advance and height equal to the EM box for
@@ -2633,62 +2562,20 @@ impl<'pass> SvgFormattingContext<'pass> {
         } else {
             spacing
         };
-        self.shape_svg_text(self.style(self.parent(node)), text, baseline_start, spacing)
+        let style = self.style(self.parent(node));
+        let language = super::text_chunker::shaping_language(&self.run.pass, node, &style);
+        self.shape_svg_text(style, text, baseline_start, spacing, language)
     }
 
-    /// Ensures every chunk under `node`'s enclosing `<text>` root is measured, reusing `precomputed_*` for `node` so
-    /// the current run is never shaped twice. Returns `Some((chunk_index, measurement))` directly without populating
-    /// `self.text_chunks` when `node` is the sole child of its root and forms a single chunk.
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_svg_text_chunks_for_run(
-        &self,
-        node: Node,
-        text_box: Node,
-        precomputed_cells: &[FfiSvgTextCharacterCell],
-        precomputed_positions: &[SvgTextPosition],
-        precomputed_trailing_shift: FfiFloatPoint,
-        precomputed_spacing: f32,
-        precomputed_scale: f32,
-    ) -> Option<(usize, SvgTextChunkMeasurement)> {
-        let mut root = text_box;
+    /// Measures every chunk once, using the same character boundaries and adjustments as glyph placement.
+    fn svg_text_chunk(&self, node: Node, offset: usize) -> Option<SvgTextChunkMeasurement> {
+        let mut root = self.parent(node);
         while !self.parent(root).is_invalid() && self.node_kind(self.parent(root)) == NodeKind::SVGTextBox {
             root = self.parent(root);
         }
-        if root == text_box
-            && self.first_child(root) == node
-            && self.next_sibling(node).is_invalid()
-            && !self.text_chunks.borrow().contains_key(&(root, 0))
-            && let Some(first_index) = precomputed_cells.iter().position(|c| c.starts_typographic_character)
-            && (precomputed_positions.is_empty()
-                || !precomputed_positions[first_index + 1..]
-                    .iter()
-                    .zip(&precomputed_cells[first_index + 1..])
-                    .any(|(position, cell)| cell.starts_typographic_character && position.starts_chunk()))
-        {
-            let mut chunk = SvgTextChunkMeasurement {
-                anchor: svg_text_anchor_in_direction(self.style(text_box)),
-                ..SvgTextChunkMeasurement::default()
-            };
-            let mut position = 0.0f32;
-            for (index, cell) in precomputed_cells.iter().enumerate().skip(first_index) {
-                if !cell.starts_typographic_character {
-                    continue;
-                }
-                if index > first_index
-                    && let Some(dx) = precomputed_positions.get(index).and_then(|p| p.dx)
-                {
-                    position += dx * self.svg_text_dx_scale(node, index, false) / precomputed_scale;
-                }
-                let end = position + cell.width;
-                chunk.start = chunk.start.min(position).min(end);
-                chunk.end = chunk.end.max(position).max(end);
-                position = end + precomputed_spacing;
-            }
-            return Some((first_index, chunk));
-        }
         // The root entry marks that even characters which don't start a chunk have been considered.
         if !self.text_chunks.borrow().contains_key(&(root, 0)) {
-            let mut chunks = FastMap::default();
+            let mut chunks = std::collections::HashMap::new();
             let mut chunk_start = None;
             let mut chunk = SvgTextChunkMeasurement::default();
             let mut glyph_scale = 1.0;
@@ -2696,78 +2583,43 @@ impl<'pass> SvgFormattingContext<'pass> {
             let mut current = root;
             'walk: loop {
                 let kind = self.node_kind(current);
-                if node_facts::kind_is_text(kind) {
-                    if current == node {
-                        if !precomputed_cells.is_empty() {
-                            let spacing = precomputed_spacing;
-                            let run_scale = precomputed_scale;
-                            for (index, cell) in precomputed_cells.iter().enumerate() {
-                                if !cell.starts_typographic_character {
-                                    continue;
-                                }
-                                let adjustment = precomputed_positions.get(index).copied().unwrap_or_default();
-                                if chunk_start.is_none() || adjustment.starts_chunk() {
-                                    if let Some(start) = chunk_start {
-                                        chunks.insert(start, chunk);
-                                    }
-                                    chunk_start = Some((current, index));
-                                    chunk = SvgTextChunkMeasurement {
-                                        anchor: svg_text_anchor_in_direction(self.style(text_box)),
-                                        ..SvgTextChunkMeasurement::default()
-                                    };
-                                    glyph_scale = run_scale;
-                                    position = 0.0;
-                                } else if let Some(dx) = adjustment.dx {
-                                    position += dx * self.svg_text_dx_scale(current, index, false) / glyph_scale;
-                                }
-                                let end = position + cell.width * run_scale / glyph_scale;
-                                chunk.start = chunk.start.min(position).min(end);
-                                chunk.end = chunk.end.max(position).max(end);
-                                position = end + spacing * run_scale / glyph_scale;
-                            }
-                            if precomputed_trailing_shift.x != 0.0 {
-                                position += precomputed_trailing_shift.x
-                                    * self.svg_text_dx_scale(current, precomputed_positions.len(), false)
-                                    / glyph_scale;
-                            }
+                if node_facts::kind_is_text(kind)
+                    && let Some(text) = self.svg_text_run_starting_at(current)
+                    && !text.is_empty()
+                {
+                    let text_box = self.parent(current);
+                    let spacing = self.svg_text_length_adjustment_for(text_box).spacing();
+                    let shaped = self.shape_svg_text_run(current, &text, FfiFloatPoint::default(), spacing);
+                    let (positions, trailing_shift) =
+                        self.svg_text_character_positions(current, &shaped.character_cells);
+                    let run_scale = self.svg_text_glyph_scale(text_box);
+                    for (index, cell) in shaped.character_cells.iter().enumerate() {
+                        if !cell.starts_typographic_character {
+                            continue;
                         }
-                    } else if let Some(text) = self.svg_text_run_starting_at(current)
-                        && !text.is_empty()
-                    {
-                        let current_text_box = self.parent(current);
-                        let spacing = self.svg_text_length_adjustment_for(current_text_box).spacing();
-                        let shaped = self.shape_svg_text_run(current, &text, FfiFloatPoint::default(), spacing);
-                        let (positions, trailing_shift) =
-                            self.svg_text_character_positions(current, &shaped.character_cells);
-                        let run_scale = self.svg_text_glyph_scale(current_text_box);
-                        for (index, cell) in shaped.character_cells.iter().enumerate() {
-                            if !cell.starts_typographic_character {
-                                continue;
+                        let adjustment = positions[index];
+                        if chunk_start.is_none() || adjustment.starts_chunk() {
+                            if let Some(start) = chunk_start {
+                                chunks.insert(start, chunk);
                             }
-                            let adjustment = positions.get(index).copied().unwrap_or_default();
-                            if chunk_start.is_none() || adjustment.starts_chunk() {
-                                if let Some(start) = chunk_start {
-                                    chunks.insert(start, chunk);
-                                }
-                                chunk_start = Some((current, index));
-                                chunk = SvgTextChunkMeasurement {
-                                    anchor: svg_text_anchor_in_direction(self.style(current_text_box)),
-                                    ..SvgTextChunkMeasurement::default()
-                                };
-                                glyph_scale = run_scale;
-                                position = 0.0;
-                            } else if let Some(dx) = adjustment.dx {
-                                position += dx * self.svg_text_dx_scale(current, index, false) / glyph_scale;
-                            }
-                            let end = position + cell.width * run_scale / glyph_scale;
-                            chunk.start = chunk.start.min(position).min(end);
-                            chunk.end = chunk.end.max(position).max(end);
-                            position = end + spacing * run_scale / glyph_scale;
+                            chunk_start = Some((current, index));
+                            chunk = SvgTextChunkMeasurement {
+                                anchor: svg_text_anchor_in_direction(self.style(text_box)),
+                                ..SvgTextChunkMeasurement::default()
+                            };
+                            glyph_scale = run_scale;
+                            position = 0.0;
+                        } else if let Some(dx) = adjustment.dx {
+                            position += dx * self.svg_text_dx_scale(current, index, false) / glyph_scale;
                         }
-                        if trailing_shift.x != 0.0 {
-                            position += trailing_shift.x * self.svg_text_dx_scale(current, positions.len(), false)
-                                / glyph_scale;
-                        }
+                        let end = position + cell.width * run_scale / glyph_scale;
+                        chunk.start = chunk.start.min(position).min(end);
+                        chunk.end = chunk.end.max(position).max(end);
+                        position = end + spacing * run_scale / glyph_scale;
+                    }
+                    if trailing_shift.x != 0.0 {
+                        position +=
+                            trailing_shift.x * self.svg_text_dx_scale(current, positions.len(), false) / glyph_scale;
                     }
                 }
                 // AD-HOC: Text on a path is laid out independently; see svg_text_path_box_path().
@@ -2799,7 +2651,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             chunks.insert((root, 0), SvgTextChunkMeasurement::default());
             self.text_chunks.borrow_mut().extend(chunks);
         }
-        None
+        self.text_chunks.borrow().get(&(node, offset)).copied()
     }
 
     /// Lays out what a <text>, a <tspan>, or an <a> inside one renders, in document order: its text nodes, which it
@@ -2809,7 +2661,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         run: &FormattingContextRun<'pass>,
         text_box: Node,
     ) -> SvgTextBoxContents {
-        let is_text_element = self.svg_attributes(text_box).is_text_element;
+        let attributes = self.svg_attributes(text_box);
         // https://svgwg.org/svg2-draft/text.html#TextElementXAttribute
         // the starting X (Y) coordinate for rendering the glyphs corresponding to the given
         // character is the X (Y) coordinate of the resulting current text position from the most
@@ -2817,21 +2669,19 @@ impl<'pass> SvgFormattingContext<'pass> {
         // NB: The initial value of 'x' and 'y' is "0 for 'text'; (none) for 'tspan'": a <text>
         //     element starts at (0, 0) regardless of the current text position, while a <tspan>
         //     without 'x'/'y' continues at the current text position.
-        if is_text_element {
+        if attributes.is_text_element {
             self.current_text_position = FfiFloatPoint::default();
             self.text_anchor_shift = 0.0;
             self.text_length_adjustments.borrow_mut().clear();
             self.text_chunks.borrow_mut().clear();
             self.first_text_runs.borrow_mut().clear();
         }
-        let parent_scale = if is_text_element {
+        let parent_scale = if attributes.is_text_element {
             1.0
         } else {
             self.svg_text_glyph_scale(self.parent(text_box))
         };
-        let text_length_adjustment = self.svg_text_length_adjustment_for(text_box);
-        let text_length_spacing = text_length_adjustment.spacing();
-        let glyph_scale = text_length_adjustment.glyph_scale();
+        let glyph_scale = self.svg_text_glyph_scale(text_box);
         // Each box shapes before its glyph scale is applied. Keep the physical cursor at the same position across
         // element boundaries, even when the parent and child scale their glyphs differently.
         self.current_text_position.x *= parent_scale / glyph_scale;
@@ -2849,15 +2699,12 @@ impl<'pass> SvgFormattingContext<'pass> {
         // the text decoration is declared
         // NB: So, the element that declares a line draws it along all of the text in its subtree.
         let decoration_lines = self.svg_text_decoration_lines(text_box);
-        let need_spans = decoration_lines.is_some() || self.inside_text_box;
-        let (font_ascent, font_size) = if need_spans {
+        let (font_ascent, font_size) = {
             let style = self.style(text_box);
             (
                 style.font().first_available_font_metrics().ascent,
                 style.font_size().to_double() as f32,
             )
-        } else {
-            (0.0, 0.0)
         };
         let mut spans: Vec<SvgTextRunSpan> = Vec::new();
         // Text that follows a child element paints after that child, so it's kept apart from the text before it.
@@ -2874,8 +2721,13 @@ impl<'pass> SvgFormattingContext<'pass> {
                     x: self.current_text_position.x,
                     y: self.current_text_position.y + dominant_baseline_offset,
                 };
-                let mut shaped = self.shape_svg_text_run(child, &text, text_offset, text_length_spacing);
-                self.position_svg_text_run(child, &mut shaped, text_length_spacing);
+                let mut shaped = self.shape_svg_text_run(
+                    child,
+                    &text,
+                    text_offset,
+                    self.svg_text_length_adjustment_for(text_box).spacing(),
+                );
+                self.position_svg_text_run(child, &mut shaped);
                 if let Some(first) = shaped.character_cells.first() {
                     text_offset.x = first.x;
                     text_offset.y = first.alignment_point_y + dominant_baseline_offset;
@@ -2895,58 +2747,54 @@ impl<'pass> SvgFormattingContext<'pass> {
                 }
 
                 // NB: Decoration spans follow character cells so gaps, overlaps, and baseline changes stay separate.
-                let mut lines_over = None;
-                if need_spans {
-                    let mut run_spans: Vec<SvgTextRunSpan> = if text.is_empty() {
-                        Vec::new()
-                    } else if text_length_spacing != 0.0
-                        || self
-                            .svg_text_run_positions(child)
-                            .iter()
-                            .skip(1)
-                            .any(|position| position.is_specified())
-                    {
-                        shaped
-                            .character_cells
-                            .iter()
-                            .filter(|cell| cell.starts_typographic_character)
-                            .map(|cell| SvgTextRunSpan {
-                                x: cell.x / glyph_scale,
-                                advance: cell.width / glyph_scale,
-                                baseline: cell.alignment_point_y + dominant_baseline_offset,
-                                ascent: font_ascent,
-                                font_size,
-                            })
-                            .collect()
-                    } else {
-                        vec![SvgTextRunSpan {
-                            x: text_offset.x,
-                            advance: shaped.advance,
-                            baseline: text_offset.y,
+                let mut run_spans: Vec<SvgTextRunSpan> = if text.is_empty() {
+                    Vec::new()
+                } else if self.svg_text_length_adjustment_for(text_box).spacing() != 0.0
+                    || self
+                        .svg_text_run_positions(child)
+                        .iter()
+                        .skip(1)
+                        .any(|position| position.is_specified())
+                {
+                    shaped
+                        .character_cells
+                        .iter()
+                        .filter(|cell| cell.starts_typographic_character)
+                        .map(|cell| SvgTextRunSpan {
+                            x: cell.x / glyph_scale,
+                            advance: cell.width / glyph_scale,
+                            baseline: cell.alignment_point_y + dominant_baseline_offset,
                             ascent: font_ascent,
                             font_size,
-                        }]
-                    };
-                    run_spans.dedup_by(|span, previous| {
-                        if previous.baseline == span.baseline && previous.x + previous.advance == span.x {
-                            previous.advance += span.advance;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if let Some(lines) = &decoration_lines {
-                        let mut lines_under = libgfx_rust::path::Path::new();
-                        let mut over = libgfx_rust::path::Path::new();
-                        for span in &run_spans {
-                            lines.add_lines_under_text(span, &mut lines_under);
-                            lines.add_lines_over_text(span, &mut over);
-                        }
-                        paint_parts.add_decoration_lines(after_child, lines_under);
-                        lines_over = Some(over);
+                        })
+                        .collect()
+                } else {
+                    vec![SvgTextRunSpan {
+                        x: text_offset.x,
+                        advance: shaped.advance,
+                        baseline: text_offset.y,
+                        ascent: font_ascent,
+                        font_size,
+                    }]
+                };
+                run_spans.dedup_by(|span, previous| {
+                    if previous.baseline == span.baseline && previous.x + previous.advance == span.x {
+                        previous.advance += span.advance;
+                        true
+                    } else {
+                        false
                     }
-                    spans.extend(run_spans);
+                });
+                let mut lines_under = libgfx_rust::path::Path::new();
+                let mut lines_over = libgfx_rust::path::Path::new();
+                if let Some(lines) = &decoration_lines {
+                    for span in &run_spans {
+                        lines.add_lines_under_text(span, &mut lines_under);
+                        lines.add_lines_over_text(span, &mut lines_over);
+                    }
                 }
+                spans.extend(run_spans);
+                paint_parts.add_decoration_lines(after_child, lines_under);
                 for run in shaped.runs {
                     if !run.font.is_emoji_font() {
                         paint_parts.add_glyphs(after_child, vec![run]);
@@ -2980,27 +2828,19 @@ impl<'pass> SvgFormattingContext<'pass> {
                         },
                     );
                 }
-                if let Some(lines_over) = lines_over {
-                    paint_parts.add_decoration_lines(after_child, lines_over);
-                }
+                paint_parts.add_decoration_lines(after_child, lines_over);
 
                 contents.glyph_cells.unite(shaped.glyph_cells);
                 let first_own_cell = contents.character_cells.len();
                 self.append_svg_run_dom_cells(child, shaped.character_cells, &mut contents.character_cells);
-                if let Some(own) = &mut contents.own_character_cells {
-                    own.extend_from_slice(&contents.character_cells[first_own_cell..]);
-                }
+                contents
+                    .own_character_cells
+                    .extend_from_slice(&contents.character_cells[first_own_cell..]);
             } else if matches!(kind, NodeKind::SVGTextBox | NodeKind::SVGTextPathBox) {
                 // <text> and <tspan> elements can contain more text elements, whose glyph cells count toward this
                 // box too.
-                if contents.own_character_cells.is_none() {
-                    contents.own_character_cells = Some(contents.character_cells.clone());
-                }
                 self.last_text_subtree_spans.clear();
-                let was_inside_text_box = self.inside_text_box;
-                self.inside_text_box = true;
-                let (child_geometry, _) = self.layout_graphics_element(run, child);
-                self.inside_text_box = was_inside_text_box;
+                let child_geometry = self.layout_graphics_element(run, child, self.svg_attributes(child));
                 contents
                     .children_bounding_box
                     .unite(float_rect_to_css_pixels(child_geometry.stroke_bounding_box));
@@ -3077,7 +2917,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             span.x *= glyph_scale / parent_scale;
             span.advance *= glyph_scale / parent_scale;
         }
-        if is_text_element {
+        if attributes.is_text_element {
             self.text_length_adjustments.borrow_mut().clear();
             self.text_chunks.borrow_mut().clear();
             self.first_text_runs.borrow_mut().clear();
@@ -3207,13 +3047,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                     return;
                 }
                 if found_first && let Some(first) = self.first_rendered_svg_text_node(element) {
-                    let position = self
-                        .text_positions
-                        .borrow()
-                        .get(&first)
-                        .and_then(|values| values.first())
-                        .copied()
-                        .unwrap_or_default();
+                    let position = self.text_positions.borrow()[&first][0];
                     measurement.advance += position.dx.unwrap_or(0.0);
                 }
                 found_first = true;
@@ -3236,7 +3070,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 if !cell.starts_typographic_character {
                     continue;
                 }
-                let position = positions.get(index).copied().unwrap_or_default();
+                let position = positions[index];
                 // NB: The 'textLength' adjustment happens before an 'x' or a 'y' starts a new chunk, so every 'dx' but
                 //     the first character's is part of the length, at the start of a chunk too.
                 if found_first {
@@ -3325,7 +3159,8 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut character_cells = Vec::new();
         // NB: Each text content element inside the <textPath> paints its own text, in its own style.
         let mut runs_of_elements: Vec<(Node, Vec<libgfx_rust::path::GlyphRun>)> = Vec::new();
-        let mut cells_of_elements: FastMap<Node, Vec<FfiSvgTextCharacterCell>> = FastMap::default();
+        let mut cells_of_elements: std::collections::HashMap<Node, Vec<FfiSvgTextCharacterCell>> =
+            std::collections::HashMap::new();
         let mut advance = 0.0f32;
         // https://svgwg.org/svg2-draft/text.html#TextLayoutPath
         // Align the glyph vertically relative to the midpoint-on-the-path based on property alignment-baseline and any
@@ -3358,8 +3193,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             let (positions, trailing_shift) = self.svg_text_character_positions(node, &shaped.character_cells);
             let mut shift = FfiFloatPoint::default();
             let mut shifts = Vec::with_capacity(shaped.character_cells.len());
-            for (index, cell) in shaped.character_cells.iter_mut().enumerate() {
-                let position = positions.get(index).copied().unwrap_or_default();
+            for (position, cell) in positions.iter().zip(&mut shaped.character_cells) {
                 if cell.starts_typographic_character {
                     if let Some(x) = position.x {
                         shift.x = x - cell.x;
@@ -3467,10 +3301,11 @@ impl<'pass> SvgFormattingContext<'pass> {
             return None;
         }
         let style = arena.style_node_style(shape)?;
-        let points = arena.style_node_svg_points(shape);
         // SAFETY: The record the element published is retained for the pass.
         let style = StyleValues::new(unsafe { style.view() });
-        let path = self.shape_geometry().path(attributes, style, points.as_deref());
+        let path = self
+            .shape_geometry()
+            .path(attributes, style, || arena.style_node_svg_points(shape));
         // https://svgwg.org/svg2-draft/text.html#TextPathElementHrefAttribute
         // The 'transform' attribute on the referenced 'path element' element or basic shape element represents a
         // supplemental transformation relative to the current user coordinate system for the current 'text' element,
@@ -3521,32 +3356,12 @@ impl<'pass> SvgFormattingContext<'pass> {
         self.run.pass.arena().svg_attribute_facts(node)
     }
 
-    fn svg_facts_with(&self, node: Node, attributes: &FfiSvgAttributeFacts) -> SvgElementFacts {
-        let data = self.run.pass.node_data(node);
-        let mut facts = SvgElementFacts {
-            is_document_element: node_facts::has_flag(data, NodeFlag::IsDocumentElement),
-            document_is_decoded_svg: self.run.pass.arena().document_is_decoded_svg(),
-            ..Default::default()
-        };
-        // Everything below is a graphics element's business; a <mask> or <clipPath> box answers
-        // the defaults.
-        if attributes.is_graphics_element {
-            facts.additional_element_transform = self.svg_additional_element_transform_with(node, attributes);
-            facts.visible_stroke_width = self.visible_stroke_width(node);
-        }
-        facts
-    }
-
     // https://svgwg.org/svg2-draft/struct.html#UseElement
     // The x and y properties define an additional transformation (translate(x,y), where x and y
     // represent the computed value of the corresponding property) to be applied to the 'use'
     // element, after any transformations specified with other properties.
-    fn svg_additional_element_transform_with(
-        &self,
-        node: Node,
-        attributes: &FfiSvgAttributeFacts,
-    ) -> FfiAffineTransform {
-        if !attributes.is_use_element {
+    fn svg_additional_element_transform(&self, node: Node, attributes: &FfiSvgAttributeFacts) -> FfiAffineTransform {
+        if !attributes.is_graphics_element || !attributes.is_use_element {
             return FfiAffineTransform::default();
         }
         let style = self.style(node);
@@ -3561,11 +3376,6 @@ impl<'pass> SvgFormattingContext<'pass> {
     // NB: CSS geometry-effect metadata relies on this reading only stroke color and width.
     //     If SVG bounds begin accounting for caps, joins, miter limits, or stroke opacity,
     //     mark those properties as affecting layout geometry as well.
-    fn visible_stroke_width(&self, node: Node) -> f32 {
-        self.visible_stroke_width_in(self.style(node))
-    }
-
-    /// The stroke width the bounding box of a path in the given style has to grow by, as visible_stroke_width() says.
     fn visible_stroke_width_in(&self, style: StyleValues<'_>) -> f32 {
         let svg = style.inherited_svg();
         let stroke_is_visible = crate::css::svg_paint::svg_paint_color(&svg.stroke, style.current_color())
@@ -3587,27 +3397,15 @@ impl<'pass> SvgFormattingContext<'pass> {
         StyleValues::for_node(&self.run.pass, node)
     }
 
-    /// Cells for `node`, a box this context lays out in them.
-    fn cells_of_svg_box(&self, node: Node) -> Cell<used_values::RootInputCells> {
-        // SVG descendants deliberately carry no percentage basis.
-        // SVG layout resolves percentages against the SVG viewport, not a CSS containing
-        // block, so boxes inside the SVG subtree carry no percentage basis.
-        Cell::new(used_values::cells_before_sizing(
-            &self.run.pass,
-            node,
-            ContainingBlockConstraints::default(),
-        ))
-    }
-
     fn set_svg_viewport_transform(&self, node: Node, transform: FfiAffineTransform) {
         self.update_svg_payload_of(node, |svg| svg.facts.viewport_transform = Some(transform));
     }
 
-    fn commit_svg_element_facts(&self, node: Node, facts: SvgElementFacts, attributes: &FfiSvgAttributeFacts) {
+    fn commit_svg_element_facts(&self, node: Node, attributes: &FfiSvgAttributeFacts) {
+        let transform = self.svg_additional_element_transform(node, attributes);
         self.update_svg_payload_of(node, |svg| {
             let svg = &mut svg.facts;
-            svg.additional_element_transform =
-                (!facts.additional_element_transform.is_identity()).then_some(facts.additional_element_transform);
+            svg.additional_element_transform = (!transform.is_identity()).then_some(transform);
             svg.resource_content_units_are_object_bounding_box =
                 attributes.content_units == SVG_UNITS_OBJECT_BOUNDING_BOX;
             svg.author_path_length = attributes.has_path_length.then_some(attributes.path_length);
@@ -3683,7 +3481,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             return FfiAffineTransform::default();
         }
         let style = self.style(node);
-        let additional_transform = self.svg_additional_element_transform_with(node, attributes);
+        let additional_transform = self.svg_additional_element_transform(node, attributes);
         if style.transform().resolved_transforms.length == 0 && additional_transform.is_identity() {
             return FfiAffineTransform::default();
         }
@@ -3752,22 +3550,19 @@ impl<'pass> SvgFormattingContext<'pass> {
         );
     }
 
-    /// Gives the box laid out in `cells` a content size that is definite in both axes.
-    fn set_definite_content_size(cells: &Cell<used_values::RootInputCells>, width: CssPixels, height: CssPixels) {
+    /// SVG resolves both dimensions against its own viewport or the geometry of its contents.
+    /// No preferred size or constraint from CSS box sizing survives that calculation.
+    fn cells_for_svg_size(width: CssPixels, height: CssPixels) -> Cell<used_values::RootInputCells> {
+        let mut cells = used_values::RootInputCells::default();
         cells.set_content_inline_size(width);
         cells.set_content_block_size(height);
-        cells.update_cells(|cells| cells.has_definite_block_size = true);
+        cells.has_definite_block_size = true;
+        Cell::new(cells)
     }
 
-    fn set_content_rect(
-        &self,
-        node: Node,
-        cells: &Cell<used_values::RootInputCells>,
-        rect: SvgCssPixelRect,
-        object_bounding_box: FloatRect,
-    ) -> SvgGeometry {
-        Self::set_definite_content_size(cells, rect.width, rect.height);
-        self.place_child(node, cells, rect.x, rect.y, object_bounding_box)
+    fn set_content_rect(&self, node: Node, rect: SvgCssPixelRect, object_bounding_box: FloatRect) -> SvgGeometry {
+        let cells = Self::cells_for_svg_size(rect.width, rect.height);
+        self.place_child(node, &cells, rect.x, rect.y, object_bounding_box)
     }
 
     fn first_child_of_kind(&self, node: Node, kind: NodeKind) -> Option<Node> {
@@ -3787,26 +3582,8 @@ impl<'pass> SvgFormattingContext<'pass> {
         // NOTE: SVG doesn't have a "formatting context" in the spec, but this is the most
         //       obvious way to drive SVG layout in our engine at the moment.
         let kind = self.node_kind(self.run.box_);
-        let (
-            facts,
-            is_fit_to_view_box,
-            has_active_view_box,
-            raw_active_view_box,
-            preserve_aspect_ratio_align,
-            preserve_aspect_ratio_meet_or_slice,
-        ) = {
-            let attributes = self.svg_attributes(self.run.box_);
-            let facts = self.svg_facts_with(self.run.box_, attributes);
-            self.commit_svg_element_facts(self.run.box_, facts, attributes);
-            (
-                facts,
-                attributes.is_fit_to_view_box,
-                attributes.has_active_view_box,
-                attributes.active_view_box,
-                attributes.preserve_aspect_ratio_align,
-                attributes.preserve_aspect_ratio_meet_or_slice,
-            )
-        };
+        let attributes = self.svg_attributes(self.run.box_);
+        self.commit_svg_element_facts(self.run.box_, attributes);
 
         // NOTE: We consider all SVG root elements to have definite size in both axes.
         //       I'm not sure if this is good or bad, but our viewport transform logic depends on it.
@@ -3821,7 +3598,10 @@ impl<'pass> SvgFormattingContext<'pass> {
 
         // An embedded SVG viewport's outer size does not depend on its descendants. Measuring it
         // only needs the root sizing above; shapes, text, and foreignObject content wait for layout.
-        if self.run.fragments.is_none() && kind == NodeKind::SVGSVGBox && !facts.is_document_element {
+        if self.run.fragments.is_none()
+            && kind == NodeKind::SVGSVGBox
+            && !node_facts::has_flag(self.run.pass.node_data(self.run.box_), NodeFlag::IsDocumentElement)
+        {
             return;
         }
 
@@ -3831,10 +3611,10 @@ impl<'pass> SvgFormattingContext<'pass> {
         // pattern's used size is its tile size, so the same computation maps its viewBox onto the
         // tile.
         let box_establishes_viewport = kind == NodeKind::SVGSVGBox
-            || (kind_is_svg_graphics_box(kind) && is_fit_to_view_box)
-            || (kind == NodeKind::SVGPatternBox && is_fit_to_view_box);
+            || (kind_is_svg_graphics_box(kind) && attributes.is_fit_to_view_box)
+            || (kind == NodeKind::SVGPatternBox && attributes.is_fit_to_view_box);
 
-        let mut active_view_box = has_active_view_box.then_some(raw_active_view_box);
+        let mut active_view_box = attributes.has_active_view_box.then_some(attributes.active_view_box);
         // https://svgwg.org/svg2-draft/coords.html#ViewBoxAttribute
         if let Some(view_box) = active_view_box {
             if view_box.width < 0.0 || view_box.height < 0.0 {
@@ -3855,8 +3635,8 @@ impl<'pass> SvgFormattingContext<'pass> {
             // The initial value for preserveAspectRatio is xMidYMid meet.
             let viewport_transform = active_view_box.map_or_else(FfiAffineTransform::default, |view_box| {
                 view_box_transform(
-                    preserve_aspect_ratio_align,
-                    preserve_aspect_ratio_meet_or_slice,
+                    attributes.preserve_aspect_ratio_align,
+                    attributes.preserve_aspect_ratio_meet_or_slice,
                     view_box,
                     (cells.content_inline_size(), cells.content_block_size()),
                 )
@@ -3902,7 +3682,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut children_bounding_box = FloatRect::default();
         for child in self.run.pass.children(self.run.box_) {
             if NodeFacts::new(&self.run.pass, child).is_box()
-                && let Some((geometry, _)) = self.layout_svg_element(run, child)
+                && let Some(geometry) = self.layout_svg_element(run, child)
                 && !node_facts::kind_is_svg_resource_box(self.node_kind(child))
             {
                 children_bounding_box = children_bounding_box.united(
@@ -3930,14 +3710,14 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
     }
 
-    /// Lays out and places `child`, returning its geometry and whether its committed fragment subtree
-    /// can be reused directly when the enclosing SVG viewport does not change.
-    fn layout_svg_element(&mut self, run: &FormattingContextRun<'pass>, child: Node) -> Option<(SvgGeometry, bool)> {
+    /// Lays out and places `child`, and returns its geometry, if it laid it out.
+    fn layout_svg_element(&mut self, run: &FormattingContextRun<'pass>, child: Node) -> Option<SvgGeometry> {
         let kind = self.node_kind(child);
-        if self.svg_attributes(child).is_fit_to_view_box {
-            return Some((self.layout_nested_viewport(run, child), false));
+        let attributes = self.svg_attributes(child);
+        if attributes.is_fit_to_view_box {
+            return Some(self.layout_nested_viewport(run, child));
         } else if kind == NodeKind::SVGForeignObjectBox {
-            // SVG descendants carry no percentage basis, as `cells_of_svg_box` explains.
+            // The SVG viewport supplies the percentage basis for the foreign object.
             let mut child_cells =
                 used_values::cells_before_sizing(&self.run.pass, child, ContainingBlockConstraints::default());
             let style = self.style(child);
@@ -3989,9 +3769,9 @@ impl<'pass> SvgFormattingContext<'pass> {
                 self.layout_mask_or_clip(run, clip, rect);
             }
             // NB: The foreign object's fragment arrives from its own run, so its geometry goes to its parent alone.
-            return Some((self.geometry_of(child, rect, rect), false));
+            return Some(self.geometry_of(child, rect, rect));
         } else if kind_is_svg_graphics_box(kind) {
-            return Some(self.layout_graphics_element(run, child));
+            return Some(self.layout_graphics_element(run, child, attributes));
         }
         None
     }
@@ -3999,7 +3779,6 @@ impl<'pass> SvgFormattingContext<'pass> {
     fn layout_nested_viewport(&mut self, run: &FormattingContextRun<'pass>, viewport: Node) -> SvgGeometry {
         // Layout for a nested SVG viewport.
         // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport.
-        let viewport_cells = self.cells_of_svg_box(viewport);
         let style = self.style(viewport);
         let nested_viewport_x = nearest_px_of(style.x(), self.viewport_width);
         let nested_viewport_y = nearest_px_of(style.y(), self.viewport_height);
@@ -4016,7 +3795,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             nearest_px_of_size(style.height(), self.viewport_height)
         };
 
-        Self::set_definite_content_size(&viewport_cells, nested_viewport_width, nested_viewport_height);
+        let viewport_cells = Self::cells_for_svg_size(nested_viewport_width, nested_viewport_height);
 
         let mut nested_context = Self::new_nested(
             run,
@@ -4039,180 +3818,144 @@ impl<'pass> SvgFormattingContext<'pass> {
         )
     }
 
-    fn layout_graphics_element(&mut self, run: &FormattingContextRun<'pass>, graphics_box: Node) -> (SvgGeometry, bool) {
-        let graphics_box_cells = self.cells_of_svg_box(graphics_box);
-        if let Some(geometry) = self.place_unchanged_committed_shape(graphics_box, &graphics_box_cells) {
-            return (geometry, true);
+    fn layout_graphics_element(
+        &mut self,
+        run: &FormattingContextRun<'pass>,
+        graphics_box: Node,
+        attributes: &FfiSvgAttributeFacts,
+    ) -> SvgGeometry {
+        if let Some(geometry) = self.place_unchanged_committed_shape(graphics_box, attributes) {
+            return geometry;
         }
+        self.commit_svg_element_facts(graphics_box, attributes);
         let kind = self.node_kind(graphics_box);
-        let facts = {
-            let attributes = self.svg_attributes(graphics_box);
-            let facts = self.svg_facts_with(graphics_box, attributes);
-            self.commit_svg_element_facts(graphics_box, facts, attributes);
-            // NB: A mask box laid out as a group is the mask of the resource box it is a child of, whose object bounding
-            //     box is the viewport that box gives its content.
-            if kind == NodeKind::SVGMaskBox {
-                self.commit_resource_facts_for_target(graphics_box, attributes, self.viewport_user_rect);
-            }
-            facts
-        };
+        // NB: A mask box laid out as a group is the mask of the resource box it is a child of, whose object bounding
+        //     box is the viewport that box gives its content.
+        if kind == NodeKind::SVGMaskBox {
+            self.commit_resource_facts_for_target(graphics_box, attributes, self.viewport_user_rect);
+        }
 
         // https://svgwg.org/svg2-draft/struct.html#GroupsOverview
         // container element
         // An element which can have graphics elements and other container elements as child elements.
         // Specifically: ‘a’, ‘clipPath’, ‘defs’, ‘g’, ‘marker’, ‘mask’, ‘pattern’, ‘svg’, ‘switch’ and ‘symbol’.
-        let (geometry, may_have_resource_children, reusable) = if kind_is_svg_container_element(kind) {
+        let geometry = if kind_is_svg_container_element(kind) {
             // https://svgwg.org/svg2-draft/struct.html#Groups
             // 5.2. Grouping: the ‘g’ element
             // The ‘g’ element is a container element for grouping together related graphics elements.
-            self.layout_container_element(run, graphics_box, &graphics_box_cells)
+            self.layout_container_element(run, graphics_box)
         } else if kind == NodeKind::SVGImageBox {
-            (
-                self.layout_image_element(graphics_box, &graphics_box_cells),
-                !self.first_child(graphics_box).is_invalid(),
-                false,
-            )
+            self.layout_image_element(graphics_box)
         } else {
             // Assume this is a path-like element.
-            let (geometry, reusable) = self.layout_path_like_element(run, graphics_box, &graphics_box_cells, facts);
-            (geometry, !self.first_child(graphics_box).is_invalid(), reusable)
+            self.layout_path_like_element(run, graphics_box, attributes)
         };
 
-        if may_have_resource_children {
-            let mut first_mask = None;
-            let mut first_clip = None;
-            let mut patterns: smallvec::SmallVec<[Node; 4]> = smallvec::SmallVec::new();
-            for child in self.run.pass.children(graphics_box) {
-                match self.node_kind(child) {
-                    NodeKind::SVGMaskBox if first_mask.is_none() => first_mask = Some(child),
-                    NodeKind::SVGClipBox if first_clip.is_none() => first_clip = Some(child),
-                    NodeKind::SVGPatternBox => patterns.push(child),
-                    _ => {}
-                }
-            }
-            if let Some(mask) = first_mask {
+        if !self.first_child(graphics_box).is_invalid() {
+            if let Some(mask) = self.first_child_of_kind(graphics_box, NodeKind::SVGMaskBox) {
                 self.layout_mask_or_clip(run, mask, geometry.object_bounding_box);
             }
-            if let Some(clip) = first_clip {
+            if let Some(clip) = self.first_child_of_kind(graphics_box, NodeKind::SVGClipBox) {
                 self.layout_mask_or_clip(run, clip, geometry.object_bounding_box);
             }
-            for pattern in patterns {
-                self.layout_mask_or_clip(run, pattern, geometry.object_bounding_box);
-            }
-        }
-        (geometry, reusable)
-    }
-
-    /// Whether `root`, a standalone `<text>` element, and all of its nested `<tspan>` descendants
-    /// consist solely of text nodes and `SVGTextBox` elements whose length/position attributes
-    /// resolve purely against the enclosing SVG viewport and their own styles.
-    fn svg_text_subtree_is_local_to_viewport_and_element(&self, root: Node) -> bool {
-        let attributes = self.svg_attributes(root);
-        if !attributes.is_text_element {
-            return false;
-        }
-        let mut stack: smallvec::SmallVec<[Node; 8]> = smallvec::SmallVec::new();
-        stack.push(root);
-        while let Some(node) = stack.pop() {
-            let attrs = self.svg_attributes(node);
-            if !svg_length_is_local_to_viewport_and_element(attrs.text_length) {
-                return false;
-            }
-            if let Some(positions) = self.run.pass.arena().svg_text_positions(node)
-                && positions.iter().any(|pos| {
-                    !svg_length_is_local_to_viewport_and_element(pos.x)
-                        || !svg_length_is_local_to_viewport_and_element(pos.y)
-                        || !svg_length_is_local_to_viewport_and_element(pos.dx)
-                        || !svg_length_is_local_to_viewport_and_element(pos.dy)
-                })
-            {
-                return false;
-            }
-            for child in self.run.pass.children(node) {
-                let child_kind = self.node_kind(child);
-                if node_facts::kind_is_text(child_kind) {
-                    continue;
+            for child in self.run.pass.children(graphics_box) {
+                if self.node_kind(child) == NodeKind::SVGPatternBox {
+                    self.layout_mask_or_clip(run, child, geometry.object_bounding_box);
                 }
-                if child_kind == NodeKind::SVGTextBox {
-                    stack.push(child);
-                    continue;
-                }
-                return false;
             }
         }
-        true
+        geometry
     }
 
-    /// Collects the committed fragment links of all descendant boxes below `root` in post-order
-    /// (the exact order `layout_container_element` and `layout_svg_text_box_contents` place them
-    /// into the enclosing SVG run's flat child list). Returns `false` if any descendant box lacks
-    /// a current committed fragment link.
-    fn collect_committed_svg_descendants_post_order(
-        &self,
-        root: Node,
-        out: &mut smallvec::SmallVec<[(Node, fragment_tree::FragmentLink); 16]>,
-    ) -> bool {
-        for child in self.run.pass.children(root) {
-            if !NodeFacts::new(&self.run.pass, child).is_box() {
-                continue;
+    /// Whether an SVG length resolves from nothing but the element's own font and the viewport.
+    fn is_local_svg_length(value: FfiSvgLengthValue) -> bool {
+        match value.kind {
+            SVG_LENGTH_KIND_NONE | SVG_LENGTH_KIND_NUMBER | SVG_LENGTH_KIND_PERCENTAGE => true,
+            SVG_LENGTH_KIND_LENGTH => {
+                crate::css::style_compute::length_unit_is_absolute_or_local_font_relative(value.unit)
             }
-            if !self.collect_committed_svg_descendants_post_order(child, out) {
-                return false;
-            }
-            let Some(link) = self
-                .run
-                .pass
-                .arena()
-                .with_current_committed_fragment_link(child, |link| link.clone())
-            else {
-                return false;
-            };
-            out.push((child, link));
+            _ => false,
         }
-        true
     }
 
-    /// Places a shape, standalone `<text>` subtree, or `<g>` container subtree with the fragment
-    /// it last committed, where laying it out again would produce that exact fragment subtree:
-    /// nothing in the subtree was marked for layout since that commit, it marked itself reusable in
-    /// the same viewport, and it resolves only against the viewport it was committed in and its own
-    /// style/attributes.
-    fn place_unchanged_committed_shape(
-        &self,
-        shape: Node,
-        cells: &Cell<used_values::RootInputCells>,
-    ) -> Option<SvgGeometry> {
-        if !self.viewport_is_committed_viewport || self.inside_text_box {
+    /// Reuse a geometry box or a whole text element when it still resolves against the same
+    /// viewport. A tspan shares its cursor and text anchoring with the other runs of the text
+    /// element, so it can never be reused independently.
+    fn place_unchanged_committed_shape(&self, shape: Node, attributes: &FfiSvgAttributeFacts) -> Option<SvgGeometry> {
+        if !self.viewport_is_committed_viewport {
             return None;
         }
         let kind = self.node_kind(shape);
-        if !matches!(
-            kind,
-            NodeKind::SVGGeometryBox | NodeKind::SVGTextBox | NodeKind::SVGGraphicsBox
-        ) {
+        match kind {
+            NodeKind::SVGGeometryBox if self.first_child(shape).is_invalid() => {}
+            NodeKind::SVGTextBox if attributes.is_text_element => {}
+            _ => return None,
+        }
+        let fragments = self.run.fragments.as_ref()?;
+        let (geometry, link) = self.unchanged_shape_link(shape)?;
+        if kind == NodeKind::SVGTextBox {
+            // SVG text boxes are placed in their viewport, so their links are siblings in
+            // the fragment tree. Validate them all before attaching any, in layout order.
+            let mut descendants = Vec::new();
+            self.collect_unchanged_text_links(shape, link.placement().containing_block, &mut descendants)?;
+            for descendant in descendants {
+                fragments.attach_link_of_reused_box(&self.run.pass, descendant);
+            }
+        }
+        fragments.attach_link_of_reused_box(&self.run.pass, link);
+        Some(geometry)
+    }
+
+    fn collect_unchanged_text_links(
+        &self,
+        node: Node,
+        containing_block: Node,
+        descendants: &mut Vec<fragment_tree::PendingLink>,
+    ) -> Option<()> {
+        if !Self::is_local_svg_length(self.svg_attributes(node).text_length)
+            || self.text_on_path_glyphs.borrow().contains_key(&node)
+        {
             return None;
         }
-        if kind == NodeKind::SVGTextBox && self.text_on_path_glyphs.borrow().contains_key(&shape) {
+        if let Some(positions) = self.run.pass.arena().svg_text_positions(node)
+            && !positions.iter().all(|position| {
+                Self::is_local_svg_length(position.x)
+                    && Self::is_local_svg_length(position.y)
+                    && Self::is_local_svg_length(position.dx)
+                    && Self::is_local_svg_length(position.dy)
+            })
+        {
             return None;
         }
-        self.run.fragments.as_ref()?;
-        // A committed fragment stops being current when anything in its subtree marks a box for layout or edits a text child.
-        let link = self
-            .run
-            .pass
+        for child in self.run.pass.children(node) {
+            let kind = self.node_kind(child);
+            if node_facts::kind_is_text(kind) {
+                continue;
+            }
+            if kind != NodeKind::SVGTextBox {
+                return None;
+            }
+            let (_, link) = self.unchanged_shape_link(child)?;
+            if link.placement().containing_block != containing_block {
+                return None;
+            }
+            self.collect_unchanged_text_links(child, containing_block, descendants)?;
+            descendants.push(link);
+        }
+        Some(())
+    }
+
+    fn unchanged_shape_link(&self, shape: Node) -> Option<(SvgGeometry, fragment_tree::PendingLink)> {
+        let fragments = self.run.fragments.as_ref()?;
+        let pass = &self.run.pass;
+        // A committed fragment stops being current when something marks its box for layout.
+        let link = pass
             .arena()
             .with_current_committed_fragment_link(shape, |link| link.clone())?;
-        let fragment = link.fragment.clone();
-        let committed_svg = fragment.svg()?;
-        if !committed_svg.subtree_is_reusable_in_same_viewport {
-            return None;
-        }
-        let committed_offset = link.offset_in_frame(
-            self.run.pass.frame,
-            fragment_tree::committed_content_size_of(&self.run.pass, link.placement.containing_block),
-        );
-        // The transform and the viewport are what the element's geometry takes from outside its own boxes.
-        let committed_geometry = committed_svg.geometry;
+        let svg = link.fragment.svg()?;
+        svg.path.as_ref()?;
+        // The transform and the viewport are what the shape's geometry takes from outside its own boxes.
+        let committed_geometry = svg.geometry;
         let geometry = self.geometry_of(
             shape,
             committed_geometry.object_bounding_box,
@@ -4221,56 +3964,37 @@ impl<'pass> SvgFormattingContext<'pass> {
         if geometry != committed_geometry {
             return None;
         }
-        // SVG boxes in this viewport are placed directly into the enclosing SVG run's flat fragment
-        // list (children before their parent). Re-emit committed descendant fragments in post-order
-        // so `Commit::clear_lost_links` keeps them and `Commit::is_unchanged` skips them in O(1).
-        let mut descendants: smallvec::SmallVec<[(Node, fragment_tree::FragmentLink); 16]> = smallvec::SmallVec::new();
-        if kind != NodeKind::SVGGeometryBox
-            && !self.collect_committed_svg_descendants_post_order(shape, &mut descendants)
+        // Reattach the link without rebuilding sizing cells unless placement also has to
+        // register an anchor or an abspos container.
+        let facts = NodeFacts::new(pass, shape);
+        if facts.is_anchor_candidate()
+            || node_facts::has_flag(facts.data(), NodeFlag::EstablishesAbsolutePositionContainingBlock)
+            || node_facts::has_flag(facts.data(), NodeFlag::EstablishesFixedPositionContainingBlock)
+            || fragments.any_pending_abspos_contained_by(shape)
+            || self.run.in_flow_containing_block(shape) != link.placement.containing_block
         {
             return None;
         }
-        for (descendant, descendant_link) in descendants {
-            let descendant_offset = descendant_link.offset_in_frame(
-                self.run.pass.frame,
-                fragment_tree::committed_content_size_of(&self.run.pass, descendant_link.placement.containing_block),
-            );
-            let descendant_cells = self.cells_of_svg_box(descendant);
-            descendant_cells.update_cells(|cells| {
-                cells.take_box_metrics_of_committed_link(&descendant_link, self.run.pass.frame);
-                cells.has_definite_block_size = true;
-            });
-            self.place_laid_out_child(
-                descendant,
-                formatting_context::PlacedChild::laid_out_here(descendant_cells.get(), None, &self.run),
-                descendant_offset.x,
-                descendant_offset.y,
-                Some(fragment_tree::RunRootFragment::propagating_nothing(
-                    descendant_link.fragment,
-                )),
-            );
-        }
-        cells.update_cells(|cells| {
-            cells.take_box_metrics_of_committed_link(&link, self.run.pass.frame);
-            cells.has_definite_block_size = true;
-        });
-        self.place_laid_out_child(
-            shape,
-            formatting_context::PlacedChild::laid_out_here(cells.get(), None, &self.run),
-            committed_offset.x,
-            committed_offset.y,
-            Some(fragment_tree::RunRootFragment::propagating_nothing(fragment)),
-        );
-        Some(geometry)
+        let offset = if pass.frame.is_physical() {
+            link.offset
+        } else {
+            link.offset_in_frame(
+                pass.frame,
+                fragment_tree::committed_content_size_of(pass, link.placement.containing_block),
+            )
+        };
+        Some((
+            geometry,
+            fragment_tree::PendingLink::new(link.fragment, offset, pass.frame, link.placement),
+        ))
     }
 
     fn layout_path_like_element(
         &mut self,
         run: &FormattingContextRun<'pass>,
         graphics_box: Node,
-        cells: &Cell<used_values::RootInputCells>,
-        facts: SvgElementFacts,
-    ) -> (SvgGeometry, bool) {
+        attributes: &FfiSvgAttributeFacts,
+    ) -> SvgGeometry {
         // A shape's geometry is its own attributes and computed style against the viewport, and
         // text is its own character data shaped with its own font cascade, so the pass draws both.
         let kind = self.node_kind(graphics_box);
@@ -4278,7 +4002,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut text_children_bounding_box = SvgCssPixelRect::default();
         let mut own_character_cells = None;
         let (committed_path, glyph_cells, character_cells) = match kind {
-            NodeKind::SVGGeometryBox => (self.svg_geometry_committed_path(graphics_box), None, None),
+            NodeKind::SVGGeometryBox => (self.svg_geometry_committed_path(graphics_box, attributes), None, None),
             NodeKind::SVGTextBox if self.text_on_path_glyphs.borrow().contains_key(&graphics_box) => {
                 let (path, cells) = self
                     .text_on_path_glyphs
@@ -4296,7 +4020,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 let contents = self.layout_svg_text_box_contents(run, graphics_box);
                 text_segments = contents.segments;
                 text_children_bounding_box = contents.children_bounding_box;
-                own_character_cells = contents.own_character_cells.map(std::sync::Arc::new);
+                own_character_cells = Some(std::sync::Arc::new(contents.own_character_cells));
                 (
                     std::sync::Arc::new(contents.path),
                     Some(contents.glyph_cells),
@@ -4333,42 +4057,28 @@ impl<'pass> SvgFormattingContext<'pass> {
         if let Some(glyph_cells) = glyph_cells {
             bounding_box.unite(glyph_cells);
         }
-        if !is_text_content_box {
+        if !is_text_content_box && attributes.is_graphics_element {
             // Stroke increases the path's size by stroke_width/2 per side.
-            let stroke_width = CssPixels::nearest_value_for_f32(facts.visible_stroke_width);
+            let stroke_width = CssPixels::nearest_value_for_f32(self.visible_stroke_width_in(self.style(graphics_box)));
             bounding_box.inflate(stroke_width, stroke_width);
         }
 
         bounding_box.unite(text_children_bounding_box);
 
         let character_cells = character_cells.map(std::sync::Arc::new);
-        if kind == NodeKind::SVGTextBox && own_character_cells.is_none() {
-            own_character_cells = character_cells.clone();
-        }
         self.last_text_subtree_cells = character_cells.clone();
-        let subtree_is_reusable_in_same_viewport = match kind {
-            NodeKind::SVGGeometryBox => self.first_child(graphics_box).is_invalid(),
-            NodeKind::SVGTextBox => {
-                !self.inside_text_box && self.svg_text_subtree_is_local_to_viewport_and_element(graphics_box)
-            }
-            _ => false,
-        };
         self.update_svg_payload_of(graphics_box, |svg| {
             svg.path = Some(committed_path);
             svg.text_segments = text_segments.map(std::sync::Arc::new);
             svg.text_character_cells = character_cells;
             svg.text_own_character_cells = own_character_cells;
-            svg.subtree_is_reusable_in_same_viewport = subtree_is_reusable_in_same_viewport;
         });
         let object_bounding_box = if is_text_content_box {
             bounding_box.to_float_rect()
         } else {
             path_bounding_box
         };
-        (
-            self.set_content_rect(graphics_box, cells, bounding_box, object_bounding_box),
-            subtree_is_reusable_in_same_viewport,
-        )
+        self.set_content_rect(graphics_box, bounding_box, object_bounding_box)
     }
 
     /// Lays out the text content elements inside a <textPath>, or inside one of those, each with the glyphs its own text
@@ -4390,10 +4100,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 .borrow_mut()
                 .entry(child)
                 .or_insert_with(|| (libgfx_rust::path::Path::new(), Vec::new()));
-            let was_inside_text_box = self.inside_text_box;
-            self.inside_text_box = true;
-            let (geometry, _) = self.layout_graphics_element(run, child);
-            self.inside_text_box = was_inside_text_box;
+            let geometry = self.layout_graphics_element(run, child, self.svg_attributes(child));
             bounding_box.unite(float_rect_to_css_pixels(geometry.stroke_bounding_box));
         }
         bounding_box
@@ -4443,9 +4150,9 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
     }
 
-    fn layout_image_element(&self, image_box: Node, cells: &Cell<used_values::RootInputCells>) -> SvgGeometry {
+    fn layout_image_element(&self, image_box: Node) -> SvgGeometry {
         let bounding_box = self.svg_image_bounding_box(image_box);
-        self.set_content_rect(image_box, cells, bounding_box, bounding_box.to_float_rect())
+        self.set_content_rect(image_box, bounding_box, bounding_box.to_float_rect())
     }
 
     /// Lays out `resource`, a mask, clip or pattern of an element whose object bounding box is `target_bounding_box`.
@@ -4456,42 +4163,38 @@ impl<'pass> SvgFormattingContext<'pass> {
         target_bounding_box: FloatRect,
     ) {
         let kind = self.node_kind(resource);
+        let attributes = self.svg_attributes(resource);
         assert!(node_facts::kind_is_svg_resource_box(kind));
         // FIXME: Somehow limit <clipPath> contents to: shape elements, <text>, and <use>.
-        let resource_cells = self.cells_of_svg_box(resource);
-        let (width, height) = {
-            let attributes = self.svg_attributes(resource);
-            let facts = self.svg_facts_with(resource, attributes);
-            self.commit_svg_element_facts(resource, facts, attributes);
-            self.commit_resource_facts_for_target(resource, attributes, target_bounding_box);
+        self.commit_svg_element_facts(resource, attributes);
+        self.commit_resource_facts_for_target(resource, attributes, target_bounding_box);
 
-            if kind == NodeKind::SVGPatternBox && attributes.has_active_view_box {
-                if attributes.pattern_units == SVG_UNITS_USER_SPACE_ON_USE {
-                    (
-                        CssPixels::nearest_value_for_f32(
-                            attributes
-                                .pattern_width
-                                .resolve_relative_to(self.viewport_width.to_float()),
-                        ),
-                        CssPixels::nearest_value_for_f32(
-                            attributes
-                                .pattern_height
-                                .resolve_relative_to(self.viewport_height.to_float()),
-                        ),
-                    )
-                } else {
-                    let parent = self.parent(resource);
-                    assert!(!parent.is_invalid());
-                    (
-                        CssPixels::nearest_value_for_f32(attributes.pattern_width.value * target_bounding_box.width),
-                        CssPixels::nearest_value_for_f32(attributes.pattern_height.value * target_bounding_box.height),
-                    )
-                }
+        let (width, height) = if kind == NodeKind::SVGPatternBox && attributes.has_active_view_box {
+            if attributes.pattern_units == SVG_UNITS_USER_SPACE_ON_USE {
+                (
+                    CssPixels::nearest_value_for_f32(
+                        attributes
+                            .pattern_width
+                            .resolve_relative_to(self.viewport_width.to_float()),
+                    ),
+                    CssPixels::nearest_value_for_f32(
+                        attributes
+                            .pattern_height
+                            .resolve_relative_to(self.viewport_height.to_float()),
+                    ),
+                )
             } else {
-                (self.viewport_width, self.viewport_height)
+                let parent = self.parent(resource);
+                assert!(!parent.is_invalid());
+                (
+                    CssPixels::nearest_value_for_f32(attributes.pattern_width.value * target_bounding_box.width),
+                    CssPixels::nearest_value_for_f32(attributes.pattern_height.value * target_bounding_box.height),
+                )
             }
+        } else {
+            (self.viewport_width, self.viewport_height)
         };
-        Self::set_definite_content_size(&resource_cells, width, height);
+        let resource_cells = Self::cells_for_svg_size(width, height);
         // Resource content lays out in its own user space; objectBoundingBox content scaling is a
         // paint-time transform in the resource's nested visual context tree.
         let mut nested_context = Self::new_nested(
@@ -4517,27 +4220,17 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
     }
 
-    fn layout_container_element(
-        &mut self,
-        run: &FormattingContextRun<'pass>,
-        container: Node,
-        cells: &Cell<used_values::RootInputCells>,
-    ) -> (SvgGeometry, bool, bool) {
+    fn layout_container_element(&mut self, run: &FormattingContextRun<'pass>, container: Node) -> SvgGeometry {
         let mut object_bounding_box = None;
         let mut stroke_bounding_box = None;
-        let mut has_resource_child = false;
-        let mut all_children_reusable = true;
         for child in self.run.pass.children(container) {
             // Masks/clips/patterns do not change the bounding box of their parents.
-            if node_facts::kind_is_svg_resource_box(self.node_kind(child)) {
-                has_resource_child = true;
-                continue;
-            }
-            if NodeFacts::new(&self.run.pass, child).is_box() {
-                let (child_geometry, child_reusable) = self
+            if NodeFacts::new(&self.run.pass, child).is_box()
+                && !node_facts::kind_is_svg_resource_box(self.node_kind(child))
+            {
+                let child_geometry = self
                     .layout_svg_element(run, child)
                     .expect("a box below an SVG container element is laid out");
-                all_children_reusable &= child_reusable;
                 // The container's bounding boxes include descendants' transforms; children lay out
                 // untransformed, so each child's boxes map through the child's own transform here.
                 let local_transform = libgfx_rust::AffineTransform::from(child_geometry.local_transform);
@@ -4552,22 +4245,10 @@ impl<'pass> SvgFormattingContext<'pass> {
                 ));
             }
         }
-        let container_reusable =
-            self.node_kind(container) == NodeKind::SVGGraphicsBox && !has_resource_child && all_children_reusable;
-        if container_reusable {
-            self.update_svg_payload_of(container, |svg| {
-                svg.subtree_is_reusable_in_same_viewport = true;
-            });
-        }
-        (
-            self.set_content_rect(
-                container,
-                cells,
-                float_rect_to_css_pixels(stroke_bounding_box.unwrap_or_default()),
-                object_bounding_box.unwrap_or_default(),
-            ),
-            has_resource_child,
-            container_reusable,
+        self.set_content_rect(
+            container,
+            float_rect_to_css_pixels(stroke_bounding_box.unwrap_or_default()),
+            object_bounding_box.unwrap_or_default(),
         )
     }
 }
@@ -4643,16 +4324,6 @@ fn document_element_style<'pass>(pass: &LayoutPass<'pass>, node: Node) -> Option
         ancestor = data.parent.get();
     }
     None
-}
-
-/// Whether an SVG length attribute resolves solely against the enclosing SVG viewport, absolute units, or the
-/// element's own font metrics (so it cannot change without either changing the viewport or invalidating the element).
-fn svg_length_is_local_to_viewport_and_element(value: FfiSvgLengthValue) -> bool {
-    match value.kind {
-        SVG_LENGTH_KIND_NONE | SVG_LENGTH_KIND_NUMBER | SVG_LENGTH_KIND_PERCENTAGE => true,
-        SVG_LENGTH_KIND_LENGTH => crate::css::style_compute::length_unit_is_local_to_element(value.unit),
-        _ => false,
-    }
 }
 
 /// The pixels an absolute or relative `<length>` an SVG element's attribute gives resolves to.

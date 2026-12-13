@@ -516,7 +516,8 @@ impl RetainedState {
                         }
                         continue;
                     }
-                    let record_damage = self.pseudo_element_record_damage(node, kind, old_pseudo, new_pseudo, new, false)
+                    let record_damage = self
+                        .pseudo_element_record_damage(node, kind, old_pseudo, new_pseudo, new, false)
                         | bridge::FfiStyleInvalidationField::EngineComputed as u32;
                     // Below an element that was display:none, the main thread holds no record the pseudo-element moves
                     // from.

@@ -9,22 +9,46 @@
 //! hold it as their wrappable, so that the C++ bindings of EventTarget and Event run on it, and its wrappers are the
 //! object's.
 
+use crate::bindings::world::on_main_thread;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{FunctionObject, Gc, Realm, Trace, Value, Vm};
+use libweb_rust::dom::bindings::{
+    self as dom_bindings, EventBoolean, EventCell, EventState, EventSteps, InputType, OnMainThreadByContract,
+    UserInputEventType,
+};
+use libweb_rust::dom::event_handlers;
+use libweb_rust::dom::event_target::EventTargetCell;
+use libweb_rust::dom::node::NodeCell;
 
-use crate::bindings::CallContext;
-use crate::bindings::callback::CallbackInterface;
+use crate::bindings::callback::{CallbackInterface, event_handler_value};
 use crate::bindings::conversions::{CppInterface, window_proxy_cell};
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{Interface, InterfaceCell, Ref, Wrappable, cell_from_abi, cell_into_abi};
-use crate::dom::event_handlers::{UncompiledEventHandler, event_handler_idl_attribute_value};
-use crate::webidl::callback_type::web_bindings_create_callback_with_context;
+use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
+use crate::bindings::world::BrandedCallContext;
+use crate::dom::event_handlers::{event_handler_idl_attribute_value, other_world_of_running_script};
+
+/// Where the owner of a RustEvent and of a RustUIEvent is in the event's cell, as offsets in bytes, which C++ lays out.
+#[repr(C)]
+struct RustEventOwnerLayout {
+    /// The RustEventOwner of a RustEvent.
+    event_owner: usize,
+    /// The RustEventOwner of a RustUIEvent.
+    ui_event_owner: usize,
+    /// The function that answers the which attribute of the owner of a RustUIEvent, or null.
+    ui_event_which: usize,
+    /// The InterfaceName of the owner, a u16, in a RustEventOwner.
+    owner_interface_name: usize,
+    /// The owner, a pointer to its cell, in a RustEventOwner.
+    owner_cell: usize,
+}
 
 unsafe extern "C" {
+    static web_bindings_rust_event_owner_layout: RustEventOwnerLayout;
     fn web_bindings_create_event_target() -> *mut c_void;
     fn web_bindings_set_event_target_owner(
         event_target: *mut c_void,
@@ -38,12 +62,6 @@ unsafe extern "C" {
     );
     fn web_bindings_has_event_listener(event_target: *mut c_void, r#type: ak::Span<'_, u8>) -> bool;
     fn web_bindings_has_event_listeners(event_target: *mut c_void) -> bool;
-    fn web_bindings_event_handler_attribute(
-        event_target: *mut c_void,
-        name: ak::Span<'_, u8>,
-        uncompiled_handler: *mut UncompiledEventHandler,
-    ) -> *mut c_void;
-    fn web_bindings_set_event_handler_attribute(event_target: *mut c_void, name: ak::Span<'_, u8>, value: *mut c_void);
     fn web_bindings_add_event_listener_without_options(
         event_target: *mut c_void,
         r#type: ak::Span<'_, u8>,
@@ -68,13 +86,20 @@ unsafe extern "C" {
         composed: bool,
         time_stamp: f64,
     ) -> *mut c_void;
+    fn web_bindings_create_user_input_event(
+        target: &NodeCell,
+        r#type: UserInputEventType,
+        input_type: InputType,
+        input_type_name: *mut usize,
+        is_input_method_composing: *mut bool,
+        is_activation_triggering_input_event: bool,
+    ) -> *mut c_void;
     fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
     fn web_bindings_set_has_pending_activity(
         settings_object: *mut c_void,
         event_target: *mut c_void,
         has_pending_activity: bool,
     );
-    fn web_bindings_set_event_owner(event: *mut c_void, interface_name: u16, owner: *mut c_void);
     fn web_bindings_create_rust_ui_event(
         r#type: usize,
         bubbles: bool,
@@ -85,31 +110,13 @@ unsafe extern "C" {
         kind: UIEventKind,
         time_stamp: f64,
     ) -> *mut c_void;
-    fn web_bindings_set_ui_event_owner(
-        event: *mut c_void,
-        interface_name: u16,
-        owner: *mut c_void,
-        which: Option<unsafe extern "C" fn(owner: &InterfaceCell) -> u32>,
-    );
     fn web_bindings_ui_event_set_view(event: *mut c_void, view: *mut c_void);
     fn web_bindings_ui_event_set_view_and_detail(event: *mut c_void, view: *mut c_void, detail: i32);
-    fn web_bindings_event_set_target(event: *mut c_void, target: *mut c_void);
-    fn web_bindings_event_related_target(event: *mut c_void) -> *mut c_void;
-    fn web_bindings_event_set_related_target(event: *mut c_void, related_target: *mut c_void);
-    fn web_bindings_event_set_is_trusted(event: *mut c_void, is_trusted: bool);
     pub(crate) fn web_bindings_dispatch_event(target: *mut c_void, event: *mut c_void) -> bool;
-    fn web_bindings_event_stop_immediate_propagation(event: *mut c_void);
     fn web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(
         target: *mut c_void,
         event: *mut c_void,
     ) -> bool;
-    fn web_bindings_event_canceled(event: *mut c_void) -> bool;
-    fn web_bindings_event_set_canceled(event: *mut c_void);
-    fn web_bindings_event_dispatched(event: *mut c_void) -> bool;
-    fn web_bindings_event_type(event: *mut c_void) -> usize;
-    fn web_bindings_event_is_trusted(event: *mut c_void) -> bool;
-    fn web_bindings_event_time_stamp(event: *mut c_void) -> f64;
-    fn web_bindings_event_cancelable(event: *mut c_void) -> bool;
     fn web_bindings_initialize_event(event: *mut c_void, r#type: usize, bubbles: bool, cancelable: bool);
     fn web_bindings_event_retarget_against_current_target(event: *mut c_void, object: *mut c_void) -> *mut c_void;
 }
@@ -120,6 +127,21 @@ pub(crate) fn current_high_resolution_time(realm: Gc<Realm>) -> f64 {
     // SAFETY: The realm and its global object are live.
     unsafe {
         web_high_resolution_time_current_high_resolution_time(relevant_settings_object(realm.global_object()).as_ptr())
+    }
+}
+
+/// The current high resolution time of the relevant global object of the node document of `node`, which is the time
+/// stamp of an event that the user agent creates for it. https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
+///
+/// # Safety
+///
+/// `node` must be a live node.
+pub(crate) unsafe fn current_high_resolution_time_of_node_document(node: *mut c_void) -> f64 {
+    // SAFETY: The caller guarantees the node is live, and LibWeb returns a live settings object.
+    unsafe {
+        web_high_resolution_time_current_high_resolution_time(web_bindings_relevant_settings_object_of_node_document(
+            node,
+        ))
     }
 }
 
@@ -215,19 +237,16 @@ impl CppEventTarget {
 
     /// Adds an event listener for the event type whose callback is the function, with no options,
     /// https://dom.spec.whatwg.org/#add-an-event-listener
-    pub(crate) fn add_event_listener(&self, cx: &CallContext, event_type: &str, callback: Gc<FunctionObject>) {
+    pub(crate) fn add_event_listener(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        event_type: &str,
+        callback: Gc<FunctionObject>,
+    ) {
         let settings_object = settings_object_of_realm(cx.vm(), cx.realm());
         // NB: The IDL callback interface type value of the function, with the settings object of the realm as its
         //     callback context.
-        // SAFETY: The function and the settings object are live, and LibWeb returns a live callback, which the cell
-        //         keeps alive while the listener is added.
-        let callback = unsafe {
-            CppCell::from_raw(web_bindings_create_callback_with_context(
-                callback.as_ptr().cast(),
-                settings_object.as_ptr(),
-                false,
-            ))
-        };
+        let callback = CallbackInterface::create(cx.vm(), callback.upcast(), &settings_object);
         // SAFETY: The EventTarget and the callback are live, and the type is lent for the call.
         unsafe {
             web_bindings_add_event_listener_without_options(
@@ -356,23 +375,67 @@ impl CppEvent {
     }
 
     pub(crate) fn set_owner<T: Interface>(&self, owner: Ref<T>) {
-        // SAFETY: The event and the owner are live, and the owner keeps the event alive.
-        unsafe { web_bindings_set_event_owner(self.as_ptr(), T::INTERFACE_NAME, cell_into_abi(owner)) };
+        // SAFETY: The event is a live RustEvent, which create_for_owner() made, and the owner keeps it alive.
+        unsafe { self.write_owner(web_bindings_rust_event_owner_layout.event_owner, owner) };
+    }
+
+    /// Writes `owner` as the owner of this event, a RustEvent or a RustUIEvent whose RustEventOwner is `owner_offset`
+    /// bytes into its cell, in place, as the event's set_owner() did in C++.
+    ///
+    /// # Safety
+    ///
+    /// The event must be a live RustEvent or RustUIEvent, as `owner_offset` says, which has no owner yet.
+    unsafe fn write_owner<T: Interface>(&self, owner_offset: usize, owner: Ref<T>) {
+        // SAFETY: Guaranteed by the caller, and C++ lays out the owner at these offsets, as an InterfaceName and a
+        //         GC::Ptr to the owner's cell.
+        unsafe {
+            let layout = &web_bindings_rust_event_owner_layout;
+            let event_owner = self.as_ptr().cast::<u8>().add(owner_offset);
+            let cell = event_owner.add(layout.owner_cell).cast::<*mut c_void>();
+            debug_assert!(cell.read().is_null(), "an event gets its owner once");
+            event_owner
+                .add(layout.owner_interface_name)
+                .cast::<u16>()
+                .write(T::INTERFACE_NAME);
+            cell.write(cell_into_abi(owner));
+        }
     }
 
     /// The related target of the event, an EventTarget that the event keeps alive.
     pub(crate) fn related_target(&self) -> Option<NonNull<c_void>> {
-        // SAFETY: The event is live.
-        NonNull::new(unsafe { web_bindings_event_related_target(self.as_ptr()) })
+        dom_bindings::event_related_target(self.on_main_thread(), self.event_cell()).map(NonNull::cast)
+    }
+
+    /// Sets the related target of the event to the EventTarget whose cell starts at `related_target`, or to null.
+    ///
+    /// # Safety
+    ///
+    /// `related_target` must be null or the start of a live EventTarget.
+    pub(crate) unsafe fn set_related_target_raw(&self, related_target: *mut c_void) {
+        // SAFETY: The event is live, the caller passes null or a live EventTarget, and the bindings run on the main
+        //         thread.
+        unsafe {
+            dom_bindings::set_event_related_target(
+                self.on_main_thread(),
+                self.event_cell(),
+                related_target.cast::<EventTargetCell>().as_ref(),
+            );
+        }
     }
 
     /// Sets the related target of the event, which must be an EventTarget.
     pub(crate) fn set_related_target(&self, related_target: Option<CppInterface>) {
-        // SAFETY: The event and the related target are live.
+        // NB: An object that is no EventTarget sets the related target to null.
+        let related_target = related_target.map(CppInterface::cell_ptr).filter(|cell| {
+            // SAFETY: The object is live.
+            unsafe { dom_bindings::wrappable_is_event_target(*cell) }
+        });
+        // SAFETY: The event and the related target are live, and the bindings run on the main thread.
         unsafe {
-            web_bindings_event_set_related_target(
-                self.as_ptr(),
-                related_target.map_or(core::ptr::null_mut(), |target| target.cell().as_ptr()),
+            dom_bindings::set_event_related_target(
+                self.on_main_thread(),
+                self.event_cell(),
+                related_target.map(|cell| cell.cast::<EventTargetCell>().as_ref()),
             );
         }
     }
@@ -389,15 +452,77 @@ impl CppEvent {
         detail: i32,
         kind: UIEventKind,
     ) -> Self {
-        let time_stamp = current_high_resolution_time(realm);
-        // SAFETY: The view is live, the type is lent for the call, and LibWeb returns a live event.
+        // SAFETY: The view is null or the WindowProxy of a live WindowProxy object.
+        unsafe {
+            Self::create_ui_event_for_owner_at(
+                current_high_resolution_time(realm),
+                r#type,
+                bubbles,
+                cancelable,
+                composed,
+                view.map_or(core::ptr::null_mut(), window_proxy_cell),
+                detail,
+                kind,
+            )
+        }
+    }
+
+    /// A new trusted RustUIEvent of user input of the type, which bubbles, is cancelable unless it is an input event,
+    /// and is composed, and which is to be fired at `target`: one whose time stamp is the current high resolution time
+    /// of the relevant settings object of the target's node document, and whose view is the active WindowProxy of that
+    /// document's navigable, if it is a textInput event. For a beforeinput event, answers the raw word of the interned
+    /// name of the input type too, which lives as long as the process, and for an input event, whether an input method
+    /// is composing in the target's node document. Runs the activation notification steps for the target's node
+    /// document if the event is an activation triggering input event, as they run before it is dispatched.
+    /// https://html.spec.whatwg.org/multipage/interaction.html#user-activation-processing-model
+    pub(crate) fn create_user_input_event(
+        target: &NodeCell,
+        r#type: UserInputEventType,
+        input_type: InputType,
+        is_activation_triggering_input_event: bool,
+    ) -> (Self, usize, bool) {
+        let mut input_type_name = 0;
+        let mut is_input_method_composing = false;
+        // SAFETY: The target is live, and LibWeb returns a live event.
+        let event = Self(unsafe {
+            CppCell::from_raw(web_bindings_create_user_input_event(
+                target,
+                r#type,
+                input_type,
+                &raw mut input_type_name,
+                &raw mut is_input_method_composing,
+                is_activation_triggering_input_event,
+            ))
+        });
+        (event, input_type_name, is_input_method_composing)
+    }
+
+    /// A new RustUIEvent whose time stamp is `time_stamp` and whose view is the WindowProxy `view`, or none if it is
+    /// null, for an object of an interface that inherits from UIEvent to own.
+    ///
+    /// # Safety
+    ///
+    /// `view` must be null or a live WindowProxy.
+    #[allow(clippy::too_many_arguments, reason = "the members of a UIEventInit")]
+    pub(crate) unsafe fn create_ui_event_for_owner_at(
+        time_stamp: f64,
+        r#type: &Utf16String,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        view: *mut c_void,
+        detail: i32,
+        kind: UIEventKind,
+    ) -> Self {
+        // SAFETY: The caller guarantees the view is null or a live WindowProxy, the type is lent for the call, and LibWeb
+        //         returns a live event.
         Self(unsafe {
             CppCell::from_raw(web_bindings_create_rust_ui_event(
                 r#type.raw_identity(),
                 bubbles,
                 cancelable,
                 composed,
-                view.map_or(core::ptr::null_mut(), window_proxy_cell),
+                view,
                 detail,
                 kind,
                 time_stamp,
@@ -414,8 +539,17 @@ impl CppEvent {
         owner: Ref<T>,
         which: Option<unsafe extern "C" fn(owner: &InterfaceCell) -> u32>,
     ) {
-        // SAFETY: The RustUIEvent and its owner are live.
-        unsafe { web_bindings_set_ui_event_owner(self.as_ptr(), T::INTERFACE_NAME, cell_into_abi(owner), which) };
+        // SAFETY: The event is a live RustUIEvent without an owner, as the caller guarantees, which keeps the function
+        //         that answers its which attribute as a nullable function pointer at that offset.
+        unsafe {
+            let layout = &web_bindings_rust_event_owner_layout;
+            self.write_owner(layout.ui_event_owner, owner);
+            self.as_ptr()
+                .cast::<u8>()
+                .add(layout.ui_event_which)
+                .cast::<Option<unsafe extern "C" fn(owner: &InterfaceCell) -> u32>>()
+                .write(which);
+        }
     }
 
     /// Sets the view of the UIEvent.
@@ -452,42 +586,68 @@ impl CppEvent {
     ///
     /// `target` must be a live EventTarget or null.
     pub(crate) unsafe fn set_target(&self, target: *mut c_void) {
-        // SAFETY: The event is live, and the caller passes a live EventTarget or null.
-        unsafe { web_bindings_event_set_target(self.as_ptr(), target) };
+        // SAFETY: The caller passes a live EventTarget or null.
+        let target = unsafe { target.cast::<EventTargetCell>().as_ref() };
+        dom_bindings::set_event_target(self.on_main_thread(), self.event_cell(), target);
     }
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 
+    /// The proof that the bindings of the event run on the main thread.
+    fn on_main_thread(&self) -> OnMainThreadByContract {
+        // SAFETY: The bindings run on the main thread.
+        unsafe { OnMainThreadByContract::new() }
+    }
+
+    fn event_cell(&self) -> &EventCell {
+        // SAFETY: The cell is a live DOM::Event, which the reference keeps alive.
+        unsafe { &*self.as_ptr().cast::<EventCell>() }
+    }
+
+    /// Makes the event one that is dispatched only to the listeners of one wrapper world, which the object that owns it
+    /// knows, see crate::dom::event_listener_invocation.
+    pub(crate) fn set_for_one_world(&self) {
+        dom_bindings::set_event_state(self.on_main_thread(), self.event_cell(), EventState::ForOneWorld);
+    }
+
     /// https://dom.spec.whatwg.org/#dom-event-istrusted
     pub(crate) fn set_is_trusted(&self, is_trusted: bool) {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_set_is_trusted(self.as_ptr(), is_trusted) };
+        dom_bindings::set_event_state(
+            self.on_main_thread(),
+            self.event_cell(),
+            EventState::IsTrusted(is_trusted),
+        );
+    }
+
+    /// https://dom.spec.whatwg.org/#initialized-flag
+    pub(crate) fn set_initialized(&self, initialized: bool) {
+        dom_bindings::set_event_state(
+            self.on_main_thread(),
+            self.event_cell(),
+            EventState::Initialized(initialized),
+        );
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-type
     pub(crate) fn r#type(&self) -> Utf16String {
-        // SAFETY: The event is live, and LibWeb lends its type, which this copies.
-        unsafe { Utf16FlyString::from_raw_borrowed(web_bindings_event_type(self.as_ptr())) }.into()
+        dom_bindings::event_type(self.on_main_thread(), self.event_cell()).into()
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-istrusted
     pub(crate) fn is_trusted(&self) -> bool {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_is_trusted(self.as_ptr()) }
+        dom_bindings::event_boolean(self.on_main_thread(), self.event_cell(), EventBoolean::IsTrusted)
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-timestamp
     pub(crate) fn time_stamp(&self) -> f64 {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_time_stamp(self.as_ptr()) }
+        dom_bindings::event_time_stamp(self.on_main_thread(), self.event_cell())
     }
 
     /// https://dom.spec.whatwg.org/#dom-event-cancelable
     pub(crate) fn cancelable(&self) -> bool {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_cancelable(self.as_ptr()) }
+        dom_bindings::event_boolean(self.on_main_thread(), self.event_cell(), EventBoolean::Cancelable)
     }
 
     /// The result of retargeting the object, an EventTarget, against the event's currentTarget,
@@ -504,26 +664,26 @@ impl CppEvent {
 
     /// Sets the event's stop propagation flag and stop immediate propagation flag.
     pub(crate) fn stop_immediate_propagation(&self) {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_stop_immediate_propagation(self.as_ptr()) };
+        dom_bindings::run_event_steps(
+            self.on_main_thread(),
+            self.event_cell(),
+            EventSteps::StopImmediatePropagation,
+        );
     }
 
     /// https://dom.spec.whatwg.org/#canceled-flag
     pub(crate) fn canceled(&self) -> bool {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_canceled(self.as_ptr()) }
+        dom_bindings::event_boolean(self.on_main_thread(), self.event_cell(), EventBoolean::DefaultPrevented)
     }
 
     /// Sets the canceled flag, https://dom.spec.whatwg.org/#canceled-flag
     pub(crate) fn set_canceled(&self) {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_set_canceled(self.as_ptr()) };
+        dom_bindings::set_event_state(self.on_main_thread(), self.event_cell(), EventState::Canceled);
     }
 
     /// https://dom.spec.whatwg.org/#dispatch-flag
     pub(crate) fn dispatched(&self) -> bool {
-        // SAFETY: The event is live.
-        unsafe { web_bindings_event_dispatched(self.as_ptr()) }
+        dom_bindings::event_boolean(self.on_main_thread(), self.event_cell(), EventBoolean::Dispatch)
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-initialize
@@ -541,30 +701,39 @@ fn event_target_of(object: &impl Wrappable) -> *mut c_void {
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+/// NB: Script of a wrapper world other than the main one gets the event handler of its own world, see
+///     dom::event_handlers.
 pub(crate) fn event_handler_attribute(vm: &Vm, object: &impl Wrappable, event_type: &str) -> Value {
-    let mut uncompiled_handler = UncompiledEventHandler::none();
-    // SAFETY: The EventTarget is live, the name is lent for the call, and the out parameter outlives it.
-    let callback = unsafe {
-        web_bindings_event_handler_attribute(
-            event_target_of(object),
-            ak::Span::new(event_type.as_bytes()),
-            &raw mut uncompiled_handler,
+    let name = Utf16FlyString::from_utf8(event_type);
+    // SAFETY: The EventTarget and the world are live, and the name is held for the call.
+    let value = unsafe {
+        event_handlers::event_handler_attribute(
+            on_main_thread(vm),
+            &*event_target_of(object).cast::<EventTargetCell>(),
+            name.raw_identity(),
+            event_handlers::EventHandlerOwner::Object,
+            other_world_of_running_script(vm),
         )
     };
-    event_handler_idl_attribute_value(vm, callback, &uncompiled_handler)
+    event_handler_idl_attribute_value(vm, value)
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-pub(crate) fn set_event_handler_attribute(object: &impl Wrappable, event_type: &str, value: Value) {
-    // NB: EventHandler is [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
-    let value = if value.is_object() {
-        value.as_object().as_ptr().cast()
-    } else {
-        core::ptr::null_mut()
-    };
-    // SAFETY: The EventTarget and the value are live, and the name is lent for the call.
+/// NB: Script of a wrapper world other than the main one sets the event handler of its own world, see
+///     dom::event_handlers.
+pub(crate) fn set_event_handler_attribute(vm: &Vm, object: &impl Wrappable, event_type: &str, value: Value) {
+    let value = NonNull::new(event_handler_value(vm, value));
+    let name = Utf16FlyString::from_utf8(event_type);
+    // SAFETY: The EventTarget, the world and the value are live, and the name is held for the call.
     unsafe {
-        web_bindings_set_event_handler_attribute(event_target_of(object), ak::Span::new(event_type.as_bytes()), value);
+        event_handlers::set_event_handler_attribute_of(
+            on_main_thread(vm),
+            &*event_target_of(object).cast::<EventTargetCell>(),
+            name.raw_identity(),
+            event_handlers::EventHandlerOwner::Object,
+            other_world_of_running_script(vm),
+            value,
+        );
     }
 }
 

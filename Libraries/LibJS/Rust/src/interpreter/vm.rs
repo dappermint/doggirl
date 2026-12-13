@@ -12,7 +12,6 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ak::waiter_list::AgentWaiter;
@@ -62,6 +61,7 @@ use crate::layout_forward::RawNativeFunctionPointer;
 use crate::lexical_path;
 use crate::runtime::abstract_operations::function_with_frame_as_this_environment;
 use crate::runtime::abstract_operations::get_this_environment;
+use crate::runtime::accessor::NativeAccessorRecords;
 use crate::runtime::agent::AgentRecord;
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
 use crate::runtime::big_int::SignedBigInteger;
@@ -72,7 +72,7 @@ use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment_coordinate::EnvironmentCoordinate;
 use crate::runtime::error::ErrorKind;
-use crate::runtime::error_data::StackFrameSyntax;
+use crate::runtime::error_data::{ErrorDataCell, StackFrameSyntax};
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_environment::FunctionEnvironment;
@@ -273,6 +273,11 @@ pub type PromiseRejectionCallback = fn(&Vm, Gc<Promise>);
 /// VM::on_unimplemented_property_access, which [[GetOwnProperty]] calls for a missing property that was defined with
 /// Object::define_unimplemented_property.
 pub type OnUnimplementedPropertyAccess = fn(&Vm, &Object, &PropertyKey);
+
+/// VM::host_realm_may_see_frames_of_realm: whether script of the first realm may see that code of the second realm
+/// runs, which decides the frames in the stacks of errors of the first realm, and whether its functions show a caller
+/// of the second realm. It is only asked about two different realms, and must not run JavaScript.
+pub type HostRealmMaySeeFramesOfRealm = fn(&Vm, Gc<Realm>, Gc<Realm>) -> bool;
 
 static STACK_FRAME_SYNTAX: AtomicU8 = AtomicU8::new(StackFrameSyntax::Indented as u8);
 static NATIVE_FUNCTION_SOURCE_SYNTAX: AtomicU8 = AtomicU8::new(NativeFunctionSourceSyntax::SingleLine as u8);
@@ -690,8 +695,6 @@ pub struct Vm {
     roots: RootSet,
 
     pub names: CommonPropertyNames,
-    /// What functions without parameter names share, since an empty Rc slice is an allocation of its own.
-    pub(crate) no_parameter_names: Rc<[Utf16FlyString]>,
     /// The fly strings of short ASCII strings that became property keys before they had storage, found by a hash of
     /// their characters. Every collection empties this cache, so that it keeps no fly string alive for long.
     characters_to_atom_cache: RefCell<Box<[CharactersToAtomCacheEntry; CHARACTERS_TO_ATOM_CACHE_SIZE]>>,
@@ -712,6 +715,7 @@ pub struct Vm {
     json_stringify_cache: JsonStringifyCache,
     empty_string: OnceCell<Gc<PrimitiveString>>,
     empty_realm: OnceCell<Gc<Realm>>,
+    error_data_cell_without_frames: OnceCell<Gc<ErrorDataCell>>,
     cached_strings: OnceCell<CachedStrings>,
     single_ascii_character_strings: OnceCell<[Gc<PrimitiveString>; SINGLE_ASCII_CHARACTER_STRING_COUNT]>,
     well_known_symbols: OnceCell<WellKnownSymbols>,
@@ -778,6 +782,11 @@ pub struct Vm {
     /// The properties defined with Object::define_intrinsic_accessor that have not been read yet, by the address of
     /// their object. The objects are weak: the sweep callback forgets the ones that die.
     intrinsic_accessors: RefCell<IntrinsicAccessorMap>,
+    /// What the native accessors of the VM make their functions from (see NativeAccessor).
+    native_accessor_records: NativeAccessorRecords,
+    /// The fly strings of the string literals that static_property_key() made keys of, by the address and length of
+    /// each literal.
+    static_property_names: RefCell<HashMap<(usize, usize), Utf16FlyString, foldhash::fast::RandomState>>,
     /// The debugger, which the head points to while it is attached.
     debugger: RefCell<Option<Box<Debugger>>>,
     /// The last exception thrown, and where. A thrown value that is not an Error carries no location of its own, and
@@ -787,6 +796,7 @@ pub struct Vm {
     /// forgets the ones that die.
     unimplemented_properties: RefCell<UnimplementedPropertyMap>,
     on_unimplemented_property_access: Cell<Option<OnUnimplementedPropertyAccess>>,
+    host_realm_may_see_frames_of_realm: Cell<Option<HostRealmMaySeeFramesOfRealm>>,
 
     options: VmOptions,
     embedder: Cell<Option<Embedder>>,
@@ -881,7 +891,6 @@ impl Vm {
             function_indexed_dictionaries: RefCell::default(),
             roots: RootSet::default(),
             names: CommonPropertyNames::new(),
-            no_parameter_names: Rc::from([]),
             string_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| StringToAtomCacheEntry::default()))),
             characters_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| {
                 CharactersToAtomCacheEntry::default()
@@ -913,6 +922,7 @@ impl Vm {
             json_stringify_cache: JsonStringifyCache::new(),
             empty_string: OnceCell::new(),
             empty_realm: OnceCell::new(),
+            error_data_cell_without_frames: OnceCell::new(),
             cached_strings: OnceCell::new(),
             single_ascii_character_strings: OnceCell::new(),
             well_known_symbols: OnceCell::new(),
@@ -960,10 +970,13 @@ impl Vm {
             module_execution_depth: Cell::new(0),
             module_async_evaluation_count: Cell::new(0),
             intrinsic_accessors: RefCell::new(HashMap::default()),
+            native_accessor_records: NativeAccessorRecords::default(),
+            static_property_names: RefCell::default(),
             debugger: RefCell::new(None),
             last_throw: RefCell::new(None),
             unimplemented_properties: RefCell::new(HashMap::default()),
             on_unimplemented_property_access: Cell::new(None),
+            host_realm_may_see_frames_of_realm: Cell::new(None),
             options,
             embedder: Cell::new(None),
             agent: Cell::new(AgentRecord::default()),
@@ -1015,6 +1028,9 @@ impl Vm {
         };
 
         let _ = self.empty_string.set(allocate_interned_string(""));
+        let _ = self
+            .error_data_cell_without_frames
+            .set(ErrorDataCell::without_frames(self));
 
         let _ = self
             .single_ascii_character_strings
@@ -1493,8 +1509,10 @@ impl Vm {
             saved_stack.type_error_realm_override.trace(visitor);
         }
         self.roots.trace(visitor);
+        self.native_accessor_records.trace(visitor);
         self.empty_string.trace(visitor);
         self.empty_realm.trace(visitor);
+        self.error_data_cell_without_frames.trace(visitor);
         self.single_ascii_character_strings.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
@@ -1640,6 +1658,26 @@ impl Vm {
         &self.intrinsic_accessors
     }
 
+    pub fn native_accessor_records(&self) -> &NativeAccessorRecords {
+        &self.native_accessor_records
+    }
+
+    /// The property key of the string literal `name`. The fly string of each literal is made once per VM and found by
+    /// the address of the literal after that, which takes no look at the characters.
+    ///
+    /// NB: Finding the string by the address and the length of `name` is sound, as a `&'static str` never goes away
+    ///     and never changes: an address and length that are found again hold the same characters. A literal with the
+    ///     characters of another at an address of its own only gets an entry of its own.
+    pub fn static_property_key(&self, name: &'static str) -> PropertyKey {
+        let name = self
+            .static_property_names
+            .borrow_mut()
+            .entry((name.as_ptr() as usize, name.len()))
+            .or_insert_with(|| Utf16FlyString::from_utf8(name))
+            .clone();
+        PropertyKey::from(name)
+    }
+
     pub fn unimplemented_properties(&self) -> &RefCell<UnimplementedPropertyMap> {
         &self.unimplemented_properties
     }
@@ -1650,6 +1688,69 @@ impl Vm {
 
     pub fn set_on_unimplemented_property_access(&self, callback: Option<OnUnimplementedPropertyAccess>) {
         self.on_unimplemented_property_access.set(callback);
+    }
+
+    /// Without the hook, script of every realm sees the frames of every other.
+    pub fn set_host_realm_may_see_frames_of_realm(&self, hook: Option<HostRealmMaySeeFramesOfRealm>) {
+        self.host_realm_may_see_frames_of_realm.set(hook);
+    }
+
+    /// Whether script of the observing realm may see the frames of the other realm.
+    pub fn realm_may_see_frames_of_realm(&self, observer: Gc<Realm>, frame_realm: Gc<Realm>) -> bool {
+        match self.host_realm_may_see_frames_of_realm.get() {
+            Some(hook) if observer != frame_realm => hook(self, observer, frame_realm),
+            _ => true,
+        }
+    }
+
+    fn realm_of_frame(frame: &StackFrame<'_>) -> Option<Gc<Realm>> {
+        // NB: The frame of a call that JIT code inlined has the context of its caller, so its realm is its function's.
+        match frame.function {
+            Some(function) if function.is_ecmascript_function_object() => Some(function.shape().realm()),
+            Some(function) => function.function_realm(),
+            None => frame.execution_context.realm(),
+        }
+    }
+
+    /// The realm of the innermost frame that runs code, a function or a script, or none if no frame does, as when the
+    /// host runs steps in an execution context of its own without script below. Unlike the current realm, this is not
+    /// the realm that the host entered for its steps.
+    ///
+    /// NB: While code runs, this is never none, as script of no realm may see every frame. A frame of code always has a
+    ///     realm; should one have none, the realm is that of the next frame of code that has one, or else the current
+    ///     realm. With no frame of code on the stack, the stack has no frames of script for anyone to see.
+    pub fn realm_of_running_code(&self) -> Option<Gc<Realm>> {
+        let mut realm = None;
+        let mut code_runs = false;
+        self.for_each_stack_frame_top_to_bottom(|frame| {
+            if frame.function.is_none() && frame.executable.is_none() {
+                return ControlFlow::Continue(());
+            }
+            code_runs = true;
+            realm = Self::realm_of_frame(&frame);
+            if realm.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if realm.is_none() && code_runs {
+            realm = self.current_realm();
+            assert!(realm.is_some(), "code runs in a realm");
+        }
+        realm
+    }
+
+    /// Whether script of the observing realm may see the frame. Within one realm, this costs one compare of realms.
+    #[inline]
+    pub fn realm_may_see_frame(&self, observer: Option<Gc<Realm>>, frame: &StackFrame<'_>) -> bool {
+        let Some(hook) = self.host_realm_may_see_frames_of_realm.get() else {
+            return true;
+        };
+        match (observer, Self::realm_of_frame(frame)) {
+            (Some(observer), Some(frame_realm)) if observer != frame_realm => hook(self, observer, frame_realm),
+            _ => true,
+        }
     }
 
     pub fn options(&self) -> VmOptions {
@@ -1894,7 +1995,6 @@ impl Vm {
                 cache_slot.set(None);
             }
         }
-        self.json_parse_cache.remove_dead_strings(sweep);
         for entry in self.string_to_atom_cache.borrow_mut().iter_mut() {
             if entry.string.is_some_and(is_dead) {
                 *entry = StringToAtomCacheEntry::default();
@@ -1927,6 +2027,7 @@ impl Vm {
                 unsafe { sweep.record_optional_slot(slot) };
             }
         }
+        self.json_parse_cache.remove_dead_strings(sweep);
         if self.characters_to_atom_cache_dirty.replace(false) {
             self.characters_to_atom_cache
                 .borrow_mut()
@@ -2410,6 +2511,14 @@ impl Vm {
 
     pub fn empty_string(&self) -> Gc<PrimitiveString> {
         *self.empty_string.get().expect("the VM allocates the empty string")
+    }
+
+    /// The error data cell with a stack of no frames that an error data cell gives a reader that may not see its frames
+    /// (see ErrorDataCell::error_data_for()).
+    pub(crate) fn error_data_cell_without_frames(&self) -> &ErrorDataCell {
+        self.error_data_cell_without_frames
+            .get()
+            .expect("the VM allocates the error data cell without frames")
     }
 
     /// A realm with no intrinsics, global object, global environment or host-defined data, which nothing can give it.

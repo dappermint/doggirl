@@ -14,12 +14,13 @@ use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Set, Trace
 
 use super::css_rule::wrap_cpp_cell;
 use super::highlight_registry::HighlightRegistry;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
-use crate::bindings::setlike::context_of_set;
+use crate::bindings::setlike::with_context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries, WritableSetlike};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// The enumeration HighlightType of CSS/Highlight.idl.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -35,7 +36,7 @@ fn range_of_value(value: Value) -> CppCell {
     unsafe { CppInterface::from_wrapper(value.as_object()) }.cell()
 }
 
-fn range_wrapper(cx: &CallContext, range: &CppCell) -> Value {
+fn range_wrapper(cx: &BrandedCallContext<'_>, range: &CppCell) -> Value {
     Value::from_object(wrap_cpp_cell(cx, range).wrapper())
 }
 
@@ -62,7 +63,7 @@ impl Wrappable for Highlight {}
 impl Highlight {
     // https://drafts.csswg.org/css-highlight-api-1/#dom-highlight-highlight
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         initial_ranges: MarkedVec<'_, CppInterface>,
     ) -> WebIdlResult<Ref<Self>> {
         // 1. Let highlight be the new Highlight object.
@@ -89,22 +90,22 @@ impl Highlight {
         Ok(highlight)
     }
 
-    pub(crate) fn priority(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn priority(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.priority.get())
     }
 
-    pub(crate) fn set_priority(&self, cx: &mut CallContext, priority: i32) -> WebIdlResult<()> {
+    pub(crate) fn set_priority(&self, cx: &BrandedCallContext<'_>, priority: i32) -> WebIdlResult<()> {
         if self.priority.replace(priority) != priority {
             self.invalidate_registries(cx.vm());
         }
         Ok(())
     }
 
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<HighlightType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<HighlightType> {
         Ok(self.highlight_type.get())
     }
 
-    pub(crate) fn set_type(&self, _: &mut CallContext, highlight_type: HighlightType) -> WebIdlResult<()> {
+    pub(crate) fn set_type(&self, _: &BrandedCallContext<'_>, highlight_type: HighlightType) -> WebIdlResult<()> {
         self.highlight_type.set(highlight_type);
         Ok(())
     }
@@ -159,7 +160,7 @@ impl Highlight {
         }
     }
 
-    fn add_range(&self, cx: &CallContext, range: CppCell) -> bool {
+    fn add_range(&self, cx: &BrandedCallContext<'_>, range: CppCell) -> bool {
         if !self.range_addresses.borrow_mut().insert(range.as_ptr() as usize) {
             return false;
         }
@@ -169,7 +170,7 @@ impl Highlight {
 }
 
 impl Setlike for Highlight {
-    fn set_entries(&self, cx: &CallContext) -> Gc<Set> {
+    fn set_entries(&self, cx: &BrandedCallContext<'_>) -> Gc<Set> {
         self.set_entries.get_or_create(cx, || {
             let set = Set::create(cx.vm(), cx.realm());
             for range in self.ranges(cx.vm()).values().iter() {
@@ -191,18 +192,18 @@ impl Setlike for Highlight {
 }
 
 impl WritableSetlike for Highlight {
-    fn set_add(&self, cx: &CallContext, value: Value) {
+    fn set_add(&self, cx: &BrandedCallContext<'_>, value: Value) {
         let range = range_of_value(value);
         if !self.add_range(cx, range.clone()) {
             return;
         }
         self.set_entries.for_each_live(cx.vm(), |set| {
-            set.set_add(cx.vm(), range_wrapper(&context_of_set(cx, set), &range));
+            set.set_add(cx.vm(), with_context_of_set(cx, set, |cx| range_wrapper(cx, &range)));
         });
         self.invalidate_registries(cx.vm());
     }
 
-    fn set_remove(&self, cx: &CallContext, value: Value) -> bool {
+    fn set_remove(&self, cx: &BrandedCallContext<'_>, value: Value) -> bool {
         let range = range_of_value(value);
         if !self.range_addresses.borrow_mut().remove(&(range.as_ptr() as usize)) {
             return false;
@@ -211,13 +212,13 @@ impl WritableSetlike for Highlight {
             .borrow_mut(cx.vm())
             .retain(|existing| existing.as_ptr() != range.as_ptr());
         self.set_entries.for_each_live(cx.vm(), |set| {
-            set.set_remove(cx.vm(), range_wrapper(&context_of_set(cx, set), &range));
+            set.set_remove(cx.vm(), with_context_of_set(cx, set, |cx| range_wrapper(cx, &range)));
         });
         self.invalidate_registries(cx.vm());
         true
     }
 
-    fn set_clear(&self, cx: &CallContext) {
+    fn set_clear(&self, cx: &BrandedCallContext<'_>) {
         let had_ranges = self.has_ranges();
         self.range_addresses.borrow_mut().clear();
         self.ranges.borrow_mut(cx.vm()).clear();

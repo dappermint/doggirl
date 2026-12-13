@@ -6,7 +6,6 @@
 
 //! Compiled bytecode together with everything needed to run it, as owned Rust values.
 
-use core::num::NonZeroU32;
 #[cfg(all(not(test), feature = "jit"))]
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
@@ -19,7 +18,6 @@ use libjs_abi::ClassElementKind;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::PropertyKeyTableIndex;
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -70,7 +68,7 @@ pub struct PendingSharedFunctionData {
 }
 
 // NB: Code has these bytes for every function it creates, until the code is linked for the last time.
-const _: () = assert!(size_of::<PendingSharedFunctionData>() == 64);
+const _: () = assert!(size_of::<PendingSharedFunctionData>() == 40);
 
 /// Metadata computed from scope analysis for a SharedFunctionInstanceData.
 #[derive(Clone)]
@@ -80,10 +78,8 @@ pub struct FunctionSfdMetadata {
     pub uses_this: bool,
     pub this_value_needs_environment_resolution: bool,
     pub function_environment_needed: bool,
-    /// Whether the code of the function can change the running lexical environment.
-    pub creates_environment: bool,
-    pub function_environment_bindings_count: usize,
-    pub var_environment_bindings_count: usize,
+    pub function_environment_bindings_count: u32,
+    pub var_environment_bindings_count: u32,
     pub might_need_arguments: bool,
     pub contains_eval: bool,
 }
@@ -123,14 +119,13 @@ pub struct PendingClassElement {
     pub is_private: bool,
     pub identifier: Option<Utf16String>,
     pub shared_function_data_index: Option<u32>,
-    pub has_initializer: bool,
     pub literal_value: Option<PendingLiteralValue>,
 }
 
 pub struct PendingClassBlueprint {
     pub name: Option<Utf16String>,
-    pub source_text_offset: usize,
-    pub source_text_length: usize,
+    pub source_text_offset: u32,
+    pub source_text_length: u32,
     pub constructor_sfd_index: u32,
     pub has_super_class: bool,
     pub has_name: bool,
@@ -158,7 +153,7 @@ impl PendingClassBlueprint {
 }
 
 /// How many inline cache and feedback slots of each kind the bytecode indexes into.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ExecutableCacheCounts {
     pub property_lookup: u32,
     pub global_variable: u32,
@@ -327,7 +322,8 @@ impl SharedJitLearning {
                         self.call_flags.resize(calls.len(), 0);
                         self.call_value.resize(calls.len(), 0);
                     }
-                    for ((dst_flags, dst_value), src) in self.call_flags.iter_mut().zip(&mut self.call_value).zip(calls) {
+                    for ((dst_flags, dst_value), src) in self.call_flags.iter_mut().zip(&mut self.call_value).zip(calls)
+                    {
                         *dst_flags |= src.flags.get() & SHARED_CALL_FLAGS_MASK;
                         *dst_value |= src.value.get();
                     }
@@ -413,11 +409,12 @@ pub struct ExecutableData {
     /// bit 1: `captured_binding_accesses` is known empty).
     jit_flags: AtomicU8,
     /// Cached bytecode instruction count shared across realms: bit 15 marks an exact count, bits 0..15 hold the
-    /// count saturated to `0x7fff` (0 means uncached). Fits in the 2-byte alignment padding before `length_identifier`.
+    /// count saturated to `0x7fff` (0 means uncached).
     cached_instruction_count: AtomicU16,
+    /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
+    /// the arguments of the frame, so that CreateRestParams creates no array.
+    pub rest_parameter_is_only_forwarded: bool,
     cache_slot_counts: CacheSlotCounts,
-    /// The index of the length in the property key table, plus one.
-    length_identifier: Option<NonZeroU32>,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
     pub variable_names: BlockSlice<ak::Utf16FlyString>,
@@ -534,7 +531,6 @@ impl ExecutableData {
         string_table: Box<[ak::Utf16FlyString]>,
         variable_names: BlockSlice<ak::Utf16FlyString>,
         local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-        length_identifier: Option<PropertyKeyTableIndex>,
         property_key_table: BlockSlice<crate::runtime::property_key::NonSymbolPropertyKey>,
         constants: BlockSlice<ConstantValue>,
         shared_function_data: BlockSlice<PendingSharedFunctionData>,
@@ -565,6 +561,7 @@ impl ExecutableData {
             is_strict,
             jit_flags: AtomicU8::new(0),
             cached_instruction_count: AtomicU16::new(0),
+            rest_parameter_is_only_forwarded: false,
             cache_slot_counts: CacheSlotCounts {
                 property_lookup: CacheSlotCounts::compact(cache_counts.property_lookup),
                 global_variable: CacheSlotCounts::compact(cache_counts.global_variable),
@@ -575,8 +572,6 @@ impl ExecutableData {
                 call_feedback: CacheSlotCounts::compact(cache_counts.call_feedback),
                 keyed_feedback: CacheSlotCounts::compact(cache_counts.keyed_feedback),
             },
-            length_identifier: length_identifier
-                .map(|index| NonZeroU32::new(index.0 + 1).expect("the index plus one is not zero")),
             identifier_table,
             variable_names,
             local_variable_metadata,
@@ -697,7 +692,10 @@ impl ExecutableData {
     }
 
     #[cfg(all(not(test), feature = "jit"))]
-    pub(crate) fn shared_builtin_exit_sites_for(&self, builtin_fingerprint: u64) -> Vec<(u32, libjs_jit::code::ExitKind)> {
+    pub(crate) fn shared_builtin_exit_sites_for(
+        &self,
+        builtin_fingerprint: u64,
+    ) -> Vec<(u32, libjs_jit::code::ExitKind)> {
         let Some(mutex) = self.shared_jit_learning() else {
             return Vec::new();
         };
@@ -881,11 +879,6 @@ impl ExecutableData {
             call_feedback: CacheSlotCounts::expand(counts.call_feedback),
             keyed_feedback: CacheSlotCounts::expand(counts.keyed_feedback),
         }
-    }
-
-    pub fn length_identifier(&self) -> Option<PropertyKeyTableIndex> {
-        self.length_identifier
-            .map(|index| PropertyKeyTableIndex(index.get() - 1))
     }
 
     /// Sorted by start offset, and not overlapping.

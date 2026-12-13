@@ -30,8 +30,9 @@ use crate::bindings::global_object::realm_window_associated_document;
 use crate::bindings::interface::{ConstructedCppObject, SecurityCheckType, perform_a_security_check};
 use crate::bindings::pending_exception::take_pending_exception;
 use crate::bindings::services::web_bindings_take_hook_exception;
+use crate::bindings::world::BrandedCallContext;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::webidl::promise::{SimpleExceptionType, simple_exception_value};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
@@ -153,7 +154,7 @@ pub(crate) fn to_dom_node(vm: &Vm, value: Value, class: NodeClassId, name: &str)
 /// The wrapper of the node in the wrapper world of the realm of the call context, which the first call for that world
 /// creates. Only a node without a wrapper in the main world, or one wrapped in another world, takes a call into C++.
 #[inline(always)]
-pub(crate) fn wrap_node(cx: &CallContext, node: DomNode) -> Gc<Object> {
+pub(crate) fn wrap_node(cx: &BrandedCallContext<'_>, node: DomNode) -> Gc<Object> {
     // SAFETY: A node is a live Bindings::Wrappable.
     unsafe { wrap_wrappable(cx, NonNull::from(node.cell()).cast()) }
 }
@@ -167,10 +168,8 @@ pub(crate) fn wrap_node_in_realm(realm: Gc<Realm>, node: &NodeCell) -> Gc<Object
 /// The HTMLCollection rooted at `this` with the filter `filter`, which `this` keeps, and so returns each time, as the
 /// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do.
 #[inline(always)]
-pub(crate) fn kept_collection(this: &DomNode, cx: &CallContext, filter: CollectionFilter) -> CppInterface {
-    // SAFETY: The node is live, a collection with the filter is one a node of its interface keeps, and the bindings
-    //         run on the main thread.
-    let collection = unsafe { dom_bindings::kept_collection(this.cell(), filter) };
+pub(crate) fn kept_collection(this: &DomNode, cx: &BrandedCallContext<'_>, filter: CollectionFilter) -> CppInterface {
+    let collection = dom_bindings::kept_collection(cx, this.cell(), filter);
     // SAFETY: The node keeps the collection alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of an
     //         HTMLCollection.
     unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, collection)) }
@@ -184,7 +183,7 @@ pub(crate) fn kept_collection(this: &DomNode, cx: &CallContext, filter: Collecti
 ///
 /// `wrappable` must be the start of the cell of a live Bindings::Wrappable.
 #[inline(always)]
-pub(crate) unsafe fn wrap_wrappable(cx: &CallContext, wrappable: NonNull<c_void>) -> Gc<Object> {
+pub(crate) unsafe fn wrap_wrappable(cx: &BrandedCallContext<'_>, wrappable: NonNull<c_void>) -> Gc<Object> {
     // SAFETY: Guaranteed by the caller.
     unsafe { wrap_wrappable_in_realm(cx.vm(), cx.realm(), wrappable) }
 }
@@ -197,7 +196,7 @@ pub(crate) unsafe fn wrap_wrappable(cx: &CallContext, wrappable: NonNull<c_void>
 /// `wrappable` must be null or the start of the cell of a live Bindings::GCAllocatedWrappable that implements the
 /// interface that the IDL names where the value is used.
 #[inline(always)]
-pub(crate) unsafe fn wrapped_cpp_object(cx: &CallContext, wrappable: *mut c_void) -> Option<CppInterface> {
+pub(crate) unsafe fn wrapped_cpp_object(cx: &BrandedCallContext<'_>, wrappable: *mut c_void) -> Option<CppInterface> {
     let wrappable = NonNull::new(wrappable)?;
     // SAFETY: Guaranteed by the caller.
     Some(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, wrappable)) })
@@ -206,7 +205,7 @@ pub(crate) unsafe fn wrapped_cpp_object(cx: &CallContext, wrappable: *mut c_void
 /// The current global object's associated Document, in which the constructors of the node interfaces create their
 /// nodes.
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
-pub(crate) fn current_global_object_associated_document(cx: &CallContext) -> DomNode {
+pub(crate) fn current_global_object_associated_document(cx: &BrandedCallContext<'_>) -> DomNode {
     // NB: The global object is a Window, as the node interfaces are exposed only to Window.
     let document = realm_window_associated_document(cx.realm());
     // SAFETY: LibWeb returns the live associated Document of the Window.
@@ -245,9 +244,13 @@ pub(crate) fn create_element_for_legacy_factory_function(
 /// Sets an attribute value for the element using the local name and the value, as the attribute's local name, which
 /// has no namespace and no prefix, is also its qualified name.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
-pub(crate) fn set_an_attribute_value(element: DomNode, local_name: &str, value: Utf16String) {
-    // SAFETY: The element is live, and the bindings run on the main thread.
-    unsafe { dom_bindings::set_attribute(element.cell(), &Utf16String::from_utf8(local_name), value) };
+pub(crate) fn set_an_attribute_value(
+    element: DomNode,
+    cx: &BrandedCallContext<'_>,
+    local_name: &str,
+    value: Utf16String,
+) {
+    dom_bindings::set_attribute(cx, element.cell(), &Utf16String::from_utf8(local_name), value);
 }
 
 impl ConstructedCppObject for DomNode {
@@ -260,7 +263,7 @@ impl ConstructedCppObject for DomNode {
 /// https://webidl.spec.whatwg.org/#js-interface
 impl ToJs for DomNode {
     #[inline(always)]
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(wrap_node(cx, self)))
     }
 }
@@ -275,6 +278,7 @@ pub(crate) enum NodeOrDOMString {
 /// Runs `method`, a method of the ParentNode or ChildNode mixin that takes nodes and strings, on `this` with `nodes`.
 pub(crate) fn insert_nodes_or_strings(
     this: &DomNode,
+    cx: &BrandedCallContext<'_>,
     method: NodesOrStringsMethod,
     nodes: &[NodeOrDOMString],
 ) -> WebIdlResult<()> {
@@ -300,11 +304,11 @@ pub(crate) fn insert_nodes_or_strings(
         }
         // SAFETY: The node is live, the nodes and strings of the arguments live for the call, and the bindings run on
         //         the main thread.
-        unsafe { dom_bindings::insert_nodes_or_strings(this.cell(), method, &arguments[..nodes.len()]) }
+        unsafe { dom_bindings::insert_nodes_or_strings(cx, this.cell(), method, &arguments[..nodes.len()]) }
     } else {
         let arguments: Vec<NodeOrString> = nodes.iter().map(argument).collect();
         // SAFETY: As above.
-        unsafe { dom_bindings::insert_nodes_or_strings(this.cell(), method, &arguments) }
+        unsafe { dom_bindings::insert_nodes_or_strings(cx, this.cell(), method, &arguments) }
     };
     check_validity(validity)
 }

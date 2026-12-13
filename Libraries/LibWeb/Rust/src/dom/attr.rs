@@ -184,6 +184,16 @@ pub(super) fn detach_attribute_node(element: NodeRef, name: &QualifiedNameImpl, 
     }
 }
 
+/// Calls `callback` with each Attr node that was made for an attribute of `element`.
+pub(super) fn for_each_attribute_node(element: NodeRef, mut callback: impl FnMut(NodeRef)) {
+    let Some(map) = element.attribute_map_core() else {
+        return;
+    };
+    for index in 0..map.attribute_nodes.len() {
+        callback(map.attribute_nodes.get(index));
+    }
+}
+
 /// "Append an attribute", for the Attr node `attr`, which has no element, and `element`, which has a NamedNodeMap.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-append
 fn append_attribute_node(main_thread: &mut MainThread<'_>, element: NodeRef, attr: NodeRef) {
@@ -281,9 +291,7 @@ fn replace_attribute_node(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_attr_value(attr: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let attr = unsafe { NodeRef::from_cell(attr, &main_thread) };
+    let (mut main_thread, attr) = unsafe { main_thread_and_node(attr) };
     attr_value(
         &mut main_thread,
         attr.attr_core().expect("an Attr node has an Attr core"),
@@ -435,7 +443,6 @@ pub(super) fn set_an_existing_attribute_value(
 }
 
 /// How setting an attribute ends.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetAnAttributeResult {
     /// It returned the old attribute, or null.
@@ -474,9 +481,8 @@ fn set_an_attribute(
     let (namespace, local_name) = unsafe {
         let name = name.as_ref();
         (
-            name.namespace()
-                .map(|namespace| BorrowedString::from_raw(namespace.raw_identity())),
-            BorrowedString::from_raw(name.local_name().raw_identity()),
+            name.namespace().map(BorrowedString::of),
+            BorrowedString::of(name.local_name()),
         )
     };
     let index = attributes::get_an_attribute_by_namespace_and_local_name(main_thread, element, namespace, local_name);
@@ -549,9 +555,7 @@ pub(super) fn named_node_map_item(main_thread: &mut MainThread<'_>, element: Nod
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_named_node_map_item(element: &NodeCell, index: usize) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let attr = named_node_map_item(&mut main_thread, element, index)?;
     // SAFETY: The NamedNodeMap of the element holds the node.
     Some(unsafe { &*core::ptr::from_ref(attr.cell()) })
@@ -605,9 +609,7 @@ pub unsafe extern "C" fn rust_dom_named_node_map_attribute_node_by_name(
     get_or_remove: GetOrRemove,
 ) -> Option<&NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The string is live for the call.
     let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     let index = attributes::get_an_attribute_by_name(&mut main_thread, element, qualified_name);
@@ -631,9 +633,7 @@ pub unsafe extern "C" fn rust_dom_named_node_map_supported_property_names(
     names: *mut usize,
 ) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let attributes = element
         .element_core()
         .expect("only an element has attributes")
@@ -671,9 +671,7 @@ pub unsafe extern "C" fn rust_dom_named_node_map_supported_property_names(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_ensure_attribute_map_slot(element: &NodeCell) -> NonNull<u32> {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     let slot = element
         .element_core()
         .expect("only an element has a NamedNodeMap")

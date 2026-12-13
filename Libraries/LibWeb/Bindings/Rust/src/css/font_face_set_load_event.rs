@@ -13,10 +13,11 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Realm, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::css::font_face_set::CppFontFaceState;
 use crate::dom::event::EventInit;
 
@@ -64,7 +65,7 @@ impl FontFaceSetLoadEvent {
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfacesetloadevent-fontfacesetloadevent
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: FontFaceSetLoadEventInit<'_>,
     ) -> WebIdlResult<Ref<FontFaceSetLoadEvent>> {
@@ -86,7 +87,7 @@ impl FontFaceSetLoadEvent {
     }
 
     // https://drafts.csswg.org/css-font-loading/#dom-fontfacesetloadevent-fontfaces
-    pub(crate) fn fontfaces<'vm>(&self, cx: &mut CallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
+    pub(crate) fn fontfaces<'vm>(&self, cx: &BrandedCallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         let fontfaces = MarkedVec::with_capacity(cx.vm(), self.fontfaces.len());
         for font_face in &self.fontfaces {
             fontfaces.push(font_face.interface(cx));

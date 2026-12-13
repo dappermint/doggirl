@@ -16,6 +16,8 @@ use libjs_abi::FunctionNamePrefix;
 use crate::ast::AssignmentOp;
 use crate::ast::BinaryOp;
 use crate::ast::DeclarationKind;
+use crate::ast::LocalType;
+use crate::ast::LogicalOp;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
 use crate::ast::UnaryOp;
@@ -100,6 +102,18 @@ pub(super) fn sweep_program(generator: &mut Generator<'_>, program: NodeId) -> R
 }
 
 impl Generator<'_> {
+    /// The operand and the index of the rest parameter, if a reference to `name` reads it from its argument slot at
+    /// this point of the code.
+    fn rest_parameter_named(&mut self, name: Name) -> Option<(Operand, u32)> {
+        let rest_index = self.context.stream.rest_parameter?;
+        if name.0 == N_ARGUMENTS || !self.is_argument_initialized(rest_index) {
+            return None;
+        }
+        let ident = self.identifier_of(name);
+        (ident.local_type == Some(LocalType::Argument) && ident.local_index == rest_index)
+            .then(|| (Operand::argument(rest_index), rest_index))
+    }
+
     /// Goes through the rows from `first_row` up to `end_row`, which are all of some piece of code.
     pub(super) fn sweep_rows(&mut self, first_row: usize, end_row: usize) -> Result<(), OutOfStack> {
         let tree = self.tree;
@@ -111,6 +125,7 @@ impl Generator<'_> {
         let mut declared_ident = None;
         let mut declared_resource = None;
 
+        let mut pending_logical = None;
         let mut row = first_row;
         while row < end_row {
             // SAFETY: All columns have a row for every node of the tree, and `end_row` is at most one past the last.
@@ -151,7 +166,7 @@ impl Generator<'_> {
                 }
                 tag::IDENT_READ_TARGET => {
                     let ident = self.identifier_of(Name(a));
-                    self.target_of_identifier(ident, TargetBinding::Known);
+                    self.target_of_identifier(ident, TargetBinding::Read);
                     self.read_target(Some(ident));
                 }
                 tag::IDENT_DECLARATION => {
@@ -230,7 +245,22 @@ impl Generator<'_> {
                 tag::CALL_DIRECT_EVAL_ARRAY => self.direct_eval_with_array(),
                 tag::NEW_ARRAY => self.construct_with_array(),
                 tag::ARRAY_SPREAD => {}
-                tag::MARK_ARRAY_START => self.array_begin(a as usize),
+                tag::MARK_ARRAY_START => {
+                    // `f(...rest)` passes on the arguments of the frame without an array of them, where it can.
+                    if a == 0
+                        && row + 3 < end_row
+                        && tags[row + 1] == tag::IDENT
+                        && tags[row + 2] == tag::SPREAD
+                        && tags[row + 3] == tag::CALL_ARRAY
+                        && let Some((rest, rest_index)) = self.rest_parameter_named(Name(a_column[row + 1]))
+                    {
+                        self.current_source_offset = SourceOffset(positions[row + 3]);
+                        self.call_with_rest_arguments(rest, rest_index);
+                        row += 4;
+                        continue;
+                    }
+                    self.array_begin(a as usize);
+                }
                 tag::SPREAD => self.append_element(true),
                 tag::MARK_APPEND => self.append_element(false),
                 tag::OBJECT_SPREAD => self.object_spread(),
@@ -328,9 +358,11 @@ impl Generator<'_> {
                     self.update(tree.update_operator(node), row_tag == tag::PREFIX_UPDATE, value_is_used);
                 }
                 tag::CONDITIONAL => self.conditional_end(),
-                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(),
+                tag::MARK_CONDITIONAL_TEST => self.conditional_after_test(pending_logical.take()),
                 tag::MARK_CONDITIONAL_ELSE => self.conditional_after_consequent(),
-                tag::MARK_LOGICAL => self.logical_after_left(logical_operator_of_mark(a)),
+                tag::MARK_LOGICAL => {
+                    self.logical_after_left(logical_operator_of_mark(a), pending_logical.take().is_some());
+                }
                 tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
                 tag::ARRAY => self.array(tree.node_list(a).len()),
                 tag::MARK_OBJECT => self.object_begin(a != 0),
@@ -419,7 +451,7 @@ impl Generator<'_> {
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING | tag::EMPTY => {}
                 tag::MARK_IF_TEST => {
                     self.reset_completion();
-                    self.if_after_test();
+                    self.if_after_test(pending_logical.take());
                 }
                 tag::MARK_ELSE => self.if_else(),
                 tag::IF => self.if_end(),
@@ -485,6 +517,21 @@ impl Generator<'_> {
                             self.private_name_in(Name(tree.node_a(NodeId(a))));
                         }
                         BinaryOrLogical::Binary(operator) => self.binary(operator),
+                        // A chain of the same operator can share one short-circuit target. A test
+                        // can consume that branch too, unless it has to reset statement completion.
+                        BinaryOrLogical::Logical(operator)
+                            if row + 1 < end_row
+                                && match tags[row + 1] {
+                                    tag::MARK_LOGICAL => a_column[row + 1] == u32::from(other),
+                                    tag::MARK_CONDITIONAL_TEST => !matches!(operator, LogicalOp::NullishCoalescing),
+                                    tag::MARK_IF_TEST => {
+                                        !self.tracks_completion() && !matches!(operator, LogicalOp::NullishCoalescing)
+                                    }
+                                    _ => false,
+                                } =>
+                        {
+                            pending_logical = Some(operator);
+                        }
                         BinaryOrLogical::Logical(_) => self.logical_end(),
                     }
                 }
@@ -543,9 +590,11 @@ impl Generator<'_> {
                 prefixed.append_ascii(if method_tag == tag::GETTER { "get " } else { "set " });
                 prefixed.append(text.view());
                 let prefixed = prefixed.to_utf16_string();
-                self.intern_identifier_text(crate::utf16::Utf16View::of_string(&prefixed))
+                self.context
+                    .names
+                    .fly_string_of_any_text(crate::utf16::Utf16View::of_string(&prefixed))
             }
-            _ => self.intern_identifier_text(text.view()),
+            _ => self.context.names.fly_string_of_any_text(text.view()),
         };
         let object = self.object_below(0);
         self.value_of_function_with_text_name(function_row, Some(name), Some(object));
@@ -579,6 +628,7 @@ impl Generator<'_> {
             None
         } else {
             self.name_of_anonymous_definition(row, row + 1)
+                .map(|name| self.context.names.identifier_fly_string(tree, name))
         };
         self.value_of_function_with_text_name(function_row, name, None);
     }
@@ -688,14 +738,14 @@ pub(super) fn is_anonymous_function_definition(tree: &SyntaxTree<'_>, expression
 }
 
 /// The operator of a logical assignment, by the token that it is.
-fn logical_operator_of_assignment(token: u8) -> crate::ast::LogicalOp {
+fn logical_operator_of_assignment(token: u8) -> LogicalOp {
     use libjs_parser::token::T;
     if token == T::LogAndAssign as u8 {
-        crate::ast::LogicalOp::And
+        LogicalOp::And
     } else if token == T::LogOrAssign as u8 {
-        crate::ast::LogicalOp::Or
+        LogicalOp::Or
     } else {
-        crate::ast::LogicalOp::NullishCoalescing
+        LogicalOp::NullishCoalescing
     }
 }
 
@@ -732,7 +782,7 @@ pub(super) fn resource_of_mark(kind: u32) -> Option<bool> {
     }
 }
 
-fn logical_operator_of_mark(operator_tag: u32) -> crate::ast::LogicalOp {
+fn logical_operator_of_mark(operator_tag: u32) -> LogicalOp {
     match crate::ast::SyntaxTree::binary_operator(operator_tag as u8) {
         BinaryOrLogical::Logical(operator) => operator,
         BinaryOrLogical::Binary(_) => unreachable!("the parser marks logical operators"),

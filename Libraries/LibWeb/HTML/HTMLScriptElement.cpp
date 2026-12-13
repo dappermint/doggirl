@@ -1,166 +1,215 @@
 /*
  * Copyright (c) 2018-2021, Andreas Kling <andreas@ladybird.org>
  * Copyright (c) 2022, networkException <networkexception@serenityos.org>
+ * Copyright (c) 2026, Tim Ledbetter <tim.ledbetter@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibGC/Function.h>
+#include <LibGC/Heap.h>
+#include <LibHTTP/Cache/Utilities.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
+#include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Event.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/HTML/CORSSettingAttribute.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/Fetching.h>
+#include <LibWeb/HTML/Scripting/ImportMapParseResult.h>
+#include <LibWeb/HTML/Scripting/ScriptCompilation.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/SVG/SVGElement.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
-namespace Web::HTML {
+// NB: What the steps of the script elements, HTML and SVG, which libweb_rust runs, ask of C++, see
+//     Rust/src/html/script.rs.
 
-HTMLScriptElement::HTMLScriptElement(DOM::RustMadePrefix prefix)
-    : HTMLElement(prefix)
+namespace Web::DOM {
+
+bool RustFFI::web_html_script_element_get_trusted_type_compliant_text(Node* element, size_t script_text, bool sink_is_html, size_t* compliant_string)
 {
-}
-
-HTMLScriptElement::~HTMLScriptElement() = default;
-
-void HTMLScriptElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visit_script_element_edges(visitor);
-}
-
-void HTMLScriptElement::adopted_from(DOM::Document& old_document)
-{
-    Base::adopted_from(old_document);
-    retarget_script_load_event_delayer(document());
-}
-
-void HTMLScriptElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
-{
-    Base::attribute_changed(name, old_value, value, namespace_);
-
-    if (!namespace_.has_value() && name == HTML::AttributeNames::crossorigin) {
-        m_crossorigin = cors_setting_attribute_from_keyword(value.map([](auto const& value) { return value.utf16_view(); }));
-    } else if (!namespace_.has_value() && name == HTML::AttributeNames::referrerpolicy) {
-        m_referrer_policy = ReferrerPolicy::from_string(value.has_value() ? value->utf16_view() : u""sv).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
-    } else if (name == HTML::AttributeNames::src) {
-        // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:concept-element-attributes-change-ext
-        // 1. If namespace is not null, then return.
-        if (namespace_.has_value())
-            return;
-
-        // 2. If localName is src, value is not null, and element is connected, then run the script HTML element
-        //    post-connection steps, given element.
-        if (value.has_value() && is_connected())
-            post_connection();
+    auto result = TrustedTypes::get_trusted_type_compliant_string(
+        TrustedTypes::TrustedTypeName::TrustedScript,
+        HTML::relevant_settings_object(element->document()),
+        Utf16String::from_raw(script_text),
+        sink_is_html ? TrustedTypes::InjectionSink::HTMLScriptElement_text : TrustedTypes::InjectionSink::SVGScriptElement_text,
+        TrustedTypes::Script.view());
+    if (result.is_exception()) {
+        WebIDL::discard_exception(result.exception());
+        return false;
     }
-
-    script_element_attribute_changed(name);
+    *compliant_string = result.release_value().into_raw();
+    return true;
 }
 
-void HTMLScriptElement::children_changed(ChildrenChangedMetadata const& metadata)
+bool RustFFI::web_html_script_element_inline_behavior_is_blocked_by_csp(Node* element, size_t source_text)
 {
-    Base::children_changed(metadata);
-    script_element_children_changed(metadata);
+    using ContentSecurityPolicy::Directives::Directive;
+    auto source = Utf16String::from_raw(source_text);
+    return ContentSecurityPolicy::should_elements_inline_type_behavior_be_blocked_by_content_security_policy(as<Element>(*element), Directive::InlineType::Script, source.utf16_view()) == Directive::Result::Blocked;
 }
 
-void HTMLScriptElement::post_connection()
+void RustFFI::web_html_script_element_queue_error_event_task(Node* node)
 {
-    script_element_post_connection();
+    auto& element = as<Element>(*node);
+    element.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(element), [](Element& element) {
+        element.dispatch_event(Event::create(HTML::EventNames::error, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
+    }));
 }
 
-// The setters of HTMLScriptElement that set the script text, as web_html_script_element_set_script_text() takes them.
-enum class ScriptTextSetter : u8 {
-    Text,
-    TextContent,
-    InnerText,
+size_t RustFFI::web_html_script_element_cryptographic_nonce_if_nonceable(Node* node)
+{
+    using namespace ContentSecurityPolicy::Directives;
+    auto& element = as<Element>(*node);
+    if (is_element_nonceable(element) != Nonceable::Yes)
+        return Utf16String {}.into_raw();
+    if (auto const* html_element = as_if<HTML::HTMLElement>(element))
+        return Utf16String { html_element->nonce() }.into_raw();
+    return Utf16String { as<SVG::SVGElement>(element).nonce() }.into_raw();
+}
+
+// A URL that the steps in Rust hold between parsing it and fetching it.
+struct ParsedScriptURL {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    URL::URL url;
 };
 
-extern "C" {
-// NB: The Rust bindings of HTMLScriptElement call this, see Bindings/Rust/src/html/html_script_element.rs, with the
-//     value that getting the Trusted Type compliant string gave.
-WEB_API void web_html_script_element_set_script_text(HTMLScriptElement*, ScriptTextSetter, FlatPtr value);
+void* RustFFI::web_html_script_element_encoding_parse_url(Node* element, size_t url)
+{
+    auto parsed_url = element->document().encoding_parse_url(Utf16String::from_raw(url));
+    if (!parsed_url.has_value())
+        return nullptr;
+    return new ParsedScriptURL { parsed_url.release_value() };
 }
 
-void web_html_script_element_set_script_text(HTMLScriptElement* element, ScriptTextSetter setter, FlatPtr raw_value)
+static HTML::ScriptFetchOptions script_fetch_options_from_ffi(RustFFI::FfiScriptFetchOptions const& options)
 {
-    auto value = Utf16String::from_raw(raw_value);
-
-    // NB: These are steps 2 and 3 of each setter, whose spec text the Rust bindings have.
-    element->set_string_text(value);
-    switch (setter) {
-    case ScriptTextSetter::Text:
-    case ScriptTextSetter::TextContent:
-        element->string_replace_all(move(value));
-        return;
-    case ScriptTextSetter::InnerText:
-        element->HTMLElement::set_inner_text(value);
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-WebIDL::ExceptionOr<void> HTMLScriptElement::cloned(Node& copy, bool subtree) const
-{
-    TRY(Base::cloned(copy, subtree));
-    script_element_cloned(as<HTMLScriptElement>(copy));
-    return {};
-}
-
-// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking
-bool HTMLScriptElement::is_implicitly_potentially_render_blocking() const
-{
-    // A script element el is implicitly potentially render-blocking if el's type is "classic", el is parser-inserted, and el does not have an async or defer attribute.
-    return script_type() == ScriptType::Classic && is_parser_inserted() && !has_attribute(AttributeNames::async) && !has_attribute(AttributeNames::defer);
-}
-
-bool HTMLScriptElement::has_source_attribute() const
-{
-    return has_attribute_ns({}, AttributeNames::src);
-}
-
-Utf16String HTMLScriptElement::source_attribute_value()
-{
-    return get_attribute_ns({}, AttributeNames::src).value_or({});
-}
-
-Optional<Utf16String> HTMLScriptElement::language_attribute_value() const
-{
-    return attribute(AttributeNames::language);
-}
-
-Optional<Utf16String> HTMLScriptElement::charset_attribute_value() const
-{
-    return attribute(AttributeNames::charset);
-}
-
-Optional<Utf16String> HTMLScriptElement::event_attribute_value() const
-{
-    return attribute(AttributeNames::event);
-}
-
-Optional<Utf16String> HTMLScriptElement::for_attribute_value() const
-{
-    return attribute(AttributeNames::for_);
-}
-
-bool HTMLScriptElement::has_defer_attribute() const
-{
-    return has_attribute(AttributeNames::defer);
-}
-
-bool HTMLScriptElement::has_nomodule_attribute() const
-{
-    return has_attribute(AttributeNames::nomodule);
-}
-
-ScriptElementFetchAttributes HTMLScriptElement::fetch_attributes() const
-{
+    using Fetch::Infrastructure::Request;
     return {
-        .crossorigin = m_crossorigin,
-        .cryptographic_nonce = nonce(),
-        .integrity = get_attribute_ns({}, AttributeNames::integrity),
-        .referrer_policy = m_referrer_policy,
-        .fetch_priority = Fetch::Infrastructure::request_priority_from_string(attribute(AttributeNames::fetchpriority).value_or({})).value_or(Fetch::Infrastructure::Request::Priority::Auto),
-        .parser_inserted = is_parser_inserted(),
+        .cryptographic_nonce = Utf16String::from_raw(options.cryptographic_nonce),
+        .integrity_metadata = Utf16String::from_raw(options.integrity_metadata),
+        .parser_metadata = options.is_parser_inserted ? Request::ParserMetadata::ParserInserted : Request::ParserMetadata::NotParserInserted,
+        .credentials_mode = HTML::cors_settings_attribute_credentials_mode(static_cast<HTML::CORSSettingAttribute>(options.cors_setting)),
+        .referrer_policy = ReferrerPolicy::from_string(Utf16String::from_raw(options.referrer_policy)).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString),
+        .render_blocking = options.is_render_blocking,
+        .fetch_priority = Fetch::Infrastructure::request_priority_from_string(Utf16String::from_raw(options.fetch_priority)).value_or(Request::Priority::Auto),
     };
+}
+
+void RustFFI::web_html_script_element_fetch_a_classic_script(Node* node, void* raw_url, FfiScriptFetchOptions const* options, u8 cors_setting, size_t encoding)
+{
+    auto& element = as<Element>(*node);
+    auto parsed_url = adopt_own(*static_cast<ParsedScriptURL*>(raw_url));
+    auto on_complete = HTML::create_on_fetch_script_complete(GC::Heap::the(), GC::captures(element), [](Element& element, GC::Ptr<HTML::Script> result) {
+        rust_html_mark_script_element_as_ready(&element, result.ptr());
+    });
+    HTML::fetch_classic_script(parsed_url->url, element.document().relevant_settings_object(), script_fetch_options_from_ffi(*options), static_cast<HTML::CORSSettingAttribute>(cors_setting), Utf16String::from_raw(encoding), on_complete);
+}
+
+static HTML::OnFetchScriptComplete queue_a_task_to_mark_as_ready_on_complete(Element& element)
+{
+    return HTML::create_on_fetch_script_complete(GC::Heap::the(), GC::captures(element), [](Element& element, GC::Ptr<HTML::Script> result) {
+        element.queue_an_element_task(HTML::Task::Source::Networking, GC::create_function(GC::Heap::the(), GC::captures(element, result), [](Element& element, GC::Ptr<HTML::Script>& result) {
+            RustFFI::rust_html_mark_script_element_as_ready(&element, result.ptr());
+        }));
+    });
+}
+
+void RustFFI::web_html_script_element_fetch_an_external_module_script_graph(Node* node, void* raw_url, FfiScriptFetchOptions const* ffi_options, bool resolve_integrity_metadata)
+{
+    auto& element = as<Element>(*node);
+    auto parsed_url = adopt_own(*static_cast<ParsedScriptURL*>(raw_url));
+    auto& settings_object = element.document().relevant_settings_object();
+    auto options = script_fetch_options_from_ffi(*ffi_options);
+    if (resolve_integrity_metadata)
+        options.integrity_metadata = HTML::resolve_a_module_integrity_metadata(parsed_url->url, settings_object);
+
+    // AD-HOC: Queue an element task on the networking task source to run the onComplete steps
+    // This resolves an edge case where the element can be marked as ready before its steps to run when the result is
+    // ready are set.
+    // See https://github.com/whatwg/html/issues/12073
+    HTML::fetch_external_module_script_graph(parsed_url->url, settings_object, options, queue_a_task_to_mark_as_ready_on_complete(element));
+}
+
+void RustFFI::web_html_script_element_fetch_an_inline_module_script_graph(Node* node, size_t source_text, size_t source_line_number, FfiScriptFetchOptions const* options)
+{
+    auto& element = as<Element>(*node);
+    auto& document = element.document();
+
+    // NB: The steps that run given the result queue an element task on the networking task source, as step 34 says.
+    HTML::fetch_inline_module_script_graph(document.url().to_byte_string(), Utf16String::from_raw(source_text), document.base_url(), document.relevant_settings_object(), script_fetch_options_from_ffi(*options), source_line_number, queue_a_task_to_mark_as_ready_on_complete(element));
+}
+
+static Optional<HTML::ScriptCompilation::CacheKey> inline_script_cache_key(Document& document, Utf16String const& source)
+{
+    if (!Fetch::Fetching::http_memory_cache_enabled() || HTML::is_scripting_disabled(document.relevant_settings_object()))
+        return {};
+    auto key = Fetch::Fetching::determine_the_network_partition_key(document.relevant_settings_object());
+    if (!key.has_value())
+        return {};
+    auto partition = key->disk_cache_partition();
+    if (!partition.has_value())
+        return {};
+
+    // Reserve zero for external scripts. The cache also checks the full source fingerprint on lookup.
+    return HTML::ScriptCompilation::CacheKey {
+        .partition = partition.release_value(),
+        .url_without_fragment = Utf16String::from_utf8(HTTP::serialize_url_for_cache_storage(document.url())),
+        .inline_source_hash = static_cast<u64>(source.hash()) | 1ULL,
+    };
+}
+
+void* RustFFI::web_html_script_element_create_a_classic_script(Node* element, size_t source_text, size_t source_line_number, FfiScriptFetchOptions const* options)
+{
+    auto& document = element->document();
+    auto source = Utf16String::from_raw(source_text);
+    auto filename = document.url().to_byte_string();
+    auto& settings = document.relevant_settings_object();
+    GC::Ptr<HTML::ClassicScript> script;
+    if (auto key = inline_script_cache_key(document, source); key.has_value()) {
+        auto compilation = HTML::ScriptCompilation::start(Utf16String::from_utf8(filename), move(source), HTML::ScriptCompilation::Type::ClassicScript, source_line_number, move(key));
+        if (compilation.needs_compiling())
+            compilation.compile();
+        compilation.finish();
+        script = HTML::ClassicScript::create_from_compilation(move(filename), move(compilation), settings, document.base_url(), HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::Yes);
+    } else {
+        script = HTML::ClassicScript::create(move(filename), move(source), settings, document.base_url(), source_line_number, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::Yes);
+    }
+    script->set_fetch_options(script_fetch_options_from_ffi(*options));
+    return static_cast<HTML::Script*>(script.ptr());
+}
+
+void* RustFFI::web_html_script_element_create_an_import_map_parse_result(Node* element, size_t source_text)
+{
+    return HTML::ImportMapParseResult::parse(HTML::relevant_settings_object(*element), Utf16String::from_raw(source_text), element->document().base_url()).ptr();
+}
+
+void RustFFI::web_html_script_element_run_the_classic_script(void* script)
+{
+    (void)as<HTML::ClassicScript>(*static_cast<HTML::Script*>(script)).run();
+}
+
+void RustFFI::web_html_script_element_run_the_module_script(void* script)
+{
+    as<HTML::ModuleScript>(*static_cast<HTML::Script*>(script)).run();
+}
+
+void RustFFI::web_html_script_element_register_an_import_map(Node* element, void* result)
+{
+    HTML::TemporaryExecutionContext execution_context { element->document().relevant_settings_object() };
+    static_cast<HTML::ImportMapParseResult*>(result)->register_import_map(HTML::relevant_window(*element));
 }
 
 }

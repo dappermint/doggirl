@@ -18,7 +18,9 @@ use crate::layout::cell::Gc;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::abstract_operations::{call_function_object, construct, get_function_realm, length_of_array_like};
+use crate::runtime::abstract_operations::{
+    call_function_object, checked_js_string_length_sum, construct, get_function_realm, length_of_array_like,
+};
 use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_array_elements, sort_indexed_properties};
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -138,7 +140,7 @@ pub(crate) static JOIN_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayPro
 
 impl ArrayPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayPrototype> {
-        realm.create_object(vm, |_| ArrayPrototype {
+        realm.create_prototype_object(vm, |_| ArrayPrototype {
             base: Array::new_with_class(vm, Self::CLASS, realm, realm.object_prototype()),
         })
     }
@@ -733,12 +735,16 @@ impl ArrayPrototype {
         let element_capacity = length.min(1024) as usize * 8;
         let separator_capacity = length.saturating_sub(1).min(1024) as usize * separator.length_in_code_units().min(8);
         let mut builder = Utf16StringBuilder::with_capacity(element_capacity + separator_capacity);
+        let check_length = |length, additional| {
+            checked_js_string_length_sum(vm, length, additional, ErrorType::StringSizeMustNotOverflow)
+        };
 
         // 6. Let k be 0.
         // 7. Repeat, while k < length,
         for k in 0..length {
             // a. If k > 0, set result to the string-concatenation of result and sep.
             if k > 0 {
+                check_length(builder.len(), separator.length_in_code_units())?;
                 builder.append(separator);
             }
 
@@ -762,11 +768,15 @@ impl ArrayPrototype {
                     element
                 };
                 if primitive.is_string() {
-                    builder.append(primitive.as_string().utf16_string_view());
+                    let string = primitive.as_string();
+                    check_length(builder.len(), string.length_in_utf16_code_units())?;
+                    builder.append(string.utf16_string_view());
                 } else if primitive.is_number() {
                     append_number_to_string(&mut builder, primitive.as_f64());
+                    check_length(builder.len(), 0)?;
                 } else {
                     let element_string = primitive.to_utf16_string(vm)?;
+                    check_length(builder.len(), element_string.length_in_code_units())?;
                     builder.append(Utf16View::of_string(&element_string));
                 }
             }
@@ -976,25 +986,13 @@ impl ArrayPrototype {
     // 23.1.3.27 Array.prototype.shift ( ), https://tc39.es/ecma262/#sec-array.prototype.shift
     fn shift(vm: &Vm) -> ThrowCompletionOr<Value> {
         let this_object = vm.this_value().to_object(vm)?;
+        if let Some(first) = try_shift_array(this_object) {
+            return Ok(first);
+        }
         let length = length_of_array_like(vm, &this_object)?;
         if length == 0 {
             this_object.set(vm, &vm.names.length, Value::from_i32(0), ShouldThrowExceptions::Yes)?;
             return Ok(Value::UNDEFINED);
-        }
-
-        // OPTIMIZATION: If this object is Array that:
-        // - is not a proxy target, which means get/set/has/delete will not trap.
-        // - has intact prototype chain, which means we don't have to worry about getters/setters potentially defined for holes.
-        // - has simple storage type, which means all values have default attributes (if some elements have configurable=false, we cannot use fast path, because delete operation will fail).
-        // then we could take a fast path by directly taking first element from indexed storage.
-        if let Some(array) = this_object.downcast::<Array>()
-            && (can_use_packed_shift_fast_path(&array) || can_use_holey_shift_fast_path(&array))
-        {
-            let first = array.indexed_take_first().value;
-            if first.is_empty() {
-                return Ok(Value::UNDEFINED);
-            }
-            return Ok(first);
         }
 
         let first = this_object.get(vm, &property_key(0))?;
@@ -1081,10 +1079,7 @@ impl ArrayPrototype {
             // NB: The result ends up with exactly the elements of the slice, as packed data properties with the
             //     default attributes: a species constructor can return an array with more elements, which setting
             //     the length at the end removes, and its storage holds no other attributes.
-            array.copy_packed_elements_range_to(start, end, &result_array);
-            if start >= end {
-                assert!(result_array.set_indexed_array_like_size(0));
-            }
+            result_array.set_packed_slice(&array, start, end.saturating_sub(start));
             return Ok(Value::from_object(result_array));
         }
 
@@ -1943,6 +1938,19 @@ pub(crate) fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {
             && array.default_prototype_chain_intact();
     }
     can_use_packed_array_fast_path(array)
+}
+
+/// Shift an array without invoking user code, or decline before changing anything.
+pub(crate) fn try_shift_array(object: Gc<Object>) -> Option<Value> {
+    let array = object.downcast::<Array>()?;
+    if !can_use_packed_shift_fast_path(&array) && !can_use_holey_shift_fast_path(&array) {
+        return None;
+    }
+    if array.indexed_array_like_size() == 0 {
+        return Some(Value::UNDEFINED);
+    }
+    let first = array.indexed_take_first().value;
+    Some(if first.is_empty() { Value::UNDEFINED } else { first })
 }
 
 pub(crate) fn can_use_packed_shift_fast_path(array: &Array) -> bool {

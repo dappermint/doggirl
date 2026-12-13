@@ -14,9 +14,7 @@
 #endif
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/FontResolution.h>
-#include <LibWeb/CSS/StyleValues/CustomIdentStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StringStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/StyleEngineRustFFI.h>
@@ -86,11 +84,48 @@ static Gfx::FontSynthesis synthesis_for_face(FontFaceSnapshot::Face const& face,
     return synthesis;
 }
 
+// The palette a font-palette value asks color fonts to be drawn with: which of a font's CPAL palettes, and the colors
+// that replace some of its entries.
+// https://drafts.csswg.org/css-fonts-4/#font-palette-prop
+struct RequestedPalette {
+    Parser::ValueParserFFI::FontPaletteValuesBasePalette base {};
+    u16 base_index { 0 };
+    Vector<Gfx::FontPaletteOverride> overrides;
+};
+
+// The palette of its CPAL table that a font is drawn with.
+static Gfx::FontPalette palette_for_typeface(Gfx::Typeface const& typeface, RequestedPalette const& requested)
+{
+    using BasePalette = Parser::ValueParserFFI::FontPaletteValuesBasePalette;
+    Optional<u16> index;
+    switch (requested.base) {
+    case BasePalette::None:
+        break;
+    // light: Some fonts mark palettes as usable with light backgrounds. This keyword uses the first such palette. If no
+    //        palettes are marked, it behaves as normal.
+    case BasePalette::Light:
+        index = typeface.color_palette_usable_with(Gfx::Typeface::PaletteBackground::Light);
+        break;
+    // dark: Likewise, for dark backgrounds.
+    case BasePalette::Dark:
+        index = typeface.color_palette_usable_with(Gfx::Typeface::PaletteBackground::Dark);
+        break;
+    // https://drafts.csswg.org/css-fonts-4/#descdef-font-palette-values-base-palette
+    // If the font does not have a palette at the index, the base palette is the font's default palette.
+    case BasePalette::Index:
+        if (requested.base_index < typeface.color_palette_count())
+            index = requested.base_index;
+        break;
+    }
+    return { .index = index.value_or(0), .overrides = requested.overrides };
+}
+
 // The OpenType features a request asks for, and the tags of those among them that only the features enabled by default
-// set.
+// set, with the palette that it draws color fonts with.
 struct RequestedShapeFeatures {
     Gfx::ShapeFeatures features;
     Vector<u32, 4> tags_set_by_default;
+    RequestedPalette palette;
 };
 
 // https://drafts.csswg.org/css-fonts-4/#feature-variation-precedence
@@ -128,14 +163,15 @@ static Optional<Gfx::FontVariationSettings> variations_with_face_descriptors(Fon
     // 2. Font variations as enabled by the font-weight, font-width, and font-style properties are applied.
     //    If the selected font is defined in an @font-face rule, then the values applied at this step should be clamped
     //    to the value of the font-weight, font-width, and font-style descriptors in that @font-face rule.
-    // NB: The font-width descriptor holds a single width, which is the whole range the value is clamped to.
     auto clamps_width = face.width_descriptor.has_value() && !size.axes_set_by_property.contains_slow(Gfx::FourCC("wdth"));
     if (!clamps_width && face.variation_settings.is_empty())
         return {};
 
     auto variations = requested_variations;
-    if (clamps_width)
-        variations.set_width(*face.width_descriptor);
+    if (clamps_width) {
+        auto width = requested_variations.axes.get(Gfx::FourCC("wdth")).value_or(100);
+        variations.set_width(clamp(width, face.width_descriptor->min, face.width_descriptor->max));
+    }
 
     // 6. If the font is defined via an @font-face rule, the font variations implied by the font-variation-settings
     //    descriptor in the @font-face rule are applied.
@@ -172,11 +208,11 @@ static RefPtr<Gfx::FontCascadeListBuilder> font_for_face(FontFaceSnapshot::Face 
     auto const& variations = adjusted_variations.has_value() ? *adjusted_variations : requested_variations;
     auto font_list = Gfx::FontCascadeListBuilder::create();
     if (face.typeface) {
-        font_list->add(face.typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *face.typeface, synthesis_request, variations), face.metrics_overrides), face.unicode_ranges);
+        font_list->add(face.typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *face.typeface, synthesis_request, variations), face.metrics_overrides, palette_for_typeface(*face.typeface, requested_shape_features.palette)), face.unicode_ranges);
     } else if (face.has_urls) {
-        font_list->add_pending_face(face.unicode_ranges, face.id, face.rendering_state, [face, key, rendering_typeface = face.rendering_typeface, point_size, variations, shape_features, synthesis_request]() -> RefPtr<Gfx::Font const> {
+        font_list->add_pending_face(face.unicode_ranges, face.id, face.rendering_state, [face, key, rendering_typeface = face.rendering_typeface, point_size, variations, shape_features, synthesis_request, palette = requested_shape_features.palette]() -> RefPtr<Gfx::Font const> {
             if (auto typeface = rendering_typeface->get())
-                return typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *typeface, synthesis_request, variations), face.metrics_overrides);
+                return typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *typeface, synthesis_request, variations), face.metrics_overrides, palette_for_typeface(*typeface, palette));
             return {};
         });
     }
@@ -230,7 +266,7 @@ struct MatchingFontCandidate {
     {
         if (system_typeface) {
             auto font_list = Gfx::FontCascadeListBuilder::create();
-            font_list->add(system_typeface->font(size.points, variations, shape_features.features, system_typeface->synthesis_for(synthesis_request, variations)));
+            font_list->add(system_typeface->font(size.points, variations, shape_features.features, system_typeface->synthesis_for(synthesis_request, variations), {}, palette_for_typeface(*system_typeface, shape_features.palette)));
             return font_list;
         }
 
@@ -341,7 +377,7 @@ static RequestedShapeFeatures shape_features_for(ComputedFontCacheKey const& key
     Parser::ValueParserFFI::rust_font_shape_features(
         values.data(), family_feature_values,
         [](void const* family_feature_values, Parser::ValueParserFFI::FontFeatureValuesRuleKind kind, Parser::ValueParserFFI::FfiUtf16View name, size_t* count) -> u32 const* {
-            auto values = static_cast<FontFeatureValues const*>(family_feature_values)->get({ kind, Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(name.utf16), name.length }) });
+            auto values = static_cast<FontFeatureValues const*>(family_feature_values)->features.get({ kind, Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(name.utf16), name.length }) });
             if (!values.has_value())
                 return nullptr;
             *count = values->size();
@@ -355,6 +391,24 @@ static RequestedShapeFeatures shape_features_for(ComputedFontCacheKey const& key
             if (set_by_default)
                 requested.tags_set_by_default.append(tag);
         });
+    auto const& palette = key.feature_values[to_underlying(FontResolutionFeatureInput::FontPalette)];
+    if (!palette)
+        return features;
+    using BasePalette = Parser::ValueParserFFI::FontPaletteValuesBasePalette;
+    if (palette->is_keyword()) {
+        if (palette->to_keyword() == Keyword::Light)
+            features.palette.base = BasePalette::Light;
+        else if (palette->to_keyword() == Keyword::Dark)
+            features.palette.base = BasePalette::Dark;
+    } else if (palette->is_custom_ident() && family_feature_values) {
+        // <palette-identifier>: This value identifies a CSS-defined palette to use. If no applicable
+        // @font-palette-values rule is present, this value behaves as normal.
+        if (auto values = family_feature_values->palettes.get(string_from_style_value(*palette)); values.has_value()) {
+            features.palette.base = values->base_palette;
+            features.palette.base_index = values->base_palette_index;
+            features.palette.overrides = values->override_colors;
+        }
+    }
     return features;
 }
 
@@ -508,7 +562,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
             return {};
 
         auto font_list = Gfx::FontCascadeListBuilder::create();
-        font_list->add(typeface->font(face_size.points, variation, shape_features.features, typeface->synthesis_for(synthesis_request, variation)));
+        font_list->add(typeface->font(face_size.points, variation, shape_features.features, typeface->synthesis_for(synthesis_request, variation), {}, palette_for_typeface(*typeface, shape_features.palette)));
         return font_list;
     };
 #endif
@@ -685,9 +739,10 @@ Vector<ComputedFontFamily> computed_font_families_from_style_value(StyleValue co
 
 NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_for_style_values(FontComputer const& font_computer, ComputedFontCacheKey key)
 {
-    // Only font-variant-alternates read the tree scope's @font-feature-values, so every other request resolves once for
-    // all scopes.
-    if (!key.feature_values[to_underlying(FontResolutionFeatureInput::FontVariantAlternates)])
+    // Only font-variant-alternates reads the tree scope's @font-feature-values, and only a font-palette that names a
+    // palette reads its @font-palette-values, so every other request resolves once for all scopes.
+    auto const& palette = key.feature_values[to_underlying(FontResolutionFeatureInput::FontPalette)];
+    if (!key.feature_values[to_underlying(FontResolutionFeatureInput::FontVariantAlternates)] && !(palette && palette->is_custom_ident()))
         key.font_feature_values_scope = {};
     return font_computer.font_cascade_memo().resolve(font_computer.font_face_snapshot(), key, font_computer.font_feature_values_provider(key.font_feature_values_scope));
 }
@@ -697,13 +752,11 @@ NonnullRefPtr<Gfx::FontCascadeList const> FontCascadeMemo::resolve(FontFaceSnaps
     MutexLocker locker(m_mutex);
     // A style update that flew resolves against the snapshot it was sealed with, which a change to the
     // @font-face table beside it leaves older than the memo. Where the memo keeps a cascade that answers for that
-    // table as well, it is the answer; any other answer is the transaction's own, and stays out of the memo, retired
-    // with the cascades the change forgot.
+    // table as well, it is the answer; any other answer is the transaction's own, and stays out of the memo.
     if (snapshot.generation() < m_generation) {
         if (auto font_list = cascade_resolved_by(snapshot.generation(), key))
             return font_list.release_nonnull();
         auto font_list = resolve_font_cascade(snapshot, key, font_feature_values_for_family);
-        m_retired.append(font_list);
         m_resolutions_against_older_tables.append({ key, font_list });
         return font_list;
     }
@@ -744,25 +797,17 @@ RefPtr<Gfx::FontCascadeList const> FontCascadeMemo::cascade_resolved_by(u64 gene
 
 void FontCascadeMemo::forget_matching(u64 environment_generation, Function<bool(ComputedFontCacheKey const&, NonnullRefPtr<Gfx::FontCascadeList const> const&)> const& predicate)
 {
+    // NB: The memo may hold the last reference to a cascade it forgets, whose destructor runs outside the lock.
+    Vector<NonnullRefPtr<Gfx::FontCascadeList const>> forgotten;
     MutexLocker locker(m_mutex);
     VERIFY(environment_generation > m_generation);
     m_generation = environment_generation;
     m_cascades.remove_all_matching([&](auto const& key, auto const& cascade) {
         if (!predicate(key, cascade.font_list))
             return false;
-        m_retired.append(cascade.font_list);
+        forgotten.append(cascade.font_list);
         return true;
     });
-}
-
-void FontCascadeMemo::release_retired() const
-{
-    // NB: A cascade's destructor releases fonts into the document thread's caches, so it runs outside the lock.
-    Vector<NonnullRefPtr<Gfx::FontCascadeList const>> retired;
-    {
-        MutexLocker locker(m_mutex);
-        retired = move(m_retired);
-    }
 }
 
 Vector<FontCascadeMemo::ResolutionAgainstOlderTable> FontCascadeMemo::take_resolutions_against_older_tables() const
@@ -847,11 +892,9 @@ static StyleEngineFFI::FfiResolvedFont resolve_font_for_style_engine(void const*
     // The metric probe must not load a face: the first available font answers without one.
     auto const& first_available_font = font_list->first_available_font();
     auto const metrics = first_available_font.pixel_metrics();
-    // NB: The engine takes no reference. The memo keeps the cascade alive until the font environment generation
-    //     changes, and the engine's resolver cache answers only for the generation it was filled at. A fork of the
-    //     render state, which sees no generation change, takes the reference it is handed instead.
-    if (resolved_for == ResolvedFor::Fork)
-        font_list->ref();
+    // NB: The engine takes over a reference to the cascade, which its resolver cache holds for as long as it answers
+    //     with the cascade.
+    font_list->ref();
     return {
         // Handles, not pointers: the engine names these host objects and hands them back here.
         .first_available_font = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(&first_available_font),
@@ -869,7 +912,8 @@ static StyleEngineFFI::FfiResolvedFont resolve_font_for_style_engine(void const*
 }
 
 // The style engine resolves a font through this, with nothing but the table and memo it was given and the request: the
-// request's family is an opaque handle the engine holds, which becomes a value again here.
+// request's family is an opaque handle the engine holds, which becomes a value again here. It takes over a reference
+// to the cascade.
 extern "C" Web::CSS::StyleEngineFFI::FfiResolvedFont web_css_resolve_font(void const* memo, void const* snapshot, Web::CSS::StyleEngineFFI::FfiFontResolutionRequest request)
 {
     return Web::CSS::resolve_font_for_style_engine(memo, snapshot, request, Web::CSS::ResolvedFor::Engine);

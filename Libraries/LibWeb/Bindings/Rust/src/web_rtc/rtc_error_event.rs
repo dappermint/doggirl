@@ -9,13 +9,14 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredValue;
 use crate::dom::event::EventInit;
 use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libjs_rust::api::{Gc, Object};
 
 /// The dictionary RTCErrorEventInit of WebRTC/RTCErrorEvent.idl.
 #[cfg_attr(
@@ -24,7 +25,7 @@ use libjs_rust::api::{Gc, Object};
 )]
 pub(crate) struct RTCErrorEventInit {
     pub(crate) parent: EventInit,
-    pub(crate) error: Gc<Object>,
+    pub(crate) error: StoredValue,
 }
 
 // https://w3c.github.io/webrtc-pc/#rtcerrorevent-interface
@@ -42,7 +43,7 @@ impl Wrappable for RTCErrorEvent {
 
 impl RTCErrorEvent {
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: RTCErrorEventInit,
     ) -> WebIdlResult<Ref<RTCErrorEvent>> {

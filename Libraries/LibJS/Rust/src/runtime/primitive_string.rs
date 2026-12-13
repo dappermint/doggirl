@@ -9,6 +9,7 @@ use core::hash::BuildHasher;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libgc_api::Trace;
+use smallvec::SmallVec;
 
 use crate::gc::class::{Class, ExternalMemorySize, GcCell, define_cell};
 use crate::gc::visitor::Visitor;
@@ -19,6 +20,7 @@ use crate::layout::primitive_string::{DEFERRED_KIND_MASK, INTERNED_FLAG};
 pub use crate::layout::primitive_string::{DeferredKind, INLINE_STRING_CAPACITY, InlineString, PrimitiveString};
 use crate::layout::value::Value;
 use crate::layout_forward::Utf16StringSlot;
+use crate::runtime::abstract_operations::max_js_string_length;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -138,9 +140,15 @@ pub const KEY_STRING_MAX_LENGTH: usize = INLINE_STRING_CAPACITY;
 /// that a template literal with a few substitutions makes on the way to its string.
 const REMEMBERED_KEY_CONCATENATION_DEPTH: usize = 3;
 
+// Multiply by XXH64 prime 1 and take the high bits so that both the first and last bytes
+// of a short string contribute to the index. The JIT emits the same lookup.
+pub(crate) const FLY_STRING_HASH_MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
+pub(crate) const FLY_STRING_HASH_SHIFT: u8 = 64 - crate::interpreter::vm::FLY_STRING_CACHE_SIZE.ilog2() as u8;
+
 impl PrimitiveString {
-    fn fly_string_cache_hash(string: &Utf16FlyString) -> usize {
-        u64_hash(string.raw_identity() as u64) as usize
+    fn fly_string_cache_slot<'a>(vm: &'a Vm, string: &Utf16FlyString) -> &'a Cell<Option<Gc<Self>>> {
+        let hash = (string.raw_identity() as u64).wrapping_mul(FLY_STRING_HASH_MULTIPLIER);
+        &vm.fly_string_cache()[(hash >> FLY_STRING_HASH_SHIFT) as usize]
     }
 
     fn short_flat_string(&self) -> Option<&Utf16String> {
@@ -158,7 +166,11 @@ impl PrimitiveString {
         rhs: &PrimitiveString,
     ) -> Option<Gc<PrimitiveString>> {
         let string = concatenate_short_ascii_strings(lhs.short_flat_string()?, rhs.short_flat_string()?)?;
-        Some(Self::create(vm, string))
+        // Both operands are non-empty, so the result has at least two characters.
+        Some(Self::create_from_nontrivial_fly_string(
+            vm,
+            &to_utf16_fly_string(&string),
+        ))
     }
 
     pub fn create(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
@@ -175,10 +187,18 @@ impl PrimitiveString {
         }
 
         if has_short_ascii_storage(&string) {
-            return Self::create_from_non_trivial_fly_string(vm, &to_utf16_fly_string(&string));
+            return Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string));
         }
 
         Self::allocate_resolved(vm.heap(), string)
+    }
+
+    /// The string, or a RangeError if it is longer than a string can be.
+    pub fn try_create(vm: &Vm, string: Utf16String) -> ThrowCompletionOr<Gc<PrimitiveString>> {
+        if Utf16View::of_string(&string).length_in_code_units() > max_js_string_length() {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
+        }
+        Ok(Self::create(vm, string))
     }
 
     /// Creates a string of ASCII characters.
@@ -206,7 +226,60 @@ impl PrimitiveString {
     }
 
     pub fn create_from_utf16_view(vm: &Vm, string: Utf16View<'_>) -> Gc<PrimitiveString> {
+        if let Utf16View::Ascii(characters) = string {
+            return Self::create_from_ascii(vm, characters);
+        }
         Self::create(vm, string.to_utf16_string())
+    }
+
+    /// Creates a string directly from concatenated views without intermediate `Utf16StringBuilder` allocations,
+    /// using inline ASCII storage whenever the concatenated result is short ASCII.
+    pub fn create_from_views(vm: &Vm, views: &[Utf16View<'_>]) -> Gc<PrimitiveString> {
+        let mut total_length = 0usize;
+        let mut all_ascii = true;
+        for view in views {
+            total_length += view.length_in_code_units();
+            if !matches!(view, Utf16View::Ascii(_)) {
+                all_ascii = false;
+            }
+        }
+        if total_length == 0 {
+            return vm.empty_string();
+        }
+        if all_ascii && total_length <= INLINE_STRING_CAPACITY {
+            if total_length == 1 {
+                let byte = views
+                    .iter()
+                    .find_map(|view| match view {
+                        Utf16View::Ascii([byte, ..]) => Some(*byte),
+                        _ => None,
+                    })
+                    .expect("total_length is 1");
+                return vm.single_ascii_character_string(byte);
+            }
+            let mut inline_characters = [0u8; INLINE_STRING_CAPACITY];
+            let mut offset = 0usize;
+            for view in views {
+                let Utf16View::Ascii(bytes) = view else {
+                    unreachable!("all_ascii was checked");
+                };
+                inline_characters[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            return Self::create_from_inline_characters(vm, inline_characters, total_length);
+        }
+        if all_ascii {
+            let string = Utf16String::from_latin1_concatenation(
+                total_length,
+                true,
+                views.iter().map(|view| match view {
+                    Utf16View::Ascii(bytes) => *bytes,
+                    _ => unreachable!("all_ascii was checked"),
+                }),
+            );
+            return vm.heap().allocate(|_| Self::new(string));
+        }
+        Self::create(vm, concatenate(views))
     }
 
     pub fn create_from_utf8(vm: &Vm, string: &str) -> Gc<PrimitiveString> {
@@ -226,13 +299,12 @@ impl PrimitiveString {
             }
         }
 
-        Self::create_from_non_trivial_fly_string(vm, string)
+        Self::create_from_nontrivial_fly_string(vm, string)
     }
 
-    #[inline]
-    fn create_from_non_trivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
-        let string_cache = vm.fly_string_cache();
-        let cache_slot = &string_cache[Self::fly_string_cache_hash(string) & (string_cache.len() - 1)];
+    /// The caller has already handled the empty string and single ASCII characters.
+    fn create_from_nontrivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
+        let cache_slot = Self::fly_string_cache_slot(vm, string);
         if let Some(cached_string) = cache_slot.get()
             && cached_string
                 .resolved_utf16_string()
@@ -262,6 +334,14 @@ impl PrimitiveString {
         new_string
     }
 
+    /// The string of `string`, or a RangeError if it is longer than a string can be.
+    pub fn try_create_from_fly_string(vm: &Vm, string: &Utf16FlyString) -> ThrowCompletionOr<Gc<PrimitiveString>> {
+        if Utf16View::of_fly_string(string).length_in_code_units() > max_js_string_length() {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
+        }
+        Ok(Self::create_from_fly_string(vm, string))
+    }
+
     /// The interned string with these contents, see is_interned().
     pub fn create_interned(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
         let view = Utf16View::of_fly_string(string);
@@ -276,8 +356,7 @@ impl PrimitiveString {
             }
         }
 
-        let string_cache = vm.fly_string_cache();
-        let cache_slot = &string_cache[Self::fly_string_cache_hash(string) & (string_cache.len() - 1)];
+        let cache_slot = Self::fly_string_cache_slot(vm, string);
 
         let interned_string = vm.interned_strings().borrow().get(&string.raw_identity()).copied();
         if let Some(interned_string) = interned_string {
@@ -351,7 +430,7 @@ impl PrimitiveString {
         lhs: Gc<PrimitiveString>,
         rhs: Gc<PrimitiveString>,
     ) -> ThrowCompletionOr<Gc<PrimitiveString>> {
-        if rhs.length_in_utf16_code_units() >= u32::MAX as usize - lhs.length_in_utf16_code_units() {
+        if lhs.length_in_utf16_code_units() + rhs.length_in_utf16_code_units() > max_js_string_length() {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
         }
 
@@ -371,20 +450,24 @@ impl PrimitiveString {
             return Ok(lhs);
         }
 
+        Ok(Self::concatenate_non_empty(vm, lhs, rhs))
+    }
+
+    /// The concatenation of non-empty strings whose lengths add up to at most `MAX_JS_STRING_LENGTH`.
+    pub(crate) fn concatenate_non_empty(
+        vm: &Vm,
+        lhs: Gc<PrimitiveString>,
+        rhs: Gc<PrimitiveString>,
+    ) -> Gc<PrimitiveString> {
         if let Some(short_flat_string) = Self::try_create_short_flat_concatenated_string(vm, &lhs, &rhs) {
-            return Ok(short_flat_string);
+            return short_flat_string;
         }
 
         // OPTIMIZATION: Copying a few ASCII characters is cheaper than making a rope and resolving it later.
         if let Some(inline_string) = Self::try_create_inline_concatenated_string(vm, &lhs, &rhs) {
-            return Ok(inline_string);
+            return inline_string;
         }
 
-        Ok(Self::create_rope(vm, lhs, rhs))
-    }
-
-    /// The rope string of the non-empty strings `lhs` and `rhs`, whose lengths add up to less than `u32::MAX`.
-    pub(crate) fn create_rope(vm: &Vm, lhs: Gc<PrimitiveString>, rhs: Gc<PrimitiveString>) -> Gc<PrimitiveString> {
         vm.heap().allocate(|_| RopeString::new(lhs, rhs)).upcast()
     }
 
@@ -445,7 +528,7 @@ impl PrimitiveString {
     }
 
     fn new_deferred(class: &'static Class, deferred_kind: DeferredKind, length_in_utf16_code_units: usize) -> Self {
-        assert!(length_in_utf16_code_units < u32::MAX as usize);
+        assert!(length_in_utf16_code_units <= max_js_string_length());
         Self {
             header: CellHeader::for_class(class),
             deferred_kind_and_flags: Cell::new(deferred_kind as u8),
@@ -463,8 +546,11 @@ impl PrimitiveString {
         cell
     }
 
-    fn new(string: Utf16String) -> Self {
-        let length_in_utf16_code_units = Utf16View::of_string(&string).length_in_code_units() as u32;
+    pub(crate) fn new(string: Utf16String) -> Self {
+        let length_in_utf16_code_units = Utf16View::of_string(&string).length_in_code_units();
+        // NB: Callers that need to throw a RangeError must check the length before reaching this constructor.
+        assert!(length_in_utf16_code_units <= max_js_string_length());
+        let length_in_utf16_code_units = length_in_utf16_code_units as u32;
         Self {
             header: CellHeader::for_class(Self::CLASS),
             deferred_kind_and_flags: Cell::new(DeferredKind::None as u8),
@@ -930,279 +1016,6 @@ impl RopeString {
         }
     }
 
-    /// Flattens a short rope whose non-empty leaves are all ASCII or Latin-1 onto stack storage, returning `None` if
-    /// the rope exceeds the stack budget, has non-Latin-1 code units, or is not shorter than a machine word.
-    fn try_concatenate_short_ascii_or_latin1(&self, total_len: usize) -> Option<Utf16String> {
-        if total_len >= size_of::<usize>() {
-            return None;
-        }
-        let mut buffer = [0u8; 8];
-        let mut cursor = 0usize;
-        let mut is_ascii = true;
-        let mut stack: [*const PrimitiveString; 16] = [core::ptr::null(); 16];
-        let mut stack_len = 0usize;
-        let mut current: *const PrimitiveString = &raw const self.base;
-
-        loop {
-            // SAFETY: Every pointer on the stack comes from a traced cell inside this rope tree.
-            let node = unsafe { &*current };
-            if node.deferred_kind() == DeferredKind::Rope {
-                let rope = node.as_rope_string();
-                let lhs = rope.lhs();
-                let rhs = rope.rhs();
-                if lhs.is_empty() {
-                    if !rhs.is_empty() {
-                        current = rhs.as_non_null().as_ptr();
-                        continue;
-                    }
-                } else {
-                    if !rhs.is_empty() {
-                        if stack_len == stack.len() {
-                            return None;
-                        }
-                        stack[stack_len] = rhs.as_non_null().as_ptr();
-                        stack_len += 1;
-                    }
-                    current = lhs.as_non_null().as_ptr();
-                    continue;
-                }
-            } else if !node.is_empty() {
-                match node.utf16_string_view() {
-                    Utf16View::Ascii(bytes) => {
-                        let end = cursor + bytes.len();
-                        if end > total_len {
-                            return None;
-                        }
-                        buffer[cursor..end].copy_from_slice(bytes);
-                        cursor = end;
-                    }
-                    Utf16View::Latin1(bytes) => {
-                        let end = cursor + bytes.len();
-                        if end > total_len {
-                            return None;
-                        }
-                        buffer[cursor..end].copy_from_slice(bytes);
-                        cursor = end;
-                        is_ascii = false;
-                    }
-                    Utf16View::Utf16(_) => return None,
-                }
-            }
-            if stack_len == 0 {
-                break;
-            }
-            stack_len -= 1;
-            current = stack[stack_len];
-        }
-
-        if cursor != total_len {
-            return None;
-        }
-        let slice = &buffer[..total_len];
-        Some(if is_ascii {
-            Utf16String::from_ascii(slice)
-        } else {
-            Utf16String::from_latin1(slice)
-        })
-    }
-
-    fn concatenate_pieces(&self) -> Utf16String {
-        // OPTIMIZATION: Flatten the rope in a single DFS pass directly into an uninitialized Latin-1/ASCII buffer
-        //               of the already-known length, keeping up to 64 right-hand branches on the native stack
-        //               (zero TLS/RefCell/Vec overhead for typical concatenations) and descending left branches
-        //               directly. Widens to UTF-16 on the fly only if a UTF-16 leaf is encountered.
-        #[inline(always)]
-        unsafe fn copy_bytes_fast(dst: *mut u8, src: *const u8, len: usize) {
-            // SAFETY: Caller guarantees non-overlapping valid ranges of `len` bytes.
-            unsafe {
-                if len <= 16 {
-                    if len >= 8 {
-                        core::ptr::copy_nonoverlapping(src, dst, 8);
-                        core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
-                    } else if len >= 4 {
-                        core::ptr::copy_nonoverlapping(src, dst, 4);
-                        core::ptr::copy_nonoverlapping(src.add(len - 4), dst.add(len - 4), 4);
-                    } else if len > 0 {
-                        *dst = *src;
-                        *dst.add(len >> 1) = *src.add(len >> 1);
-                        *dst.add(len - 1) = *src.add(len - 1);
-                    }
-                } else {
-                    core::ptr::copy_nonoverlapping(src, dst, len);
-                }
-            }
-        }
-
-        let total_len = self.base.length_in_utf16_code_units();
-        let lhs_ptr = self.lhs().as_ptr();
-        let rhs_ptr = self.rhs().as_ptr();
-
-        // Fast path for a 2-piece rope (neither child is itself a Rope): avoid any stack buffer setup.
-        // SAFETY: Flattening allocates no GC cells and triggers no GC, so both children stay live.
-        let (lhs_ref, rhs_ref) = unsafe { (&*lhs_ptr, &*rhs_ptr) };
-        if lhs_ref.deferred_kind() != DeferredKind::Rope && rhs_ref.deferred_kind() != DeferredKind::Rope {
-            if total_len < size_of::<usize>() {
-                if let Some(short) = self.try_concatenate_short_ascii_or_latin1(total_len) {
-                    return short;
-                }
-                return concatenate(&[lhs_ref.utf16_string_view(), rhs_ref.utf16_string_view()]);
-            }
-            // Check for UTF-16 leaves before allocating a Latin-1 buffer so we never waste a Latin-1 allocation.
-            let lhs_view = if lhs_ref.deferred_kind() == DeferredKind::Inline {
-                Utf16View::Ascii(lhs_ref.as_inline_string().characters())
-            } else {
-                lhs_ref.utf16_string_view()
-            };
-            let rhs_view = if rhs_ref.deferred_kind() == DeferredKind::Inline {
-                Utf16View::Ascii(rhs_ref.as_inline_string().characters())
-            } else {
-                rhs_ref.utf16_string_view()
-            };
-            if matches!(lhs_view, Utf16View::Utf16(_)) || matches!(rhs_view, Utf16View::Utf16(_)) {
-                return concatenate(&[lhs_view, rhs_view]);
-            }
-            return Utf16String::try_from_latin1_with_uninit(total_len, |storage| {
-                let dst = storage.as_mut_ptr().cast::<u8>();
-                let mut offset = 0usize;
-                let mut all_ascii = true;
-                for view in [lhs_view, rhs_view] {
-                    match view {
-                        Utf16View::Ascii(bytes) => {
-                            debug_assert!(bytes.len() <= total_len - offset);
-                            // SAFETY: `dst + offset..dst + offset + bytes.len()` is inside `storage` and non-overlapping.
-                            unsafe { copy_bytes_fast(dst.add(offset), bytes.as_ptr(), bytes.len()) };
-                            offset += bytes.len();
-                        }
-                        Utf16View::Latin1(bytes) => {
-                            if all_ascii && !bytes.is_ascii() {
-                                all_ascii = false;
-                            }
-                            debug_assert!(bytes.len() <= total_len - offset);
-                            // SAFETY: `dst + offset..dst + offset + bytes.len()` is inside `storage` and non-overlapping.
-                            unsafe { copy_bytes_fast(dst.add(offset), bytes.as_ptr(), bytes.len()) };
-                            offset += bytes.len();
-                        }
-                        Utf16View::Utf16(_) => unreachable!("UTF-16 leaves handled above"),
-                    }
-                }
-                debug_assert_eq!(offset, total_len);
-                Ok(all_ascii)
-            });
-        }
-
-        if total_len < size_of::<usize>() {
-            if let Some(short) = self.try_concatenate_short_ascii_or_latin1(total_len) {
-                return short;
-            }
-            return self.concatenate_many_pieces();
-        }
-
-        const INLINE_STACK_CAP: usize = 128;
-        let mut inline_stack = [core::mem::MaybeUninit::<*const PrimitiveString>::uninit(); INLINE_STACK_CAP];
-        inline_stack[0].write(rhs_ptr);
-        let mut inline_len = 1usize;
-        let mut heap_stack: Vec<*const PrimitiveString> = Vec::new();
-
-        macro_rules! push_node {
-            ($ptr:expr) => {{
-                let p: *const PrimitiveString = $ptr;
-                if heap_stack.is_empty() && inline_len < INLINE_STACK_CAP {
-                    inline_stack[inline_len].write(p);
-                    inline_len += 1;
-                } else {
-                    if heap_stack.is_empty() {
-                        heap_stack.reserve(INLINE_STACK_CAP * 2);
-                        for slot in &inline_stack[..inline_len] {
-                            // SAFETY: `inline_stack[..inline_len]` was initialized via `.write(...)`.
-                            heap_stack.push(unsafe { slot.assume_init() });
-                        }
-                        inline_len = 0;
-                    }
-                    heap_stack.push(p);
-                }
-            }};
-        }
-
-        macro_rules! pop_node {
-            () => {{
-                if !heap_stack.is_empty() {
-                    heap_stack.pop()
-                } else if inline_len > 0 {
-                    inline_len -= 1;
-                    // SAFETY: `inline_stack[inline_len]` was initialized via `.write(...)`.
-                    Some(unsafe { inline_stack[inline_len].assume_init() })
-                } else {
-                    None
-                }
-            }};
-        }
-
-        let mut next_node: Option<*const PrimitiveString> = Some(lhs_ptr);
-
-        Utf16String::try_from_latin1_with_uninit(total_len, |storage| {
-            let dst = storage.as_mut_ptr().cast::<u8>();
-            let mut offset = 0usize;
-            let mut all_ascii = true;
-
-            while let Some(mut ptr) = next_node.take().or_else(|| pop_node!()) {
-                // SAFETY: Flattening allocates no GC cells and triggers no GC, so every rope node pointer stays live.
-                let mut current = unsafe { &*ptr };
-                while current.deferred_kind() == DeferredKind::Rope {
-                    let current_rope = current.as_rope_string();
-                    push_node!(current_rope.rhs().as_ptr());
-                    ptr = current_rope.lhs().as_ptr();
-                    current = unsafe { &*ptr };
-                }
-                if current.deferred_kind() == DeferredKind::Inline {
-                    let bytes = current.as_inline_string().characters();
-                    debug_assert!(bytes.len() <= total_len - offset);
-                    // SAFETY: `dst + offset..dst + offset + bytes.len()` is inside `storage` and non-overlapping.
-                    unsafe { copy_bytes_fast(dst.add(offset), bytes.as_ptr(), bytes.len()) };
-                    offset += bytes.len();
-                    continue;
-                }
-                match current.utf16_string_view() {
-                    Utf16View::Ascii(bytes) => {
-                        debug_assert!(bytes.len() <= total_len - offset);
-                        // SAFETY: `dst + offset..dst + offset + bytes.len()` is inside `storage` and non-overlapping.
-                        unsafe { copy_bytes_fast(dst.add(offset), bytes.as_ptr(), bytes.len()) };
-                        offset += bytes.len();
-                    }
-                    Utf16View::Latin1(bytes) => {
-                        if all_ascii && !bytes.is_ascii() {
-                            all_ascii = false;
-                        }
-                        debug_assert!(bytes.len() <= total_len - offset);
-                        // SAFETY: `dst + offset..dst + offset + bytes.len()` is inside `storage` and non-overlapping.
-                        unsafe { copy_bytes_fast(dst.add(offset), bytes.as_ptr(), bytes.len()) };
-                        offset += bytes.len();
-                    }
-                    Utf16View::Utf16(units) => {
-                        let mut utf16 = Vec::with_capacity(total_len);
-                        // SAFETY: `dst..dst + offset` has already been initialized above.
-                        let written = unsafe { ak::slice_from_raw_parts(dst.cast_const(), offset) };
-                        utf16.extend(written.iter().map(|&b| u16::from(b)));
-                        utf16.extend_from_slice(units);
-                        while let Some(mut rem_ptr) = pop_node!() {
-                            // SAFETY: Same live-pointer invariant as above.
-                            let mut rem = unsafe { &*rem_ptr };
-                            while rem.deferred_kind() == DeferredKind::Rope {
-                                let rem_rope = rem.as_rope_string();
-                                push_node!(rem_rope.rhs().as_ptr());
-                                rem_ptr = rem_rope.lhs().as_ptr();
-                                rem = unsafe { &*rem_ptr };
-                            }
-                            rem.utf16_string_view().append_to(&mut utf16);
-                        }
-                        return Err(Utf16String::from_utf16(&utf16));
-                    }
-                }
-            }
-            debug_assert_eq!(offset, total_len);
-            Ok(all_ascii)
-        })
-    }
-
     #[cfg_attr(
         ladybird_gc_lints,
         expect(
@@ -1210,30 +1023,29 @@ impl RopeString {
             reason = "nothing here allocates a cell, and this rope keeps its pieces alive"
         )
     )]
-    fn concatenate_many_pieces(&self) -> Utf16String {
-        // Resolving rope pieces only allocates AK UTF-16 buffers and cannot trigger GC, so plain
-        // vectors avoid GC root-list registration and capacity-2 growth churn.
-        let mut pieces: Vec<Gc<PrimitiveString>> = Vec::with_capacity(32);
-
-        // NOTE: We traverse the rope tree without using recursion, since we'd run out of
-        //       stack space quickly when handling a long sequence of unresolved concatenations.
-        // NB: The pieces are gathered from the last one to the first so left-heavy ropes (`a + b + c`) pop one at a time.
-        let mut stack: Vec<Gc<PrimitiveString>> = Vec::with_capacity(32);
-        stack.push(self.lhs());
-        stack.push(self.rhs());
-        while let Some(current) = stack.pop() {
-            if current.deferred_kind() == DeferredKind::Rope {
-                let current_rope_string = current.as_rope_string();
-                stack.push(current_rope_string.lhs());
-                stack.push(current_rope_string.rhs());
-                continue;
+    fn concatenate_pieces(&self) -> Utf16String {
+        // Visit the right side first so that a left-associated chain like a + b + c
+        // needs only one pending subtree. Keep short chains entirely on the stack.
+        let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
+        let mut pieces = SmallVec::<[Utf16StringUnits<'_>; 16]>::new();
+        pending.push(self.lhs());
+        let mut current = self.rhs();
+        loop {
+            while current.deferred_kind() == DeferredKind::Rope {
+                let rope = current.as_rope_string();
+                pending.push(rope.lhs());
+                current = rope.rhs();
             }
-
-            pieces.push(current);
+            // SAFETY: This rope keeps its pieces alive until we finish concatenating.
+            // Taking their views and copying the characters cannot trigger a collection.
+            let piece = unsafe { current.as_non_null().as_ref() };
+            pieces.push(piece.utf16_string_view().as_units());
+            let Some(next) = pending.pop() else {
+                break;
+            };
+            current = next;
         }
-
-        let views: Vec<Utf16View<'_>> = pieces.iter().rev().map(|piece| piece.utf16_string_view()).collect();
-        concatenate(&views)
+        Utf16String::from_units_concatenation(pieces.iter().rev().copied())
     }
 }
 

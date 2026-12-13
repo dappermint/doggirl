@@ -17,7 +17,7 @@ use crate::layout::ArenaHandle;
 use std::cell::{Cell, RefCell};
 
 mod clock;
-mod devtools;
+pub(crate) mod devtools;
 mod document_host;
 mod owner;
 pub(crate) use owner::{
@@ -26,7 +26,7 @@ pub(crate) use owner::{
 mod wait;
 
 pub use clock::hover::FfiHoverPlanInputs;
-pub(crate) use clock::hover::HoverPlan;
+pub(crate) use clock::hover::{HoverPlan, StandardCursor, standard_cursor_for_css_cursor};
 pub(crate) use clock::{ClockPlan, CommittedContent, CommittedFrame, LaneDelivery, SampledFrame};
 pub use document_host::DocumentHost;
 pub(crate) use document_host::OwedWorkPayment;
@@ -64,8 +64,7 @@ impl RenderState {
     ) -> Self {
         let owner::StateSeed { shared } = seed;
         let mut arena = Box::new(ArenaHandle::new());
-        let mut engine = Box::new(crate::css::style::StyleEngine::new());
-        engine.share_process_style(std::sync::Arc::clone(process_style));
+        let mut engine = Box::new(crate::css::style::StyleEngine::with_process_style(process_style));
         engine.share_style_layout_pool(style_layout_pool.clone());
         engine.share_element_random_base_values_exist(shared.element_random_base_values_exist);
         engine.share_declaration_block_versions(shared.declaration_block_versions);
@@ -396,8 +395,12 @@ pub(crate) enum ArenaChange {
     ReinheritDisplayContentsText(crate::css::style::tree::StyleNodeID),
     /// The `::first-letter` boxes whose element containing the letter took another style take their style again.
     RefreshFirstLetterStyles,
-    /// A write to the document's style sheets.
-    Rule(crate::css::style::rule_writes::RuleWrite),
+    /// A write to the document's style sheets, with whether the engine's selectors may ask more of the host once the
+    /// engine has applied it than the host knew them to ask as it queued the write.
+    Rule {
+        write: crate::css::style::rule_writes::RuleWrite,
+        may_move_selectors: bool,
+    },
 }
 
 impl ArenaChange {
@@ -458,7 +461,7 @@ impl ArenaChange {
             Self::Paint(change) => change.apply(arena),
             Self::Style(change) => change.apply(state.engine_mut()),
             Self::Engine(write) => write.apply(state.engine_mut()),
-            Self::Rule(write) => write.apply(state.engine_mut()),
+            Self::Rule { write, .. } => write.apply(state.engine_mut()),
         }
     }
 
@@ -485,7 +488,7 @@ impl ArenaChange {
             Self::Style(_) => true,
             Self::Engine(_) if self.is_mint() => false,
             Self::Engine(_) => true,
-            Self::Rule(_) => true,
+            Self::Rule { .. } => true,
             Self::Layout(_)
             | Self::Paint(_)
             | Self::DetachForRemoval(_)
@@ -508,13 +511,19 @@ impl ArenaChange {
             | Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
             | Self::RefreshFirstLetterStyles
-            | Self::Rule(_) => (true, true),
+            | Self::Rule { .. } => (true, true),
         };
         Moves {
             rows: self.row_write(),
             engine_facts,
             arena_facts,
-            selectors: matches!(self, Self::Rule(write) if write.may_change_selectors()),
+            selectors: matches!(
+                self,
+                Self::Rule {
+                    may_move_selectors: true,
+                    ..
+                }
+            ),
         }
     }
 
@@ -527,7 +536,7 @@ impl ArenaChange {
             Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
             | Self::RefreshFirstLetterStyles => RowWrite::NamedStyles,
-            Self::Style(_) | Self::Engine(_) | Self::Rule(_) => RowWrite::None,
+            Self::Style(_) | Self::Engine(_) | Self::Rule { .. } => RowWrite::None,
         }
     }
 }
@@ -608,7 +617,7 @@ struct Moves {
     engine_facts: bool,
     /// A fact of the arena (see [`ArenaFacts`]).
     arena_facts: bool,
-    /// The engine's selectors, which only a rule write compiles.
+    /// What the engine's selectors ask of the host, which only a rule write that publishes selectors adds to.
     selectors: bool,
 }
 
@@ -646,6 +655,10 @@ impl ChangeQueue {
             _ => {}
         }
         let (moves, change) = (self.moves.get(), change.moves());
+        // A write that may rebind a box ends the run of replaced paint facts we can coalesce for it.
+        if change.rows == RowWrite::Identities {
+            self.replaced_paint_facts_positions.borrow_mut().clear();
+        }
         self.moves.set(Moves {
             rows: moves.rows.max(change.rows),
             engine_facts: moves.engine_facts || change.engine_facts,
@@ -718,10 +731,8 @@ impl ChangeQueue {
         // Replaced content facts replace those of the same kind queued for the same box since the last write that may
         // rebind it. The earlier entry becomes a no-op rather than taking the new facts, as facts queued between them
         // may name the same box another way.
-        let mut positions = self.replaced_paint_facts_positions.borrow_mut();
-        if change.row_write() == RowWrite::Identities {
-            positions.clear();
-        } else if let ArenaChange::Paint(PaintChange::SetReplacedPaintFacts { target, facts }) = &change {
+        if let ArenaChange::Paint(PaintChange::SetReplacedPaintFacts { target, facts }) = &change {
+            let mut positions = self.replaced_paint_facts_positions.borrow_mut();
             let key = (*target, std::mem::discriminant(facts));
             if let Some(earlier) = positions.remove(&key) {
                 debug_assert!(
@@ -939,17 +950,10 @@ pub(crate) fn stack_has_room_for_render_job(tree_depth: u32) -> bool {
     const STACK_PER_TREE_LEVEL: usize = 16 * 1024;
     /// The stack a job on a render state takes beside its recursion through the tree, with room to spare.
     const STACK_BESIDE_RECURSION: usize = 1024 * 1024;
-    unsafe extern "C" {
-        safe fn web_current_thread_stack_base() -> usize;
-    }
-    thread_local! {
-        static STACK_BASE: Cell<usize> = const { Cell::new(0) };
-    }
-    let mut base = STACK_BASE.get();
-    if base == 0 {
-        base = web_current_thread_stack_base();
-        STACK_BASE.set(base);
-    }
+    // NB: Where the lowest address of the stack cannot be told, the job goes to the Render thread.
+    let Some(base) = ak::stack::lowest_address_of_this_thread() else {
+        return false;
+    };
     let here = 0u8;
     let free = std::ptr::from_ref(&here).addr().saturating_sub(base);
     usize::try_from(tree_depth)
@@ -1001,7 +1005,15 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
     #[cfg(not(test))]
     let claim_held = !lays_out_alone && crate::painting::recording_slot::take_style_flight_claim_hold_for_testing();
     host.note_flight_tree_depth(host.tree_depth_bound(&changes));
-    host.note_flight_moves_selectors(changes.iter().any(|change| matches!(change, ArenaChange::Rule(_))));
+    host.note_flight_moves_selectors(changes.iter().any(|change| {
+        matches!(
+            change,
+            ArenaChange::Rule {
+                may_move_selectors: true,
+                ..
+            }
+        )
+    }));
     host.let_frame_fly(|document, seed, marks| {
         // A host that waits for the frame says the stop word, and the frame comes back without running its round.
         let run = move |stop: &crate::stage_thread::StopWord| {
@@ -1226,6 +1238,18 @@ mod tests {
             queued_facts(),
             [canvas(4), canvas(5)],
             "a write that may rebind the box keeps the facts before it"
+        );
+
+        queue.drain(|_| {});
+        queue.push(ArenaChange::DetachForRemoval(vec![1]), |_| {});
+        queue.set_aside();
+        push(element, canvas(6));
+        queue.queue_set_aside();
+        push(element, canvas(7));
+        assert_eq!(
+            queued_facts(),
+            [canvas(6), canvas(7)],
+            "a write put back after the first facts can also rebind the box"
         );
     }
 

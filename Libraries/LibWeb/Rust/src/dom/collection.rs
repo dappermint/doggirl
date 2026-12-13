@@ -32,7 +32,7 @@ use libgc_api::Trace;
 use libgc_api::member::write_barrier;
 
 use super::child_index::element_children_stamp;
-use super::element::Element;
+use super::element::{Element, as_element};
 use super::element_core::ClassNamesField;
 use super::hooks;
 use super::node::NodeCell;
@@ -566,11 +566,7 @@ fn builtin_filter_matches(main_thread: &MainThread<'_>, collection: &CollectionC
     if core.flags & COLLECTION_OF_NODES == 0 && !node.is_element() {
         return false;
     }
-    let element = || {
-        node.read(main_thread)
-            .as_element()
-            .expect("a filter other than All matches elements only")
-    };
+    let element = || as_element(main_thread, node);
     match core.filter {
         CollectionFilter::All => true,
         CollectionFilter::AreaElements => node.class_id() == NodeClassId::HTMLAreaElement,
@@ -612,18 +608,7 @@ fn next_in_scope(core: &CollectionCore, node: NodeRef) -> Option<NodeRef> {
     if core.scope == CollectionScope::Children {
         return node.next_sibling();
     }
-    if let Some(first_child) = node.first_child() {
-        return Some(first_child);
-    }
-    let root = core.root();
-    let mut current = node;
-    while current != root {
-        if let Some(next_sibling) = current.next_sibling() {
-            return Some(next_sibling);
-        }
-        current = current.parent().expect("a descendant of the root has a parent");
-    }
-    None
+    node.next_in_subtree(core.root())
 }
 
 /// The node before `node` in tree order that is in the scope of `core`, or none before the first.
@@ -665,16 +650,12 @@ fn class_names_required_filter_mask(collection: &CollectionCell) -> ClassNamesFi
     {
         return ClassNamesFilterCheck::NotApplicable;
     }
-    let class_names = collection.names().class_names.as_slice();
-    if class_names.is_empty() {
-        return ClassNamesFilterCheck::Empty;
+    let mask = collection.names().class_names.name_filter_bits();
+    if mask == 0 {
+        ClassNamesFilterCheck::Empty
+    } else {
+        ClassNamesFilterCheck::RequiredMask(mask)
     }
-    let mut mask = 0u64;
-    for class_name in class_names {
-        // SAFETY: The class name is live for as long as the collection lives.
-        mask |= unsafe { super::attributes::name_filter_bit(class_name.raw_identity()) };
-    }
-    ClassNamesFilterCheck::RequiredMask(mask)
 }
 
 /// The node after `node`'s subtree in tree order within `core`, or none after the last.
@@ -1241,9 +1222,7 @@ pub unsafe extern "C" fn rust_dom_kept_collection(
     filter: CollectionFilter,
 ) -> NonNull<CollectionCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    let (mut main_thread, root) = unsafe { main_thread_and_node(root) };
     cached_collection(&mut main_thread, root, filter)
 }
 

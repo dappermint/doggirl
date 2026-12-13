@@ -14,9 +14,10 @@ use libjs_rust::api::wrappable_of;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// The steps of the members of HTMLCollection that need the state C++ keeps for a collection, as
 /// web_dom_html_collection_steps() takes them.
@@ -52,13 +53,12 @@ fn element_at(address: usize) -> Option<DomNode> {
 }
 
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-length
-pub(crate) fn length(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<u32> {
+pub(crate) fn length(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
     let collection = collection(this);
     // The length getter steps are to return the number of nodes represented by the collection.
     // SAFETY: The wrapper keeps the collection alive, and the bindings run on the main thread.
     if let Some(collection) = unsafe { dom_bindings::html_collection_without_cpp_state(collection) } {
-        // SAFETY: As above.
-        return Ok(unsafe { dom_bindings::collection_length(collection) });
+        return Ok(dom_bindings::collection_length(cx, collection));
     }
     // SAFETY: As above.
     let length = unsafe { web_dom_html_collection_steps(collection, HTMLCollectionSteps::Length, 0, 0) };
@@ -66,14 +66,14 @@ pub(crate) fn length(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<u
 }
 
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-item
-pub(crate) fn item(this: &CppInterface, _: &mut CallContext, index: u32) -> WebIdlResult<Option<DomNode>> {
+pub(crate) fn item(this: &CppInterface, cx: &BrandedCallContext<'_>, index: u32) -> WebIdlResult<Option<DomNode>> {
     let collection = collection(this);
     // The item(index) method steps are to return the indexth element in the collection. If there is no indexth element
     // in the collection, then the method must return null.
     // SAFETY: The wrapper keeps the collection alive, and the bindings run on the main thread.
     if let Some(collection) = unsafe { dom_bindings::html_collection_without_cpp_state(collection) } {
-        // SAFETY: As above.
-        let element = unsafe { dom_bindings::collection_item(collection, index) };
+        // SAFETY: The node is wrapped before anything calls into C++.
+        let element = unsafe { dom_bindings::collection_item(cx, collection, index) };
         // SAFETY: The collection keeps the elements it represents alive, and the caller holds the collection.
         return Ok(element.map(|element| unsafe { DomNode::from_cell(element) }));
     }
@@ -84,7 +84,11 @@ pub(crate) fn item(this: &CppInterface, _: &mut CallContext, index: u32) -> WebI
 }
 
 /// https://dom.spec.whatwg.org/#dom-htmlcollection-nameditem-key
-pub(crate) fn named_item(this: &CppInterface, _: &mut CallContext, key: Utf16String) -> WebIdlResult<Option<DomNode>> {
+pub(crate) fn named_item(
+    this: &CppInterface,
+    _: &BrandedCallContext<'_>,
+    key: Utf16String,
+) -> WebIdlResult<Option<DomNode>> {
     // 1. If key is the empty string, return null.
     if key.is_empty() {
         return Ok(None);

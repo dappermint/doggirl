@@ -11,13 +11,11 @@
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
-#include <LibWeb/SVG/SVGURIReference.h>
 
 namespace Web::SVG {
 
 class SVGUseElement final
-    : public SVGGraphicsElement
-    , public SVGURIReferenceMixin<SupportsXLinkHref::Yes> {
+    : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGUseElement, SVGGraphicsElement);
 
 public:
@@ -33,18 +31,6 @@ public:
     // AD-HOC: The spec states that the x, y, width and height IDL attributes reflect the respective computed values and their
     //         corresponding presentation attributes but other browsers reflect the attribute values instead - see
     //         https://github.com/w3c/svgwg/issues/1153
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGUseElement__x
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(x, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGUseElement__y
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(y, Vertical, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGUseElement__width
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(width, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGUseElement__height
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::number(0));
 
     GC::Ptr<SVGElement> instance_root() const;
 
@@ -75,7 +61,7 @@ private:
 
     void request_reclone();
     void clone_element_tree_as_our_shadow_tree(GC::Ptr<Element> to_clone);
-    static void link_to_corresponding_elements(SVGElement& instance, SVGElement& original);
+    GC::Ref<DOM::Node> clone_as_element_instance(DOM::Node& original, GC::Ptr<DOM::Node> parent);
     void override_size_of_instance_root(SVGElement& instance_root, Utf16FlyString const& name) const;
     bool is_valid_reference_element(Element const& reference_element) const;
     bool would_create_circular_reference(Element const& target) const;

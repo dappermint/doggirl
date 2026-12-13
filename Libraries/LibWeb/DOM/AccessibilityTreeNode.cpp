@@ -11,10 +11,10 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Font/Font.h>
+#include <LibUnicode/Segmenter.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleValues/FontStyleStyleValue.h>
 #include <LibWeb/DOM/AccessibilityTreeNode.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -44,10 +44,8 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Numbers.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintableTypes.h>
@@ -72,6 +70,21 @@ static float glyph_advance(Gfx::Font const& font, u32 code_point)
 {
     auto string = Utf16String::from_code_point(code_point);
     return font.width(string.utf16_view());
+}
+
+// Converts an offset into a password to an offset into its mask, which has one mark for each grapheme cluster (see
+// text_transform.rs). An offset inside of a cluster is at the start of its mark, which is where the caret is painted.
+static size_t password_mask_offset(Document const& document, Utf16View password, size_t offset)
+{
+    size_t mask_offset = 0;
+    document.grapheme_segmenter().clone()->for_each_boundary(password, [&](size_t boundary) {
+        if (boundary > offset)
+            return IterationDecision::Break;
+        if (boundary > 0)
+            ++mask_offset;
+        return IterationDecision::Continue;
+    });
+    return mask_offset;
 }
 
 static Optional<ARIA::AriaLive> parse_aria_live(Optional<Utf16String> const& value)
@@ -161,6 +174,13 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
     }
 }
 
+static Gfx::IntRect bounding_client_rect_of(Element const& element)
+{
+    CSSPixelRect rect;
+    RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
+    return rect.to_type<int>();
+}
+
 // The viewport-relative box a node reports. A display:contents element has no layout node, so getBoundingClientRect()
 // gives it an empty rect while its children are laid out in its parent's box; the union of its child elements' boxes
 // stands in — the way Blink (AXNodeObject::GetRelativeBounds) and Gecko (LocalAccessible::BoundsInAppUnits) build it.
@@ -169,7 +189,7 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
 static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element const& element)
 {
     if (element.layout_node(read))
-        return element.get_bounding_client_rect().to_type<int>();
+        return bounding_client_rect_of(element);
 
     Gfx::IntRect united;
     bool has_bare_text = false;
@@ -192,7 +212,7 @@ static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element 
 
     for (auto ancestor = element.parent_element(); ancestor; ancestor = ancestor->parent_element()) {
         if (ancestor->layout_node(read))
-            return ancestor->get_bounding_client_rect().to_type<int>();
+            return bounding_client_rect_of(*ancestor);
     }
     return united;
 }
@@ -228,7 +248,7 @@ static Optional<TextRow> text_row(DOM::Text const& text_node, Document const& do
 
 static Optional<CSSPixelRect> text_bounding_client_rect(Document const& document, TextRow row)
 {
-    // The same test as Document::can_compute_client_rects_without_accumulated_visual_contexts_update(), for a row.
+    // The same test as getClientRects() of a range makes for a text node, see Rust/src/dom/cssom_view.rs, for a row.
     auto can_skip_visual_context_update = [&] {
         if (!document.has_layout_box() || !Layout::RustFFI::document_host_visual_contexts_need_update(row.host))
             return false;
@@ -326,6 +346,9 @@ static bool fill_text_geometry(WebView::AccessibilityNodeData& node_data, DOM::T
     };
     Vector<RenderedLine> rendered_lines;
     for (auto const& line : lines) {
+        // FIXME: Find why layout gives a line that ends before it starts. Its characters can't be placed, so skip it.
+        if (line.end_offset < line.start_offset)
+            continue;
         if (auto rect = line_rect_at_offset(line.start_offset); rect.has_value())
             rendered_lines.append({ line, *rect });
     }
@@ -712,6 +735,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 node_data.role = ARIA::role_name(*role);
             else if (is_frame_element(element))
                 node_data.role = "iframe"_utf16_fly_string;
+            if (auto style = element.computed_style())
+                node_data.display = Utf16FlyString::from_utf8(style->display().to_string());
 
             // While an assistive technology consumes the tree, it's rebuilt after every change to the page, so keep each
             // element's name and description from one build to the next until a change could alter them.
@@ -857,8 +882,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             }
 
             // The text a control now holds, which AT reads back as its value. A password field's is the mask the field
-            // renders — one U+25CF BLACK CIRCLE per code point, as text_transform.rs draws it — never the text typed,
-            // so an AT's caret and selection offsets stay valid without the password reaching every AT client. That's
+            // renders — one U+25CF BLACK CIRCLE for each mark text_transform.rs draws — never the text typed, so an
+            // AT's caret and selection offsets stay valid without the password reaching every AT client. That's
             // the rendered text WebKit (AccessibilityRenderObject::secureFieldValue()) and Blink (AXNodeObject::
             // GetValueForControl() masks with the text-security character) hand out; Gecko (HTMLTextFieldAccessible::
             // Value()) exposes no value for a password field at all.
@@ -871,7 +896,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                         node_data.details.ensure().value = value.to_utf8();
                 } else if (type == TAS::Password) {
                     node_data.is_password = true;
-                    if (auto length = input->relevant_value().length_in_code_points(); length > 0)
+                    auto password = input->relevant_value();
+                    if (auto length = password_mask_offset(document, password, password.length_in_code_units()); length > 0)
                         node_data.details.ensure().value = MUST(String::repeated(0x25CF, length));
                 }
             } else if (auto const* text_area = as_if<HTML::HTMLTextAreaElement>(element)) {
@@ -1154,7 +1180,11 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
         auto text = focused_control->relevant_value();
         auto view = text.utf16_view();
         auto offset = min(static_cast<size_t>(focused_control->selection_focus_offset()), view.length_in_code_units());
-        node_data.caret_offset = static_cast<i32>(view.code_point_offset_of(offset));
+        // The caret of a password field is an offset into its mask.
+        auto character_offset = node_data.is_password
+            ? password_mask_offset(document, view, offset)
+            : view.code_point_offset_of(offset);
+        node_data.caret_offset = static_cast<i32>(character_offset);
     } else if (auto selection = document.get_selection()) {
         auto* focus_node = selection->focus_node().ptr();
         auto* anchor_node = selection->anchor_node().ptr();

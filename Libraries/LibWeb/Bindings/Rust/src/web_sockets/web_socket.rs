@@ -31,7 +31,9 @@ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject,
 use crate::bindings::event_target::{CppEvent, CppEventTarget, EventListenerListChanged, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, Wrapped, allocate, cell_into_abi, wrap};
 use crate::bindings::promise::{TaskSource, queue_a_task};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::EventInit;
 use crate::domurl::url_input;
 use crate::file_api::blob::{Blob, BlobPart};
@@ -173,7 +175,7 @@ fn syntax_error(message: &str) -> Exception {
 impl WebSocket {
     // https://websockets.spec.whatwg.org/#dom-websocket-websocket
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         url: UsvString,
         protocols: Option<DOMStringOrDOMStringSequence>,
     ) -> WebIdlResult<Ref<Self>> {
@@ -301,13 +303,13 @@ impl WebSocket {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-url
-    pub(crate) fn url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         let url = self.url.get().expect("The constructor sets the URL");
         Ok(UsvString::from_utf8(url.serialize(ExcludeFragment::No)))
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-readystate
-    pub(crate) fn ready_state(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn ready_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         Ok(self.ready_state.get() as u16)
     }
 
@@ -336,7 +338,7 @@ impl WebSocket {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-bufferedamount
-    pub(crate) fn buffered_amount(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+    pub(crate) fn buffered_amount(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
         // The bufferedAmount getter steps are to return the number of bytes of application data (UTF-8 text and binary
         // data) that have been queued using send() but that, as of the last time the event loop reached step 1, had
         // not yet been transmitted to the network. (This thus includes any text sent during the execution of the
@@ -347,14 +349,14 @@ impl WebSocket {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-extensions
-    pub(crate) fn extensions(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn extensions(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
         // FIXME: Change the extensions attribute's value to the extensions in use, if it is not the null value.
         Ok(Utf16String::default())
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-protocol
-    pub(crate) fn protocol(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn protocol(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         if !self.has_connection() {
             return Ok(Utf16String::default());
         }
@@ -363,17 +365,22 @@ impl WebSocket {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-binarytype
-    pub(crate) fn binary_type(&self, _: &mut CallContext) -> WebIdlResult<BinaryType> {
+    pub(crate) fn binary_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<BinaryType> {
         Ok(self.binary_type.get())
     }
 
-    pub(crate) fn set_binary_type(&self, _: &mut CallContext, binary_type: BinaryType) -> WebIdlResult<()> {
+    pub(crate) fn set_binary_type(&self, _: &BrandedCallContext<'_>, binary_type: BinaryType) -> WebIdlResult<()> {
         self.binary_type.set(binary_type);
         Ok(())
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-close
-    pub(crate) fn close(&self, _: &mut CallContext, code: Option<u16>, reason: Option<UsvString>) -> WebIdlResult<()> {
+    pub(crate) fn close(
+        &self,
+        _: &BrandedCallContext<'_>,
+        code: Option<u16>,
+        reason: Option<UsvString>,
+    ) -> WebIdlResult<()> {
         // 1. If code is present, but is neither an integer equal to 1000 nor an integer in the range 3000 to 4999,
         //    inclusive, throw an "InvalidAccessError" DOMException.
         if let Some(code) = code
@@ -424,7 +431,7 @@ impl WebSocket {
     }
 
     // https://websockets.spec.whatwg.org/#dom-websocket-send
-    pub(crate) fn send(&self, _: &mut CallContext, data: BlobPart) -> WebIdlResult<()> {
+    pub(crate) fn send(&self, _: &BrandedCallContext<'_>, data: BlobPart) -> WebIdlResult<()> {
         // 1. If this's ready state is CONNECTING, then throw an "InvalidStateError" DOMException.
         let state = self.ready_state.get();
         if state == ReadyState::Connecting {
@@ -540,8 +547,7 @@ impl WebSocket {
                     //    a new Blob object, created in the relevant Realm of the WebSocket object, that represents data
                     //    as its raw data [FILEAPI]
                     let blob = allocate(vm, |_| Blob::new(message, Utf16String::default()));
-                    let cx = &CallContext::new(vm, realm);
-                    Value::from_object(wrap(cx, blob))
+                    with_call_context(vm, realm, |cx| Value::from_object(wrap(cx, blob)))
                 } else {
                     // -> type indicates that the data is Binary and binary type is "arraybuffer"
                     //    a new ArrayBuffer object, created in the relevant Realm of the WebSocket object, whose contents
@@ -555,7 +561,7 @@ impl WebSocket {
                 //    attribute initialized to the serialization of the WebSocket object’s url’s origin, and the data
                 //    attribute initialized to dataForEvent.
                 let mut event_init = MessageEventInit::new(vm);
-                event_init.data = data_for_event;
+                event_init.data = data_for_event.into();
                 let origin = this.url.get().expect("The constructor sets the URL").origin();
                 let event =
                     MessageEvent::create(vm, realm, &Utf16String::from_utf8("message"), event_init, Some(origin));

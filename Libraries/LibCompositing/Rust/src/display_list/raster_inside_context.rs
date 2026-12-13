@@ -20,6 +20,7 @@ use libgfx_rust::{FloatMatrix4x4, FloatPoint, FloatRect, translation_matrix};
 use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub struct RasterInsideContext {
@@ -85,7 +86,7 @@ pub fn geometry_inside_context<'a>(
         &clips_left_out,
         &tree.effects_at_and_above(context.effect),
     );
-    let scroll_offsets: Rc<[FloatPoint]> = scroll_offsets.into();
+    let scroll_offsets: Arc<[FloatPoint]> = scroll_offsets.into();
     let world = WorldTransformsWorkedOutAsRead::new(
         tree,
         scroll_offsets.clone(),
@@ -94,7 +95,6 @@ pub fn geometry_inside_context<'a>(
         EntriesWorkedOutAsRead::default(),
     );
     RasterSpaceGeometry::with_world_leaving_clips_to_composite(
-        tree,
         scroll_offsets,
         Rc::new(world),
         &what_every_space_of_tree_shares,

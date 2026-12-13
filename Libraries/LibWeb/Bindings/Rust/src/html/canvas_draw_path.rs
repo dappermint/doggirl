@@ -10,8 +10,9 @@ use libgfx_rust::path::{Path, StrokeStyle};
 use libgfx_rust::{AffineTransform, FloatPoint, WindingRule};
 
 use super::path2d::Path2D;
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::Ref;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::canvas_2d::context::{CanvasKind, RenderingContext2D};
 use crate::canvas_2d::drawing_state::DrawingState;
 use crate::canvas_2d::float;
@@ -82,13 +83,13 @@ fn is_point_in_stroke_internal(path: &Path, state: &DrawingState, x: f64, y: f64
 
 impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-beginpath
-    pub(crate) fn begin_path(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn begin_path(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         self.clear_path();
         Ok(())
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-fill
-    pub(crate) fn fill(&self, _: &mut CallContext, fill_rule: CanvasFillRule) -> WebIdlResult<()> {
+    pub(crate) fn fill(&self, _: &BrandedCallContext<'_>, fill_rule: CanvasFillRule) -> WebIdlResult<()> {
         // NB: The draw reads the current default path where it is: nothing it does changes the path.
         self.fill_current_path(fill_rule.into());
         Ok(())
@@ -97,7 +98,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-fill
     pub(crate) fn fill_path2d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         path: Ref<Path2D>,
         fill_rule: CanvasFillRule,
     ) -> WebIdlResult<()> {
@@ -106,20 +107,20 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-stroke
-    pub(crate) fn stroke(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn stroke(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // NB: The draw reads the current default path where it is: nothing it does changes the path.
         self.stroke_current_path();
         Ok(())
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-stroke
-    pub(crate) fn stroke_path2d(&self, _: &mut CallContext, path: Ref<Path2D>) -> WebIdlResult<()> {
+    pub(crate) fn stroke_path2d(&self, _: &BrandedCallContext<'_>, path: Ref<Path2D>) -> WebIdlResult<()> {
         self.stroke_internal(path_of(&path));
         Ok(())
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-clip
-    pub(crate) fn clip(&self, _: &mut CallContext, fill_rule: CanvasFillRule) -> WebIdlResult<()> {
+    pub(crate) fn clip(&self, _: &BrandedCallContext<'_>, fill_rule: CanvasFillRule) -> WebIdlResult<()> {
         // NB: The draw reads the current default path where it is: nothing it does changes the path.
         self.clip_current_path(fill_rule.into());
         Ok(())
@@ -128,7 +129,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-clip
     pub(crate) fn clip_path2d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         path: Ref<Path2D>,
         fill_rule: CanvasFillRule,
     ) -> WebIdlResult<()> {
@@ -139,7 +140,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-ispointinpath
     pub(crate) fn is_point_in_path(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         x: f64,
         y: f64,
         fill_rule: CanvasFillRule,
@@ -151,7 +152,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-ispointinpath
     pub(crate) fn is_point_in_path2d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         path: Ref<Path2D>,
         x: f64,
         y: f64,
@@ -162,7 +163,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     }
 
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-ispointinstroke
-    pub(crate) fn is_point_in_stroke(&self, _: &mut CallContext, x: f64, y: f64) -> WebIdlResult<bool> {
+    pub(crate) fn is_point_in_stroke(&self, _: &BrandedCallContext<'_>, x: f64, y: f64) -> WebIdlResult<bool> {
         // The isPointInStroke(x, y) method steps are to return the result of the is point in stroke steps given this,
         // null, x, and y.
         Ok(is_point_in_stroke_internal(&self.path(), &self.drawing_state(), x, y))
@@ -171,7 +172,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
     /// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-ispointinstroke-path
     pub(crate) fn is_point_in_stroke_path2d(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         path: Ref<Path2D>,
         x: f64,
         y: f64,

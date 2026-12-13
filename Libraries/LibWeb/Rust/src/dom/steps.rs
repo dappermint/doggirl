@@ -40,14 +40,13 @@
 //!   its work for a connected element, a shadow host, and the element a move starts from, whose subtree's
 //!   form-associated elements it repositions in their forms. HTMLElement::moved_from() makes an element inert, or no
 //!   longer inert, where it is not inert and the nearest HTML element of its new parent is, or the other way around.
-//! - The callbacks that run the steps also enqueue custom element reactions for connected elements, and cancel the
-//!   animations of elements the style engine tracked, which are connected.
+//! - What runs the steps also enqueues custom element reactions for connected elements, see insert.rs and remove.rs, and
+//!   cancels the animations of elements the style engine tracked, which are connected.
 
 use core::cell::OnceCell;
 
 use super::element_core::Attribute;
 use super::element_core::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION;
-use super::element_core::ELEMENT_EXTRA_HAS_NAME;
 use super::element_core::ELEMENT_HAS_CONTENT_EDITABLE_STATE;
 use super::element_core::ELEMENT_IS_CUSTOM;
 use super::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
@@ -103,10 +102,7 @@ pub(super) fn nearest_html_element_is_inert(node: NodeRef) -> bool {
         if node.node_type() == NodeType::DOCUMENT_NODE {
             return crate::html::dialog::document_is_blocked_by_a_modal_dialog(node);
         }
-        current = match node.is_shadow_root() {
-            true => node.host(),
-            false => node.parent(),
-        };
+        current = node.parent_or_shadow_host();
     }
     false
 }
@@ -274,8 +270,8 @@ fn is_attribute_read_by_connecting_element(attribute: &Attribute) -> bool {
 /// the root of the subtree.
 ///
 /// The insertion steps of an HTML element whose class has none of its own are those of DOM::Node, DOM::Element,
-/// HTML::HTMLOrSVGOrMathMLElement and HTML::HTMLElement, after which the callback that runs them does the steps of
-/// custom elements. They do the same for the root of such a subtree as for an element below it, but for the page and
+/// HTML::HTMLOrSVGOrMathMLElement and HTML::HTMLElement, after which insert.rs does the steps of custom
+/// elements. They do the same for the root of such a subtree as for an element below it, but for the page and
 /// the arrival, as said below. For a connected HTML element in such a subtree:
 ///
 /// - The page hears of the change from the callback, for the root alone, before the insertion steps would run.
@@ -556,7 +552,6 @@ pub(super) fn connected_removing_steps_do_nothing(node: NodeRef, facts: &Removal
         || facts.parent_in_inert_html_subtree
         || core.id().is_some()
         || core.shadow_root().is_some()
-        || core.extra_flags() & ELEMENT_EXTRA_HAS_NAME != 0
         || core.flags()
             & (ELEMENT_IS_CUSTOM | ELEMENT_IS_FORM_ASSOCIATED_CUSTOM | ELEMENT_MAY_HAVE_SYNTHETIC_PSEUDO_ELEMENTS)
             != 0

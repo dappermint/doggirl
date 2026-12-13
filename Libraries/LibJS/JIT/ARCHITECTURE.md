@@ -181,10 +181,10 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | AddNamed | Adds a property to a fresh object and gives it the new shape. | | Named | Named | |
 | LoadAccessorFunction | The getter or setter of an accessor property. | E | Named | | |
 | HasInPrototypeChain | Whether input 1 is on input 0's prototype chain (the OrdinaryHasInstance loop). | E | Named | | |
-| LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. | | (Load) Elements | (Store) Elements | |
+| LoadElementAt, StoreElementAt | An element of a known elements kind at an index in bounds, without checks; holes load as the empty value. Typed arrays load int32 or float64 and store int32 (integer kinds) or float64; their accesses take the `TypedArrayDataAddress` of the typed array in place of the object, and address their element at it plus the zero-extended index, scaled. They also take the address of the typed array as their last input, which no code reads: it keeps the typed array alive up to the access (see 3.5). | | (Load) Elements | (Store) Elements | |
 | LoadTypedArrayLength | The length of a typed array, or 0 while its data is not cached (detached or resizable buffers). | | Elements | | |
 | LoadTypedArrayDataOffset | The offset of the cached data of a typed array in the primitive storage cage, invalid while its data is not cached. Calls that may detach a buffer invalidate it; stores of elements in bounds do not. | | Elements | | |
-| TypedArrayDataAddress | The address of the elements of a typed array: the base of the primitive storage cage, a constant of the process, plus its storage offset (input 0, a `LoadTypedArrayDataOffset` or its `CheckTypedArrayStorage` where a fixed length bounds the index, which the verifier enforces) masked into the cage. Whatever the offset, accesses at a zero-extended 32-bit index scaled by at most 8 from it stay within the cage or the 32 GiB guard region LibGC reserves past it. | | | | cse |
+| TypedArrayDataAddress | The address of the elements of a typed array: the base of the primitive storage cage, a constant of the process, plus its storage offset (input 0, a `LoadTypedArrayDataOffset` or its `CheckTypedArrayStorage` where a fixed length bounds the index, which the verifier enforces) masked into the cage. Whatever the offset, accesses at a zero-extended 32-bit index scaled by at most 8 from it stay within the cage or the 32 GiB guard region LibGC reserves past it. It keeps no typed array alive: only typed array element accesses may use it, with the typed array (see 3.5). | | | | cse |
 | CheckAppendableArray | Exits unless `push` can append to the array without observable steps. The value is the array, refined. | E | Any | | |
 | LoadElementsLength, LoadElementsCapacity | The array-like size, and the room of packed or holey storage (which holey elements may have less of than their size). | | Elements | | |
 | ProbePropertyCache | The data property (own or of an unchanged prototype chain), or `undefined` for a missing one, that the instruction's property lookup cache has for the object, like `GetById` reads it; the empty value if none. The runtime probes the other entries out of line. One atomic read of a cache the interpreter keeps changing. | | Named | | saves GPRs |
@@ -248,6 +248,34 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 
 To be written: tagged values, unboxed int32, float64 and bool, pointers, where boxing happens
 (`passes/representation.rs`), and what frame states accept.
+
+### 3.5 What keeps a cell alive
+
+The garbage collector scans the native stack and the saved registers conservatively. It finds a
+cell through a tagged value that holds it or through an address of the cell or into it (`CellAddress`,
+`StringAddress`, the environment pointers), and through nothing else: no address into memory that a
+cell owns but that is outside the cell, like the bytes of an ArrayBuffer in the primitive storage
+cage or the elements of an array.
+
+A cell is therefore alive in compiled code exactly as long as a value that holds it or its address
+is: an input of a node that is still to run, or a value of a frame state. A value computed from a
+cell that is neither (a **derived address**) says nothing to the collector, and passes move such
+values freely: out of loops, onto other paths, past the last use of the cell they came from. Once
+that last use is gone, the register allocator drops the cell, and the next allocation may free what
+the derived address points into.
+
+So the rule is: **a node that accesses memory through a derived address takes the cell that owns the
+memory as an input too.** The input generates no code (`InputConstraint::Anywhere`); it only makes
+the cell live up to the access, wherever the address was computed. `TypedArrayDataAddress` is the
+only derived address in the IR. The typed array `LoadElementAt` and `StoreElementAt` take the address
+of the typed array as their last input, and the verifier rejects every other use of a
+`TypedArrayDataAddress`, as well as an access without its typed array. A new op whose value is an
+address the collector does not know needs the same two things: an owner input on everything that
+uses it, and a verifier rule that nothing else does.
+
+Within the lowering of one node, temps may hold such addresses (the elements of an array, the
+property storage of an object), as the object they belong to is an input of the node and stays
+where it is until the node is done.
 
 ## 4. Frame states, sites and the translator
 
@@ -484,6 +512,17 @@ explicitly:
 - The interpreter calls the runtime functions in `interpreter::runtime_functions` with the Win64
   convention on Windows, so `runtime_function_addresses()` gives JIT code System V forwarders to
   them there.
+- Raw native functions have the calling convention of the platform, since embedders write them in
+  C++. Where that returns their completion in two registers, JIT code calls them as it calls
+  anything else. On Windows and on x86-64 macOS they take a pointer to the completion first
+  (`RawNativeResult::Memory`), and `call_with_result_pointer()` makes the call the way the platform
+  does: with room for the completion on the stack, and on Windows with the arguments in RCX and RDX
+  below the 32 bytes a callee may use.
+- Windows has no per-thread write protection for code, unlike the protection keys of Linux and the
+  `MAP_JIT` toggle of macOS, and changing page protections around every install costs two system
+  calls that interrupt every processor the process runs on. So the pages of JIT code are committed
+  writable and executable when code is first written to them, and stay that way
+  (`Chunk::commit_pages()` in `jit/executable_memory.rs`), as other engines do there.
 - Windows commits a thread's stack as code touches its guard pages, so JIT code that moves the
   stack pointer goes through `emit_prologue()` or `allocate_stack()`, which touch the pages on the
   way down (with the stack probes in `asm::x86_64`, which the Wasm JIT shares). Code that moves it
@@ -642,14 +681,17 @@ table per process (`Libraries/LibJS/Rust/src/jit_hints.rs` and `jit/hints.rs`). 
 the partition of the HTTP cache, a fingerprint of the script's content, the function's row in the
 script and its bytecode length, so the same content compiled again in the same partition finds it.
 It says whether the function got code, after how many invocations its feedback last changed before
-that, whether it was refused, a compile floor, and up to two exit sites. A function with a hint
-compiles a few invocations after its feedback settled in the last run, but not before the floor, and
-never later than it would without the hint; its first code leaves out the speculations that exited
+that, whether it was refused, a compile floor, and up to fourteen exit sites. A function with a hint
+compiles a few invocations after its feedback settled in the last run, subject to the floor.
+Since function entry charges the budget before the body runs, the hint leaves more than one
+boosted call's worth of budget for collecting feedback. The regular budget still caps this.
+The first code leaves out the speculations that exited
 before, and a refused function stays refused. Only a refusal for what the code is, like bytecode the
 JIT does not handle, goes into the hint, never one for what happened in a run, like too many
 discards. The first code of a function leaves out a bad shape speculation at an exit site from a
 hint, whatever the property lookup cache there learned before, and later code speculates there again
-once the cache learned more shapes than it had for that first code. With `dump-feedback`, a hint
+once the cache has more shapes than both that first code and the largest failed check in the hint.
+The hint keeps the count in the site's feedback byte. With `dump-feedback`, a hint
 leaves alone when a function is compiled and whether it is refused. When code compiled early from a
 hint is discarded because a speculation failed, the floor rises to 100 invocations after the point
 where that code was compiled, but not past the tier-up threshold. A floor past 1016 invocations does
@@ -669,7 +711,10 @@ the next run when the function got code in the last one. A megamorphic cache mak
 look its entries up instead of speculating on a shape, so it causes no exits, and the hint keeps
 these bits through discards.
 
-The table has 8192 entries of 16 bytes, 128 KiB that it allocates when the first hint is written.
+The table has 8192 entries and allocates 192 KiB when the first hint is written. Each entry
+keeps its two latest exit sites. Each set has room for twelve older sites shared by its eight
+entries. The last entry written with more than two sites gets that space, so a function that
+exits on several paths can remember them across runs without enlarging every entry.
 It keeps only hints that change something, and a full set of 8 entries forgets a hint of a function
 without code first, then the hint used the longest time ago. Functions look for their hint once
 they are done warming up, so cold functions spend nothing on hints. A key can find the hint of

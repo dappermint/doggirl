@@ -137,32 +137,16 @@ impl FunctionObject {
         name_arg: &ClassElementName,
         prefix: Option<&str>,
     ) -> Gc<PrimitiveString> {
-        let native_function = self.as_native_function();
-
-        // OPTIMIZATION: Avoid constructing an intermediate `Utf16String` and redundant `Utf16FlyString` lookup when
-        //               `name_arg` is already backed by a `Utf16FlyString` (the overwhelmingly common case during
-        //               realm/prototype initialization and property/method definitions).
-        let fly_name = match name_arg {
-            ClassElementName::PropertyKey(property_key) if property_key.is_string() => Some(property_key.as_string()),
-            ClassElementName::PrivateName(private_name) => Some(&private_name.description),
-            _ => None,
-        };
-        if let Some(fly_name) = fly_name {
-            match prefix {
-                None => {
-                    if let Some(native_function) = native_function {
-                        native_function.set_initial_name(fly_name.clone());
-                    }
-                    return PrimitiveString::create_from_fly_string(vm, fly_name);
-                }
-                Some(prefix) => {
-                    let prefixed = format_prefixed_fly_name(prefix, fly_name);
-                    if let Some(native_function) = native_function {
-                        native_function.set_initial_name(prefixed.clone());
-                    }
-                    return PrimitiveString::create_from_fly_string(vm, &prefixed);
-                }
+        // OPTIMIZATION: Most functions are named by a string key and get no prefix. Their name is the string of the
+        //               key, which the functions of that name share where the VM still has it at hand.
+        if prefix.is_none()
+            && let ClassElementName::PropertyKey(property_key) = name_arg
+            && property_key.is_string()
+        {
+            if let Some(native_function) = self.as_native_function() {
+                native_function.set_initial_name(property_key.as_string().clone());
             }
+            return PrimitiveString::create_from_fly_string(vm, property_key.as_string());
         }
 
         let mut name: Utf16String = match name_arg {
@@ -191,6 +175,14 @@ impl FunctionObject {
             ClassElementName::PropertyKey(property_key) => property_key.to_utf16_string(),
         };
 
+        // 4. If F has an [[InitialName]] internal slot, then
+        let native_function = self.as_native_function();
+
+        if let Some(native_function) = native_function {
+            // a. Set F.[[InitialName]] to name.
+            native_function.set_initial_name(to_utf16_fly_string(&name));
+        }
+
         // 5. If prefix is present, then
         if let Some(prefix) = prefix {
             // a. Set name to the string-concatenation of prefix, the code unit 0x0020 (SPACE), and name.
@@ -198,13 +190,12 @@ impl FunctionObject {
             code_units.push(u16::from(b' '));
             Utf16View::of_string(&name).append_to(&mut code_units);
             name = Utf16String::from_utf16(&code_units);
-        }
 
-        // 4 & 5.b. Set F.[[InitialName]] once to the final name (including any prefix).
-        if let Some(native_function) = native_function {
-            let fly = Utf16View::of_string(&name).to_utf16_fly_string();
-            native_function.set_initial_name(fly.clone());
-            return PrimitiveString::create_from_fly_string(vm, &fly);
+            // b. If F has an [[InitialName]] internal slot, then
+            if let Some(native_function) = native_function {
+                // i. Optionally, set F.[[InitialName]] to name.
+                native_function.set_initial_name(to_utf16_fly_string(&name));
+            }
         }
 
         PrimitiveString::create(vm, name)

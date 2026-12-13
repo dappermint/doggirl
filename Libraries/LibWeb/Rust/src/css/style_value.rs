@@ -981,14 +981,6 @@ pub struct RetainedRequestUrlModifier {
     string_value: CssString,
 }
 
-/// Host input records carry leaked AK string references, never Rust string handles.
-#[repr(C)]
-pub struct FfiRequestUrlModifier {
-    modifier_type: u8,
-    enum_value: u8,
-    string_value: usize,
-}
-
 impl RetainedRequestUrlModifier {
     pub(crate) fn from_enum(modifier_type: u8, enum_value: u8) -> Self {
         Self {
@@ -1024,23 +1016,6 @@ impl RetainedRequestUrlModifier {
 pub struct RetainedRequestUrlModifierList {
     pointer: *mut RetainedRequestUrlModifier,
     length: usize,
-}
-
-impl RetainedRequestUrlModifierList {
-    /// Copies and releases each modifier's leaked host string reference.
-    unsafe fn from_raw(elements: *const FfiRequestUrlModifier, length: usize) -> Self {
-        let modifiers: Vec<RetainedRequestUrlModifier> = (0..length)
-            .map(|i| {
-                let element = unsafe { &*elements.add(i) };
-                RetainedRequestUrlModifier {
-                    modifier_type: element.modifier_type,
-                    enum_value: element.enum_value,
-                    string_value: unsafe { CssString::from_leaked_raw(element.string_value) },
-                }
-            })
-            .collect();
-        Self::from_vec(modifiers)
-    }
 }
 
 retained_list!(RetainedRequestUrlModifierList, RetainedRequestUrlModifier);
@@ -3203,105 +3178,6 @@ pub(crate) fn is_none_keyword(value: &StyleValueData) -> bool {
 // bytes holds its payload in a box, and a length takes 16 bytes.
 const _: () = assert!(size_of::<StyleValueData>() <= 16);
 
-/// One entry in a computed font-family list. A generic family carries its Keyword code;
-/// a named family borrows the Rust string retained by the style value.
-#[repr(C)]
-pub struct FfiComputedFontFamilyEntry {
-    pub kind: u8,
-    pub keyword: u16,
-    pub string: *const CssString,
-}
-
-pub const COMPUTED_FONT_FAMILY_GENERIC: u8 = 0;
-pub const COMPUTED_FONT_FAMILY_CUSTOM_IDENT: u8 = 1;
-pub const COMPUTED_FONT_FAMILY_STRING: u8 = 2;
-
-/// Copies the entries of a computed font-family value without constructing C++ StyleValues.
-///
-/// # Safety
-/// When `output` is non-null, it must point at space for at least `capacity` entries.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_copy_computed_font_families(
-    value: &StyleValueData,
-    output: *mut FfiComputedFontFamilyEntry,
-    capacity: usize,
-) -> usize {
-    let StyleValueData::ValueList { values, .. } = value else {
-        unreachable!("computed font-family must be a value list");
-    };
-    if output.is_null() {
-        return values.as_slice().len();
-    }
-    assert!(capacity >= values.as_slice().len());
-    for (index, value) in values.as_slice().iter().enumerate() {
-        let entry = match value.data() {
-            StyleValueData::Keyword { keyword } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_GENERIC,
-                keyword: *keyword,
-                string: std::ptr::null(),
-            },
-            StyleValueData::CustomIdent { custom_ident } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_CUSTOM_IDENT,
-                keyword: 0,
-                string: custom_ident.as_ptr(),
-            },
-            StyleValueData::String { string, .. } => FfiComputedFontFamilyEntry {
-                kind: COMPUTED_FONT_FAMILY_STRING,
-                keyword: 0,
-                string: string.as_ptr(),
-            },
-            _ => unreachable!("computed font-family entry must be a generic or named family"),
-        };
-        unsafe { output.add(index).write(entry) };
-    }
-    values.as_slice().len()
-}
-
-/// Reads the primitive payload of a computed absolute length.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_length_value(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Length { value, .. } => *value,
-        _ => unreachable!("computed value must be a length"),
-    }
-}
-
-/// Reads the primitive payload of a computed number.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_number(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Number { value } => *value,
-        _ => unreachable!("computed value must be a number"),
-    }
-}
-
-/// Reads the primitive payload of a computed percentage.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_percentage(value: &StyleValueData) -> f64 {
-    match value {
-        StyleValueData::Percentage { value } => *value,
-        _ => unreachable!("computed value must be a percentage"),
-    }
-}
-
-/// Reads a computed `font-size-adjust` that scales the size fonts are selected at: true, with the
-/// metric (a `font_size_adjust_metric` value) and the number, for one naming a number, and false
-/// for `none` and `from-font`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_computed_font_size_adjust_number(
-    value: &StyleValueData,
-    metric: &mut u8,
-    number: &mut f64,
-) -> bool {
-    let (kind, value_metric, value_number) = crate::css::style::engine_sample::font_size_adjust_of(Some(value));
-    if kind != crate::css::style::bridge::FontSizeAdjustKind::Number {
-        return false;
-    }
-    *metric = value_metric;
-    *number = value_number;
-    true
-}
-
 impl StyleValueData {
     pub(crate) fn basic_shape(&self) -> Option<&BasicShapeData> {
         match self {
@@ -4081,11 +3957,6 @@ pub extern "C" fn rust_style_value_create_number(value: f64) -> *const StyleValu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_create_angle(value: f64, unit: u8) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Angle { value, unit }))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_style_value_create_length(value: f64, unit: u8) -> *const StyleValueData {
     StyleValueArc::into_raw(shared_style_value(StyleValueData::Length { value, unit }))
 }
@@ -4267,32 +4138,6 @@ pub unsafe extern "C" fn rust_style_value_create_color_function(
     ))))
 }
 
-/// Copies the borrowed native URL text and takes ownership of each modifier string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_value_create_image(
-    url: crate::css::ffi_support::FfiUtf16View,
-    url_type: u8,
-    url_modifiers: *const FfiRequestUrlModifier,
-    url_modifier_count: usize,
-    resource_base_url: crate::css::ffi_support::FfiUtf16View,
-    has_resource_base_url: bool,
-) -> *const StyleValueData {
-    StyleValueArc::into_raw(StyleValueArc::new(StyleValueData::Image(StyleValueBox::new(
-        ImagePayload {
-            url: RetainedString::from_units(url.units().expect("invalid URL text")),
-            url_type,
-            url_modifiers: unsafe { RetainedRequestUrlModifierList::from_raw(url_modifiers, url_modifier_count) },
-            resource_context: ImageResourceContext {
-                base_url: RetainedString::from_units(resource_base_url.units().expect("invalid base URL text")),
-                has_base_url: has_resource_base_url,
-                has_parent_style_sheet_origin_clean: false,
-                parent_style_sheet_origin_clean: false,
-                should_absolutize_url_for_computed_value: false,
-            },
-        },
-    ))))
-}
-
 pub(crate) unsafe fn release_style_value(value: *const StyleValueData) {
     if value.is_null() {
         return;
@@ -4381,6 +4226,62 @@ pub(crate) unsafe fn retain_style_value(value: *const StyleValueData) -> *const 
         unsafe { StyleValueArc::increment_strong_count(value) };
     }
     value
+}
+
+impl RetainedImageSetOption {
+    /// Whether the option has no type() or one of a supported image MIME type.
+    fn has_supported_type(&self) -> bool {
+        self.type_string().is_none_or(|type_string| {
+            crate::html::source_set::is_supported_image_type(ak::Utf16StringUnits::Utf16(type_string.units()))
+        })
+    }
+}
+
+/// The resolution of an image-set() option, in dots per CSS pixel.
+fn image_set_option_resolution(resolution: &StyleValueData) -> Option<f64> {
+    match resolution {
+        StyleValueData::Resolution { value, unit } => {
+            Some(value * crate::css::calc::RESOLUTION_UNIT_CANONICAL_RATIOS[*unit as usize])
+        }
+        StyleValueData::Calculated { .. } => match crate::css::calc::collapse_calculated_without_context(resolution)? {
+            StyleValueData::Resolution { value, .. } => Some(value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The option of the image-set() `image_set` that a device with `device_pixels_per_css_pixel` device pixels per CSS
+/// pixel shows: of the options of a supported type, the one of the lowest resolution at least the device's, or else the
+/// one of the highest resolution. Answers the index of the option and its resolution in dots per CSS pixel.
+pub(crate) fn image_set_select_option(
+    image_set: &ImageSetPayload,
+    device_pixels_per_css_pixel: f64,
+) -> Option<(u32, f64)> {
+    let mut best_below: Option<(u32, f64)> = None;
+    let mut best_above: Option<(u32, f64)> = None;
+    for (option_index, option) in image_set.options.as_slice().iter().enumerate() {
+        if !option.has_supported_type() {
+            continue;
+        }
+        let Some(resolution) = image_set_option_resolution(option.resolution.data()) else {
+            continue;
+        };
+        // INTEROP: An option with a resolution of 0 would have an infinite natural size. Other engines never choose it,
+        //          so an image-set() of such options alone is an invalid image.
+        if resolution.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            continue;
+        }
+        let option_index = u32::try_from(option_index).expect("an image-set() has fewer than 2^32 options");
+        if resolution >= device_pixels_per_css_pixel {
+            if best_above.is_none_or(|(_, best)| resolution < best) {
+                best_above = Some((option_index, resolution));
+            }
+        } else if best_below.is_none_or(|(_, best)| resolution > best) {
+            best_below = Some((option_index, resolution));
+        }
+    }
+    best_above.or(best_below)
 }
 
 #[unsafe(no_mangle)]

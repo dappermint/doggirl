@@ -16,6 +16,7 @@ use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::html::focus::run_focusing_steps_for;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
@@ -169,7 +170,7 @@ pub(crate) fn activation_behavior(
         return;
     }
 
-    hooks::run_focusing_steps(main_thread, control);
+    run_focusing_steps_for(main_thread, control);
 }
 
 /// The labeled control of `label`, a label element, for C++.
@@ -181,8 +182,6 @@ pub(crate) fn activation_behavior(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_label_control(label: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The label is live.
-    let label = unsafe { NodeRef::from_cell(label, &main_thread) };
+    let (main_thread, label) = unsafe { main_thread_and_node(label) };
     control(&main_thread, label).map_or(core::ptr::null(), |control| core::ptr::from_ref(control.cell()))
 }

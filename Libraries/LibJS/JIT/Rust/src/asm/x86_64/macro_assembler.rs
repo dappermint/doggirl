@@ -25,9 +25,9 @@ use super::super::Width::W32;
 use super::super::Width::W64;
 use super::super::relocation::CellConstant;
 use super::super::relocation::CellEncoding;
-use super::super::relocation::CellId;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
+use super::super::relocation::ExecutableAddress;
 use super::super::relocation::RelocationKind;
 use super::*;
 use ak::ZoneMap;
@@ -58,8 +58,8 @@ pub struct MacroAssembler<'a> {
     constants128: ZoneMap<'a, u128, Label>,
     /// The cells of `PortableMacroAssembler::move_cell()` and its kind, in the same pool.
     cell_constants: ZoneMap<'a, CellConstant, Label>,
-    /// Direct-call entry-table slot addresses paired with their target executable cell, in the same pool.
-    direct_call_entries: ZoneMap<'a, (CellId, u64), Label>,
+    /// Addresses to rebind when installing a template in a different realm.
+    executable_addresses: ZoneMap<'a, (ExecutableAddress, u64), Label>,
     /// See `PortableMacroAssembler::forbid_untyped_cells()`: how cells are encoded, the addresses of the cells,
     /// sorted, and whether an immediate of plain bits was one of them.
     cell_encoding: Option<CellEncoding>,
@@ -266,16 +266,6 @@ impl<'a> MacroAssembler<'a> {
         }
     }
 
-    /// `dst = imm`, like `move_imm64()`, for a mask of bits to test, which is never a cell.
-    fn move_mask(&mut self, dst: Gpr, imm: u64) {
-        if u32::try_from(imm).is_ok() || i32::try_from(imm as i64).is_ok() {
-            self.assembler.mov_ri(dst, imm);
-        } else {
-            let label = self.constant(imm);
-            self.assembler.mov_r_label(dst, label);
-        }
-    }
-
     /// The label of `cell` in the constant pool.
     fn cell_constant(&mut self, cell: CellConstant) -> Label {
         *self
@@ -336,7 +326,7 @@ impl<'a> MacroAssembler<'a> {
         } else if let Ok(imm) = i32::try_from(mask as i64) {
             self.assembler.test_ri(W64, value, imm);
         } else {
-            self.move_mask(SCRATCH, mask);
+            self.assembler.mov_ri(SCRATCH, mask);
             self.assembler.test_rr(W64, value, SCRATCH);
         }
     }
@@ -436,7 +426,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
             constants: ZoneMap::new_in(work),
             constants128: ZoneMap::new_in(work),
             cell_constants: ZoneMap::new_in(work),
-            direct_call_entries: ZoneMap::new_in(work),
+            executable_addresses: ZoneMap::new_in(work),
             cell_encoding: None,
             forbidden_cells: ZoneVec::new_in(work),
             has_untyped_cell: false,
@@ -474,16 +464,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn finish(self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
         struct Sink;
-        impl core::iter::Extend<(u32, CellId)> for Sink {
-            fn extend<T: IntoIterator<Item = (u32, CellId)>>(&mut self, _: T) {}
+        impl core::iter::Extend<(u32, ExecutableAddress)> for Sink {
+            fn extend<T: IntoIterator<Item = (u32, ExecutableAddress)>>(&mut self, _: T) {}
         }
-        self.finish_with_direct_calls(cells, &mut Sink)
+        self.finish_with_executable_addresses(cells, &mut Sink)
     }
 
-    fn finish_with_direct_calls(
+    fn finish_with_executable_addresses(
         mut self,
         cells: &mut impl Extend<(u32, RelocationKind)>,
-        direct_call_entries: &mut impl Extend<(u32, CellId)>,
+        executable_addresses: &mut impl Extend<(u32, ExecutableAddress)>,
     ) -> Result<usize, AsmError> {
         if self.has_untyped_cell {
             return Err(AsmError::UntypedCell);
@@ -516,15 +506,15 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
                 self.assembler.data_u64(cell.bits());
             }
         }
-        if !self.direct_call_entries.is_empty() {
+        if !self.executable_addresses.is_empty() {
             self.assembler.align_data(8);
-            for (&(executable, entry), label) in self.direct_call_entries.iter() {
+            for (&(reference, address), label) in self.executable_addresses.iter() {
                 self.assembler.bind(*label);
-                direct_call_entries.extend([(
+                executable_addresses.extend([(
                     u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
-                    executable,
+                    reference,
                 )]);
-                self.assembler.data_u64(entry);
+                self.assembler.data_u64(address);
             }
         }
         self.assembler.finish()?;
@@ -551,7 +541,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn move_imm64(&mut self, dst: Gpr, imm: u64) {
         self.check_plain_bits(imm);
-        self.move_mask(dst, imm);
+        self.assembler.mov_ri(dst, imm);
     }
 
     fn move_cell(&mut self, dst: Gpr, cell: CellConstant) {
@@ -559,10 +549,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.mov_r_label(dst, label);
     }
 
-    fn move_direct_call_entry(&mut self, dst: Gpr, executable: CellId, entry: u64) {
+    fn move_executable_address(&mut self, dst: Gpr, reference: ExecutableAddress, address: u64) {
         let label = *self
-            .direct_call_entries
-            .entry((executable, entry))
+            .executable_addresses
+            .entry((reference, address))
             .or_insert_with(|| self.assembler.new_label());
         self.assembler.mov_r_label(dst, label);
     }
@@ -751,6 +741,16 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         if imm == u64::from(u32::MAX) {
             // Zero-extending move.
             self.assembler.mov_rr(W32, dst, lhs);
+        } else if dst != lhs
+            && imm > u64::from(u32::MAX)
+            && imm.wrapping_add(1).is_power_of_two()
+            && self.assembler.cpu_features().bmi2
+        {
+            // A wide low-bit mask (e.g. the heap offset mask) would take a copy and a load
+            // from the constant pool. Use the destination for the bit count instead.
+            self.check_plain_bits(imm);
+            self.assembler.mov_ri32(dst, imm.trailing_ones());
+            self.assembler.bzhi(W64, dst, lhs, dst);
         } else {
             self.with_imm64(AluOp::And, dst, lhs, imm as i64);
         }
@@ -991,6 +991,14 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        self.branch_group(|m| {
+            m.assembler.test8_mi(address, u8::MAX);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
         // NB: 16-bit compares only see the low 16 bits, so a sign-extended
         //     imm8 matches the zero-extended value if it has the same bits.
@@ -1004,6 +1012,13 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
                 self.branch32_imm(condition, SCRATCH, i32::from(imm), target);
             }
         }
+    }
+
+    fn branch32_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {
+        self.branch_group(|m| {
+            m.assembler.cmp_mr(W32, address, rhs);
+            m.assembler.jcc(condition_code(condition), target);
+        });
     }
 
     fn branch64_memory(&mut self, condition: Condition, address: &Address, rhs: Gpr, target: Label) {
@@ -1034,7 +1049,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
         if mask != u64::MAX && i32::try_from(mask as i64).is_err() {
-            self.move_mask(SCRATCH, mask);
+            self.assembler.mov_ri(SCRATCH, mask);
             self.branch_group(|m| {
                 m.assembler.test_rr(W64, value, SCRATCH);
                 m.assembler.jcc(condition_code(condition), target);
@@ -1142,6 +1157,23 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn call_absolute(&mut self, address: u64) {
         let label = self.constant(address);
         self.assembler.call_label_indirect(label);
+    }
+
+    fn call_with_result_pointer(&mut self, target: Gpr, argument: Gpr) {
+        // NB: The Windows calling convention has its own argument registers, and has the caller leave 32 bytes of
+        //     stack above the return address for the callee to use.
+        let (registers, home) = if cfg!(windows) {
+            ([RCX, RDX], 32)
+        } else {
+            ([RDI, RSI], 0)
+        };
+        self.allocate_stack(i64::from(home) + 16);
+        self.assembler.lea(W64, registers[0], &Address::new(RSP, home));
+        self.assembler.mov_rr(W64, registers[1], argument);
+        self.assembler.call_r(target);
+        self.assembler.mov_rm(W64, RAX, &Address::new(RSP, home));
+        self.assembler.mov_rm(W64, RDX, &Address::new(RSP, home + 8));
+        self.assembler.add_ri(W64, RSP, home + 16);
     }
 
     fn ret(&mut self) {

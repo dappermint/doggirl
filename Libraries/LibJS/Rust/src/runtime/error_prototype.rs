@@ -37,7 +37,7 @@ define_object_class!(ErrorPrototype, extends: [Object], methods: {
 
 impl ErrorPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ErrorPrototype> {
-        realm.create_object(vm, |_| ErrorPrototype {
+        realm.create_prototype_object(vm, |_| ErrorPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -154,14 +154,14 @@ impl ErrorPrototype {
         // OPTIMIZATION: Avoid recomputing the stack string if we already have it cached.
         //               At least one major engine does this as well, so it's not expected that changing
         //               the name or message properties updates the stack string.
-        if let Some(cached_string) = error_data.cached_string() {
+        if let Some(cached_string) = error_data.cached_string(&this_object) {
             return Ok(Value::from_string(cached_string));
         }
 
         // 4. Return ? GetStackString(error).
         // NOTE: These steps are not implemented based on the proposal, but to roughly follow behavior of other browsers.
         let string = PrimitiveString::create(vm, stack_string_of(vm, &this_object, error_data)?);
-        error_data.set_cached_string(string);
+        error_data.set_cached_string(vm, &this_object, string);
         Ok(Value::from_string(string))
     }
 

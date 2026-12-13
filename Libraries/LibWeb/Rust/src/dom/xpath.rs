@@ -55,6 +55,7 @@ use super::strings::units_equal;
 use super::strings::units_equal_ascii;
 use super::strings::units_slice;
 use super::tree_version;
+use crate::editing::algorithms::{next_in_pre_order, previous_in_pre_order};
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -292,9 +293,7 @@ impl Expression {
     /// call must be made on the main thread.
     pub unsafe fn evaluate(&self, context: &NodeCell, result_type: u16) -> Result<Outcome, EvaluateError> {
         // SAFETY: Guaranteed by the caller.
-        let mut main_thread = unsafe { main_thread() };
-        // SAFETY: The node is live.
-        let context = unsafe { NodeRef::from_cell(context, &main_thread) };
+        let (mut main_thread, context) = unsafe { main_thread_and_node(context) };
         self.evaluate_with(&mut main_thread, context, result_type)
     }
 
@@ -378,9 +377,7 @@ impl Expression {
 /// The node must be live, and the call must be made on the main thread.
 pub unsafe fn version_of_tree(root: &NodeCell) -> u64 {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    let (_, root) = unsafe { main_thread_and_node(root) };
     tree_version::later_version(root)
 }
 
@@ -412,9 +409,7 @@ pub unsafe extern "C" fn rust_dom_xpath_locate_nodes(
     result: &RootedNodeListCore,
 ) -> LocateNodesOutcome {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let context = unsafe { NodeRef::from_cell(context, &main_thread) };
+    let (mut main_thread, context) = unsafe { main_thread_and_node(context) };
     // SAFETY: The bytes live for the call.
     let selector = unsafe { ak::slice_from_raw_parts(selector, length) };
     // SAFETY: The list lives for the call, and nothing else uses it.
@@ -515,34 +510,6 @@ fn document_order(a: NodeRef, b: NodeRef) -> Ordering {
     } else {
         Ordering::Equal
     }
-}
-
-/// The node after this one in tree order, within the inclusive descendants of `stay_within` where one is given.
-fn next_in_pre_order(node: NodeRef, stay_within: Option<NodeRef>) -> Option<NodeRef> {
-    if let Some(first_child) = node.first_child() {
-        return Some(first_child);
-    }
-    let mut current = node;
-    loop {
-        if Some(current) == stay_within {
-            return None;
-        }
-        if let Some(next_sibling) = current.next_sibling() {
-            return Some(next_sibling);
-        }
-        current = current.parent()?;
-    }
-}
-
-/// The node before this one in tree order.
-fn previous_in_pre_order(node: NodeRef) -> Option<NodeRef> {
-    let Some(mut current) = node.previous_sibling() else {
-        return node.parent();
-    };
-    while let Some(last_child) = current.last_child() {
-        current = last_child;
-    }
-    Some(current)
 }
 
 fn namespace_matches(namespace: Option<&FlyStringField>, name: Option<&ak::Utf16FlyString>) -> bool {

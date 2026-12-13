@@ -9,7 +9,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
@@ -466,8 +465,7 @@ void web_html_navigation_scroll_to_the_fragment(Window* window)
 
     // 3. Otherwise, scroll to the fragment given document.
     else {
-        // FIXME: This will re-determine the indicated part. Can we avoid this extra work?
-        document.scroll_to_the_fragment();
+        document.scroll_to_the_fragment(indicated_part);
     }
 }
 
@@ -489,7 +487,7 @@ void web_html_navigation_reset_the_focus(Window* window)
         focus_target = document.document_element();
 
     // 11. Run the focusing steps for focusTarget, with document's viewport as the fallback target.
-    run_focusing_steps(focus_target, &document);
+    DOM::RustFFI::rust_html_run_focusing_steps(focus_target.ptr(), &document, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
 
     // FIXME: 12. Move the sequential focus navigation starting point to focusTarget.
 }

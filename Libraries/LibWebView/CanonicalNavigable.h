@@ -69,6 +69,10 @@ public:
 
     Web::HTML::CrossProcessId id() const { return m_id; }
     void set_id(Web::HTML::CrossProcessId id) { m_id = id; }
+    // The ID of the frame that the extension APIs give the navigable: 0 for a top-level traversable, and a number that
+    // no other navigable has for any other.
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/MessageSender
+    u64 extension_frame_id() const { return is_top_level_traversable() ? 0 : m_extension_frame_id; }
 
     // The page whose document tree contains this frame: the page hosting its container document. When the frame is
     // local, this page also hosts the frame's active document.
@@ -98,6 +102,9 @@ public:
     Utf16String const& target_name() const;
 
     RefPtr<CanonicalDocument> document_with_id(Web::HTML::CrossProcessId) const;
+    // The populated document that the navigable makes its active document next, if there is one: that of the history
+    // job that runs, else that of the navigation being finalized, else that of the ongoing navigation.
+    RefPtr<CanonicalDocument> document_to_commit() const;
     void populate_document(NonnullRefPtr<CanonicalDocumentState>, NonnullRefPtr<CanonicalDocument>, Optional<URL::Origin const&> resource_origin = {});
     // Populates nothing for a document that would hold access the active document lacks.
     void populate_document_for_javascript_url(CanonicalNavigation&, NonnullRefPtr<CanonicalSessionHistoryEntry>, NonnullRefPtr<CanonicalDocument>);
@@ -124,8 +131,10 @@ public:
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     // NB: A held source is the one the UI process found for the navigation before the browser's UI held on to it.
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {}, Optional<WebContentPage::SourceOfNavigation> held_source = {});
-    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker);
+    // The popup of a WebExtension shows pages of its extension only.
+    bool is_navigation_refused_by_extension_popup(URL::URL const&) const;
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {}, Optional<WebContentPage::SourceOfNavigation> held_source = {}, StartedInBrowserUI = StartedInBrowserUI::No);
+    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, StartedInBrowserUI);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationParams const&);
 
@@ -226,6 +235,7 @@ public:
     // Whether the navigable's active session history entry is among its session history entries.
     bool is_script_closable() const;
     void document_completely_finished_loading(CanonicalDocument&);
+    void document_did_dispatch_dom_content_loaded(CanonicalDocument&);
     void update_container_state(Web::HTML::ReplicatedContainerState);
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#nav-current-history-entry
@@ -242,7 +252,7 @@ public:
     // A history operation activated the entry. It commits the navigation it names, or with none named, the ongoing
     // navigation admitted before the operation's sequence number.
     void apply_history_entry_updates(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&);
-    void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host);
+    void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host);
 
     OngoingNavigation const& ongoing_navigation() const { return m_ongoing_navigation; }
     Optional<Utf16String const&> ongoing_navigation_id() const;
@@ -280,6 +290,7 @@ private:
     void send_completely_finished_loading_to_container() const;
 
     Web::HTML::CrossProcessId m_id;
+    u64 m_extension_frame_id { 0 };
     CanonicalNavigable* m_parent { nullptr };
     u64 m_last_focus_order { 0 };
     RefPtr<CanonicalDocument> m_container_document;
@@ -287,6 +298,7 @@ private:
 
     Optional<Web::HTML::HostedNavigableState> m_hosted_state;
     void abandon_populated_document(NonnullRefPtr<CanonicalDocumentState>);
+    void activate_history_entry(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&, NonnullRefPtr<CanonicalDocument>);
     RefPtr<CanonicalDocumentState> m_document_state_populated_by_history_job;
     RefPtr<CanonicalSessionHistoryEntry> m_current_session_history_entry;
     RefPtr<CanonicalSessionHistoryEntry> m_active_session_history_entry;
@@ -303,6 +315,7 @@ private:
         Web::HTML::PreparedNavigationDescriptor navigation;
         RefPtr<WebContentPage> source_page;
         Optional<WebContentPage::SourceOfNavigation> held_source;
+        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
     };
     struct Handoff {
         Web::HTML::CrossProcessId operation_id;

@@ -16,12 +16,8 @@ use libgfx_rust::FloatPoint;
 pub(crate) struct BoxBuildEnvironment<'a, Arena> {
     pub layout_arena: &'a Arena,
     pub pixel_ratio: f64,
+    pub force_dark: bool,
     pub root_background_source: crate::painting::host::RootBackgroundSource,
-}
-
-pub(crate) trait AnchorScrollShiftResolver {
-    fn default_scroll_shift_anchor(&self, slot: NodeSlotId) -> NodeSlotId;
-    fn spatial_node_index(&self, slot: NodeSlotId) -> SpatialNodeIndex;
 }
 
 #[derive(Clone)]
@@ -161,7 +157,6 @@ fn scroll_like_nodes_up_to_viewport(
 fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContextNodeSink>(
     env: &BoxBuildEnvironment<'_, Arena>,
     sink: &mut Sink,
-    resolver: &dyn AnchorScrollShiftResolver,
     layout_node: NodeSlotId,
     first_anchor_node: NodeSlotId,
     mut own_state: ContextRef,
@@ -170,8 +165,11 @@ fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContex
     let spatial_node_index = |node: NodeSlotId| {
         if node == layout_node {
             own_spatial_node_before_shifts
+        } else if env.layout_arena.paintable_visual_context_record(node).is_some() {
+            env.layout_arena.paintable_data(node).accumulated_visual_context.spatial
         } else {
-            resolver.spatial_node_index(node)
+            // A malformed anchor chain can reach a box before its first build.
+            VISUAL_VIEWPORT_NODE_INDEX
         }
     };
     let mut box_node = layout_node;
@@ -231,7 +229,7 @@ fn append_anchor_scroll_shift_nodes<Arena: PaintableRowsRead, Sink: VisualContex
             );
         }
         box_node = anchor_node;
-        anchor_node = resolver.default_scroll_shift_anchor(anchor_node);
+        anchor_node = env.layout_arena.default_scroll_shift_anchor(anchor_node);
     }
     own_state
 }
@@ -304,10 +302,10 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     slot: NodeSlotId,
     inherited: DescendantVisualContexts,
     positioned_descendants: &mut crate::cow_map::CowMap<NodeSlotId, PositionedDescendants>,
-    anchor_scroll_shift_resolver: &dyn AnchorScrollShiftResolver,
 ) -> PaintableVisualContextAssignment {
     let layout_arena = env.layout_arena;
-    let (facts, svg_filter_bounds) = super::build::BoxFacts::gather(layout_arena, slot, env.pixel_ratio, true);
+    let (facts, svg_filter_bounds) =
+        super::build::BoxFacts::gather(layout_arena, slot, env.pixel_ratio, env.force_dark, true);
     let position = crate::painting::style_queries::position(layout_arena, slot);
     let is_fixed = position == crate::css::css_enums::positioning::FIXED;
     let is_absolute = position == crate::css::css_enums::positioning::ABSOLUTE;
@@ -346,14 +344,7 @@ pub(crate) fn build_box_visual_context_nodes<Arena: PaintableRowsRead>(
     // Build this element's own state from inherited state.
     let mut own_state = inherited_chain.with_effect(inherited.effect);
 
-    own_state = append_anchor_scroll_shift_nodes(
-        env,
-        sink,
-        anchor_scroll_shift_resolver,
-        layout_node,
-        facts.default_scroll_shift_anchor,
-        own_state,
-    );
+    own_state = append_anchor_scroll_shift_nodes(env, sink, layout_node, facts.default_scroll_shift_anchor, own_state);
 
     // Out-of-flow descendants can skip overflow and scroll clips from intermediate ancestors.
     let establishes_absolute_cb = facts.establishes_absolute_containing_block;

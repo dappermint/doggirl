@@ -118,6 +118,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::IndexInBounds => "IndexInBounds",
             BranchCondition::MagicalLength => "MagicalLength",
             BranchCondition::Extensible => "Extensible",
+            BranchCondition::HtmlDdaObject => "HtmlDdaObject",
             BranchCondition::HoleFillableArray => "HoleFillableArray",
             BranchCondition::ArrayIterator => "ArrayIterator",
             BranchCondition::GeneratorObject => "GeneratorObject",
@@ -142,6 +143,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::Int32OrBoolean => "Int32OrBoolean",
             BranchCondition::Double => "Double",
             BranchCondition::String => "String",
+            BranchCondition::IdentityComparable => "IdentityComparable",
             BranchCondition::ResolvedString => "ResolvedString",
             BranchCondition::Builtin(id) => return write!(f, "Builtin {id}"),
             BranchCondition::PropertyIteratorCacheValid => "PropertyIteratorCacheValid",
@@ -469,6 +471,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         | Op::CallArraySplice
         | Op::CallStoreHoleyElement
         | Op::OpenArrayIteration
+        | Op::OpenPropertyIteration
         | Op::LoadArrayIteratorArray
         | Op::LoadArrayIteratorIndex
         | Op::StoreArrayIteratorIndex

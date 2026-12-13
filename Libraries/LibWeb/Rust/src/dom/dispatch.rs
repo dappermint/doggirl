@@ -12,7 +12,9 @@
 //! https://dom.spec.whatwg.org/#concept-event-dispatch
 
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::ops::ControlFlow;
+use core::ptr::NonNull;
 use std::collections::VecDeque;
 
 use super::element_steps;
@@ -25,6 +27,7 @@ use super::event::EventCell;
 use super::event::EventPathItem;
 use super::event::EventRef;
 use super::event::RawEventRef;
+use super::event_handlers::WindowOfDocument;
 use super::event_listeners;
 use super::event_listeners::ClonedListeners;
 use super::event_listeners::EventListenerRef;
@@ -42,31 +45,58 @@ use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
+use super::node_ref::RawNodeRef;
+use super::node_ref::RawNullableNodeRef;
+use super::strings::BorrowedString;
+use super::strings::units_equal_ascii;
 use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
+use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::attr_associated::get_the_attr_associated_element;
+use crate::html::button::is_button;
 use crate::html::button::popover_target_element;
 use crate::html::form_controls::is_disabled_form_control as is_disabled_form_control_element;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
+use crate::html::key_input::InputType;
+use crate::html::key_input::TargetRange;
 use crate::html::label;
+use crate::html::radio_button_group::forget_legacy_pre_activation_state;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-// What C++ works out about an event before it dispatches it, a bit each, which only C++ knows how to tell.
+// What dispatching an event works out about it before it runs the steps of dispatch, a bit each.
 
 /// Whether the event is a MouseEvent object whose type attribute is "click".
-pub const DISPATCH_IS_ACTIVATION_EVENT: u8 = 1 << 0;
+const DISPATCH_IS_ACTIVATION_EVENT: u8 = 1 << 0;
 /// Whether the event's type attribute is "load".
-pub const DISPATCH_TYPE_IS_LOAD: u8 = 1 << 1;
+const DISPATCH_TYPE_IS_LOAD: u8 = 1 << 1;
 /// Whether the event's path ends below a disabled form control, which it does for a trusted mousedown, mouseup, click
 /// or dblclick MouseEvent.
-pub const DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL: u8 = 1 << 2;
+const DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL: u8 = 1 << 2;
 /// Whether the event is a trusted PointerEvent, whose coalesced events have its target.
-pub const DISPATCH_IS_TRUSTED_POINTER_EVENT: u8 = 1 << 3;
+const DISPATCH_IS_TRUSTED_POINTER_EVENT: u8 = 1 << 3;
 
-/// The type of an event that is being dispatched, as C++ works it out before it dispatches it.
+/// Which of the interfaces that the dispatch treats apart an event implements, as only the class of the event tells.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// Neither MouseEvent nor PointerEvent.
+    Other,
+    /// MouseEvent, and not PointerEvent.
+    MouseEvent,
+    /// PointerEvent, which inherits from MouseEvent.
+    PointerEvent,
+}
+
+impl EventKind {
+    fn is_mouse_event(self) -> bool {
+        self != EventKind::Other
+    }
+}
+
+/// The type of an event that is being dispatched, as dispatching it works it out first.
 #[derive(Clone, Copy)]
 pub(crate) struct EventTypes {
     /// The bits of the event's type in the listener type summaries of the targets' cores, and those of its legacy type
@@ -90,16 +120,20 @@ enum InvocationPhase {
 /// targets it acts on as DOM::Event and DOM::EventTarget pointers.
 #[repr(C)]
 pub struct EventHooks {
-    /// See [`run_listener`].
+    /// Steps 6 to 15 of inner invoke for a listener whose callback is the WebIDL::CallbackType `callback`, which the
+    /// Rust bindings run, in Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs, as only they know the
+    /// global objects of the event's currentTarget and of the callback. Answers whether the callback threw. C++
+    /// registers the function of the bindings itself, so that the call goes from Rust to Rust.
     pub run_listener: unsafe extern "C" fn(
         event: RawEventRef,
-        listener: RawEventListenerRef,
+        callback: *mut c_void,
         invocation_target_in_shadow_tree: bool,
-        legacy_output_did_listeners_throw: &mut bool,
-    ),
+        passive: bool,
+    ) -> bool,
+    /// See [`listener_is_of_world_of_event`].
+    pub listener_is_of_world_of_event: unsafe extern "C" fn(event: RawEventRef, listener: RawEventListenerRef) -> bool,
     /// See [`event_listener_list_changed`].
-    pub event_listener_list_changed:
-        unsafe extern "C" fn(target: RawEventTargetRef, listener: RawEventListenerRef, added: bool),
+    pub event_listener_list_changed: unsafe extern "C" fn(target: RawEventTargetRef, steps: u8),
     /// See [`set_event_type`].
     pub set_event_type: unsafe extern "C" fn(event: RawEventRef, event_type: usize),
     /// See [`get_the_parent_of_object`].
@@ -113,12 +147,299 @@ pub struct EventHooks {
     pub set_touch_target_list: unsafe extern "C" fn(event: RawEventRef, touch_targets: ak::Span<'_, EventTargetMember>),
     /// See [`set_target_of_coalesced_events`].
     pub set_target_of_coalesced_events: unsafe extern "C" fn(event: RawEventRef),
-    /// See [`run_legacy_pre_activation_behavior`].
-    pub run_legacy_pre_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
     /// See [`run_activation_behavior`].
     pub run_activation_behavior: unsafe extern "C" fn(event: RawEventRef, activation_target: RawEventTargetRef),
-    /// See [`run_legacy_canceled_activation_behavior`].
-    pub run_legacy_canceled_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
+    /// See [`create_event_handler_listener`].
+    pub create_event_handler_listener: unsafe extern "C" fn(
+        target: RawEventTargetRef,
+        name: usize,
+        value: *mut c_void,
+        other_world: *mut c_void,
+    ) -> RawEventListenerRef,
+    /// See [`inline_event_handler_is_blocked`].
+    pub inline_event_handler_is_blocked: unsafe extern "C" fn(element: RawNodeRef, value: usize) -> bool,
+    /// See [`window_of_document`].
+    pub window_of_document:
+        unsafe extern "C" fn(document: RawNodeRef, which: WindowOfDocument) -> RawNullableEventTargetRef,
+    /// The raw word of the interned string of the legacy event type of a trusted event whose type is the interned
+    /// string `event_type`, one of the types that have one.
+    pub legacy_event_type: unsafe extern "C" fn(event_type: usize) -> usize,
+    /// Sets the has dispatched scroll event flag of the relevant global object of `target`, if that is a Window.
+    pub note_dispatched_scroll_event: unsafe extern "C" fn(target: RawEventTargetRef),
+    /// What C++ answers for event timing about `target`: its relevant global object, if that is a Window, which it
+    /// writes to `window`, and as the result, the current high resolution time of the relevant settings object of
+    /// `clock_window`, or of that Window if it is null, or 0 if there is neither.
+    pub event_timing_clock: unsafe extern "C" fn(
+        target: RawEventTargetRef,
+        clock_window: RawNullableEventTargetRef,
+        window: &mut RawNullableEventTargetRef,
+    ) -> f64,
+    /// Steps 1 and 2 of the event timing modifications of dispatch for `event`, whose target's relevant global object
+    /// is `window`, which the Rust bindings run, in Libraries/LibWeb/Bindings/Rust/src/event_timing/event_timing.rs:
+    /// computes the event's interactionId and answers the PerformanceEventTiming that initializing event timing given
+    /// it and `processing_start` makes. C++ registers the function of the bindings itself, so that the call goes from
+    /// Rust to Rust.
+    pub initialize_event_timing:
+        unsafe extern "C" fn(event: RawEventRef, window: RawEventTargetRef, processing_start: f64) -> *mut c_void,
+    /// Finalizes event timing for `timing_entry`, `event` and `target`, whose relevant global object is the Window
+    /// `relevant_global`, given `processing_end`, which the Rust bindings run as for the above.
+    pub finalize_event_timing: unsafe extern "C" fn(
+        timing_entry: *mut c_void,
+        event: RawEventRef,
+        relevant_global: RawEventTargetRef,
+        target: RawEventTargetRef,
+        processing_end: f64,
+    ),
+    /// Creates the trusted KeyboardEvent `event` of user input that is to be fired at `target`, which the Rust bindings
+    /// do, in Libraries/LibWeb/Bindings/Rust/src/ui_events/keyboard_event.rs. C++ registers the function of the
+    /// bindings itself, so that the call goes from Rust to Rust.
+    pub create_keyboard_event: unsafe extern "C" fn(target: RawNodeRef, event: &PlatformKeyboardEvent) -> RawEventRef,
+    /// Creates the trusted textInput event of user input whose data is the string whose raw word is `data`, which is to
+    /// be fired at `target`, which the Rust bindings do, in Libraries/LibWeb/Bindings/Rust/src/ui_events/text_event.rs,
+    /// as for the above.
+    pub create_text_input_event: unsafe extern "C" fn(target: RawNodeRef, data: usize) -> RawEventRef,
+    /// Creates the trusted beforeinput event `event` of user input that is to be fired at `target`, and sets the raw
+    /// word of the interned name of its input type in it, which the Rust bindings do, in
+    /// Libraries/LibWeb/Bindings/Rust/src/ui_events/input_event.rs, as for the above.
+    pub create_beforeinput_event:
+        unsafe extern "C" fn(target: RawNodeRef, event: &mut PlatformInputEvent) -> RawEventRef,
+    /// Creates the trusted input event of a user edit of `target`, a form control, whose inputType attribute is the
+    /// interned string whose raw word is `input_type`, and whose data attribute is the string whose raw word is `data`,
+    /// where `has_data`, and null otherwise, which the Rust bindings do, in
+    /// Libraries/LibWeb/Bindings/Rust/src/ui_events/input_event.rs, as for the above.
+    pub create_input_event:
+        unsafe extern "C" fn(target: RawNodeRef, input_type: usize, has_data: bool, data: usize) -> RawEventRef,
+    /// Creates a trusted Event in the relevant realm of `target`, whose type is the interned string whose raw word is
+    /// `event_type`, and whose bubbles, cancelable and composed attributes are as the EVENT_INIT_* bits `init` say.
+    /// Its timeStamp is the current high resolution time of the relevant global object of `target`.
+    pub create_event: unsafe extern "C" fn(target: RawNodeRef, event_type: usize, init: u8) -> RawEventRef,
+    /// Creates the trusted FocusEvent of the type `event_type` that is to be fired at `target` or at the relevant
+    /// global object of its node document, a Window, which it writes to `window`. Its relatedTarget is
+    /// `related_target`, its view is that Window's WindowProxy, and it is composed. The Rust bindings create it, in
+    /// Libraries/LibWeb/Bindings/Rust/src/ui_events/focus_event.rs, as for the above.
+    pub create_focus_event: unsafe extern "C" fn(
+        target: RawNodeRef,
+        event_type: FocusEventType,
+        related_target: RawNullableNodeRef,
+        window: &mut RawNullableEventTargetRef,
+    ) -> RawEventRef,
+}
+
+/// The type of a focus event, https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusEventType {
+    /// focus, which does not bubble.
+    Focus,
+    /// blur, which does not bubble.
+    Blur,
+    /// AD-HOC: focusin, which bubbles. See: https://github.com/whatwg/html/issues/3514
+    Focusin,
+    /// AD-HOC: focusout, which bubbles. See: https://github.com/whatwg/html/issues/3514
+    Focusout,
+}
+
+/// What [`fire_focus_event`] fires a focus event at, given a node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusEventAt {
+    /// The node itself, an element.
+    Node,
+    /// The relevant global object of the node, a document.
+    RelevantGlobalObject,
+}
+
+/// The bubbles attribute of an event that [`fire_an_event`] fires is initialized to true.
+pub const EVENT_INIT_BUBBLES: u8 = 1 << 0;
+/// The cancelable attribute of an event that [`fire_an_event`] fires is initialized to true.
+pub const EVENT_INIT_CANCELABLE: u8 = 1 << 1;
+/// The composed attribute of an event that [`fire_an_event`] fires is initialized to true.
+pub const EVENT_INIT_COMPOSED: u8 = 1 << 2;
+
+/// The type of a trusted event of user input that the Rust bindings create, which C++ turns into its interned string.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UserInputEventType {
+    Keydown,
+    Keypress,
+    Keyup,
+    TextInput,
+    BeforeInput,
+    /// The input event that a user edit of a form control fires, which is not cancelable.
+    Input,
+}
+
+/// A KeyboardEvent of a key that the user pressed, as the platform reports it.
+#[repr(C)]
+pub struct PlatformKeyboardEvent {
+    /// Keydown, Keypress or Keyup.
+    pub event_type: UserInputEventType,
+    pub key: u32,
+    pub modifiers: u32,
+    pub code_point: u32,
+    pub repeat: bool,
+    pub physical_key: u32,
+    pub unmodified_key: u32,
+    /// Whether the event gets `input_method_key_code` as its keyCode, which an input method's keydown has.
+    pub has_input_method_key_code: bool,
+    pub input_method_key_code: u32,
+}
+
+/// A beforeinput event of user input.
+#[repr(C)]
+pub struct PlatformInputEvent {
+    pub input_type: InputType,
+    /// The raw word of the event's data, a string, where `has_data`.
+    pub data: usize,
+    pub has_data: bool,
+    /// The event's target range, if it has a start container.
+    pub target_range: TargetRange,
+    /// Where the bindings leave the raw word of the interned name of the input type, which lives as long as the
+    /// process.
+    pub input_type_name: usize,
+}
+
+/// Creates the trusted KeyboardEvent `event` of user input that is to be fired at `target`.
+///
+/// Allocates. Runs no script.
+pub(crate) fn create_keyboard_event(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    event: &PlatformKeyboardEvent,
+) -> EventRef {
+    // SAFETY: The target is live, and the bindings return a live event.
+    unsafe { (hooks(main_thread).create_keyboard_event)(target, event) }
+}
+
+/// Creates the trusted textInput event of user input with the data `data`, which is to be fired at `target`.
+///
+/// Allocates. Runs no script.
+pub(crate) fn create_text_input_event(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    data: &ak::Utf16String,
+) -> EventRef {
+    // SAFETY: The target is live, the caller keeps the data alive, and the bindings return a live event.
+    unsafe { (hooks(main_thread).create_text_input_event)(target, data.raw_identity()) }
+}
+
+/// Creates the trusted beforeinput event `event` of user input that is to be fired at `target`, and sets the name of
+/// its input type in it.
+///
+/// Allocates. Runs no script.
+pub(crate) fn create_beforeinput_event(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    event: &mut PlatformInputEvent,
+) -> EventRef {
+    // SAFETY: The target and the nodes of the target range are live, the caller keeps the data alive, and the bindings
+    //         return a live event.
+    unsafe { (hooks(main_thread).create_beforeinput_event)(target, event) }
+}
+
+/// Fires an event named `event_type`, the raw word of an interned string that the caller keeps alive, at `target`,
+/// using Event, with its bubbles, cancelable and composed attributes initialized as the EVENT_INIT_* bits `init` say,
+/// and answers false if its canceled flag is set, and true otherwise.
+/// https://dom.spec.whatwg.org/#concept-event-fire
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_an_event(main_thread: &mut MainThread<'_>, target: NodeRef, event_type: usize, init: u8) -> bool {
+    // FIXME: 1. Let recordingTimingAsTask be the result of calling start recording task time if needed given target's
+    //           relevant settings object.
+
+    // 2. If eventConstructor is not given, then let eventConstructor be Event.
+    // 3. Let event be the result of creating an event given eventConstructor, in the relevant realm of target.
+    // 4. Initialize event's type attribute to e.
+    // 5. Initialize any other IDL attributes of event as described in the invocation of this algorithm.
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    // SAFETY: The target is live, the caller keeps the type alive, and C++ returns a live event.
+    let event = unsafe { (hooks(main_thread).create_event)(target, event_type, init) };
+
+    // 6. Let result be the result of dispatching event at target, with legacy target override flag set if set.
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target)).not_canceled
+
+    // FIXME: 7. If recordingTimingAsTask is true: ...
+    // 8. Return result.
+}
+
+/// Fires a focus event of the type `event_type` at `node` or at its relevant global object, as `at` says, with
+/// `related_target` as its relatedTarget, the WindowProxy of that relevant global object as its view, and the composed
+/// flag set. https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_focus_event(
+    main_thread: &mut MainThread<'_>,
+    node: NodeRef,
+    at: FocusEventAt,
+    event_type: FocusEventType,
+    related_target: Option<NodeRef>,
+) {
+    let mut window = NullableEventTargetRef::from(None);
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    // SAFETY: The nodes are live, and the Rust bindings return a live event.
+    let event =
+        unsafe { (hooks(main_thread).create_focus_event)(node, event_type, related_target.into(), &mut window) };
+    let target = match at {
+        FocusEventAt::Node => EventTargetRef::from(node),
+        FocusEventAt::RelevantGlobalObject => {
+            Option::<EventTargetRef>::from(window).expect("the relevant global object of a document is a Window")
+        }
+    };
+    dispatch_event_at(main_thread, event, target);
+}
+
+/// Fires the input event of a user edit of `target`, a form control, whose inputType attribute is the interned string
+/// whose raw word is `input_type`, which the caller keeps alive, and whose data attribute is `data`, or null if it is
+/// none: a trusted event named input that bubbles and is composed,
+/// using InputEvent, whose isComposing attribute says whether an input method is composing in the node document of
+/// `target`.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_input_event(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    input_type: usize,
+    data: Option<&ak::Utf16String>,
+) {
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    // SAFETY: The target is live, the caller keeps the strings alive, and the bindings return a live event.
+    let event = unsafe {
+        (hooks(main_thread).create_input_event)(
+            target,
+            input_type,
+            data.is_some(),
+            data.map_or(0, ak::Utf16String::raw_identity),
+        )
+    };
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target));
+}
+
+/// Fires the trusted event `event` of user input, which is no MouseEvent, at `target`, and answers whether its canceled
+/// flag is unset and whether it went through its path.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_user_input_event(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    target: NodeRef,
+) -> DispatchOutcome {
+    dispatch_event_at(main_thread, event, EventTargetRef::from(target))
+}
+
+/// Dispatches `event` at `target`, with no target override, for a caller that has no use for whether a listener
+/// threw.
+///
+/// Can run script, allocate and change the tree.
+#[inline(always)]
+fn dispatch_event_at(main_thread: &mut MainThread<'_>, event: EventRef, target: EventTargetRef) -> DispatchOutcome {
+    let mut legacy_output_did_listeners_throw = false;
+    dispatch_event(
+        main_thread,
+        event,
+        target,
+        target,
+        || EventKind::Other,
+        &mut legacy_output_did_listeners_throw,
+    )
 }
 
 /// The registered table, which C++ sets once, before any event exists, and never changes after that.
@@ -147,10 +468,10 @@ pub unsafe extern "C" fn rust_dom_register_event_hooks(hooks: &'static EventHook
     unsafe { *HOOKS.0.get() = Some(hooks) };
 }
 
-/// Steps 6 to 15 of inner invoke for `listener`, which C++ runs as they need state it keeps: works out the global
-/// objects of the event's currentTarget and of the listener's callback, skips the listener if either is a Window whose
-/// associated Document is not fully active, and otherwise calls the listener's callback with `event`, reporting what
-/// it throws and setting `legacy_output_did_listeners_throw` if it does.
+/// Steps 6 to 15 of inner invoke for `listener`: works out the global objects of the event's currentTarget and of the
+/// listener's callback, skips the listener if either is a Window whose associated Document is not fully active, and
+/// otherwise calls the listener's callback with `event`, reporting what it throws and setting
+/// `legacy_output_did_listeners_throw` if it does.
 /// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
 ///
 /// Can run script, allocate and change the tree.
@@ -161,30 +482,98 @@ fn run_listener(
     invocation_target_in_shadow_tree: bool,
     legacy_output_did_listeners_throw: &mut bool,
 ) {
-    // SAFETY: The callback is called on the main thread with a live event, and a listener a clone of a list keeps alive.
-    unsafe {
+    let fields = listener.fields();
+    // SAFETY: The callback is called on the main thread with a live event, and with the callback of a listener that a
+    //         clone of a list keeps alive.
+    let threw = unsafe {
         (hooks(main_thread).run_listener)(
             event,
-            listener,
+            fields.callback_type().as_ptr(),
             invocation_target_in_shadow_tree,
-            legacy_output_did_listeners_throw,
-        );
+            fields.passive() == Some(true),
+        )
+    };
+    // 13. ... If this throws an exception, then:
+    //     2. Set legacyOutputDidListenersThrowFlag if given.
+    if threw {
+        *legacy_output_did_listeners_throw = true;
     }
 }
 
-/// The steps that follow from adding `listener` to `target`'s event listener list, if `added`, or from removing it,
-/// which C++ owns: telling the page and the target's class of the change. event_listeners.rs calls this only where
-/// there are any.
+/// Whether the callback of `listener` is of the wrapper world of `event`, which is for one world, which C++ tells as only
+/// the Rust bindings know the world of the event and of the callback.
 ///
 /// Runs no script.
-pub(super) fn event_listener_list_changed(
+fn listener_is_of_world_of_event(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    listener: EventListenerRef,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live event, and a listener a clone of a list keeps alive.
+    unsafe { (hooks(main_thread).listener_is_of_world_of_event)(event, listener) }
+}
+
+/// The steps that follow from adding a listener to `target`'s event listener list, or from removing it, which C++ owns:
+/// telling the page and the target's class of the change. `steps` are the LISTENER_LIST_CHANGE_* steps to run, which
+/// event_listeners.rs works out, and calls this only where there are any.
+///
+/// Runs no script.
+pub(super) fn event_listener_list_changed(main_thread: &mut MainThread<'_>, target: EventTargetRef, steps: u8) {
+    // SAFETY: The callback is called on the main thread with a live target.
+    unsafe { (hooks(main_thread).event_listener_list_changed)(target, steps) };
+}
+
+/// The listener of an event handler of `target` named `name`, the raw word of an interned string, whose value is the
+/// WebIDL::CallbackType `value`, or an internal raw uncompiled handler where it is null, as steps 4 and 5 of activating
+/// the event handler create it, which C++ allocates, with the callback the Rust bindings create: of the event handler
+/// of `other_world`, a wrapper world other than the main one, if given.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#activate-an-event-handler
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+pub(super) fn create_event_handler_listener(
     main_thread: &mut MainThread<'_>,
     target: EventTargetRef,
-    listener: EventListenerRef,
-    added: bool,
-) {
-    // SAFETY: The callback is called on the main thread with a live target and listener.
-    unsafe { (hooks(main_thread).event_listener_list_changed)(target, listener, added) };
+    name: usize,
+    value: Option<NonNull<c_void>>,
+    other_world: Option<NonNull<c_void>>,
+) -> EventListenerRef {
+    // SAFETY: The callback is called on the main thread with a live target, a name the caller holds a reference to, and
+    //         a live callback and world, if given.
+    unsafe {
+        (hooks(main_thread).create_event_handler_listener)(
+            target,
+            name,
+            value.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+            other_world.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+        )
+    }
+}
+
+/// Whether the Should element's inline behavior be blocked by Content Security Policy? algorithm returns "Blocked" when
+/// executed upon `element`, "script attribute", and the string whose raw word is `value`, which C++ runs.
+/// https://w3c.github.io/webappsec-csp/#should-block-inline
+///
+/// Runs no script, and leaves the tree as it is.
+pub(super) fn inline_event_handler_is_blocked(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    value: usize,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element and a value the caller holds a reference
+    //         to.
+    unsafe { (hooks(main_thread).inline_event_handler_is_blocked)(element, value) }
+}
+
+/// The Window of `document` that `which` asks for, if any, which C++ keeps.
+///
+/// Runs no script, and leaves the tree as it is.
+pub(super) fn window_of_document(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    which: WindowOfDocument,
+) -> Option<EventTargetRef> {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).window_of_document)(document, which) }.into()
 }
 
 /// Sets `event`'s type attribute value to the interned string whose raw word is `event_type`, which C++ keeps.
@@ -245,8 +634,8 @@ fn set_target_of_coalesced_events(main_thread: &mut MainThread<'_>, event: Event
 }
 
 /// An activation target of an event, with the activation behavior that Rust has for its class, if any, which the
-/// dispatch runs without asking C++ of the target's activation behavior: an element of such a class has no
-/// legacy-pre-activation or legacy-canceled-activation behavior.
+/// dispatch runs without asking C++ of the target's activation behavior: an element of such a class has the
+/// legacy-pre-activation and legacy-canceled-activation behaviors that Rust has for its class, if any.
 #[derive(Clone, Copy)]
 struct ActivationTarget {
     target: EventTargetRef,
@@ -295,6 +684,16 @@ fn run_legacy_pre_activation_behavior(
     activation_event_target: EventTargetRef,
 ) -> bool {
     if activation_target.rust_activation_behavior.is_some() {
+        if let Some((legacy_pre_activation_behavior, _)) =
+            element_steps::legacy_activation_behaviors(activation_target.target.class_id())
+        {
+            let node = activation_target
+                .target
+                .as_node()
+                .expect("only a node has activation behavior in Rust");
+            legacy_pre_activation_behavior(main_thread, node);
+            return false;
+        }
         // NB: Keep the original interactive ancestry if listeners remove or reparent the clicked node.
         let Some(label) = activation_target
             .target
@@ -305,23 +704,26 @@ fn run_legacy_pre_activation_behavior(
         };
         return label::is_interactive_descendant_event_target(main_thread, label, activation_event_target.as_node());
     }
-    // SAFETY: The callback is called on the main thread with a live target.
-    unsafe { (hooks(main_thread).run_legacy_pre_activation_behavior)(activation_target.target) };
+    // NB: No class with activation behavior in C++ has a legacy-pre-activation behavior.
     false
 }
 
-/// Whether `button`, a button element, has a form owner that it submits or resets as it is activated.
+/// Whether `button` has a form owner that it submits or resets as it is activated.
 fn button_submits_or_resets_its_form(main_thread: &MainThread<'_>, button: NodeRef) -> bool {
-    form_owner(button).is_some()
-        && (is_submit_button(main_thread, button)
-            || button
-                .element_core()
-                .expect("a button element is an element")
-                .class_state()
-                == BUTTON_TYPE_STATE_RESET)
+    form_owner(button).is_some() && (is_submit_button(main_thread, button) || is_reset_button(button))
 }
 
-/// The link above `button`, a button element, in the path of `event`, as the activation target that the button leaves
+/// Whether `button` is a button element in the Reset state or an input element in the Reset Button state.
+fn is_reset_button(button: NodeRef) -> bool {
+    let state = button.element_core().expect("a button is an element").class_state();
+    match button.class_id() {
+        NodeClassId::HTMLButtonElement => state == BUTTON_TYPE_STATE_RESET,
+        NodeClassId::HTMLInputElement => state == INPUT_TYPE_STATE_RESET_BUTTON,
+        _ => false,
+    }
+}
+
+/// The link above `button` in the path of `event`, as the activation target that the button leaves
 /// the activation to, if any: the link, or an enabled button between them that submits or resets its form.
 ///
 /// Runs no script, and leaves the tree as it is.
@@ -383,11 +785,7 @@ fn activation_target_after_listeners(
     event: EventRef,
     activation_target: ActivationTarget,
 ) -> ActivationTarget {
-    let Some(button) = activation_target
-        .target
-        .as_node()
-        .filter(|node| node.class_id() == NodeClassId::HTMLButtonElement)
-    else {
+    let Some(button) = activation_target.target.as_node().filter(|node| is_button(*node)) else {
         return activation_target;
     };
     if !event.core().bubbles() {
@@ -398,7 +796,8 @@ fn activation_target_after_listeners(
     };
     if is_disabled_form_control_element(main_thread, button)
         || button_submits_or_resets_its_form(main_thread, button)
-        || get_the_attr_associated_element(main_thread, button, ReflectedElementAttribute::CommandFor).is_some()
+        || (button.class_id() == NodeClassId::HTMLButtonElement
+            && get_the_attr_associated_element(main_thread, button, ReflectedElementAttribute::CommandFor).is_some())
         || popover_target_element(main_thread, button).is_some()
     {
         return activation_target;
@@ -431,11 +830,17 @@ fn run_activation_behavior(
 ///
 /// Can run script, allocate and change the tree.
 fn run_legacy_canceled_activation_behavior(main_thread: &mut MainThread<'_>, activation_target: ActivationTarget) {
-    if activation_target.rust_activation_behavior.is_some() {
-        return;
+    if activation_target.rust_activation_behavior.is_some()
+        && let Some((_, legacy_canceled_activation_behavior)) =
+            element_steps::legacy_activation_behaviors(activation_target.target.class_id())
+    {
+        let node = activation_target
+            .target
+            .as_node()
+            .expect("only a node has activation behavior in Rust");
+        legacy_canceled_activation_behavior(main_thread, node);
     }
-    // SAFETY: The callback is called on the main thread with a live target.
-    unsafe { (hooks(main_thread).run_legacy_canceled_activation_behavior)(activation_target.target) }
+    // NB: No class with activation behavior in C++ has a legacy-canceled-activation behavior.
 }
 
 /// What dispatch reads of the event that does not change while its path is built.
@@ -594,22 +999,19 @@ fn target_is_disabled_form_control(main_thread: &mut MainThread<'_>, target: Eve
 }
 
 /// Dispatches `event` to `target`, with `target_override`, which is `target` unless the legacy target override flag is
-/// given. `touch_target_list` is the event's touch target list, which C++ replaces as listeners run, so it is read only
-/// before any of them does. `types` are the event's type and legacy type, and their bits in the listener type
+/// given. `types` are the event's type and legacy type, and their bits in the listener type
 /// summaries of the targets' cores, and `flags` are DISPATCH_* flags. Returns the event's target as its listeners last
-/// saw it, before dispatch may clear it.
+/// saw it, before dispatch may clear it, and whether the event went through its path.
 /// https://dom.spec.whatwg.org/#concept-event-dispatch
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     main_thread: &mut MainThread<'_>,
     event: EventRef,
     mut target: EventTargetRef,
     target_override: EventTargetRef,
-    touch_target_list: *const [Option<EventTargetRef>],
     types: EventTypes,
     flags: u8,
     legacy_output_did_listeners_throw: &mut bool,
-) -> EventTargetRef {
+) -> Dispatched {
     // 1. Set event's dispatch flag.
     event.core().set_dispatch(true);
 
@@ -636,6 +1038,8 @@ pub(crate) fn dispatch(
         type_is_load: flags & DISPATCH_TYPE_IS_LOAD != 0,
     };
     let is_trusted = event.core().is_trusted();
+    // NB: C++ replaces the event's touch target list as listeners run, so it is read only before any of them does.
+    let touch_target_list = event.touch_target_list();
     let had_touch_targets = touch_target_list.len() != 0;
     let is_activation_event = flags & DISPATCH_IS_ACTIVATION_EVENT != 0;
     let path_ends_below_disabled_form_control = flags & DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL != 0;
@@ -944,11 +1348,18 @@ pub(crate) fn dispatch(
     //          event listeners have run, since a click listener can give the button a submit, reset, command, or
     //          popover action.
     if let Some(current_activation_target) = activation_target {
-        activation_target = Some(activation_target_after_listeners(
-            main_thread,
-            event,
-            current_activation_target,
-        ));
+        let new_activation_target = activation_target_after_listeners(main_thread, event, current_activation_target);
+        // NB: An input that leaves its activation to the link runs neither its activation behavior nor its
+        //     legacy-canceled-activation behavior, so what its legacy-pre-activation behavior saved is forgotten here.
+        if new_activation_target.target != current_activation_target.target
+            && let Some(input) = current_activation_target
+                .target
+                .as_node()
+                .filter(|node| node.class_id() == NodeClassId::HTMLInputElement)
+        {
+            forget_legacy_pre_activation_state(input);
+        }
+        activation_target = Some(new_activation_target);
     }
 
     // NB: The last target of the event, which finalizing event timing uses, is cleared by the next steps.
@@ -1002,8 +1413,28 @@ pub(crate) fn dispatch(
     }
 
     // 13. Return false if event's canceled flag is set; otherwise true.
-    // NB: C++ reads the canceled flag.
-    last_target
+    // NB: The caller reads the canceled flag.
+    Dispatched {
+        last_target,
+        went_through_path: should_dispatch,
+    }
+}
+
+/// What dispatching an event did, besides what it left on the event.
+pub(crate) struct Dispatched {
+    /// The event's target as its listeners last saw it, before dispatch may clear it.
+    last_target: EventTargetRef,
+    /// Whether the event went through its path, where its listeners and activation behavior can run. An event that
+    /// did not ran no script, and changed nothing but itself.
+    went_through_path: bool,
+}
+
+/// What dispatching a trusted event answers: whether its canceled flag is unset, and whether it went through its path,
+/// see [`Dispatched`].
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchOutcome {
+    pub not_canceled: bool,
+    pub went_through_path: bool,
 }
 
 /// Whether a target on the path `event` takes from `target` may have a listener for the event, see
@@ -1181,6 +1612,14 @@ fn inner_invoke(
             return ControlFlow::Continue(());
         }
 
+        // NB: An event that reports an exception or a promise rejection of script of one wrapper world is not
+        //     dispatched to the listeners of any other world, so that script of a world never sees what script of
+        //     another world threw or rejected with. Such a listener is skipped as one of another type would be, before
+        //     anything of invoking it happens, such as removing a listener whose once is true.
+        if event.core().is_for_one_world() && !listener_is_of_world_of_event(main_thread, event, listener) {
+            return ControlFlow::Continue(());
+        }
+
         // 2. Set found to true.
         found = true;
 
@@ -1223,25 +1662,303 @@ fn inner_invoke(
     found
 }
 
-/// Dispatches `event` to `target`, for DOM::EventDispatcher, see [`dispatch`].
+/// The raw word of the interned string "click", which is short.
+const CLICK: usize = ak::utf16_short_string_raw("click").expect("click is a short string");
+/// The raw word of the interned string "load", which is short.
+pub(crate) const LOAD: usize = ak::utf16_short_string_raw("load").expect("load is a short string");
+/// The raw word of the interned string "error", which is short.
+pub(crate) const ERROR: usize = ak::utf16_short_string_raw("error").expect("error is a short string");
+/// The raw word of the interned string "change", which is short.
+pub(crate) const CHANGE: usize = ak::utf16_short_string_raw("change").expect("change is a short string");
+/// The raw word of the interned string "input", which is short.
+pub(crate) const INPUT: usize = ak::utf16_short_string_raw("input").expect("input is a short string");
+/// The raw word of the interned string "reset", which is short.
+pub(crate) const RESET: usize = ak::utf16_short_string_raw("reset").expect("reset is a short string");
+/// The raw word of the interned string "invalid", which is short.
+pub(crate) const INVALID: usize = ak::utf16_short_string_raw("invalid").expect("invalid is a short string");
+/// The raw word of the interned string "scroll", which is short.
+const SCROLL: usize = ak::utf16_short_string_raw("scroll").expect("scroll is a short string");
+
+/// The types of the events that are considered for Event Timing, in the order the spec lists them.
+/// https://w3c.github.io/event-timing/#considered-for-event-timing
+pub const EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING: [&str; 36] = [
+    // MouseEvents
+    "auxclick",
+    "click",
+    "contextmenu",
+    "dblclick",
+    "mousedown",
+    "mouseenter",
+    "mouseleave",
+    "mouseout",
+    "mouseover",
+    "mouseup",
+    // PointerEvents
+    "pointerover",
+    "pointerenter",
+    "pointerdown",
+    "pointerup",
+    "pointercancel",
+    "pointerout",
+    "pointerleave",
+    "gotpointercapture",
+    "lostpointercapture",
+    // TouchEvents
+    "touchstart",
+    "touchend",
+    "touchcancel",
+    // KeyboardEvents
+    "keydown",
+    "keypress",
+    "keyup",
+    // InputEvents
+    "beforeinput",
+    "input",
+    // CompositionEvents
+    "compositionstart",
+    "compositionupdate",
+    "compositionend",
+    // Drag and Drop
+    "dragstart",
+    "dragend",
+    "dragenter",
+    "dragleave",
+    "dragover",
+    "drop",
+];
+
+/// Whether the event type whose interned string's raw word is `event_type` is one of `types`.
+fn event_type_is_one_of(event_type: usize, types: &[&str]) -> bool {
+    // SAFETY: The event keeps its type alive for as long as it is dispatched.
+    let event_type = unsafe { BorrowedString::from_raw(event_type) };
+    types.iter().any(|ascii| units_equal_ascii(event_type.units(), ascii))
+}
+
+/// https://w3c.github.io/event-timing/#considered-for-event-timing
+fn is_considered_for_event_timing(event: EventRef) -> bool {
+    // 1. If event's isTrusted attribute value is set to false, return false.
+    if !event.is_trusted() {
+        return false;
+    }
+
+    // 2. If event's type is one of the following: auxclick, click, contextmenu, dblclick, mousedown, mouseenter,
+    //    mouseleave, mouseout, mouseover, mouseup, pointerover, pointerenter, pointerdown, pointerup, pointercancel,
+    //    pointerout, pointerleave, gotpointercapture, lostpointercapture, touchstart, touchend, touchcancel, keydown,
+    //    keypress, keyup, beforeinput, input, compositionstart, compositionupdate, compositionend, dragstart, dragend,
+    //    dragenter, dragleave, dragover, drop, return true.
+    // 3. Return false.
+    event_type_is_one_of(event.type_raw(), &EVENT_TYPES_CONSIDERED_FOR_EVENT_TIMING)
+}
+
+/// The legacy event type of a trusted event whose type is `event_type`, or 0 if it has none.
+/// https://dom.spec.whatwg.org/#concept-event-listener-invoke
+fn legacy_event_type(main_thread: &mut MainThread<'_>, event_type: usize) -> usize {
+    // INTEROP: Other browsers use mousewheel as the legacy event type for trusted wheel events.
+    if !event_type_is_one_of(
+        event_type,
+        &[
+            "animationend",
+            "animationiteration",
+            "animationstart",
+            "transitionend",
+            "wheel",
+        ],
+    ) {
+        return 0;
+    }
+    // NB: C++ interns the legacy types, as webkitAnimationEnd for animationend.
+    // SAFETY: The event's type is an interned string.
+    unsafe { (hooks(main_thread).legacy_event_type)(event_type) }
+}
+
+/// Dispatches `event` to `target`, with `target_override` as targetOverride, and returns false if the event's canceled
+/// flag is set, and true otherwise. `kind` tells which interfaces the event implements, which only the class of the
+/// event knows, and which only the steps for some types of events ask.
+/// https://dom.spec.whatwg.org/#concept-event-dispatch
+pub(crate) fn dispatch_event(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    target: EventTargetRef,
+    target_override: EventTargetRef,
+    kind: impl FnOnce() -> EventKind,
+    legacy_output_did_listeners_throw: &mut bool,
+) -> DispatchOutcome {
+    let event_type = event.type_raw();
+    let is_trusted = event.is_trusted();
+
+    // https://w3c.github.io/largest-contentful-paint/#sec-modifications-DOM
+    // If target's relevant global object is a Window object, event's type is scroll and its isTrusted is true, set
+    // target's relevant global object's has dispatched scroll event to true.
+    if is_trusted && event_type == SCROLL {
+        // SAFETY: The caller keeps the target alive.
+        unsafe { (hooks(main_thread).note_dispatched_scroll_event)(target) };
+    }
+
+    // https://w3c.github.io/event-timing/#sec-modifications-DOM
+    // NB: The timing entry and its Window stay on the stack while listeners run, which keeps them alive.
+    let mut timing: Option<(NonNull<c_void>, EventTargetRef)> = None;
+    if is_considered_for_event_timing(event) {
+        let mut window = NullableEventTargetRef::from(None);
+        // SAFETY: The caller keeps the target alive.
+        let now = unsafe { (hooks(main_thread).event_timing_clock)(target, None.into(), &mut window) };
+        if let Some(timing_window) = Option::<EventTargetRef>::from(window) {
+            // 1. Let interactionId be the result of computing interactionId given event.
+            // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution
+            //    time, and interactionId.
+            // SAFETY: The event and the Window are live.
+            let timing_entry = unsafe { (hooks(main_thread).initialize_event_timing)(event, timing_window, now) };
+            timing = NonNull::new(timing_entry).map(|timing_entry| (timing_entry, timing_window));
+        }
+    }
+
+    // NB: The dispatch tells which targets may have listeners for the event by the bit of its type in their listener
+    //     type summaries, and by that of its legacy type, as a trusted event's listeners of that type run where none of
+    //     its own type do.
+    let mut bits = event_listeners::event_type_summary_bit(event_type);
+    let legacy_event_type = if is_trusted {
+        legacy_event_type(main_thread, event_type)
+    } else {
+        0
+    };
+    if legacy_event_type != 0 {
+        bits |= event_listeners::event_type_summary_bit(legacy_event_type);
+    }
+
+    let mut flags = 0;
+    // NB: Only some types of events ask for the kind, which the caller may have to work out.
+    let mut kind_of_event = Some(kind);
+    let mut known_kind = None;
+    let mut kind =
+        move || *known_kind.get_or_insert_with(|| (kind_of_event.take().expect("the kind is worked out once"))());
+    // 4. Let isActivationEvent be true, if event is a MouseEvent object and event's type attribute is "click";
+    //    otherwise false.
+    if event_type == CLICK && kind().is_mouse_event() {
+        flags |= DISPATCH_IS_ACTIVATION_EVENT;
+    }
+    if event_type == LOAD {
+        flags |= DISPATCH_TYPE_IS_LOAD;
+    }
+    if is_trusted && kind().is_mouse_event() {
+        if event_type == CLICK || event_type_is_one_of(event_type, &["mousedown", "mouseup", "dblclick"]) {
+            flags |= DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL;
+        }
+        if kind() == EventKind::PointerEvent {
+            flags |= DISPATCH_IS_TRUSTED_POINTER_EVENT;
+        }
+    }
+
+    let Dispatched {
+        last_target,
+        went_through_path,
+    } = dispatch(
+        main_thread,
+        event,
+        target,
+        target_override,
+        EventTypes {
+            bits,
+            event_type,
+            legacy_event_type,
+        },
+        flags,
+        legacy_output_did_listeners_throw,
+    );
+
+    // https://w3c.github.io/event-timing/#sec-modifications-DOM
+    // 1. Finalize event timing passing timingEntry, event, target, and the current high resolution time as inputs.
+    if let Some((timing_entry, timing_window)) = timing {
+        // https://w3c.github.io/event-timing/#finalize-event-timing
+        // 1. If timingEntry is null, then return.
+        // 2. Let relevantGlobal be target's relevant global object.
+        let mut window = NullableEventTargetRef::from(None);
+        // SAFETY: The event keeps its last target alive, and the Window is on the stack.
+        let now =
+            unsafe { (hooks(main_thread).event_timing_clock)(last_target, Some(timing_window).into(), &mut window) };
+        // 3. If relevantGlobal does not implement Window, return.
+        if let Some(relevant_global) = Option::<EventTargetRef>::from(window) {
+            // SAFETY: As above, and the timing entry is on the stack.
+            unsafe {
+                (hooks(main_thread).finalize_event_timing)(
+                    timing_entry.as_ptr(),
+                    event,
+                    relevant_global,
+                    last_target,
+                    now,
+                );
+            }
+        }
+    }
+
+    // 13. Return false if event's canceled flag is set; otherwise true.
+    DispatchOutcome {
+        not_canceled: !event.core().canceled(),
+        went_through_path,
+    }
+}
+
+/// Dispatches `event`, whose isTrusted attribute is false, to `target`, as dispatching does without the legacy target
+/// override flag, and returns false if the event's canceled flag is set, and true otherwise. `is_mouse_event` tells
+/// whether the event is a MouseEvent object, which the bindings know, and which only an event whose type is click asks.
+/// https://dom.spec.whatwg.org/#concept-event-dispatch
+pub(crate) fn dispatch_untrusted_event(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    target: EventTargetRef,
+    is_mouse_event: impl FnOnce() -> bool,
+) -> bool {
+    debug_assert!(!event.is_trusted());
+    let event_type = event.type_raw();
+
+    // NB: An event that is not trusted is neither timed by event timing, nor has a legacy type, nor has a scroll that
+    //     largest contentful paint notes, nor does it activate anything as user input does, so only these steps of
+    //     dispatch_event() apply to it.
+    let mut flags = 0;
+    // 4. Let isActivationEvent be true, if event is a MouseEvent object and event's type attribute is "click";
+    //    otherwise false.
+    if event_type == CLICK && is_mouse_event() {
+        flags |= DISPATCH_IS_ACTIVATION_EVENT;
+    }
+    if event_type == LOAD {
+        flags |= DISPATCH_TYPE_IS_LOAD;
+    }
+
+    // 2. Let targetOverride be target, if legacy target override flag is not given, and target's associated Document
+    //    otherwise.
+    let target_override = target;
+
+    let mut legacy_output_did_listeners_throw = false;
+    dispatch(
+        main_thread,
+        event,
+        target,
+        target_override,
+        EventTypes {
+            bits: event_listeners::event_type_summary_bit(event_type),
+            event_type,
+            legacy_event_type: 0,
+        },
+        flags,
+        &mut legacy_output_did_listeners_throw,
+    );
+
+    // 13. Return false if event's canceled flag is set; otherwise true.
+    !event.core().canceled()
+}
+
+/// Dispatches `event` to `target`, for DOM::EventDispatcher, see [`dispatch_event`].
 ///
 /// # Safety
 ///
 /// The event and the targets must be live, which the caller keeps them for as long as the call takes, and the call
 /// must be made on the main thread.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn rust_dom_dispatch(
     event: &EventCell,
     target: &EventTargetCell,
     target_override: &EventTargetCell,
-    touch_target_list: ak::Span<'_, NullableEventTargetRef>,
-    type_bits: u16,
-    event_type: usize,
-    legacy_event_type: usize,
-    flags: u8,
+    kind: EventKind,
     legacy_output_did_listeners_throw: &mut bool,
-) -> *const EventTargetCell {
+) -> bool {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The event and the targets are live.
@@ -1252,27 +1969,15 @@ pub unsafe extern "C" fn rust_dom_dispatch(
             EventTargetRef::from_cell(target_override, &main_thread),
         )
     };
-    // NB: A NullableEventTargetRef is laid out as an Option<EventTargetRef>. The list is read only while the path is
-    //     built, before anything C++ could change it runs, so dispatch() gets no reference to it that outlives that.
-    let touch_target_list = core::ptr::slice_from_raw_parts(
-        touch_target_list.as_slice().as_ptr().cast::<Option<EventTargetRef>>(),
-        touch_target_list.as_slice().len(),
-    );
-    dispatch(
+    dispatch_event(
         &mut main_thread,
         event,
         target,
         target_override,
-        touch_target_list,
-        EventTypes {
-            bits: type_bits,
-            event_type,
-            legacy_event_type,
-        },
-        flags,
+        || kind,
         legacy_output_did_listeners_throw,
     )
-    .as_ptr()
+    .not_canceled
 }
 
 /// Where a target goes in the composed path of an event: before or after the targets it already has.
@@ -1284,16 +1989,7 @@ enum ComposedPathPosition {
 
 /// The composed path of `event`, whose targets the event keeps alive for as long as it is not dispatched anew.
 /// https://dom.spec.whatwg.org/#dom-event-composedpath
-///
-/// # Safety
-///
-/// The event must be live, and the call must be made on the main thread.
-pub(crate) unsafe fn event_composed_path(event: &EventCell) -> VecDeque<EventTargetRef> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The event is live.
-    let event = unsafe { EventRef::from_cell(event, &main_thread) };
-
+pub(crate) fn event_composed_path(event: EventRef) -> VecDeque<EventTargetRef> {
     // 1. Let composedPath be an empty list.
     let mut composed_path = VecDeque::new();
     let mut add = |target: EventTargetRef, position: ComposedPathPosition| match position {

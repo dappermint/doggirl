@@ -16,7 +16,6 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/ElementReference.h>
@@ -373,6 +372,13 @@ bool is_element_obscured(ReadonlySpan<GC::Ref<Web::DOM::Element>> paint_tree, We
     return paint_tree.is_empty() || !paint_tree.first()->is_shadow_including_inclusive_descendant_of(element);
 }
 
+CSSPixelRect bounding_client_rect(DOM::Element const& element)
+{
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
+    return rect;
+}
+
 // https://w3c.github.io/webdriver/#dfn-pointer-interactable-paint-tree
 GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::BrowsingContext& browsing_context, Web::DOM::Element& element)
 {
@@ -381,7 +387,8 @@ GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::
         return GC::RootVector<GC::Ref<Web::DOM::Element>> {};
 
     // 2. Let rectangles be the DOMRect sequence returned by calling getClientRects().
-    auto rectangles = element.get_client_rects();
+    Vector<CSSPixelRect> rectangles;
+    Web::DOM::RustFFI::rust_dom_element_client_rects(&element, &rectangles, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
 
     // 3. If rectangles has the length of 0, return an empty sequence.
     if (rectangles.is_empty())
@@ -394,7 +401,11 @@ GC::RootVector<GC::Ref<Web::DOM::Element>> pointer_interactable_tree(Web::HTML::
     auto center_point = center_point_or_error.release_value();
 
     // 5. Return the elements from point given the coordinates center point.
-    return browsing_context.active_document()->elements_from_point(center_point.x().to_double(), center_point.y().to_double());
+    GC::RootVector<GC::Ref<Web::DOM::Element>> elements;
+    Web::DOM::RustFFI::rust_dom_elements_from_point(browsing_context.active_document(), center_point.x().to_double(), center_point.y().to_double(), &elements, [](void* elements, Web::DOM::Node const* element) {
+        static_cast<GC::RootVector<GC::Ref<Web::DOM::Element>>*>(elements)->append(const_cast<Web::DOM::Element&>(as<Web::DOM::Element>(*element)));
+    });
+    return elements;
 }
 
 // https://w3c.github.io/webdriver/#dfn-get-or-create-a-shadow-root-reference
@@ -496,7 +507,8 @@ ErrorOr<CSSPixelPoint, WebDriver::Error> in_view_center_point(DOM::Element const
     auto viewport = element.document().viewport_rect();
 
     // 1. Let rectangle be the first element of the DOMRect sequence returned by calling getClientRects() on element.
-    auto rects = element.get_client_rects();
+    Vector<CSSPixelRect> rects;
+    DOM::RustFFI::rust_dom_element_client_rects(&element, &rects, [](void* rects, CSSPixelRect rect) { static_cast<Vector<CSSPixelRect>*>(rects)->append(rect); });
     if (rects.is_empty())
         return WebDriver::Error::from_code(WebDriver::ErrorCode::ElementNotInteractable, "Element has no client rects"_string);
     auto rectangle = rects.first();

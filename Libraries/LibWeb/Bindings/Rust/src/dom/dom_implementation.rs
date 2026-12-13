@@ -11,9 +11,10 @@ use libjs_rust::api::wrappable_of;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::node::node_of;
 
 /// The associated document of the DOMImplementation.
@@ -27,20 +28,20 @@ fn associated_document(this: &CppInterface) -> &NodeCell {
 /// https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
 pub(crate) fn create_document_type(
     this: &CppInterface,
-    _: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     name: Utf16String,
     public_id: Utf16String,
     system_id: Utf16String,
 ) -> WebIdlResult<DomNode> {
-    // SAFETY: The document is live, and the bindings run on the main thread.
-    match unsafe { dom_bindings::create_document_type(associated_document(this), &name, public_id, system_id) } {
+    // SAFETY: The node is wrapped before anything calls into C++.
+    match unsafe { dom_bindings::create_document_type(cx, associated_document(this), &name, public_id, system_id) } {
         Some(doctype) => Ok(node_of(doctype)),
         None => Err(dom_exception("InvalidCharacterError", "Invalid doctype name")),
     }
 }
 
 /// https://dom.spec.whatwg.org/#dom-domimplementation-hasfeature
-pub(crate) fn has_feature(_: &CppInterface, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn has_feature(_: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     // The hasFeature() method steps are to return true.
     Ok(true)
 }

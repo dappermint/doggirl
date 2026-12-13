@@ -18,8 +18,8 @@ use libgc_api::WeakImpl;
 
 use crate::dom::attributes::remove_an_attribute_by_namespace_and_local_name;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
 use crate::dom::id_map::get_an_element_by_id;
-use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -28,11 +28,8 @@ use crate::dom::strings::BorrowedString;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// A content attribute that an IDL attribute of type Element? reflects, for which the element keeps an explicitly set
 /// attr-element.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectedElementAttribute {
     /// https://html.spec.whatwg.org/multipage/popover.html#attr-popovertarget
@@ -107,13 +104,7 @@ pub(crate) fn get_the_attr_associated_element(
 ) -> Option<NodeRef> {
     // 1. Let element be the result of running reflectedTarget's get the element.
     // 2. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
-    let content_attribute_value = attribute_in_no_namespace(
-        element
-            .read(main_thread)
-            .as_element()
-            .expect("an element reflects the attribute"),
-        attribute.local_name(),
-    );
+    let content_attribute_value = attribute_in_no_namespace(as_element(main_thread, element), attribute.local_name());
 
     // 3. If reflectedTarget's explicitly set attr-element is not null:
     if let Some(attr_element) = explicitly_set_attr_element(element, attribute) {
@@ -157,8 +148,7 @@ pub(crate) fn set_the_attr_associated_element(
 
         // 2. Run this's delete the content attribute.
         let local_name = attribute.interned_local_name();
-        // SAFETY: The interned local name lives for the call.
-        let borrowed_local_name = unsafe { BorrowedString::from_raw(local_name.raw_identity()) };
+        let borrowed_local_name = BorrowedString::of(&local_name);
         remove_an_attribute_by_namespace_and_local_name(main_thread, element, None, borrowed_local_name);
 
         // 3. Return.
@@ -194,23 +184,4 @@ pub(crate) fn clear_explicitly_set_attr_element(
     if let Some(rarer) = rare_extras(element).and_then(|extras| extras.rarer()) {
         rarer.explicitly_set_attr_elements.set(main_thread, attribute, None);
     }
-}
-
-/// The attribute change steps of an element that keeps an explicitly set attr-element for `attribute`, for a change to
-/// that attribute, for C++.
-/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:concept-element-attributes-change-ext
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_clear_explicitly_set_attr_element(
-    element: &NodeCell,
-    attribute: ReflectedElementAttribute,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    clear_explicitly_set_attr_element(&mut main_thread, element, attribute);
 }

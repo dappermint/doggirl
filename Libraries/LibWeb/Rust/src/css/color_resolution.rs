@@ -331,7 +331,7 @@ pub(crate) fn format_to_8bit_compatible(value: u8) -> ([u8; 3], usize) {
     ([nth_digit(rounded_to_one_digit, 3), 0, 0], 1)
 }
 
-/// Mirrors Web::CSS::ChannelDescriptor; is_hue stands in for ChannelKind::Hue.
+/// How a channel of a color function resolves and serializes.
 pub(crate) struct ChannelDescriptor {
     pub is_hue: bool,
     pub percent_reference: f32,
@@ -339,7 +339,7 @@ pub(crate) struct ChannelDescriptor {
     pub serialize_clamp_max: Option<f64>,
 }
 
-/// Mirrors Web::CSS::SerializationBehavior.
+/// How a color function serializes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SerializationBehavior {
     /// rgb(), hsl(): commas or slash chosen via ColorSyntax; serializes via the sRGB shortcut.
@@ -352,7 +352,7 @@ pub(crate) enum SerializationBehavior {
     ColorFunction,
 }
 
-/// Mirrors Web::CSS::ColorFunctionDescriptor.
+/// The name, serialization and channels of a color function.
 pub(crate) struct ColorFunctionDescriptor {
     pub name: &'static str,
     pub behavior: SerializationBehavior,
@@ -602,8 +602,7 @@ fn visited_text(dark: bool) -> Rgba {
     if dark { rgb(156, 113, 212) } else { rgb(85, 26, 139) }
 }
 
-/// The system-color half of KeywordStyleValue::to_color(): the keyword fan-out is transcribed
-/// from KeywordStyleValue.cpp, including the two ad-hoc LibWeb derivations. Non-system-color
+/// The color of a system color keyword, including the two ad-hoc LibWeb derivations. Non-system-color
 /// keywords (currentcolor included) return None.
 // https://www.w3.org/TR/css-color-4/#css-system-colors
 // https://www.w3.org/TR/css-color-4/#deprecated-system-colors
@@ -738,6 +737,7 @@ impl<'a> ColorResolutionInput<'a> {
 /// The computed style a color resolves against, as the host names it: the element's or layout node's
 /// InheritedUIValues and InheritedTextValues group payloads, either of which may be null.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FfiColorResolutionStyle {
     pub inherited_ui_values: *const core::ffi::c_void,
     pub inherited_text_values: *const core::ffi::c_void,

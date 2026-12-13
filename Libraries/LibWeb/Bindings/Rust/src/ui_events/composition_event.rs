@@ -18,12 +18,13 @@ use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use super::ui_event::UIEventInit;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// The dictionary CompositionEventInit of UIEvents/CompositionEvent.idl.
 pub(crate) struct CompositionEventInit {
@@ -58,7 +59,7 @@ impl CompositionEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: CompositionEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -81,14 +82,14 @@ impl CompositionEvent {
     }
 
     // https://w3c.github.io/uievents/#dom-compositionevent-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.data.borrow().clone())
     }
 
     // https://w3c.github.io/uievents/#dom-compositionevent-initcompositionevent
     pub(crate) fn init_composition_event(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         type_arg: Utf16String,
         bubbles_arg: bool,
         cancelable_arg: bool,
@@ -112,6 +113,11 @@ impl CompositionEvent {
         *self.data.borrow_mut() = data_arg;
         Ok(())
     }
+}
+
+/// Makes the RustUIEvent a CompositionEvent whose data is the empty string, for createEvent().
+pub(crate) fn initialize_composition_event_for_create_event(vm: &Vm, event: CppEvent) {
+    CompositionEvent::create(vm, event, Utf16String::default());
 }
 
 /// Makes the RustUIEvent a CompositionEvent with the data.

@@ -237,7 +237,6 @@ fn generate_stub<M: PortableMacroAssembler>(
             annotations: ZoneVec::new_in(&zone),
             block: BlockId(0),
             deferred_cache_probes: ZoneVec::new_in(&zone),
-            deferred_primitive_bases: ZoneVec::new_in(&zone),
             deferred_vm_cache_probes: ZoneVec::new_in(&zone),
             leave_arguments: ZoneVec::new_in(&zone),
             leave_stubs: ZoneVec::new_in(&zone),
@@ -255,6 +254,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
@@ -1580,7 +1580,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move64(raw, entry);
         self.masm
             .and64_imm(entry, entry, layout.property_lookup_cache_data_pointer_mask);
-        self.branch_if_entry_shape(entry, shape, found_site_entry);
+        self.branch_if_entry_matches(entry, shape, MegamorphicKey::Named, found_site_entry);
 
         self.masm
             .and64_imm(raw, raw, !layout.property_lookup_cache_data_pointer_mask);
@@ -1594,7 +1594,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         for _ in 1..layout.property_lookup_cache_polymorphic_entry_count {
             self.masm
                 .add64_imm(entry, entry, i64::from(layout.property_lookup_cache_entry_size));
-            self.branch_if_entry_shape(entry, shape, found_site_entry);
+            self.branch_if_entry_matches(entry, shape, MegamorphicKey::Named, found_site_entry);
         }
         self.masm.jump(slow);
 
@@ -1609,7 +1609,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             shape,
             entry,
             MegamorphicKey::Named,
-            None,
             found_site_entry,
             try_vm_cache,
         );
@@ -2000,8 +1999,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 layout.native_function_table_entry_function as i32,
             ),
         );
-        self.masm.move64(registers[0], vm);
-        self.masm.call_register(scratch);
+        self.emit_raw_native_call(scratch);
         let [value_register, variant] = [M::RETURN_GPRS[0], M::RETURN_GPRS[1]];
         let threw = self.masm.new_label();
         self.masm.branch_test32(Condition::NonZero, variant, 0xFF, threw);

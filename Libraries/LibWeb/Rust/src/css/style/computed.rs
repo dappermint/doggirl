@@ -17,14 +17,13 @@ use super::installed_records::{InstalledRecord, InstalledRecordID, InstalledReco
 use super::tree::StyleNodeID;
 use crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS;
 use crate::css::computed_values::computed_group_output_mask;
-use crate::css::computed_values::style_group_payloads_hold_image_values;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::ShadowPayload;
 use crate::css::style_value::retained_value_depends_on_current_color;
 
 /// The record holds an `<image>` in a property whose images a layout node loads and observes.
-/// Derived from the record's payloads; see `style_group_payloads_hold_image_values`.
+/// Derived from the record's payloads; see `StyleGroups::holds_image_values`.
 pub(crate) const HOLDS_IMAGE_VALUES: u8 = 1 << 4;
 /// The record is display:none, or its inheritance parent's record is in a display:none subtree.
 pub(crate) const IN_DISPLAY_NONE_SUBTREE: u8 = 1 << 2;
@@ -37,9 +36,7 @@ pub(super) fn record_dependency_flags(
     facts: &super::pipeline::RecordFacts,
     payloads: &crate::css::computed_values::StyleGroups,
 ) -> u8 {
-    // SAFETY: The caller holds a reference to each of the payloads.
-    let holds_image_values = unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) };
-    view_dependency_flags(facts, holds_image_values)
+    view_dependency_flags(facts, payloads.holds_image_values())
 }
 
 /// What a view of a record with `facts`, whose groups hold images or not, says its values depend on.
@@ -394,17 +391,6 @@ impl<'a> ViewLonghands<'a> {
         }
     }
 
-    /// What the computation settled beside the values, which the host starts an update of the
-    /// element's style from.
-    pub(crate) fn metadata(self) -> crate::css::computed_longhand_table::FfiComputedStyleMetadata {
-        crate::css::computed_longhand_table::FfiComputedStyleMetadata {
-            display_before_box_type_transformation: self.0.rare().value_facts.display_before_box_type_transformation(),
-            effective_color_scheme: self.0.effective_color_scheme(),
-            dependency_flags: self.0.facts().dependency_flags(),
-            in_display_none_subtree: self.0.facts().in_display_none_subtree(),
-        }
-    }
-
     /// The value of `property` the element's styles read: what `overlay` composes over these
     /// longhands where it wins, else its recorded `currentcolor`-dependent specified value where
     /// the computation did not evaluate it, else its computed value, as
@@ -739,6 +725,12 @@ mod animation_overlay_slots {
             let final_style_record = record.final_style_record();
             self.retired.push(record);
             final_style_record
+        }
+
+        /// How many slots hold a record: one that a target is assigned, or one that only a pin or a holder elsewhere
+        /// keeps.
+        pub(super) fn occupied_slots(&self) -> usize {
+            self.slots.len() - self.free.len()
         }
 
         pub(super) fn retired_records(&self) -> usize {
@@ -1160,6 +1152,19 @@ impl ComputedGroupSets {
         }
     }
 
+    /// Whether no record that an element or a box holds, and no animation overlay, opens or closes quotes in `content`.
+    pub(super) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        // NB: A box may pin an overlay after its target let the assignment go, so every occupied slot counts.
+        self.installed.holds_no_records_opening_or_closing_quotes()
+            && self.animation_overlay_slots.occupied_slots() == 0
+            && self.retired_animation_overlay_records() == 0
+    }
+
+    /// Whether no node holds any pseudo-element record.
+    pub(super) fn has_no_pseudo_rows_anywhere(&self) -> bool {
+        self.pseudo_rows_by_node.is_empty()
+    }
+
     /// Whether the node holds a record for no pseudo-element.
     #[inline]
     pub(super) fn has_no_pseudo_rows(&self, node: StyleNodeID) -> bool {
@@ -1535,8 +1540,7 @@ impl ComputedGroupSets {
         let final_style_record = self.next_animation_overlay_record();
         let installed = self.installed.get(base).expect("installed style record is live");
         let mut dependency_flags = installed.dependency_flags();
-        // SAFETY: Published style-group payloads stay live while their records do.
-        if unsafe { style_group_payloads_hold_image_values(&payloads.pointers()) } {
+        if payloads.holds_image_values() {
             dependency_flags |= HOLDS_IMAGE_VALUES;
         }
         if let Some(in_display_none_subtree) = in_display_none_subtree {
@@ -1877,8 +1881,7 @@ impl ComputedGroupSets {
 
     /// The raw custom-property environment identity behind a node's record.
     pub fn custom_property_environment_identity(&self, node: StyleNodeID) -> Option<u64> {
-        let installed = self.installed_column.get(node.element_index()? as usize)?.as_ref()?.id;
-        Some(self.installed.get(installed)?.custom_property_environment())
+        Some(self.held_record(node)?.custom_property_environment())
     }
 
     /// Each element holding an installed record, with the custom-property environment that names.
@@ -1929,11 +1932,7 @@ impl ComputedGroupSets {
                     }
                 }
             }
-        } else if self
-            .installed_pseudo_column
-            .get(index)
-            .is_some_and(Option::is_some)
-        {
+        } else if self.installed_pseudo_column.get(index).is_some_and(Option::is_some) {
             self.pseudo_rows_moved.push(node);
         }
     }

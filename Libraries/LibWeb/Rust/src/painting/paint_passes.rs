@@ -10,11 +10,11 @@
 use crate::css::css_pixels::CssPixelPoint;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::NodeSlotId;
-use crate::painting::host::{
-    FfiPaintPreparationHostCallbacks, FfiSvgPaintResourceResolution, FfiVisualContextTreeInputs, RootBackgroundSource,
-};
+use crate::painting::host::{FfiPaintPreparationHostCallbacks, FfiVisualContextTreeInputs, RootBackgroundSource};
 use crate::painting::paint_read::PaintRead;
-use crate::painting::svg_paint_resources::{PublishedSvgFilter, PublishedSvgPaintServer, SvgPaintResourceKind};
+use crate::painting::svg_paint_resources::{
+    PublishedSvgFilter, PublishedSvgPaintServer, SvgPaintResourceKind, SvgPaintResourceResolution,
+};
 use crate::painting::visual_context::compositor_scroll_table::{
     CompositorScrollInputs, refresh_compositor_scroll_table,
 };
@@ -26,7 +26,7 @@ use crate::painting::visual_context::{VisualContextState, VisualContextTree};
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 use libgfx_rust::{FloatPoint, IntSize};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// What a paint pass writes, which decides what the host lets go of before it sends the pass, and whether the paint and
@@ -208,8 +208,8 @@ fn carry_visual_animations_to_new_nodes(
     animations: &[crate::painting::visual_animation::VisualAnimation],
 ) -> Result<Vec<crate::painting::visual_animation::VisualAnimation>, VisualContextsNeedHost> {
     use crate::painting::host::FfiVisualAnimationTargetKind;
-    let mut effect_owners = crate::css::style::fast_hash::FastMap::default();
-    let mut spatial_owners = crate::css::style::fast_hash::FastMap::default();
+    let mut effect_owners = std::collections::HashMap::new();
+    let mut spatial_owners = std::collections::HashMap::new();
     for index in 0..handles_before.slot_capacity() {
         let Some(Some(handles)) = handles_before.get(index) else {
             continue;
@@ -343,7 +343,7 @@ pub(crate) fn pending_preparation(read: &BegunRead, host: &DocumentHost) -> Opti
     {
         return None;
     }
-    host.ask_shallow(read, |state| rendering_preparation_pending(state.arena_mut()))
+    host.ask(read, |state| rendering_preparation_pending(state.arena_mut()))
 }
 
 /// What the next preparation of a document's paint and hit testing properties owes, and what the ones before left for
@@ -354,8 +354,6 @@ pub(crate) struct PaintPreparationNotes {
     pub(crate) visual_contexts_need_update: Cell<bool>,
     /// Whether the visual context tree changed since a frame last took it to the compositor.
     pub(crate) visual_context_tree_needs_compositor_update: Cell<bool>,
-    /// Visual context tree read during the latest current preparation, invalidated on render-state writes.
-    pub(crate) cached_visual_context_tree: RefCell<Option<Arc<VisualContextTree>>>,
 }
 
 /// The document's viewport row, where its box is committed.
@@ -364,150 +362,11 @@ fn committed_viewport(arena: &LayoutNodeArena) -> Option<NodeSlotId> {
     arena.paintable_row_is_populated(viewport).then_some(viewport)
 }
 
-enum FusedPaintPrepStep {
-    Done {
-        prep_outcome: Option<RenderingPreparationOutcome>,
-        vc_outcome: Option<(VisualContextUpdateOutcome, Option<std::time::Instant>)>,
-        refreshed: Option<(Option<Vec<FloatPoint>>, CompositorScrollRefreshOutcome)>,
-        visual_context_tree: Option<Arc<VisualContextTree>>,
-    },
-    PausedForClampedScrolls {
-        prep_outcome: RenderingPreparationOutcome,
-        clamped_scroll_offsets: Vec<(NodeSlotId, CssPixelPoint)>,
-        visual_contexts_need_update: bool,
-    },
-    PausedForSvgResources {
-        prep_outcome: Option<RenderingPreparationOutcome>,
-        requests: Vec<SvgPaintResourceRequest>,
-    },
-}
-
-fn finish_scroll_state_refresh(
-    main_thread: &MainThread,
-    host: &DocumentHost,
-    callbacks: &FfiPaintPreparationHostCallbacks,
-    refreshed: Option<(Option<Vec<FloatPoint>>, CompositorScrollRefreshOutcome)>,
-) {
-    let Some((device_offsets, outcome)) = refreshed else {
-        return;
-    };
-    if let Some(device_offsets) = device_offsets {
-        host.refresh_scroll_state(device_offsets);
-    }
-    if outcome.table_changed {
-        host.paint_preparation()
-            .visual_context_tree_needs_compositor_update
-            .set(true);
-    }
-    if outcome.requires_display_list_recording {
-        callbacks.require_display_list_recording(main_thread, true);
-    }
-}
-
-fn apply_prep_outcome(
-    main_thread: &MainThread,
-    host: &DocumentHost,
-    callbacks: &FfiPaintPreparationHostCallbacks,
-    outcome: &RenderingPreparationOutcome,
-) {
-    let notes = host.paint_preparation();
-    if outcome.visual_context_values_changed {
-        notes.visual_context_tree_needs_compositor_update.set(true);
-    }
-    if outcome.requires_display_list_recording {
-        callbacks.require_display_list_recording(main_thread, true);
-    }
-}
-
-fn apply_vc_outcome(
-    main_thread: &MainThread,
-    host: &DocumentHost,
-    callbacks: &FfiPaintPreparationHostCallbacks,
-    outcome: VisualContextUpdateOutcome,
-    started: Option<std::time::Instant>,
-    svg_paint_resources_changed: bool,
-) {
-    if let Some(started) = started {
-        ak::warnln!(
-            "AVC_UPDATE rust={} µs {}",
-            started.elapsed().as_micros(),
-            if outcome.performed_full_build {
-                "full"
-            } else {
-                "incremental"
-            }
-        );
-    }
-    let notes = host.paint_preparation();
-    if outcome.requires_display_list_recording || svg_paint_resources_changed {
-        callbacks.require_display_list_recording(main_thread, false);
-    }
-    if outcome.values_may_have_changed {
-        notes.visual_context_tree_needs_compositor_update.set(true);
-    }
-}
-
-fn resolve_svg_paint_resource_requests(
-    main_thread: &MainThread,
-    read: &BegunRead,
-    callbacks: &FfiPaintPreparationHostCallbacks,
-    requests: Vec<SvgPaintResourceRequest>,
-) -> (Vec<ResolvedSvgPaintResource>, bool) {
-    let mut not_yet = false;
-    let resolved = requests
-        .into_iter()
-        .filter_map(|request| match request {
-            SvgPaintResourceRequest::PaintServer { slot, kind } => {
-                let mut published = PublishedSvgPaintServer::None;
-                let resolution = callbacks.resolve_svg_paint_server(
-                    main_thread,
-                    read,
-                    slot,
-                    kind == SvgPaintResourceKind::Stroke,
-                    &mut published,
-                );
-                if resolution == FfiSvgPaintResourceResolution::NotYet {
-                    not_yet = true;
-                    return None;
-                }
-                Some(ResolvedSvgPaintResource::PaintServer { slot, kind, published })
-            }
-            SvgPaintResourceRequest::Filter { slot, kind, urls } => {
-                let mut published = PublishedSvgFilter::default();
-                for url in &urls {
-                    let mut candidate = PublishedSvgFilter::default();
-                    match callbacks.resolve_svg_filter(main_thread, read, slot, url.pointer().cast(), &mut candidate) {
-                        FfiSvgPaintResourceResolution::Resolved => {
-                            published = candidate;
-                            if published.failed {
-                                break;
-                            }
-                        }
-                        FfiSvgPaintResourceResolution::NotFound => {
-                            published = PublishedSvgFilter {
-                                failed: true,
-                                ..Default::default()
-                            };
-                            break;
-                        }
-                        FfiSvgPaintResourceResolution::NotYet => {
-                            not_yet = true;
-                            return None;
-                        }
-                    }
-                }
-                Some(ResolvedSvgPaintResource::Filter { slot, kind, published })
-            }
-        })
-        .collect();
-    (resolved, not_yet)
-}
-
 /// Brings the paint and hit testing properties of `host`'s document up to date with its render state in `read`: the
 /// scrollable overflow and root background, the visual contexts and the scroll state. Every entry that hands the host
 /// what they are prepared into calls this first, and it returns at once where nothing was written to the render state
 /// since they were prepared last.
-pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &DocumentHost, read: &BegunRead) {
+pub(crate) fn prepare_paint_properties(main_thread: &mut MainThread, host: &DocumentHost, read: &BegunRead) {
     let notes = host.paint_preparation();
     if host.paint_preparation_is_current() && !notes.visual_contexts_need_update.get() {
         return;
@@ -518,144 +377,47 @@ pub(crate) fn prepare_paint_properties(main_thread: &MainThread, host: &Document
     // What the passes prepare stays current until something is written to the render state, from here on as well.
     host.note_paint_preparation_is_current();
 
+    settle_scrollable_overflow_and_root_background(main_thread, host, read, &callbacks);
+
+    // Whether force dark applies can change with no box's visual context changing: when the page background turns
+    // dark, e.g.
     let viewport = callbacks.viewport(main_thread);
-    let inputs = viewport.visual_context_tree_inputs;
-    let device_viewport_size = viewport.device_viewport_size;
-    let initial_vc_update = notes.visual_contexts_need_update.replace(false);
-    let check_pending_prep = !host
-        .known_arena_facts()
-        .is_some_and(|facts| !facts.rendering_preparation_pending);
-    let check_svg = host.svg_paint_resources_may_be_enrolled();
-
-    // Fuse overflow/root-background settling, visual context updates, and scroll-state refresh into
-    // a single render-owner turn on the common path where no scroll offsets clamp and no SVG paint
-    // resources require main-thread DOM resolution.
-    let step = run(read, host, PassEffect::RewritesRows, move |arena| {
-        let mut visual_contexts_need_update = initial_vc_update;
-        let mut prep_outcome = None;
-        if check_pending_prep && let Some(pending) = rendering_preparation_pending(arena) {
-            let prepared = pending.prepare(arena, (!visual_contexts_need_update).then_some(&inputs));
-            visual_contexts_need_update |= prepared.outcome.requires_visual_context_update;
-            if !prepared.clamped_scroll_offsets.is_empty() {
-                return FusedPaintPrepStep::PausedForClampedScrolls {
-                    prep_outcome: prepared.outcome,
-                    clamped_scroll_offsets: prepared.clamped_scroll_offsets,
-                    visual_contexts_need_update,
-                };
-            }
-            prep_outcome = Some(prepared.outcome);
-        }
-
-        let mut vc_outcome = None;
-        if visual_contexts_need_update {
-            if let Some(viewport_slot) = committed_viewport(arena) {
-                if check_svg && let Some(requests) = svg_paint_resource_requests(arena) {
-                    return FusedPaintPrepStep::PausedForSvgResources { prep_outcome, requests };
-                }
-                let started = painting_timing_enabled().then(std::time::Instant::now);
-                let outcome = update_accumulated_visual_contexts(arena, viewport_slot, inputs);
-                vc_outcome = Some((outcome, started));
-            }
-        }
-
-        let refreshed = committed_viewport(arena).map(|_| {
-            refresh_scroll_state(
-                arena,
-                inputs.device_pixels_per_css_pixel,
-                device_viewport_size,
-            )
-        });
-        let visual_context_tree = arena.paint_state().visual_context.tree.clone();
-        FusedPaintPrepStep::Done {
-            prep_outcome,
-            vc_outcome,
-            refreshed,
-            visual_context_tree,
-        }
+    let force_dark_changed = run(read, host, PassEffect::KeepsPaintPreparation, |arena| {
+        arena
+            .paint_state()
+            .visual_context
+            .last_tree_inputs
+            .is_some_and(|last| last.force_dark != viewport.visual_context_tree_inputs.force_dark)
     });
+    if force_dark_changed {
+        notes.visual_contexts_need_update.set(true);
+    }
 
-    match step {
-        FusedPaintPrepStep::Done {
-            prep_outcome,
-            vc_outcome,
-            refreshed,
-            visual_context_tree,
-        } => {
-            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
-            if let Some(outcome) = &prep_outcome {
-                apply_prep_outcome(main_thread, host, &callbacks, outcome);
-            }
-            if let Some((outcome, started)) = vc_outcome {
-                apply_vc_outcome(main_thread, host, &callbacks, outcome, started, false);
-            }
-            finish_scroll_state_refresh(main_thread, host, &callbacks, refreshed);
-        }
-        FusedPaintPrepStep::PausedForClampedScrolls {
-            prep_outcome,
-            clamped_scroll_offsets,
-            visual_contexts_need_update,
-        } => {
-            if let Some(geometry_host) = host.host_tables().geometry_host.get() {
-                for (slot, offset) in clamped_scroll_offsets {
-                    geometry_host.set_scroll_offset(main_thread, read, slot, offset.into());
-                }
-            }
-            apply_prep_outcome(main_thread, host, &callbacks, &prep_outcome);
-            if visual_contexts_need_update {
-                update_visual_contexts(main_thread, host, read, &callbacks);
-            }
-            let (refreshed, visual_context_tree) = run(read, host, PassEffect::RewritesRows, |arena| {
-                let refreshed = committed_viewport(arena).map(|_| {
-                    refresh_scroll_state(
-                        arena,
-                        inputs.device_pixels_per_css_pixel,
-                        device_viewport_size,
-                    )
-                });
-                let tree = arena.paint_state().visual_context.tree.clone();
-                (refreshed, tree)
-            });
-            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
-            finish_scroll_state_refresh(main_thread, host, &callbacks, refreshed);
-        }
-        FusedPaintPrepStep::PausedForSvgResources { prep_outcome, requests } => {
-            if let Some(outcome) = &prep_outcome {
-                apply_prep_outcome(main_thread, host, &callbacks, outcome);
-            }
-            let (resolved, not_yet) = resolve_svg_paint_resource_requests(main_thread, read, &callbacks, requests);
-            let svg_paint_resources_changed = run(read, host, PassEffect::StalesPaintPreparation, |arena| {
-                if not_yet {
-                    arena.svg_paint_resources_mut().note_changed();
-                }
-                publish_resolved_svg_paint_resources(arena, resolved)
-            });
-            let started = painting_timing_enabled().then(std::time::Instant::now);
-            let (vc_outcome, refreshed, visual_context_tree) = run(read, host, PassEffect::RewritesRows, |arena| {
-                let Some(viewport_slot) = committed_viewport(arena) else {
-                    return (None, None, arena.paint_state().visual_context.tree.clone());
-                };
-                let outcome = update_accumulated_visual_contexts(arena, viewport_slot, inputs);
-                let refreshed = refresh_scroll_state(
-                    arena,
-                    inputs.device_pixels_per_css_pixel,
-                    device_viewport_size,
-                );
-                let tree = arena.paint_state().visual_context.tree.clone();
-                (Some(outcome), Some(refreshed), tree)
-            });
-            *notes.cached_visual_context_tree.borrow_mut() = visual_context_tree;
-            if let Some(outcome) = vc_outcome {
-                apply_vc_outcome(
-                    main_thread,
-                    host,
-                    &callbacks,
-                    outcome,
-                    started,
-                    svg_paint_resources_changed,
-                );
-            }
-            finish_scroll_state_refresh(main_thread, host, &callbacks, refreshed);
-        }
+    if notes.visual_contexts_need_update.replace(false) {
+        update_visual_contexts(main_thread, host, read, &callbacks);
+    }
+
+    // Scroll nodes are (re)created by the visual context tree build above, so scroll offsets and the snapshot must be
+    // derived only after structure work is done.
+    let refreshed = run(read, host, PassEffect::RewritesRows, |arena| {
+        committed_viewport(arena)?;
+        Some(refresh_scroll_state(
+            arena,
+            viewport.visual_context_tree_inputs.device_pixels_per_css_pixel,
+            viewport.device_viewport_size,
+        ))
+    });
+    let Some((device_offsets, outcome)) = refreshed else {
+        return;
+    };
+    if let Some(device_offsets) = device_offsets {
+        host.refresh_scroll_state(device_offsets);
+    }
+    if outcome.table_changed {
+        notes.visual_context_tree_needs_compositor_update.set(true);
+    }
+    if outcome.requires_display_list_recording {
+        callbacks.require_display_list_recording(main_thread, true);
     }
 }
 
@@ -691,24 +453,24 @@ fn settle_scrollable_overflow_and_root_background(
     if prepared.outcome.requires_visual_context_update {
         notes.visual_contexts_need_update.set(true);
     }
-    apply_prep_outcome(main_thread, host, callbacks, &prepared.outcome);
+    if prepared.outcome.visual_context_values_changed {
+        notes.visual_context_tree_needs_compositor_update.set(true);
+    }
+    if prepared.outcome.requires_display_list_recording {
+        callbacks.require_display_list_recording(main_thread, true);
+    }
 }
 
 /// Brings the visual context tree of `host`'s document up to date, with the SVG paint resources it is built from, where
 /// the document's viewport box is committed.
 fn update_visual_contexts(
-    main_thread: &MainThread,
+    main_thread: &mut MainThread,
     host: &DocumentHost,
     read: &BegunRead,
     callbacks: &FfiPaintPreparationHostCallbacks,
 ) {
-    let svg_paint_resources_changed = if host.svg_paint_resources_may_be_enrolled() {
-        let Some(changed) = sync_svg_paint_resources(main_thread, host, read, callbacks) else {
-            return;
-        };
-        changed
-    } else {
-        false
+    let Some(svg_paint_resources_changed) = sync_svg_paint_resources(main_thread, host, read, callbacks) else {
+        return;
     };
     let inputs = callbacks.viewport(main_thread).visual_context_tree_inputs;
     let started = painting_timing_enabled().then(std::time::Instant::now);
@@ -718,14 +480,24 @@ fn update_visual_contexts(
     let Some(outcome) = outcome else {
         return;
     };
-    apply_vc_outcome(
-        main_thread,
-        host,
-        callbacks,
-        outcome,
-        started,
-        svg_paint_resources_changed,
-    );
+    if let Some(started) = started {
+        ak::warnln!(
+            "AVC_UPDATE rust={} µs {}",
+            started.elapsed().as_micros(),
+            if outcome.performed_full_build {
+                "full"
+            } else {
+                "incremental"
+            }
+        );
+    }
+    let notes = host.paint_preparation();
+    if outcome.requires_display_list_recording || svg_paint_resources_changed {
+        callbacks.require_display_list_recording(main_thread, false);
+    }
+    if outcome.values_may_have_changed {
+        notes.visual_context_tree_needs_compositor_update.set(true);
+    }
 }
 
 fn painting_timing_enabled() -> bool {
@@ -739,7 +511,7 @@ fn painting_timing_enabled() -> bool {
 /// resolve, the document resolves it from the DOM, and the render state publishes what it resolved. Answers whether a
 /// published resource changed, or nothing where the document's viewport box is not committed.
 fn sync_svg_paint_resources(
-    main_thread: &MainThread,
+    main_thread: &mut MainThread,
     host: &DocumentHost,
     read: &BegunRead,
     callbacks: &FfiPaintPreparationHostCallbacks,
@@ -751,7 +523,77 @@ fn sync_svg_paint_resources(
     let Some(requests) = requests else {
         return Some(false);
     };
-    let (resolved, not_yet) = resolve_svg_paint_resource_requests(main_thread, read, callbacks, requests);
+    // A frame whose layout flew beside the event loop is painted as its style and layout saw the DOM, while the URLs
+    // resolve in the DOM as it is now. So once script has changed an SVG paint resource since, the frame keeps the
+    // resources resolved for it before.
+    let resolution_context = callbacks
+        .svg_paint_resources_document(main_thread)
+        .map(|document| (document, host.fresh_rows(read)));
+    let mut not_yet = false;
+    let mut resolve = |main_thread: &mut MainThread, rows: &crate::painting::paint_read::PaintSource<'_>, request| {
+        let Some((document, snapshot)) = &resolution_context else {
+            not_yet = true;
+            return None;
+        };
+        match request {
+            SvgPaintResourceRequest::PaintServer { slot, kind } => {
+                let mut published = PublishedSvgPaintServer::None;
+                let resolution = crate::svg::paint_servers::resolve_paint_server(
+                    main_thread,
+                    *document,
+                    snapshot,
+                    rows,
+                    slot,
+                    kind == SvgPaintResourceKind::Stroke,
+                    &mut published,
+                );
+                if resolution == SvgPaintResourceResolution::NotYet {
+                    not_yet = true;
+                    return None;
+                }
+                Some(ResolvedSvgPaintResource::PaintServer { slot, kind, published })
+            }
+            SvgPaintResourceRequest::Filter { slot, kind, urls } => {
+                let mut published = PublishedSvgFilter::default();
+                for url in &urls {
+                    let mut candidate = PublishedSvgFilter::default();
+                    match crate::svg::filter::resolve_filter_reference(
+                        main_thread,
+                        *document,
+                        rows,
+                        slot,
+                        url.data(),
+                        &mut candidate,
+                    ) {
+                        SvgPaintResourceResolution::Resolved => {
+                            published = candidate;
+                            if published.failed {
+                                break;
+                            }
+                        }
+                        SvgPaintResourceResolution::NotFound => {
+                            published = PublishedSvgFilter {
+                                failed: true,
+                                ..Default::default()
+                            };
+                            break;
+                        }
+                        SvgPaintResourceResolution::NotYet => {
+                            not_yet = true;
+                            return None;
+                        }
+                    }
+                }
+                Some(ResolvedSvgPaintResource::Filter { slot, kind, published })
+            }
+        }
+    };
+    let resolved = host.read_rows(read, false, |rows| {
+        requests
+            .into_iter()
+            .filter_map(|request| resolve(main_thread, rows, request))
+            .collect()
+    });
     Some(run(read, host, PassEffect::StalesPaintPreparation, |arena| {
         if not_yet {
             arena.svg_paint_resources_mut().note_changed();
@@ -903,7 +745,9 @@ pub(crate) fn update_accumulated_visual_contexts(
         arena.note_everything_paints_anew();
     }
     if state.last_tree_inputs.is_some_and(|last| {
-        last.device_pixels_per_css_pixel != inputs.device_pixels_per_css_pixel || viewport_overflow_changed
+        last.device_pixels_per_css_pixel != inputs.device_pixels_per_css_pixel
+            || last.force_dark != inputs.force_dark
+            || viewport_overflow_changed
     }) {
         scope = scope.max(VisualContextUpdateScope::EveryBox);
     }
@@ -913,12 +757,9 @@ pub(crate) fn update_accumulated_visual_contexts(
     let values_may_have_changed = scope != VisualContextUpdateScope::DirtyPath || !state.dirty_boxes.is_empty();
 
     while scope != VisualContextUpdateScope::FreshTree {
-        let result = arena.with_paintable_rows_mut(|paintable_rows| {
-            update_visual_context_tree(paintable_rows, viewport, inputs, scope, &mut state)
-        });
+        let result = update_visual_context_tree(&mut arena.paintable_rows_mut(), viewport, inputs, scope, &mut state);
         match result {
-            IncrementalUpdateResult::Applied(mut outcome) => {
-                super::ffi::apply_walk_assignments(arena, &mut outcome);
+            IncrementalUpdateResult::Applied(delta) => {
                 arena.resort_stacking_context_entries_flagged_for_resort();
                 crate::painting::fragment_ownership::assign_fragment_ownership_for_pending_line_roots(arena);
                 let performed_full_build = scope == VisualContextUpdateScope::EveryBox;
@@ -932,14 +773,14 @@ pub(crate) fn update_accumulated_visual_contexts(
                 state.dirty_boxes.clear();
                 state.last_tree_inputs = Some(inputs);
                 if let (Some(trace), Some(header)) = (state.trace.as_mut(), trace_header) {
-                    trace.finish_update(header, asked_scope, scope, &outcome.delta, |slot| {
+                    trace.finish_update(header, asked_scope, scope, &delta, |slot| {
                         (arena.node_style_node(slot), slot == viewport)
                     });
                 }
                 let outcome = VisualContextUpdateOutcome {
                     performed_full_build,
-                    structural_epoch_changed: outcome.delta.structural_epoch_changed,
-                    requires_display_list_recording: outcome.delta.requires_display_list_recording,
+                    structural_epoch_changed: delta.structural_epoch_changed,
+                    requires_display_list_recording: delta.requires_display_list_recording,
                     values_may_have_changed,
                 };
                 arena.paint_state_mut().visual_context = state;
@@ -981,33 +822,29 @@ fn fresh_visual_context_tree_build(
         &inputs,
     );
     fresh_tree.viewport_assignment.node_identity = arena.unique_node_ids().id(viewport);
-    arena.with_paintable_rows_mut(|paintable_rows| {
+    {
+        let mut paintable_rows = arena.paintable_rows_mut();
         paintable_rows.drop_all_visual_context_records();
-        fresh_tree.viewport_assignment.apply(paintable_rows);
-    });
+        fresh_tree.viewport_assignment.apply(&mut paintable_rows);
+    }
     state.tree = Some(std::sync::Arc::new(fresh_tree.tree));
     state.dirty_boxes.clear();
-    let mut outcome = match arena.with_paintable_rows_mut(|paintable_rows| {
-        update_visual_context_tree(
-            paintable_rows,
-            viewport,
-            inputs,
-            VisualContextUpdateScope::FreshTree,
-            state,
-        )
-    }) {
-        IncrementalUpdateResult::Applied(outcome) => *outcome,
+    match update_visual_context_tree(
+        &mut arena.paintable_rows_mut(),
+        viewport,
+        inputs,
+        VisualContextUpdateScope::FreshTree,
+        state,
+    ) {
+        IncrementalUpdateResult::Applied(_) => {}
         IncrementalUpdateResult::NeedsFullBuild(_) => {
             unreachable!("a fresh tree walk has a tree and a viewport record")
         }
     };
     arena.note_everything_paints_anew();
-    super::ffi::apply_walk_assignments(arena, &mut outcome);
     arena.rebuild_all_stacking_context_entries_from_records(viewport);
     arena.take_line_roots_needing_fragment_ownership();
-    arena.with_paintable_rows_mut(|paintable_rows| {
-        crate::painting::fragment_ownership::assign_fragment_ownership(paintable_rows, viewport);
-    });
+    crate::painting::fragment_ownership::assign_fragment_ownership(&mut arena.paintable_rows_mut(), viewport);
     state.quarantined_slots_are_releasable = false;
     debug_assert_every_live_node_is_owned(
         &arena.paintable_rows(),

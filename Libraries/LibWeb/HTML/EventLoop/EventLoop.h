@@ -64,11 +64,15 @@ struct MicrotaskCheckpointState {
     // NB: Style and layout run no script. A temporary execution context they use ends with an empty stack, which would
     //     otherwise perform a checkpoint in the middle of them, for microtasks queued outside any script.
     u32 microtask_checkpoint_deferrals { 0 };
+    // How many HTML::ForbidScript scopes are open. Checkpoints wait, and a script or callback that starts asserts.
+    u32 script_forbidden_depth { 0 };
     // How many microtasks have run so far, which tells one microtask from the next.
     u64 microtasks_run { 0 };
     // The size of the microtask queue, https://html.spec.whatwg.org/multipage/webappapis.html#microtask-queue
     u64 microtask_queue_size { 0 };
 };
+
+class ForbidScript;
 
 class WEB_API EventLoop : public GC::Cell {
     GC_CELL(EventLoop, GC::Cell);
@@ -179,9 +183,19 @@ public:
         --m_microtask_checkpoint_state.microtask_checkpoint_deferrals;
     }
 
+    void forbid_script(Badge<ForbidScript>) { ++m_microtask_checkpoint_state.script_forbidden_depth; }
+    void allow_script(Badge<ForbidScript>)
+    {
+        VERIFY(m_microtask_checkpoint_state.script_forbidden_depth > 0);
+        --m_microtask_checkpoint_state.script_forbidden_depth;
+    }
+
     void register_document(Badge<DOM::Document>, DOM::Document&);
     void unregister_document(Badge<DOM::Document>, DOM::Document&);
     void document_navigable_did_change(Badge<DOM::Document>);
+
+    // An SVG image document with animations asked for a frame, so the next rendering update updates its animations.
+    void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
 
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
     void add_stats(JsonObject&) const;
@@ -323,6 +337,9 @@ private:
     mutable bool m_documents_sort_dirty { false };
     void ensure_documents_sorted() const;
 
+    // NB: A document removes itself from this through unregister_document() when it is finalized.
+    OrderedHashTable<RawPtr<DOM::Document>> m_decoded_svg_documents_that_requested_frames;
+
     // Used to implement step 4 of "perform a microtask checkpoint".
     // NOTE: These are weak references! ESO registers and unregisters itself from the event loop manually.
     OrderedHashMap<EnvironmentSettingsObjectAddress, RawPtr<EnvironmentSettingsObject>> m_related_environment_settings_objects;
@@ -371,6 +388,27 @@ private:
 
     bool m_destruction_requested { false };
     Function<void()> m_on_destroyed;
+};
+
+class [[nodiscard]] ForbidScript {
+    AK_MAKE_NONCOPYABLE(ForbidScript);
+    AK_MAKE_NONMOVABLE(ForbidScript);
+
+public:
+    explicit ForbidScript(EventLoop& event_loop)
+        : m_event_loop(event_loop)
+    {
+        m_event_loop->forbid_script({});
+    }
+
+    ~ForbidScript() { m_event_loop->allow_script({}); }
+
+    // Forbids script from one call until a later one, for a caller that cannot hold a ForbidScript across the two.
+    static void begin(EventLoop& event_loop) { event_loop.forbid_script({}); }
+    static void end(EventLoop& event_loop) { event_loop.allow_script({}); }
+
+private:
+    GC::Ref<EventLoop> m_event_loop;
 };
 
 // The event loop of the window agent, from that agent's thread only. Code that a worker can reach has to use

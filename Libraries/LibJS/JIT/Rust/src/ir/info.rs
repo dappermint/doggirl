@@ -124,8 +124,8 @@ impl Inputs {
     /// Any number of tagged values.
     const TAGGED_ANY: Self = Self::AtLeast(&[], Repr::Tagged);
     /// An object and a key, and if the key is the key of a for-in loop's property iterator cache at an index, that
-    /// cache and the index.
-    const OBJECT_KEY: Self = Self::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Tagged, Repr::Int32]);
+    /// cache’s address and the index.
+    const OBJECT_KEY: Self = Self::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Pointer, Repr::Int32]);
 
     /// The representations of `count` inputs, if they are of this signature, or `None` if `count` is wrong. A
     /// `HelperCall` of an intrinsic without one, and `Unchecked`, accept anything.
@@ -395,6 +395,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         }
         OpKind::TypedArrayDataAddress => OpMeta::PURE,
         OpKind::CheckTypedArrayStorage | OpKind::CheckBounds => OpMeta::check(ExitKind::OutOfBounds),
+        OpKind::OpenPropertyIteration => OpMeta::PURE.with_properties(P::reading(Locations::ALL)),
         OpKind::LoadElementAt => OpMeta::PURE.with_properties(P::reading(Locations::ELEMENTS)),
         OpKind::StoreElementAt => OpMeta::PURE.with_properties(P::writing(Locations::ELEMENTS)),
         OpKind::CheckNotHole => OpMeta::check(ExitKind::OutOfBounds),
@@ -699,6 +700,10 @@ impl Op<'_> {
             | Op::LoadGeneratorCompletionValue
             | Op::FinishArrayIterator => I::POINTER,
             Op::AllocateFunction { .. } | Op::ProbeGlobalCache { .. } => I::POINTER_2,
+            // A typed array must stay live while its storage is accessed.
+            Op::LoadElementAt {
+                kind: ElementsKind::TypedArray(_),
+            } => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
             Op::LoadElementAt { .. } | Op::LoadStringCodeUnit | Op::StoreArrayIteratorIndex => I::POINTER_INT32,
             Op::StoreEnvironmentBinding { .. } => I::Exactly(&[Repr::Pointer, Repr::Tagged]),
             Op::SetLexicalEnvironment
@@ -730,7 +735,7 @@ impl Op<'_> {
             | Op::StringAddress
             | Op::CheckAppendableArray
             | Op::OpenArrayIteration
-            | Op::LoadPropertyIteratorKeyCount
+            | Op::OpenPropertyIteration
             | Op::SlowPathOutput { .. }
             | Op::ProbePropertyCache { .. } => I::TAGGED,
             Op::ToObject
@@ -782,9 +787,13 @@ impl Op<'_> {
                 Float64Function::Pow => I::FLOAT64_2,
                 _ => I::FLOAT64,
             },
-            Op::StoreElementAt { kind } => match kind.stored_repr() {
-                Repr::Float64 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64]),
-                Repr::Int32 => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32]),
+            Op::StoreElementAt { kind } => match (kind, kind.stored_repr()) {
+                (ElementsKind::TypedArray(_), Repr::Float64) => {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Float64, Repr::Pointer])
+                }
+                (ElementsKind::TypedArray(_), _) => {
+                    I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer])
+                }
                 _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
             },
             Op::CheckShape { .. }
@@ -795,7 +804,8 @@ impl Op<'_> {
             Op::AddNamed { .. } | Op::StoreNamed { .. } => I::OBJECT_VALUE,
             Op::Branch { condition, .. } | Op::Refine { condition, .. } => I::Exactly(condition.input_reprs()),
             Op::AppendElement | Op::CallStoreHoleyElement => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
-            Op::LoadPropertyIteratorKey => I::Exactly(&[Repr::Tagged, Repr::Int32]),
+            Op::LoadPropertyIteratorKeyCount => I::POINTER,
+            Op::LoadPropertyIteratorKey => I::POINTER_INT32,
             Op::ProbeKeyedCache { .. } | Op::ProbeHasProperty { .. } => I::OBJECT_KEY,
             Op::ProbeGlobalStore { .. } => I::Exactly(&[Repr::Tagged, Repr::Pointer, Repr::Pointer]),
         }
@@ -873,6 +883,7 @@ impl BranchCondition {
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
+            | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
             | BranchCondition::ArrayIterator
             | BranchCondition::GeneratorObject
@@ -883,11 +894,9 @@ impl BranchCondition {
             | BranchCondition::ResolvedString
             | BranchCondition::BindingMutable { .. }
             | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],
-            BranchCondition::Shape(_) => &[Repr::Tagged, Repr::Pointer],
+            BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
-            BranchCondition::TaggedEquals { .. } | BranchCondition::PropertyIteratorCacheValid => {
-                &[Repr::Tagged, Repr::Tagged]
-            }
+            BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],
         }
     }
 }

@@ -120,6 +120,10 @@ pub(super) fn generate_yield_of_value(
     is_yield_from: bool,
     received: CompletionRegisters,
 ) -> Operand {
+    // NB: Binding the labels that a yield goes on at would make the code after an unreachable one reachable.
+    if generator.is_stream_dead() {
+        return received.value;
+    }
     if is_yield_from {
         return generate_yield_from(generator, value, received);
     }
@@ -177,6 +181,9 @@ pub(super) fn generate_await_with_completions(
     argument: Operand,
     received: CompletionRegisters,
 ) -> Operand {
+    if generator.is_stream_dead() {
+        return received.value;
+    }
     generate_await_completion(generator, argument, received);
 
     let normal_block = generator.new_label();
@@ -224,27 +231,16 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     });
 
     // 6. Let received be NormalCompletion(undefined).
-    let normal_const = generator.add_constant_number(f64::from(CompletionType::Normal as u8));
-    generator.emit_mov(received.completion_type, normal_const);
+    // NB: The first iteration of the loop is known to take the normal branch, so received.[[Type]] is only read once
+    //     the generator is resumed.
     let undef = generator.add_constant_undefined();
     generator.emit_mov(received.value, undef);
 
     // 7. Repeat,
-    let loop_block = generator.new_label();
     let continuation = YieldContinuation::new(generator);
     let loop_end_block = generator.new_label();
-    generator.put(op::Jump { target: loop_block });
-    generator.bind_reachable_label(loop_block);
-
-    // Branch on received.[[Type]].
     let type_is_normal_block = generator.new_label();
     let is_type_throw_block = generator.new_label();
-    received.jump_if_type(
-        generator,
-        CompletionType::Normal,
-        type_is_normal_block,
-        is_type_throw_block,
-    );
 
     // =========================================================================
     // a. If received.[[Type]] is normal, then
@@ -466,10 +462,15 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     generator.release_held_registers(branch_registers);
 
     // =========================================================================
-    // Continuation block: resume after any yield, extract completion, loop back.
+    // Continuation block: resume after any yield, extract completion, and branch on received.[[Type]].
     // =========================================================================
     continuation.bind(generator, received);
-    generator.put(op::Jump { target: loop_block });
+    received.jump_if_type(
+        generator,
+        CompletionType::Normal,
+        type_is_normal_block,
+        is_type_throw_block,
+    );
 
     // =========================================================================
     // Loop end: return the accumulated return_value.

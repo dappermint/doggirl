@@ -31,7 +31,7 @@ use crate::runtime::object::{PrivateElement, PrivateElementKind};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
-use crate::runtime::shared_function_instance_data::{ClassFieldInitializerName, ConstructorKind};
+use crate::runtime::shared_function_instance_data::ClassFieldInitializerName;
 use crate::runtime::value::PreferredType;
 
 fn running_execution_context(vm: &Vm) -> &ExecutionContext {
@@ -146,7 +146,6 @@ pub fn construct_class(
     let mut proto_parent = Some(realm.object_prototype());
     let mut constructor_parent = realm.function_prototype();
 
-    assert_eq!(heritage.is_some(), blueprint.has_super_class);
     if let Some(heritage) = heritage {
         // NB: The bytecode performs the steps that check the heritage, before evaluating the class elements.
         if heritage.proto_parent.is_null() {
@@ -163,7 +162,6 @@ pub fn construct_class(
 
     // FIXME: Step 14.a is done in the parser. By using a synthetic super(...args) which does not call @@iterator of %Array.prototype%
     let constructor_shared_data = executable.shared_function_data(blueprint.constructor_shared_function_data_index);
-    constructor_shared_data.set_is_class_constructor();
     let class_constructor = EcmascriptFunctionObject::create_from_function_data(
         vm,
         realm,
@@ -171,14 +169,6 @@ pub fn construct_class(
         vm.lexical_environment(),
         running_execution_context(vm).private_environment(),
     );
-
-    if let Some(source_code) = &blueprint.source_code {
-        class_constructor.set_source_text_range(
-            source_code,
-            blueprint.source_text_offset,
-            blueprint.source_text_length,
-        );
-    }
 
     class_constructor.set_inferred_name(vm, class_name, None);
     class_constructor.set_home_object_of_class_constructor(prototype);
@@ -190,10 +180,6 @@ pub fn construct_class(
     );
     class_constructor.internal_set_prototype_of(vm, Some(constructor_parent))?;
 
-    if blueprint.has_super_class {
-        class_constructor.set_constructor_kind(ConstructorKind::Derived);
-    }
-
     prototype.define_direct_property(
         vm,
         &vm.names.constructor,
@@ -203,7 +189,6 @@ pub fn construct_class(
 
     let static_private_methods: MarkedVec<PrivateElement> = MarkedVec::new(vm);
     let instance_private_methods: MarkedVec<PrivateElement> = MarkedVec::new(vm);
-    let instance_fields: MarkedVec<ClassFieldDefinition> = MarkedVec::new(vm);
     let static_elements: MarkedVec<StaticElement> = MarkedVec::new(vm);
 
     let mut computed_keys = element_keys.iter();
@@ -322,10 +307,10 @@ pub fn construct_class(
                                 assert!(existing.kind == PrivateElementKind::Accessor);
                                 assert!(private_element.kind == PrivateElementKind::Accessor);
                                 let accessor = private_element.value.as_accessor();
-                                if accessor.getter().is_none() {
-                                    existing.value.as_accessor().set_setter(accessor.setter());
+                                if accessor.getter(vm).is_none() {
+                                    existing.value.as_accessor().set_setter(accessor.setter(vm));
                                 } else {
-                                    existing.value.as_accessor().set_getter(accessor.getter());
+                                    existing.value.as_accessor().set_getter(accessor.getter(vm));
                                 }
                                 added_to_existing = true;
                             }
@@ -342,39 +327,31 @@ pub fn construct_class(
                 let element_name = resolve_element_key(vm, descriptor, &mut computed_keys)?;
 
                 let mut initializer = ClassFieldInitializer::Empty;
-                if descriptor.has_initializer {
-                    if let Some(literal_value) = descriptor.literal_value {
-                        initializer = ClassFieldInitializer::Value(literal_value);
-                    } else {
-                        let shared_data = executable.shared_function_data(
-                            descriptor
-                                .shared_function_data_index
-                                .expect("a field initializer has shared function data"),
-                        );
-                        let has_computed_name = matches!(
-                            shared_data.class_field_initializer_name(),
-                            ClassFieldInitializerName::Empty
-                        );
+                if let Some(literal_value) = descriptor.literal_value {
+                    initializer = ClassFieldInitializer::Value(literal_value);
+                } else if let Some(shared_function_data_index) = descriptor.shared_function_data_index {
+                    let shared_data = executable.shared_function_data(shared_function_data_index);
+                    let has_computed_name = matches!(
+                        shared_data.class_field_initializer_name(),
+                        ClassFieldInitializerName::Empty
+                    );
 
-                        let function = EcmascriptFunctionObject::create_method(
-                            vm,
-                            realm,
-                            shared_data,
-                            vm.lexical_environment(),
-                            running_execution_context(vm).private_environment(),
-                            home_object,
-                        );
-                        if has_computed_name {
-                            let ClassElementName::PropertyKey(key) = &element_name else {
-                                unreachable!("a private name is never computed");
-                            };
-                            function.set_class_field_initializer_name(
-                                vm,
-                                ClassFieldInitializerName::PropertyKey(key.clone()),
-                            );
-                        }
-                        initializer = ClassFieldInitializer::Function(function);
+                    let function = EcmascriptFunctionObject::create_method(
+                        vm,
+                        realm,
+                        shared_data,
+                        vm.lexical_environment(),
+                        running_execution_context(vm).private_environment(),
+                        home_object,
+                    );
+                    if has_computed_name {
+                        let ClassElementName::PropertyKey(key) = &element_name else {
+                            unreachable!("a private name is never computed");
+                        };
+                        function
+                            .set_class_field_initializer_name(vm, ClassFieldInitializerName::PropertyKey(key.clone()));
                     }
+                    initializer = ClassFieldInitializer::Function(function);
                 }
 
                 let field = ClassFieldDefinition {
@@ -385,7 +362,7 @@ pub fn construct_class(
                 if descriptor.is_static {
                     static_elements.push(StaticElement::Field(field));
                 } else {
-                    instance_fields.push(field);
+                    class_constructor.add_field(vm, field);
                 }
             }
 
@@ -421,10 +398,6 @@ pub fn construct_class(
                 InitializeBindingHint::Normal,
             )
             .must();
-    }
-
-    for index in 0..instance_fields.len() {
-        class_constructor.add_field(vm, instance_fields.get(index).expect("the index is in bounds"));
     }
 
     for index in 0..instance_private_methods.len() {

@@ -79,6 +79,7 @@ public:
     RustImportRule import_rule() const { return RustImportRule { Parser::ValueParserFFI::rust_rule_view_import(&m_view) }; }
     RustMediaList import_media() const { return RustMediaList { Parser::ValueParserFFI::rust_rule_view_import_media(&m_view) }; }
     RustFontFeatureValuesSnapshot font_feature_values() const { return RustFontFeatureValuesSnapshot { Parser::ValueParserFFI::rust_rule_view_font_feature_values(&m_view) }; }
+    Parser::ValueParserFFI::NativeRuleView const& ffi_view() const { return m_view; }
 
 private:
     Parser::ValueParserFFI::NativeRuleView const& m_view;
@@ -168,7 +169,6 @@ public:
     RustRule at(size_t index) const { return RustRule { Parser::ValueParserFFI::rust_rule_list_at(m_list, index) }; }
     void replace(RustRuleList const& source) { Parser::ValueParserFFI::rust_rule_list_replace(m_list, source.handle()); }
     void remove_imports() { Parser::ValueParserFFI::rust_rule_list_remove_imports(m_list); }
-    u64 identity_at(size_t index) const { return Parser::ValueParserFFI::rust_rule_list_identity_at(m_list, index); }
     void insert(size_t index, RustRule const& rule) { Parser::ValueParserFFI::rust_rule_list_insert(m_list, index, rule.handle()); }
     void remove(size_t index) { Parser::ValueParserFFI::rust_rule_list_remove(m_list, index); }
     void clear() { Parser::ValueParserFFI::rust_rule_list_clear(m_list); }

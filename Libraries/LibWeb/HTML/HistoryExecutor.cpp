@@ -195,7 +195,7 @@ void HistoryExecutor::traverse_the_history_by_delta(int delta, DOM::Document& so
         });
 }
 
-void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state)
+void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> target_navigable, NonnullRefPtr<SessionHistoryEntry> target_entry, RefPtr<SessionHistoryEntry> entry_to_replace, HistoryHandlingBehavior history_handling, UserNavigationInvolvement user_involvement, Optional<SessionHistoryEntryPersistedState> previous_entry_persisted_state, SameDocumentNavigationKind kind)
 {
     if (target_navigable->has_been_destroyed())
         return;
@@ -216,6 +216,7 @@ void HistoryExecutor::finalize_same_document_navigation(GC::Ref<LocalNavigable> 
         .previous_entry_persisted_state = move(previous_entry_persisted_state),
         .history_handling = history_handling,
         .user_involvement = user_involvement,
+        .kind = kind,
     };
 
     request_history_operation(
@@ -705,17 +706,30 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
                 navigable->notify_navigation_observers_navigation_complete();
         });
 
+        auto target_entry_document_is_displayed_document = target_entry->document_state()->document_id() == displayed_document->unique_id();
+        auto target_entry_document_is_new = !resolved_document->latest_entry();
+
         // 4. If targetEntry's document is equal to displayedDocument, then perform updateDocument.
-        if (target_entry->document_state()->document_id() == displayed_document->unique_id()) {
+        if (target_entry_document_is_displayed_document) {
             update_document->function()();
         }
         // 5. Otherwise, queue a global task on the navigation and traversal task source given targetEntry's document's relevant global object to perform updateDocument
-        else {
+        // AD-HOC: For a new document, perform updateDocument in this task instead, below. The document is active from
+        //         here on, so script in another document, such as its parent's, can reach its navigation API, which has
+        //         entries and events enabled and has to have its entries by then. Its own scripts still wait for a task:
+        //         The parser starts in one.
+        //         Spec issue: https://github.com/whatwg/html/issues/13424
+        else if (!target_entry_document_is_new) {
             queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*resolved_document), update_document);
         }
 
         // 6. Increment completedChangeJobs.
         on_complete->function()(move(activated_navigable_state), move(previous_entry_persisted_state));
+
+        // NB: This follows step 6, which tells the UI process that this process hosts the navigable, so the UI process
+        //     accepts the events updateDocument reports for it.
+        if (!target_entry_document_is_displayed_document && target_entry_document_is_new)
+            update_document->function()();
     });
 
     return DequeuedChangingNavigableContinuation { continuation, after_potential_unload };

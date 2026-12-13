@@ -41,14 +41,6 @@ struct Element::RareData
     GC::Weak<Element> implicit_anchor_element;
     GC::WeakHashSet<Element> implicit_anchor_dependents;
 
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-reaction-queue
-    // All elements have an associated custom element reaction queue, initially empty. Each item in the custom element reaction queue is of one of two types:
-    // NOTE: See the structs at the top of Element.h.
-    OwnPtr<CustomElementReactionQueue> custom_element_reaction_queue;
-
-    // https://dom.spec.whatwg.org/#concept-element-is-value
-    Optional<Utf16FlyString> is_value;
-
     // https://html.spec.whatwg.org/multipage/custom-elements.html#states-set
     GC::Ptr<HTML::CustomStateSet> custom_state_set;
 
@@ -67,12 +59,6 @@ struct Element::RareData
     GC::Ptr<CSS::StylePropertyMapReadOnly> computed_style_map_cache;
 
     CSS::ParkedRandomBaseValues random_base_values_without_style_node;
-
-    // https://dom.spec.whatwg.org/#concept-element-custom-element-definition
-    GC::Ptr<HTML::CustomElementDefinition> custom_element_definition;
-
-    // https://dom.spec.whatwg.org/#element-custom-element-registry
-    GC::Ptr<HTML::CustomElementRegistry> custom_element_registry;
 
     // https://html.spec.whatwg.org/multipage/dom.html#dom-dataset-dev
     GC::Ptr<HTML::DOMStringMap> dataset;

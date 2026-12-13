@@ -12,8 +12,8 @@
 //!   `x | 0`, become that value, and commutative ones take constants as
 //!   their right-hand sides.
 //! - Branches on constants become jumps; truthiness branches on boxed
-//!   booleans test the unboxed boolean, and on boxed int32 values compare
-//!   the unboxed value with 0.
+//!   booleans test the unboxed boolean. Truthiness and sign tests on boxed
+//!   int32 values compare the unboxed value with 0.
 
 use super::edit;
 use super::edit::Constants;
@@ -269,6 +269,14 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
     if condition == BranchCondition::Int32OrBoolean && matches!(graph.node(input).op, Op::BoxInt32 | Op::BoxBool) {
         return Some(true);
     }
+    if condition == BranchCondition::IdentityComparable {
+        let comparable = |node: NodeId| graph.constant_value(node).map(value::is_identity_comparable);
+        return match (comparable(input), other.and_then(comparable)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+    }
     let bits = graph.constant_value(input)?;
     let tag = value::tag(bits);
     match condition {
@@ -287,6 +295,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::Int32OrBoolean => Some(tag == value::INT32_TAG || tag == value::BOOLEAN_TAG),
         BranchCondition::Double => Some(value::is_double(bits)),
         BranchCondition::String => Some(tag == value::STRING_TAG),
+        BranchCondition::IdentityComparable => unreachable!("either input decides it above"),
         // NB: Constant strings are made as such, but strings may become
         //     resolved when the code runs.
         BranchCondition::Bool
@@ -301,6 +310,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::IndexInBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
+        | BranchCondition::HtmlDdaObject
         | BranchCondition::HoleFillableArray
         | BranchCondition::ArrayIterator
         | BranchCondition::GeneratorObject
@@ -632,6 +642,28 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
                 })
             }
             (
+                Op::BranchTruthy { if_true, if_false, .. }
+                | Op::Branch {
+                    condition: BranchCondition::NonNegativeInt32,
+                    if_true,
+                    if_false,
+                },
+                Some(input),
+            ) if graph.node(input).op == Op::BoxInt32 => {
+                let comparison = if matches!(graph.node(control).op, Op::BranchTruthy { .. }) {
+                    Comparison::StrictlyInequals
+                } else {
+                    Comparison::GreaterThanEquals
+                };
+                control_inputs.push(graph.node(input).inputs[0]);
+                control_inputs.push(constants.get_typed(graph, 0, Repr::Int32));
+                Some(Op::Branch {
+                    condition: BranchCondition::Int32(comparison),
+                    if_true,
+                    if_false,
+                })
+            }
+            (
                 Op::Branch {
                     condition,
                     if_true,
@@ -651,19 +683,23 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
             .map(|holds| Op::Jump {
                 target: if holds { if_true } else { if_false },
             }),
-            (Op::BranchTruthy { if_true, if_false, .. }, Some(input)) if graph.node(input).op == Op::BoxBool => {
-                control_inputs.push(graph.node(input).inputs[0]);
+            // A property probe produces a tagged boolean or the empty sentinel.
+            // The builder handles the sentinel before using the result as a JS value.
+            (Op::BranchTruthy { if_true, if_false, .. }, Some(input))
+                if matches!(graph.node(graph.unrefined(input)).op, Op::ProbeHasProperty { .. }) =>
+            {
+                control_inputs.push(input);
+                control_inputs.push(constants.get(graph, value::TRUE));
                 Some(Op::Branch {
-                    condition: BranchCondition::Bool,
+                    condition: BranchCondition::TaggedEquals { equal: true },
                     if_true,
                     if_false,
                 })
             }
-            (Op::BranchTruthy { if_true, if_false, .. }, Some(input)) if graph.node(input).op == Op::BoxInt32 => {
+            (Op::BranchTruthy { if_true, if_false, .. }, Some(input)) if graph.node(input).op == Op::BoxBool => {
                 control_inputs.push(graph.node(input).inputs[0]);
-                control_inputs.push(constants.get_typed(graph, 0, Repr::Int32));
                 Some(Op::Branch {
-                    condition: BranchCondition::Int32(Comparison::StrictlyInequals),
+                    condition: BranchCondition::Bool,
                     if_true,
                     if_false,
                 })

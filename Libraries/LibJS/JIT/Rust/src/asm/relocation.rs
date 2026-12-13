@@ -73,6 +73,17 @@ impl core::fmt::LowerHex for CellId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EmbeddedCell(pub u32);
 
+/// A pool address that stays fixed for one executable but must be rebound when another realm uses the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutableAddress {
+    DirectCall(EmbeddedCell),
+    /// The snapshot executable index is zero for the root, or the inlined owner of the cache.
+    PropertyCache {
+        executable: u32,
+        cache_index: u32,
+    },
+}
+
 /// How compiled code holds a cell at the offset of a relocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]

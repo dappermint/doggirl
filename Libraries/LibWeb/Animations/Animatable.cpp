@@ -21,51 +21,6 @@
 
 namespace Web::Animations {
 
-extern "C" {
-
-// Called from Bindings/Rust/src/animations/animatable.rs.
-void web_animation_for_each_associated_animation(DOM::Node* node, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*));
-i32 web_animation_compare_elements_in_tree_order(void* first, void* second);
-}
-
-// The associated animations of `element`, and of its descendants where `subtree` is set.
-static void for_each_associated_animation(DOM::Element const& element, bool subtree, Function<void(AnimationRef const&)> const& callback)
-{
-    for (auto const& record : element.associated_animations_unordered())
-        callback(record);
-
-    if (subtree) {
-        element.for_each_child_of_type<DOM::Element>([&](auto const& child) {
-            for_each_associated_animation(child, true, callback);
-            return IterationDecision::Continue;
-        });
-    }
-}
-
-// NB: The Rust implementations of getAnimations() collect the associated animations of an element, or of the subtree
-//     of a node where `subtree` is set, with this, after the pending style changes are applied, and keep the relevant
-//     ones and sort them themselves.
-void web_animation_for_each_associated_animation(DOM::Node* node_pointer, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*))
-{
-    auto& node = *node_pointer;
-    node.document().update_style();
-    Function<void(AnimationRef const&)> push = [&](AnimationRef const& animation) { on_animation(context, &animation.record()); };
-    if (auto const* element = as_if<DOM::Element>(node)) {
-        for_each_associated_animation(*element, subtree, push);
-        return;
-    }
-    VERIFY(subtree);
-    as<DOM::ParentNode>(node).for_each_child_of_type<DOM::Element>([&](auto const& child) {
-        for_each_associated_animation(child, true, push);
-        return IterationDecision::Continue;
-    });
-}
-
-i32 web_animation_compare_elements_in_tree_order(void* first, void* second)
-{
-    return compare_elements_in_tree_order_for_composite_order(first, second);
-}
-
 Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::PseudoElement> pseudo_element)
 {
     if (!pseudo_element.has_value())
@@ -173,7 +128,7 @@ void Animatable::forget_published_effect_descriptions()
 ElementAnimationList Animatable::associated_animations_in_composite_order()
 {
     if (m_animations)
-        RustFFI::animations_element_animations_sort_in_composite_order(m_animations, compare_elements_in_tree_order_for_composite_order);
+        RustFFI::animations_element_animations_sort_in_composite_order(m_animations);
     return associated_animations_unordered();
 }
 

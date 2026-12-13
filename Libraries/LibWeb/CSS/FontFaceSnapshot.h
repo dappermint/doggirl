@@ -69,8 +69,8 @@ public:
         bool has_non_default_unicode_range { false };
         // Its font-weight descriptor is auto, so the weights it renders with are those of its font file.
         bool weight_descriptor_is_auto { true };
-        // The width of its font-width descriptor, unless that's auto.
-        Optional<float> width_descriptor;
+        // The widths of its font-width descriptor, unless that's auto.
+        Optional<FontWidthRange> width_descriptor;
     };
 
     // Each key of the table and the faces registered under it, in order.
@@ -96,7 +96,8 @@ public:
         auto scope = m_font_feature_values->scopes.find(tree_scope);
         if (scope == m_font_feature_values->scopes.end())
             return *none;
-        auto it = scope->value.find(family);
+        // NB: Family names match ASCII case-insensitively, so the snapshot keys them in lowercase.
+        auto it = scope->value.find(family.to_ascii_lowercase());
         return it == scope->value.end() ? *none : it->value;
     }
     // The shadow tree scopes that declare @font-feature-values of their own.

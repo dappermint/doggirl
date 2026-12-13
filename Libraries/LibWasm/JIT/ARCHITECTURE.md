@@ -411,6 +411,20 @@ the interpreter and the host. The JIT is on by default; `LIBWASM_JIT` configures
   (opcode 0xEF), which traps like the interpreter does: out of the innermost interpreter entry,
   past the compiled frames and the helpers' frames. Memory faults in compiled code go to the trap
   exit too: the fault handler knows the code spaces from a lock-free range set (`CODE_RANGES`).
+- **Stack walks.** The frames of WebAssembly code have their caller's frame pointer and return
+  address in their header, below the frame pointer, where a walk that follows frame pointers does
+  not look for them. From an interpreted frame, the saved frame pointers lead to the frame the
+  runtime entered the interpreter with. That frame's header has a return address of 0 and names
+  the interpreter's own frame, a native frame, as its caller. In ELF and Mach-O objects, the
+  interpreter's unwind information follows those headers (see `frame_links.rs` in Flap), and
+  compiled code and the stubs have no unwind information. On Windows, the unwind codes cannot
+  follow the headers, and the JIT registers function tables for compiled code and the stubs.
+  `runtime/stack_walk.rs` tells a walk that follows frame pointers, like a crash handler's, the
+  caller of an interpreted frame, of a compiled frame and of a stub's frame. The entry trampoline
+  has a native frame on AArch64. The walk takes the wrong caller for a frame while the code is
+  setting that frame up, taking it down or moving it for a tail call: in the first two
+  instructions of the x86-64 entry trampoline, for example, or in TrapFromNative before it leaves
+  the frame that trapped.
 
 ## 11. Testing
 

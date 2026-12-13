@@ -75,7 +75,6 @@ impl Resolution {
     const DECLARATION_KIND_MASK: u32 = 0b11 << Self::DECLARATION_KIND_SHIFT;
     const IS_GLOBAL: u32 = 1 << 4;
     const IS_INSIDE_SCOPE_WITH_EVAL: u32 = 1 << 5;
-    const IS_HOISTED: u32 = 1 << 6;
     const IS_DECLARED_FUNCTION: u32 = 1 << 7;
     const IS_INSIDE_TREE_SCOPE_WITH_EVAL: u32 = 1 << 8;
     const LOCAL_INDEX_SHIFT: u32 = 9;
@@ -127,16 +126,6 @@ impl Resolution {
     #[inline]
     pub fn clear_is_global(&mut self) {
         self.0 &= !Self::IS_GLOBAL;
-    }
-
-    #[inline]
-    pub fn set_is_hoisted(&mut self) {
-        self.0 |= Self::IS_HOISTED;
-    }
-
-    #[inline]
-    pub fn is_hoisted(self) -> bool {
-        self.0 & Self::IS_HOISTED != 0
     }
 
     /// Marks the resolution of a function node as being that of the name of its declaration.
@@ -218,16 +207,6 @@ impl ColumnRange {
 pub struct ScopeRow {
     pub local_variables: ColumnRange,
     pub annexb_function_names: ColumnRange,
-    pub non_local_var_count: u32,
-    pub non_local_var_count_for_parameter_expressions: u32,
-    pub has_function_scope_data: bool,
-    pub has_function_named_arguments: bool,
-    pub has_argument_parameter: bool,
-    pub has_lexically_declared_arguments: bool,
-    pub uses_this: bool,
-    pub uses_this_from_environment: bool,
-    pub contains_direct_call_to_eval: bool,
-    pub contains_access_to_arguments_object: bool,
     /// Whether the code of the scope, which is everything but what its declaration instantiation does, can change the
     /// running environment. The code of nested functions has its own.
     pub creates_environment: bool,

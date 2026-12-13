@@ -17,7 +17,9 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, create_dictionary_object, report_an_exception};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::html::video_playback_quality::VideoPlaybackQuality;
 
 /// The current high resolution time of the relevant global object of a video element and its video frame counts since
@@ -53,7 +55,7 @@ unsafe extern "C" {
 /// https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality
 pub(crate) fn get_video_playback_quality(
     this: &DomNode,
-    cx: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
 ) -> WebIdlResult<Ref<VideoPlaybackQuality>> {
     // SAFETY: The node is a live video element.
     let values = unsafe { web_html_video_element_playback_quality_values(this.as_ptr()) };
@@ -90,7 +92,7 @@ pub unsafe extern "C" fn web_html_run_video_frame_request_callbacks(
     let vm = Vm::of_this_thread();
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let create_metadata_object = |realm: Gc<Realm>| {
-        let metadata_object = create_dictionary_object(&CallContext::new(vm, realm));
+        let metadata_object = with_call_context(vm, realm, create_dictionary_object);
         let members = [
             ("presentationTime", Value::from_f64(metadata.presentation_time)),
             ("expectedDisplayTime", Value::from_f64(metadata.expected_display_time)),
@@ -137,7 +139,9 @@ pub unsafe extern "C" fn web_html_run_video_frame_request_callbacks(
         // SAFETY: The video holds the live callback function of the entry.
         let callback = unsafe { CallbackFunction::from_raw(callback) };
         let metadata_object = metadata_object_for(callback.callback_realm());
-        if let Err(error) = callback.invoke(vm, None, &[Value::from_f64(now), Value::from_object(metadata_object)]) {
+        if let Err(Exception::Thrown(error)) =
+            callback.invoke_detached(vm, (), (now, Value::from_object(metadata_object)))
+        {
             report_an_exception(realm, error.value());
         }
     }

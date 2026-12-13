@@ -12,11 +12,12 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::Trace;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::Wrappable;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 // https://dom.spec.whatwg.org/#mutationrecord
 #[derive(Trace)]
@@ -51,7 +52,7 @@ pub(crate) struct MutationRecordInit {
     pub(crate) old_value: Option<Utf16String>,
 }
 
-fn wrap_cell(cx: &CallContext, cell: &CppCell) -> CppInterface {
+fn wrap_cell(cx: &BrandedCallContext<'_>, cell: &CppCell) -> CppInterface {
     let cell = NonNull::new(cell.as_ptr()).expect("a record holds cells");
     // SAFETY: The record keeps the cell alive, a node or a NodeList, which is a Bindings::GCAllocatedWrappable.
     unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, cell)) }
@@ -73,47 +74,47 @@ impl MutationRecord {
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&self.r#type))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-target
-    pub(crate) fn target(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         Ok(wrap_cell(cx, &self.target))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-addednodes
-    pub(crate) fn added_nodes(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn added_nodes(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         Ok(wrap_cell(cx, &self.added_nodes))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-removednodes
-    pub(crate) fn removed_nodes(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn removed_nodes(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         Ok(wrap_cell(cx, &self.removed_nodes))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-previoussibling
-    pub(crate) fn previous_sibling(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn previous_sibling(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.previous_sibling.as_ref().map(|node| wrap_cell(cx, node)))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-nextsibling
-    pub(crate) fn next_sibling(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn next_sibling(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.next_sibling.as_ref().map(|node| wrap_cell(cx, node)))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-attributename
-    pub(crate) fn attribute_name(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn attribute_name(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.attribute_name.as_ref().map(Utf16String::from))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-attributenamespace
-    pub(crate) fn attribute_namespace(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn attribute_namespace(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.attribute_namespace.as_ref().map(Utf16String::from))
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationrecord-oldvalue
-    pub(crate) fn old_value(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn old_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.old_value.clone())
     }
 }

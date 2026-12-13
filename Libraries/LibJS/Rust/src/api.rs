@@ -45,7 +45,7 @@ pub use crate::embedding::source_code::{shared_source_code_from_abi, source_code
 pub use crate::gc::class::ExternalMemorySize;
 pub use crate::gc::defer_gc::DeferGc;
 pub use crate::gc::embedder_cell::{EmbedderCell, EmbedderClass, EmbedderValue};
-pub use crate::gc::foreign::ForeignCellSlot;
+pub use crate::gc::foreign::{ForeignCellMember, ForeignCellSlot};
 pub use crate::gc::gc_ref_cell::{GcRefCell, GcRefMut, ref_cell_for_trace};
 pub use crate::gc::heap_function::HeapFunction;
 pub use crate::gc::root::{CellRoot, MarkedVec, Root};
@@ -76,14 +76,16 @@ pub use crate::layout::host_class::{
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
 pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
+pub use crate::layout::member::Member;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::parser_error::ParserError;
 pub use crate::raw_native;
 pub use crate::runtime::abstract_operations::{
     CanonicalIndexMode, call, can_be_held_weakly, canonical_numeric_index_string, construct, get_function_realm,
-    length_of_array_like, new_object_environment,
+    length_of_array_like, max_js_string_length, new_object_environment,
 };
+pub use crate::runtime::accessor::{AccessorPart, NativeAccessorFunctions};
 pub use crate::runtime::agent::{AgentRecord, agent_can_suspend};
 pub use crate::runtime::array::Array;
 pub use crate::runtime::array_buffer::{
@@ -142,7 +144,7 @@ pub use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, Pro
 pub use crate::runtime::property_descriptor::PropertyDescriptor;
 pub use crate::runtime::property_key::PropertyKey;
 pub use crate::runtime::proxy_object::ProxyObject;
-pub use crate::runtime::realm::Realm;
+pub use crate::runtime::realm::{Realm, SharedArrayBufferBinding};
 pub use crate::runtime::regexp_object::{RegExpObject, regexp_create};
 pub use crate::runtime::set::Set;
 pub use crate::runtime::set_iterator::SetIterator;

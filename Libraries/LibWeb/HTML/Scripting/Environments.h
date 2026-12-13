@@ -216,7 +216,12 @@ private:
     Vector<GC::Ref<WorkerAgentParent>> m_owned_worker_agents;
 };
 
-RunScriptDecision can_run_script(EnvironmentSettingsObject const&);
+// NB: Script of a wrapper world other than the main one bypasses disabled scripting, see can_run_script().
+enum class BypassDisabledScripting {
+    No,
+    Yes,
+};
+RunScriptDecision can_run_script(EnvironmentSettingsObject const&, BypassDisabledScripting = BypassDisabledScripting::No);
 bool is_scripting_enabled(EnvironmentSettingsObject const&);
 bool is_scripting_disabled(EnvironmentSettingsObject const&);
 void prepare_to_run_script(EnvironmentSettingsObject&);
@@ -233,10 +238,6 @@ WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(E
 WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
-// The settings object of a realm, https://whatpr.org/html/9893/webappapis.html#concept-realm-settings-object, which is
-// that of its principal realm, for the C++ bindings that LibWeb generates. Defined in
-// Libraries/LibWeb/Bindings/Rust/src/bindings/environment_settings_object.rs.
-extern "C" EnvironmentSettingsObject* web_bindings_settings_object_of_realm(void* realm);
 EnvironmentSettingsObject& current_settings_object();
 
 WEB_API Window& current_window();

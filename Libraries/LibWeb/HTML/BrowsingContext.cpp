@@ -25,9 +25,10 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
 namespace Web::HTML {
@@ -255,6 +256,9 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsi
     VERIFY(document->url() == URL::about_blank());
     VERIFY(document->relevant_settings_object().creation_url == URL::about_blank());
 
+    // AD-HOC: A document of a WebExtension's origin gets the extension's API before any script of it runs.
+    WebExtensions::document_was_created(*document);
+
     // 21. Mark document as ready for post-load tasks.
     document->set_ready_for_post_load_tasks(true);
 
@@ -414,30 +418,13 @@ HTML::WindowProxy const* BrowsingContext::window_proxy() const
 
 HTML::WindowProxy* BrowsingContext::window_proxy_for(Bindings::WrapperWorld& wrapper_world)
 {
-    if (wrapper_world.is_main_world()) {
-        VERIFY(m_window_proxy);
-        return window_proxy();
-    }
-
-    auto& cache = m_window_proxies.cache_for(wrapper_world);
-    if (auto proxy = cache.get(wrapper_world))
-        return proxy.ptr();
-
-    auto proxy = WindowProxy::create();
-    if (auto window = active_window())
-        proxy->set_window(*window);
-    cache.set(wrapper_world, proxy);
-    return proxy.ptr();
+    VERIFY(m_window_proxy);
+    return &m_window_proxy->window_proxy_for(wrapper_world);
 }
 
 void BrowsingContext::set_active_window(GC::Ref<HTML::Window> window)
 {
     m_window_proxy->set_window(window);
-    m_window_proxies.for_each([&](auto& cache) {
-        cache.for_each([&](auto& proxy) {
-            proxy.set_window(window);
-        });
-    });
 }
 
 void BrowsingContext::set_window_proxy(GC::Ptr<WindowProxy> window_proxy)

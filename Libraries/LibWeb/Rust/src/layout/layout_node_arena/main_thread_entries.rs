@@ -105,8 +105,7 @@ pub extern "C" fn render_state_node_shell_if_live(
 }
 
 /// Whether the row is live, as [`render_state_node_shell_if_live`] finds it. It makes no layout node.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_node_is_live(
+pub(crate) fn render_state_node_is_live(
     host: &DocumentHost,
     read: &crate::render_state::BegunRead,
     id: NodeSlotId,
@@ -184,47 +183,6 @@ pub unsafe extern "C" fn render_state_propagate_root_styles_to_viewport(host: &D
     unsafe { write_and_pay(host, node_read(), LayoutWrite::PropagateRootStylesToViewport) };
 }
 
-/// Gives the image box `slot` the image provider it owns, which the arena destroys with the row.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `provider` a live provider the caller hands
-/// over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_set_owned_image_provider(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    provider: *mut c_void,
-) {
-    host.host_tables().set_owned_image_provider(slot, provider);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_owned_image_provider(host: &DocumentHost, slot: NodeSlotId) -> *mut c_void {
-    host.host_tables().owned_image_provider(slot)
-}
-
-/// Gives `slot` the image observer set `observers`, or none for null, and hands the caller the set
-/// it held, or null.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `observers` null or a live set the caller
-/// hands over.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn document_host_replace_image_observers(
-    host: &DocumentHost,
-    slot: NodeSlotId,
-    observers: *mut c_void,
-) -> *mut c_void {
-    host.host_tables().replace_image_observers(slot, observers)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_image_observers(host: &DocumentHost, slot: NodeSlotId) -> *mut c_void {
-    host.host_tables().image_observers(slot)
-}
-
 /// Has the render state of `host`'s document make `write`, pays what the write owes the host, and answers whether the
 /// subtree it dropped was attached.
 ///
@@ -264,20 +222,4 @@ pub unsafe extern "C" fn render_state_drop_subtree(
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
     unsafe { write_and_pay(host, read, LayoutWrite::DropSubtree { root }) }
-}
-
-/// Prepares every row of the subtree `root` heads for leaving the layout tree, detaches it from its
-/// parent, and frees it in one render-owner turn. Answers whether the subtree was attached.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_prepare_and_drop_subtree(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    root: NodeSlotId,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { write_and_pay(host, read, LayoutWrite::PrepareAndDropSubtree { root }) }
 }

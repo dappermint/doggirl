@@ -9,16 +9,12 @@
 #include <LibGC/Ptr.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/HTML/DecodedImageData.h>
-#include <LibWeb/Layout/ImageProvider.h>
-#include <LibWeb/SVG/SVGAnimatedPreserveAspectRatio.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 
 namespace Web::SVG {
 
 class SVGImageElement final
-    : public SVGGraphicsElement
-    , public SVGURIReferenceMixin<SupportsXLinkHref::Yes>
-    , public Layout::ImageProvider {
+    : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGImageElement, SVGGraphicsElement);
 
 public:
@@ -30,23 +26,7 @@ public:
     //         corresponding presentation attributes but other browsers reflect the attribute values instead - see
     //         https://github.com/w3c/svgwg/issues/1153
 
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__x
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(x, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__y
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(y, Vertical, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__width
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(width, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/embedded.html#__svg__SVGImageElement__height
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::number(0));
-
-    GC::Ref<SVGAnimatedPreserveAspectRatio> preserve_aspect_ratio_for_bindings();
-
-    // ^Layout::ImageProvider
-    virtual GC::Ptr<HTML::DecodedImageData> decoded_image_data() const override;
-    virtual SVG::PreserveAspectRatio preserve_aspect_ratio() const override;
+    GC::Ptr<HTML::DecodedImageData> decoded_image_data() const;
 
 protected:
     explicit SVGImageElement(DOM::RustMadePrefix);
@@ -61,12 +41,13 @@ protected:
 private:
     virtual void finalize() override;
 
-    // ^Layout::ImageProvider
-    virtual DOM::Element const* element_showing_image() const override { return this; }
+    GC::Ptr<HTML::SharedResourceRequest> resource_request() const { return static_cast<HTML::SharedResourceRequest*>(const_cast<void*>(m_image_provider_core.resource_request)); }
+    void set_resource_request(GC::Ptr<HTML::SharedResourceRequest> request) { m_image_provider_core.resource_request = request.ptr(); }
+
+    // NB: libweb_rust reads the image the element shows from this, see Rust/src/html/image_provider.rs.
+    DOM::RustFFI::ImageProviderCore m_image_provider_core {};
 
     Optional<URL::URL> m_href;
-
-    GC::Ptr<HTML::SharedResourceRequest> m_resource_request;
     Optional<DOM::DocumentLoadEventDelayer> m_load_event_delayer;
     u64 m_current_fetch_id { 0 };
 
@@ -76,7 +57,6 @@ private:
     };
     Optional<PendingEvent> m_pending_event;
     u64 m_current_event_task_id { 0 };
-    GC::Ptr<SVGAnimatedPreserveAspectRatio> m_preserve_aspect_ratio;
 };
 
 }

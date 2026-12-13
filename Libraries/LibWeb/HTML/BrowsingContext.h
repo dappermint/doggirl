@@ -48,7 +48,7 @@ public:
     HTML::WindowProxy* window_proxy();
     HTML::WindowProxy const* window_proxy() const;
     // NB: The Rust bindings create the exotic object of a new WindowProxy of a wrapper world in the realm of the world
-    //     that asked for it.
+    //     that asked for it, and move it to the realm that its [[Window]] has in the world.
     HTML::WindowProxy* window_proxy_for(Bindings::WrapperWorld&);
     void set_active_window(GC::Ref<HTML::Window>);
 
@@ -94,11 +94,8 @@ private:
     GC::Ref<Page> m_page;
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context
+    // NB: It keeps the WindowProxies of the other wrapper worlds, see WindowProxy::window_proxy_for().
     GC::Ptr<WindowProxy> m_window_proxy;
-    // Non-main WindowProxy identity is weakly cached per WrapperWorld. A live
-    // world realm roots its global-this WindowProxy; otherwise the proxy may be
-    // collected and rematerialized because it carries no observable state.
-    Bindings::WrapperWorldWeakValueCacheMap<Bindings::WrapperWorld, WindowProxy> m_window_proxies;
 
     // https://html.spec.whatwg.org/multipage/browsers.html#active-document
     GC::Ptr<DOM::Document> m_active_document;

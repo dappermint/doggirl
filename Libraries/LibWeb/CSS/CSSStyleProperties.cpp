@@ -18,18 +18,14 @@
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
-#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
@@ -56,7 +52,7 @@ GC::Ref<CSSStyleProperties> CSSStyleProperties::create(RustDeclarationBlock decl
     //     declarations: The declared declarations in the rule, in specified order.
     //     parent CSS rule: The context object.
     //     owner node: Null.
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, move(declarations), OptionalNone {});
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, move(declarations), OptionalNone {});
 }
 
 GC::Ref<CSSStyleProperties> CSSStyleProperties::create_resolved_style(Optional<DOM::AbstractElement> element_reference)
@@ -69,7 +65,7 @@ GC::Ref<CSSStyleProperties> CSSStyleProperties::create_resolved_style(Optional<D
     //     parent CSS rule: Null.
     //     owner node: obj.
     // AD-HOC: Rather than instantiate with a list of decls, they're generated on demand.
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::Yes, Readonly::Yes, RustDeclarationBlock { {}, {} }, move(element_reference));
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::Yes, RustDeclarationBlock { {}, {} }, move(element_reference));
 }
 
 GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM::AbstractElement element_reference)
@@ -82,11 +78,11 @@ GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM:
 
 GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM::AbstractElement element_reference, RustDeclarationBlock declarations)
 {
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, move(declarations), move(element_reference));
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, move(declarations), move(element_reference));
 }
 
-CSSStyleProperties::CSSStyleProperties(Computed computed, Readonly readonly, RustDeclarationBlock declarations, Optional<DOM::AbstractElement> owner_node)
-    : CSSStyleDeclaration(computed, readonly)
+CSSStyleProperties::CSSStyleProperties(Computed computed, RustDeclarationBlock declarations, Optional<DOM::AbstractElement> owner_node)
+    : CSSStyleDeclaration(computed)
     , m_declarations(move(declarations))
     , m_owner_highlight_name(owner_node.has_value() ? owner_node->highlight_name() : Utf16FlyString {})
 {
@@ -95,11 +91,14 @@ CSSStyleProperties::CSSStyleProperties(Computed computed, Readonly readonly, Rus
 
 CSSStyleProperties::~CSSStyleProperties() = default;
 
-extern "C" void web_css_style_properties_create(void* declaration);
+extern "C" void web_css_style_properties_create(void* declaration, Parser::ValueParserFFI::DeclarationBlock const* block);
+extern "C" void web_css_position_try_descriptors_create(void* declaration, Parser::ValueParserFFI::DeclarationBlock const* block);
 
 void CSSStyleProperties::create_owner()
 {
-    web_css_style_properties_create(static_cast<GC::Cell*>(this));
+    // NB: The declarations of a @position-try rule are its CSSPositionTryDescriptors.
+    auto create = parent_rule() && parent_rule()->type() == CSSRule::Type::PositionTry ? web_css_position_try_descriptors_create : web_css_style_properties_create;
+    create(static_cast<GC::Cell*>(this), is_computed() ? nullptr : m_declarations.handle());
 }
 
 size_t CSSStyleProperties::external_memory_size() const
@@ -184,37 +183,25 @@ Vector<Utf16FlyString> const& CSSStyleProperties::computed_custom_property_names
 size_t CSSStyleProperties::length() const
 {
     // The length attribute must return the number of CSS declarations in the declarations.
-    if (is_computed()) {
-        if (!owner_node().has_value())
-            return 0;
-        if (!element_exposes_computed_style(owner_node()->element()))
-            return 0;
-        return number_of_longhand_properties + computed_custom_property_names().size();
-    }
-
-    return properties().size() + custom_properties().size();
+    VERIFY(is_computed());
+    if (!owner_node().has_value())
+        return 0;
+    if (!element_exposes_computed_style(owner_node()->element()))
+        return 0;
+    return number_of_longhand_properties + computed_custom_property_names().size();
 }
 
 Utf16String CSSStyleProperties::item(size_t index) const
 {
     // The item(index) method must return the property name of the CSS declaration at position index.
     // If there is no indexth object in the collection, then the method must return the empty string.
-    auto custom_properties_count = custom_properties().size();
-
     if (index >= length())
         return {};
 
-    if (is_computed()) {
-        if (index >= number_of_longhand_properties)
-            return computed_custom_property_names()[index - number_of_longhand_properties].to_utf16_string();
-        auto property_id = static_cast<PropertyID>(index + to_underlying(first_longhand_property_id));
-        return string_from_property_id(property_id).to_utf16_string();
-    }
-
-    if (index < custom_properties_count)
-        return custom_properties().keys()[index].to_utf16_string();
-
-    return string_from_property_id(properties()[index - custom_properties_count].property_id).to_utf16_string();
+    if (index >= number_of_longhand_properties)
+        return computed_custom_property_names()[index - number_of_longhand_properties].to_utf16_string();
+    auto property_id = static_cast<PropertyID>(index + to_underlying(first_longhand_property_id));
+    return string_from_property_id(property_id).to_utf16_string();
 }
 
 Optional<StyleProperty> CSSStyleProperties::get_property(PropertyID property_id) const
@@ -258,43 +245,18 @@ void CSSStyleProperties::set_computed_properties(OrderedHashMap<PropertyNameAndI
             updated |= m_declarations.set_expanding_shorthands(property.id(), *value, Important::No);
         }
     }
-    if (updated) {
-        update_style_attribute();
-        invalidate_owners();
-    }
+    if (updated)
+        declarations_changed();
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(Utf16FlyString const& property_name, Utf16View value, Utf16View priority)
+WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(PropertyID property_id, Utf16View value, Utf16View priority)
 {
-    // 1. If the computed flag is set, then throw a NoModificationAllowedError exception.
-    if (is_computed())
-        return WebIDL::NoModificationAllowedError::create("Cannot modify properties in result of getComputedStyle()"_utf16);
-
-    // 2. If property is not a custom property, follow these substeps:
-    //    1. Let property be property converted to ASCII lowercase.
-    //    2. If property is not a case-sensitive match for a supported CSS property, then return.
-    // NB: This is handled inside PropertyNameAndID::from_string().
-    auto property = PropertyNameAndID::from_name(property_name);
-    if (!property.has_value())
-        return {};
-
-    if (value.is_empty() && is_readonly())
-        return WebIDL::NoModificationAllowedError::create("Cannot remove property: CSSStyleProperties is read-only."_utf16);
-
-    // NB: The remaining steps are implemented in set_property_internal().
-    return set_property_internal(property.release_value(), value, priority);
-}
-
-// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_internal(PropertyNameAndID const& property, Utf16View value, Utf16View priority)
-{
-    // NB: Steps 1 and 2 only apply to the IDL method that invokes this.
+    VERIFY(!is_computed());
 
     // 3. If value is the empty string, invoke removeProperty() with property as argument and return.
     if (value.is_empty()) {
-        auto removed_value = MUST(remove_property_internal(property));
-        (void)removed_value;
+        (void)MUST(remove_property(property_id));
         return {};
     }
 
@@ -304,8 +266,8 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_internal(PropertyName
 
     // 5. Let component value list be the result of parsing value for property property.
     auto component_value_list = owner_node().has_value()
-        ? parse_css_value(Parser::ParsingParams { owner_node()->element().document() }, value, property.id())
-        : parse_css_value(Parser::ParsingParams {}, value, property.id());
+        ? parse_css_value(Parser::ParsingParams { owner_node()->element().document() }, value, property_id)
+        : parse_css_value(Parser::ParsingParams {}, value, property_id);
 
     // 6. If component value list is null, then return.
     if (!component_value_list)
@@ -314,144 +276,40 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_internal(PropertyName
     prepare_to_update_style_attribute();
 
     // NB: Steps 7 to 9 are implemented in RustDeclarationBlock::set_expanding_shorthands().
-    auto important = !priority.is_empty() ? Important::Yes : Important::No;
-    bool updated = false;
-    if (property.is_custom_property()) {
-        StyleProperty style_property {
-            .important = important,
-            .property_id = property.id(),
-            .value = component_value_list.release_nonnull(),
-        };
-        auto existing_property = custom_property(property.name());
-        if (!existing_property.has_value() || existing_property->important != important || *existing_property->value != *style_property.value) {
-            m_declarations.set_custom(property.name(), style_property);
-            updated = true;
-        }
-    } else {
-        updated = m_declarations.set_expanding_shorthands(property.id(), *component_value_list, important);
-    }
-
     // 10. If updated is true, update style attribute for the CSS declaration block.
-    if (updated) {
-        update_style_attribute();
-
-        // Non-standard: Invalidate style for the owners of our containing sheet, if any.
-        invalidate_owners();
-    }
-
+    if (m_declarations.set_expanding_shorthands(property_id, *component_value_list, !priority.is_empty() ? Important::Yes : Important::No))
+        declarations_changed();
     return {};
-}
-
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(PropertyID property_id, Utf16View css_text, Utf16View priority)
-{
-    VERIFY(!is_computed());
-    return set_property_internal(PropertyNameAndID::from_id(property_id), css_text, priority);
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
 Utf16String CSSStyleProperties::get_property_value(Utf16FlyString const& property_name) const
 {
-    if (auto property = PropertyNameAndID::from_name(property_name); property.has_value()) {
-        if (is_computed() && !property->is_custom_property()) {
-            if (auto serialized = serialized_computed_value_from_stored_handle(property->id()); serialized.has_value())
-                return serialized.release_value();
-        }
-        if (auto style_property = get_property_internal(*property); style_property.has_value())
-            return style_property->value->to_utf16_string(is_computed() ? SerializationMode::ResolvedValue : SerializationMode::Normal);
-    }
+    if (auto property = PropertyNameAndID::from_name(property_name); property.has_value())
+        return get_supported_property_value(*property);
 
     return {};
 }
-// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertypriority
-Utf16String CSSStyleProperties::get_property_priority(Utf16FlyString const& property_name) const
-{
-    // Computed style declarations never have the !important flag set.
-    if (is_computed())
-        return {};
 
-    auto property = PropertyNameAndID::from_name(property_name);
-    if (!property.has_value())
-        return {};
-    if (property->is_custom_property()) {
-        auto maybe_custom_property = custom_property(property_name);
-        if (!maybe_custom_property.has_value())
-            return {};
-        return maybe_custom_property.value().important == Important::Yes ? "important"_utf16 : Utf16String {};
+Utf16String CSSStyleProperties::get_property_value(PropertyID property_id) const
+{
+    return get_supported_property_value(PropertyNameAndID::from_id(property_id));
+}
+
+Utf16String CSSStyleProperties::get_supported_property_value(PropertyNameAndID const& property) const
+{
+    if (is_computed() && !property.is_custom_property()) {
+        if (auto serialized = serialized_computed_value_from_stored_handle(property.id()); serialized.has_value())
+            return serialized.release_value();
     }
-    auto maybe_property = get_property_internal(property.value());
-    if (!maybe_property.has_value())
-        return {};
-    return maybe_property->important == Important::Yes ? "important"_utf16 : Utf16String {};
-}
+    if (auto style_property = get_property_internal(property); style_property.has_value())
+        return style_property->value->to_utf16_string(is_computed() ? SerializationMode::ResolvedValue : SerializationMode::Normal);
 
-bool CSSStyleProperties::has_property(PropertyNameAndID const& property) const
-{
-    return get_property_internal(property).has_value();
+    return {};
 }
-
 bool CSSStyleProperties::has_property(PropertyID property_id) const
 {
-    return has_property(PropertyNameAndID::from_id(property_id));
-}
-
-RefPtr<StyleValue const> CSSStyleProperties::get_property_style_value(PropertyNameAndID const& property) const
-{
-    if (auto style_property = get_property_internal(property); style_property.has_value())
-        return style_property->value;
-    return nullptr;
-}
-
-RefPtr<StyleValue const> CSSStyleProperties::get_property_style_value(PropertyID property_id) const
-{
-    return get_property_style_value(PropertyNameAndID::from_id(property_id));
-}
-
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_style_value(PropertyNameAndID const& property, NonnullRefPtr<StyleValue const> style_value)
-{
-    if (is_computed()) {
-        return WebIDL::NoModificationAllowedError::create("Cannot modify properties in result of getComputedStyle()"_utf16);
-    }
-
-    if (property.is_custom_property()) {
-        prepare_to_update_style_attribute();
-
-        m_declarations.remove_custom(property.name());
-        m_declarations.set_custom(property.name(),
-            StyleProperty {
-                Important::No,
-                PropertyID::Custom,
-                style_value });
-
-        update_style_attribute();
-        invalidate_owners();
-
-        return {};
-    }
-
-    // FIXME: This should have been rejected earlier, but the types a property accepts are too basic for what we need.
-    if (property_is_positional_value_list_shorthand(property.id())
-        && !style_value->is_shorthand()
-        && !style_value->is_unresolved()
-        && !style_value->is_pending_substitution()
-        && !style_value->is_guaranteed_invalid()
-        && !style_value->is_css_wide_keyword()) {
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::formatted("Setting {} to '{}' is not allowed.", property.name(), style_value->to_string(SerializationMode::Normal)) };
-    }
-
-    if (first_is_one_of(property.id(), PropertyID::BackdropFilter, PropertyID::Filter)
-        && style_value->is_value_list()
-        && !is_filter_style_value_list(*style_value)) {
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::formatted("Setting {} to '{}' is not allowed.", property.name(), style_value->to_string(SerializationMode::Normal)) };
-    }
-
-    prepare_to_update_style_attribute();
-
-    m_declarations.append_expanding_shorthands(property.id(), style_value, Important::No);
-
-    update_style_attribute();
-    invalidate_owners();
-
-    return {};
+    return get_property_internal(PropertyNameAndID::from_id(property_id)).has_value();
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
@@ -483,9 +341,19 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
                 if (!declaration.has_value())
                     return {};
 
+                // INTEROP: The resolved value of text-decoration-color is a used color, but the text-decoration shorthand
+                //          leaves out a computed currentcolor, the initial value, like other engines do.
+                auto value = declaration->value;
+                if (is_computed() && property.id() == PropertyID::TextDecoration && longhand_property_id == PropertyID::TextDecorationColor) {
+                    if (auto style = owner_node()->computed_style()) {
+                        if (auto computed_value = style->computed_style_value(PropertyID::TextDecorationColor); computed_value && computed_value->to_keyword() == Keyword::Currentcolor)
+                            value = computed_value.release_nonnull();
+                    }
+                }
+
                 // 3. Append the declaration to list.
-                longhand_values.append(declaration->value->rust_style_value_data());
-                list.append(declaration->value);
+                longhand_values.append(value->rust_style_value_data());
+                list.append(value);
 
                 if (last_important_flag.has_value() && declaration->important != *last_important_flag)
                     return {};
@@ -703,7 +571,7 @@ static bool property_needs_layout_for_resolved_value(DOM::AbstractElement abstra
 
     case PropertyID::Transform: {
         auto const* transform = static_cast<ComputedValues::TransformValues const*>(style.style_group_payload(StyleGroupIndex::TransformValues));
-        return transform && transform->has_transformations();
+        return transform && transform->transformations.pointer;
     }
 
     case PropertyID::TransformOrigin:
@@ -806,7 +674,7 @@ static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_pr
         style_or_inheritance_ancestor_depends_on_size_container_query = ancestor->element().style_depends_on_size_container_query();
     }
     bool const needs_layout_for_container_queries = style_or_inheritance_ancestor_depends_on_size_container_query
-        && !abstract_element.document().layout_is_up_to_date();
+        && (!abstract_element.document().layout_is_up_to_date() || abstract_element.document().has_style_work(read));
     if (needs_layout_for_container_queries) {
         abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
         layout_node = abstract_element.layout_node(read);
@@ -1174,54 +1042,20 @@ RefPtr<StyleValue const> CSSStyleProperties::style_value_for_computed_property(L
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
-WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property(Utf16FlyString const& property_name)
+WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property(PropertyID property_id)
 {
-    // 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
-    if (is_readonly())
-        return WebIDL::NoModificationAllowedError::create("Cannot remove property: CSSStyleProperties is read-only."_utf16);
+    // 3. Let value be the return value of invoking getPropertyValue() with property as argument.
+    auto value = get_property_value(property_id);
 
-    return remove_property_internal(PropertyNameAndID::from_name(property_name));
-}
+    prepare_to_update_style_attribute();
 
-// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
-WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property_internal(Optional<PropertyNameAndID> const& property)
-{
-    VERIFY(!is_readonly());
-
-    // 2. If property is not a custom property, let property be property converted to ASCII lowercase.
-    // NB: Already done by creating a PropertyNameAndID.
-
-    // NB: The spec doesn't reject invalid property names, it just lets them pass through.
-    //     Attempting to remove a non-existent property is a no-op, so we can just skip over this section.
-    Utf16String value;
-    if (property.has_value()) {
-        // 3. Let value be the return value of invoking getPropertyValue() with property as argument.
-        // FIXME: Add an overload that takes PropertyNameAndID?
-        value = get_property_value(property->name());
-
-        prepare_to_update_style_attribute();
-
-        // NB: Steps 4 to 6 are implemented in RustDeclarationBlock::remove_expanding_shorthands().
-        auto removed = property->is_custom_property()
-            ? m_declarations.remove_custom(property->name())
-            : m_declarations.remove_expanding_shorthands(property->id());
-
-        // 7. If removed is true, Update style attribute for the CSS declaration block.
-        if (removed) {
-            update_style_attribute();
-
-            // Non-standard: Invalidate style for the owners of our containing sheet, if any.
-            invalidate_owners();
-        }
-    }
+    // NB: Steps 4 to 6 are implemented in RustDeclarationBlock::remove_expanding_shorthands().
+    // 7. If removed is true, Update style attribute for the CSS declaration block.
+    if (m_declarations.remove_expanding_shorthands(property_id))
+        declarations_changed();
 
     // 8. Return value.
     return value;
-}
-
-WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property(PropertyID property_name)
-{
-    return remove_property_internal(PropertyNameAndID::from_id(property_name));
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyleproperties-cssfloat
@@ -1231,27 +1065,12 @@ Utf16String CSSStyleProperties::serialized() const
     return Utf16String::adopt_raw(Parser::ValueParserFFI::rust_declaration_block_serialize(m_declarations.handle()));
 }
 
-// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_css_text(Utf16View css_text)
+void CSSStyleProperties::declarations_changed()
 {
-    // 1. If the readonly flag is set, then throw a NoModificationAllowedError exception.
-    if (is_readonly()) {
-        return WebIDL::NoModificationAllowedError::create("Cannot modify properties: CSSStyleProperties is read-only."_utf16);
-    }
-
-    prepare_to_update_style_attribute();
-
-    // 2. Empty the declarations.
-    // 3. Parse the given value and, if the return value is not the empty list, insert the items in the list into the declarations, in specified order.
-    set_declarations_from_text(css_text);
-
-    // 4. Update style attribute for the CSS declaration block.
     update_style_attribute();
 
     // Non-standard: Invalidate style for the owners of our containing sheet, if any.
     invalidate_owners();
-
-    return {};
 }
 
 void CSSStyleProperties::invalidate_owners()
@@ -1269,6 +1088,11 @@ void CSSStyleProperties::invalidate_owners()
             sheet->invalidate_owners();
             if (rule->type() == CSSRule::Type::FontFace)
                 sheet->synchronize_fonts_after_rule_change();
+
+            // NB: The position options of boxes are made from the @position-try rules a scope publishes as it builds
+            //     its rule cache, and a change to a rule's declarations leaves no other style work that would build it.
+            if (rule->type() == CSSRule::Type::PositionTry)
+                sheet->for_each_owning_style_scope([](StyleScope& style_scope) { style_scope.build_rule_cache_if_needed(); });
         }
     }
 }

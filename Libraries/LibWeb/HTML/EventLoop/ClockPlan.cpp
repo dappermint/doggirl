@@ -32,15 +32,15 @@ namespace Web::HTML {
 // the layout tree's shape or what the main thread observes of an element's box.
 static bool animates_what_a_tick_cannot(Animations::EffectRef const& effect)
 {
-    auto const& keyframe_set = effect.keyframe_set();
-    return keyframe_set && keyframe_set.facts().animates_what_a_tick_cannot;
+    auto const* keyframe_set = effect.keyframe_set();
+    return keyframe_set && Animations::RustFFI::animations_keyframe_set_facts(keyframe_set).animates_what_a_tick_cannot;
 }
 
 // Whether the keyframes of `effect` animate a property that the children of its target inherit.
 static bool animates_an_inherited_property(Animations::EffectRef const& effect)
 {
-    auto const& keyframe_set = effect.keyframe_set();
-    return keyframe_set && keyframe_set.facts().animates_an_inherited_property;
+    auto const* keyframe_set = effect.keyframe_set();
+    return keyframe_set && Animations::RustFFI::animations_keyframe_set_facts(keyframe_set).animates_an_inherited_property;
 }
 
 // Whether no box shows anything of the animation of `effect` on `target`: the target has no box, as under
@@ -103,9 +103,9 @@ static Layout::RustFFI::FfiPageCursor ffi_page_cursor(PageCursor& cursor)
         .cursor = &cursor,
         .retain = [](void const* cursor) { static_cast<PageCursor const*>(cursor)->ref(); },
         .release = [](void const* cursor) { static_cast<PageCursor const*>(cursor)->unref(); },
-        .request = [](void const* cursor, u8 css_cursor) {
+        .request = [](void const* cursor, Layout::RustFFI::StandardCursor standard_cursor) {
             auto& page_cursor = const_cast<PageCursor&>(*static_cast<PageCursor const*>(cursor));
-            page_cursor.request(css_to_gfx_cursor(static_cast<CSS::CursorPredefined>(css_cursor))); },
+            page_cursor.request(static_cast<Gfx::StandardCursor>(standard_cursor)); },
     };
 }
 

@@ -14,7 +14,7 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
 use crate::runtime::generator_object::GeneratorState;
-use crate::runtime::iterator::{create_iterator_result_object, iterator_close_all};
+use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::iterator_helper::{ITERATOR_HELPER_BRAND, IteratorHelper};
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
@@ -41,7 +41,7 @@ const DISPLAY_NAME: &str = "IteratorHelper";
 impl IteratorHelperPrototype {
     // 27.1.2.1 The %IteratorHelperPrototype% Object, https://tc39.es/ecma262/#sec-%iteratorhelperprototype%-object
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<IteratorHelperPrototype> {
-        realm.create_object(vm, |_| IteratorHelperPrototype {
+        realm.create_prototype_object(vm, |_| IteratorHelperPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -113,12 +113,7 @@ impl IteratorHelperPrototype {
             // b. NOTE: Once a generator enters the completed state it never leaves it and its associated execution context is never resumed. Any execution state associated with O can be discarded at this point.
 
             // c. Perform ? IteratorCloseAll(O.[[UnderlyingIterators]], NormalCompletion(UNUSED)).
-            iterator_close_all(
-                vm,
-                &iterator.underlying_iterators(vm),
-                Completion::normal(Value::UNDEFINED),
-            )
-            .into_throw_completion_or()?;
+            iterator.close_underlying_iterators(vm, Completion::normal(Value::UNDEFINED))?;
 
             // d. Return CreateIterResultObject(undefined, true).
             return Ok(iterator_result_object(vm, Value::UNDEFINED, true));

@@ -62,32 +62,25 @@ public:
 
     GC::Ref<Range> clone_range() const;
 
-    GC::Ref<Node> common_ancestor_container() const;
-
     bool intersects_node(GC::Ref<Node>) const;
     WebIDL::ExceptionOr<bool> is_point_in_range(GC::Ref<Node>, WebIDL::UnsignedLong offset) const;
-    WebIDL::ExceptionOr<WebIDL::Short> compare_point(GC::Ref<Node>, WebIDL::UnsignedLong offset) const;
-
-    WebIDL::ExceptionOr<void> delete_contents();
 
     Utf16String to_string() const;
 
     void update_owner_document(Badge<Document>) { update_owner_document(); }
 
-    GC::Ref<Geometry::DOMRectList> get_client_rects();
-    GC::Ref<Geometry::DOMRect> get_bounding_client_rect();
-
     // The rectangles of getClientRects() and getBoundingClientRect().
-    Vector<Gfx::DoubleRect> client_rects();
-    Gfx::DoubleRect bounding_client_rect();
 
     bool contains_node(GC::Ref<Node>) const;
 
     // NB: Only the hooks of Selection/Selection.cpp call this.
     void set_associated_selection(GC::Ptr<Selection::Selection>);
 
-    WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> create_contextual_fragment(TrustedTypes::TrustedHTMLOrString const&);
-    WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> create_contextual_fragment(StringView fragment, HTML::ParserScriptingMode = HTML::ParserScriptingMode::Fragment);
+    // NB: For WebContent, which cannot call into Rust directly.
+    Gfx::DoubleRect bounding_client_rect();
+
+    // NB: Null if the steps threw.
+    GC::Ptr<DocumentFragment> create_contextual_fragment(Utf16String const& fragment, HTML::ParserScriptingMode = HTML::ParserScriptingMode::Fragment);
 
     template<typename Callback>
     void for_each_contained(Callback callback) const

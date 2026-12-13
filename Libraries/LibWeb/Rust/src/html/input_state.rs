@@ -14,7 +14,7 @@
 
 use crate::dom::clone::CloneError;
 use crate::dom::clone::Cloning;
-use crate::dom::element::Element;
+use crate::dom::element::{Element, as_element};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
@@ -36,10 +36,13 @@ use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
 use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
+use crate::html::date_time_fields;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_owner::form_owner;
 use crate::html::input;
 use crate::html::input::InputException;
+use crate::html::input_interaction;
+use crate::html::input_interaction::UserInputValue;
 use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
@@ -258,22 +261,10 @@ pub(crate) fn facts(type_state: u8) -> u32 {
     ladybird_input_type_facts[usize::from(type_state)]
 }
 
-/// `input` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, input: NodeRef) -> Element<'a> {
-    input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element")
-}
-
-fn empty_string() -> ak::Utf16String {
-    ak::Utf16String::from_ascii(b"")
-}
-
 /// The value of the value content attribute of `input` in no namespace, or the empty string where it has none.
 fn value_attribute(main_thread: &MainThread<'_>, input: NodeRef) -> ak::Utf16String {
     attribute_in_no_namespace(as_element(main_thread, input), "value")
-        .map_or_else(empty_string, StringField::to_utf16_string)
+        .map_or_else(ak::Utf16String::default, StringField::to_utf16_string)
 }
 
 /// The value of the value content attribute of `input` in no namespace, or the empty string where it has none, as
@@ -292,7 +283,7 @@ fn value_and_checked_attributes(main_thread: &MainThread<'_>, input: NodeRef) ->
         }
     }
     (
-        value.map_or_else(empty_string, StringField::to_utf16_string),
+        value.map_or_else(ak::Utf16String::default, StringField::to_utf16_string),
         has_checked_attribute,
     )
 }
@@ -311,7 +302,7 @@ pub(crate) fn value(main_thread: &mut MainThread<'_>, input: NodeRef) -> ak::Utf
     if facts & INPUT_FACT_VALUE_MODE_FILENAME != 0 {
         // On getting, return the string "C:\fakepath\" followed by the name of the first file in the list of selected
         // files, if any, or the empty string if the list is empty.
-        return hooks::input_string(main_thread, input, InputString::Filename, empty_string());
+        return hooks::input_string(main_thread, input, InputString::Filename, ak::Utf16String::default());
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value-default
@@ -401,14 +392,14 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
     // If the user agent provides a user interface for selecting a number, then the value must be set to the best
     // representation of the number representing the user's selection as a floating-point number.
     let core = text_control_core(&input);
-    let old_value = core.replace_value(empty_string());
+    let old_value = core.replace_value(ak::Utf16String::default());
     let type_state = type_state(input);
     let new_value = if type_state == INPUT_TYPE_STATE_NUMBER {
         match parse_floating_point_number(&value.to_utf16()) {
             Some(parsed) if parsed.is_finite() => {
                 ak::Utf16String::from_ascii(input::convert_number_to_string(type_state, parsed).as_bytes())
             }
-            _ => empty_string(),
+            _ => ak::Utf16String::default(),
         }
     } else {
         sanitize_value(main_thread, input, value)
@@ -454,6 +445,14 @@ pub(crate) fn set_value(
         // NB: C++ moves the cursor as it shows the new value.
         let changed = core.value() != old_value;
         drop(old_value);
+        if !changed && date_time_fields::has_fields(input) {
+            // NB: Setting the value replaces what the user typed into the date and time fields, even when the value
+            //     stays the same, as it does for fields that do not yet make a value.
+            date_time_fields::forget_shown_value(input);
+            hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
+            hooks::invalidate_style_after_validity_change(main_thread, input);
+            return Ok(());
+        }
         hooks::input_step(main_thread, input, InputStep::ShowValueSetByScript, changed);
         return Ok(());
     }
@@ -599,17 +598,22 @@ fn reset_algorithm_of(main_thread: &mut MainThread<'_>, input: NodeRef, reset_in
     let sanitized_value = sanitize_value(main_thread, input, core.value());
     core.replace_value(sanitized_value);
 
+    let changed = core.value() != old_value;
+    if !without_user_interface {
+        // NB: Resetting the value also forgets what the user typed into the date and time fields.
+        date_time_fields::forget_shown_value(input);
+        hooks::input_step(main_thread, input, InputStep::ShowResetValue, changed);
+    } else if changed {
+        relevant_value_was_changed(main_thread, input);
+    }
+
     // AD-HOC: Resetting may change the value and the user validity, affecting which validity pseudo-classes match.
+    // NB: This follows showing the value, as the date and time fields that it refreshes decide whether the element
+    //     suffers from bad input.
     // OPTIMIZATION: Only a connected element records a state for the style engine, so the invalidation does nothing
     //               for an element that is not connected and has no form owner, such as one the parser just made.
     if input.is_connected() || form_owner(input).is_some() {
         hooks::invalidate_style_after_validity_change(main_thread, input);
-    }
-    let changed = core.value() != old_value;
-    if !without_user_interface {
-        hooks::input_step(main_thread, input, InputStep::ShowResetValue, changed);
-    } else if changed {
-        relevant_value_was_changed(main_thread, input);
     }
 }
 
@@ -622,7 +626,7 @@ pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, input: NodeRef) 
     core.set(TEXT_CONTROL_DIRTY_VALUE, false);
 
     // set the value of the element to an empty string,
-    let old_value = core.replace_value(empty_string());
+    let old_value = core.replace_value(ak::Utf16String::default());
 
     // set the checkedness of the element to true if the element has a checked content attribute and false if it does
     // not,
@@ -637,9 +641,11 @@ pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, input: NodeRef) 
 
     // Unlike their associated reset algorithms, changes made to form controls as part of these algorithms do count as
     // changes caused by the user (and thus, e.g. do cause input events to fire).
-    hooks::input_step(main_thread, input, InputStep::UserInteractionDidChangeValue, false);
+    input_interaction::user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
 
     let changed = core.value() != old_value;
+    // NB: Clearing the value also forgets what the user typed into the date and time fields.
+    date_time_fields::forget_shown_value(input);
     hooks::input_step(main_thread, input, InputStep::ShowResetValue, changed);
 }
 
@@ -703,7 +709,7 @@ pub(crate) fn non_negative_attribute(element: Element<'_>, name: &str) -> i64 {
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#mutability
-fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u32) -> bool {
+pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u32) -> bool {
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element:concept-fe-mutable-3
     // An input element that is not disabled is mutable.
     // https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute:concept-fe-mutable
@@ -792,9 +798,7 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_value(input: &NodeCell) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     value(&mut main_thread, input).into_raw()
 }
 
@@ -808,9 +812,7 @@ pub unsafe extern "C" fn rust_html_input_value(input: &NodeCell) -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_set_value(input: &NodeCell, value: usize) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: The caller passes one reference to the string.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     set_value(&mut main_thread, input, value).is_ok()
@@ -825,9 +827,7 @@ pub unsafe extern "C" fn rust_html_input_set_value(input: &NodeCell, value: usiz
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_value_sanitization_algorithm(input: &NodeCell, value: usize) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: The caller passes one reference to the string.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     sanitize_value(&mut main_thread, input, value).into_raw()

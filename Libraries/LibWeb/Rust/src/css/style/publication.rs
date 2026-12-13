@@ -123,7 +123,7 @@ impl RetainedState {
     ) -> Option<DeclarationScope> {
         self.computed_group_sets
             .holds_an_installed_record(computed::ComputedStyleTarget::new(node, pseudo_kind))
-            .then(|| record.rare().animation_name_scope)
+            .then(|| record.rare().declaration_scopes.animation_name())
     }
 
     /// Whether the host owes an element the engine settled the animation plan its record decides,
@@ -168,7 +168,9 @@ impl RetainedState {
             existing_animations,
             |name| {
                 self.animation_keyframes()
-                    .resolve(declaration_scope, element_tree_scope, name)
+                    .resolve(declaration_scope, element_tree_scope, name, |scope, layer| {
+                        self.rules.layer_index(scope, layer)
+                    })
             },
             &mut plan,
         );
@@ -354,6 +356,18 @@ impl RetainedState {
     #[must_use]
     pub(crate) fn holds_no_records_affecting_generated_content(&self) -> bool {
         self.computed_group_sets.holds_no_records_affecting_generated_content()
+    }
+
+    /// Whether no record that an element or a box holds opens or closes quotes in `content`.
+    #[must_use]
+    pub(crate) fn holds_no_records_opening_or_closing_quotes(&self) -> bool {
+        self.computed_group_sets.holds_no_records_opening_or_closing_quotes()
+    }
+
+    /// Whether no node holds any pseudo-element record.
+    #[must_use]
+    pub(crate) fn has_no_pseudo_rows_anywhere(&self) -> bool {
+        self.computed_group_sets.has_no_pseudo_rows_anywhere()
     }
 
     /// What the node and its descendants, those in the shadow trees below it among them, do to the two pieces of

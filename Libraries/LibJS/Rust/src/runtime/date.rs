@@ -7,7 +7,7 @@
 //! Date objects and the time value math of the spec.
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,8 +36,8 @@ use crate::runtime::temporal::iso8601::{SubMinutePrecision, TimeZoneOffset, pars
 use crate::runtime::temporal::time_zone::parse_time_zone_identifier;
 use crate::runtime::value_conversions::to_integer_or_infinity;
 use crate::unicode::time_zone::{
-    self as unicode_time_zone, IncludeGivenTime, TimeZoneOffset as UnicodeTimeZoneOffset, TimeZoneTime,
-    TimeZoneTransitionOptions, TransitionDirection, TransitionRule, UnixDateTime,
+    self as unicode_time_zone, TimeZoneOffset as UnicodeTimeZoneOffset, TimeZoneOffsetPeriod, TimeZoneTime,
+    UnixDateTime,
 };
 use crate::utf16::Utf16View;
 
@@ -528,7 +528,7 @@ pub fn get_named_time_zone_offset_milliseconds(
     time_zone_identifier: Utf16View<'_>,
     epoch_milliseconds: f64,
 ) -> UnicodeTimeZoneOffset {
-    let seconds = epoch_milliseconds / 1000.0;
+    let seconds = (epoch_milliseconds / 1000.0).floor();
     let time = UnixDateTime::from_seconds_since_epoch(clip_double_to_sane_time(seconds));
 
     unicode_time_zone::time_zone_offset(time_zone_identifier, time, TimeZoneTime::Utc).expect("offset.has_value()")
@@ -579,21 +579,72 @@ pub fn clear_system_time_zone_cache() {
     SYSTEM_TIME_ZONE_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Conservative UTC epoch second bounds for cached transition intervals (wider than ECMAScript's valid time range
-/// `±8.64e12 s`, well inside exact `f64` millisecond range).
-const TIME_ZONE_CACHE_MIN_SEC: i64 = -9_000_000_000_000;
-const TIME_ZONE_CACHE_MAX_SEC: i64 = 9_000_000_000_000;
-/// 48-hour safety margin from transition boundaries before answering `UTC(local_time)` from a UTC offset interval.
-const TIME_ZONE_LOCAL_MARGIN_SEC: i64 = 172_800;
-const TIME_ZONE_INTERVAL_CACHE_CAPACITY: usize = 64;
-
-#[derive(Clone, Copy)]
-struct TimeZoneInterval {
-    /// Inclusive UTC start second strictly after the preceding UTC-offset transition.
-    start_sec: i64,
-    /// Exclusive UTC end second strictly before the following UTC-offset transition.
-    end_sec: i64,
+/// A time in which a named time zone keeps one UTC offset, as the UTC times in it and as the local times that are in it
+/// and in no other period. All times are in milliseconds since the epoch.
+struct OffsetPeriod {
+    utc_times: Range<i64>,
+    local_times: Range<i64>,
     offset_nanoseconds: i64,
+}
+
+impl From<TimeZoneOffsetPeriod> for OffsetPeriod {
+    fn from(period: TimeZoneOffsetPeriod) -> Self {
+        let offset = period.offset_nanoseconds / 1_000_000;
+        let previous_offset = period.previous_offset_nanoseconds / 1_000_000;
+
+        // Where the offset changes, some local times are in both periods (the clocks went back) or in neither (the
+        // clocks went forward). UTC ( t ) gives all of them the offset before the change, so they are not in the
+        // period that the change starts. The local times that a change skips are in no period.
+        let local_start = period.start_milliseconds.saturating_add(offset.max(previous_offset));
+        let local_end = period.end_milliseconds.saturating_add(offset);
+
+        Self {
+            utc_times: period.start_milliseconds..period.end_milliseconds,
+            local_times: local_start..local_end,
+            offset_nanoseconds: period.offset_nanoseconds,
+        }
+    }
+}
+
+/// The offset periods of the system time zone that LocalTime and UTC have asked for.
+///
+/// OPTIMIZATION: A named time zone keeps one UTC offset for months at a time, so most offset lookups find their answer
+///               here instead of in the time zone database.
+#[derive(Default)]
+struct OffsetPeriods {
+    /// In time order.
+    periods: Vec<OffsetPeriod>,
+    /// Where the last lookup found its period, which is where most lookups find theirs.
+    latest: usize,
+}
+
+impl OffsetPeriods {
+    /// More than the periods that a time zone has had until now, so that only code that goes through the years of the
+    /// far future can fill the cache.
+    const CAPACITY: usize = 512;
+
+    /// The UTC offset in nanoseconds of the period whose `times` contain `time`.
+    fn find(&mut self, time: i64, times: impl Fn(&OffsetPeriod) -> &Range<i64>) -> Option<i64> {
+        let period_at = |index: usize| self.periods.get(index).filter(|period| times(period).contains(&time));
+        if let Some(period) = period_at(self.latest) {
+            return Some(period.offset_nanoseconds);
+        }
+        self.latest = self
+            .periods
+            .partition_point(|period| times(period).start <= time)
+            .checked_sub(1)?;
+        Some(period_at(self.latest)?.offset_nanoseconds)
+    }
+
+    fn insert(&mut self, period: OffsetPeriod) {
+        if self.periods.len() == Self::CAPACITY {
+            self.periods.clear();
+        }
+        self.latest = self
+            .periods
+            .partition_point(|other| other.utc_times.start < period.utc_times.start);
+        self.periods.insert(self.latest, period);
+    }
 }
 
 /// What LocalTime and UTC need to know about the system time zone, kept per thread so that they take neither the lock
@@ -602,135 +653,47 @@ struct SystemTimeZone {
     generation: u64,
     identifier: Utf16String,
     offset_minutes: Option<i64>,
-    /// Sorted cache of disjoint UTC transition-free offset intervals for `identifier`, with `last_index` caching
-    /// the most recently matched slot for O(1) hits on sequential dates.
-    intervals: [TimeZoneInterval; TIME_ZONE_INTERVAL_CACHE_CAPACITY],
-    interval_count: usize,
-    last_index: usize,
+    offset_periods: OffsetPeriods,
 }
 
 impl SystemTimeZone {
-    fn lookup_utc_offset(&mut self, seconds: i64) -> Option<i64> {
-        if self.interval_count == 0 {
-            return None;
-        }
-        let last = self.intervals[self.last_index];
-        if seconds >= last.start_sec && seconds < last.end_sec {
-            return Some(last.offset_nanoseconds);
-        }
-        let pos = self.intervals[..self.interval_count].partition_point(|entry| entry.start_sec <= seconds);
-        if pos > 0 {
-            let idx = pos - 1;
-            let entry = self.intervals[idx];
-            if seconds < entry.end_sec {
-                self.last_index = idx;
-                return Some(entry.offset_nanoseconds);
-            }
-        }
-        None
+    /// The UTC offset in nanoseconds of a named system time zone at a UTC time in milliseconds since the epoch.
+    fn offset_nanoseconds_at_utc_time(&mut self, time: i64) -> i64 {
+        self.offset_periods
+            .find(time, |period| &period.utc_times)
+            .unwrap_or_else(|| self.look_up_offset_period(time))
     }
 
-    fn lookup_local_offset(&mut self, local_seconds: i64) -> Option<i64> {
-        if self.interval_count == 0 {
-            return None;
+    /// The UTC offset in nanoseconds of a named system time zone at a local time in milliseconds since the epoch. A
+    /// local time that the time zone skips or repeats has the offset before the transition.
+    fn offset_nanoseconds_at_local_time(&mut self, time: i64) -> Option<i64> {
+        if let Some(offset_nanoseconds) = self.offset_periods.find(time, |period| &period.local_times) {
+            return Some(offset_nanoseconds);
         }
-        let matches_local = |entry: TimeZoneInterval| -> bool {
-            let candidate_utc_sec = local_seconds.saturating_sub(entry.offset_nanoseconds / 1_000_000_000);
-            let safe_start = entry.start_sec.saturating_add(TIME_ZONE_LOCAL_MARGIN_SEC);
-            let safe_end = entry.end_sec.saturating_sub(TIME_ZONE_LOCAL_MARGIN_SEC);
-            candidate_utc_sec >= safe_start && candidate_utc_sec < safe_end
-        };
-        let last = self.intervals[self.last_index];
-        if matches_local(last) {
-            return Some(last.offset_nanoseconds);
-        }
-        let pos = self.intervals[..self.interval_count]
-            .partition_point(|entry| entry.start_sec.saturating_add(entry.offset_nanoseconds / 1_000_000_000) <= local_seconds);
-        if pos > 0 {
-            let idx = pos - 1;
-            let entry = self.intervals[idx];
-            if matches_local(entry) {
-                self.last_index = idx;
-                return Some(entry.offset_nanoseconds);
-            }
-        }
-        if pos < self.interval_count {
-            let entry = self.intervals[pos];
-            if matches_local(entry) {
-                self.last_index = pos;
-                return Some(entry.offset_nanoseconds);
-            }
-        }
-        None
+
+        let offset_nanoseconds = unicode_time_zone::time_zone_offset(
+            Utf16View::of_string(&self.identifier),
+            UnixDateTime::from_milliseconds_since_epoch(time),
+            TimeZoneTime::Local,
+        )?
+        .offset_nanoseconds;
+
+        // Remember the period of the UTC time that this local time is.
+        self.offset_nanoseconds_at_utc_time(time - offset_nanoseconds / 1_000_000);
+        Some(offset_nanoseconds)
     }
 
-    fn insert_interval(&mut self, entry: TimeZoneInterval) {
-        let pos = self.intervals[..self.interval_count].partition_point(|existing| existing.start_sec < entry.start_sec);
-        if pos < self.interval_count && self.intervals[pos].start_sec == entry.start_sec {
-            self.intervals[pos] = entry;
-            self.last_index = pos;
-            return;
-        }
-        if self.interval_count < TIME_ZONE_INTERVAL_CACHE_CAPACITY {
-            self.intervals.copy_within(pos..self.interval_count, pos + 1);
-            self.intervals[pos] = entry;
-            self.interval_count += 1;
-            self.last_index = pos;
-        } else if pos <= TIME_ZONE_INTERVAL_CACHE_CAPACITY / 2 {
-            // Evict the newest entry so the active historical window remains intact.
-            self.intervals
-                .copy_within(pos..TIME_ZONE_INTERVAL_CACHE_CAPACITY - 1, pos + 1);
-            self.intervals[pos] = entry;
-            self.last_index = pos;
-        } else {
-            // Evict the oldest entry at index 0.
-            let target = pos - 1;
-            if target > 0 {
-                self.intervals.copy_within(1..pos, 0);
-            }
-            self.intervals[target] = entry;
-            self.last_index = target;
-        }
-    }
-
-    fn cache_interval_for_utc(&mut self, seconds: i64, offset_nanoseconds: i64) {
-        if !(TIME_ZONE_CACHE_MIN_SEC..TIME_ZONE_CACHE_MAX_SEC).contains(&seconds) {
-            return;
-        }
-        let view = Utf16View::of_string(&self.identifier);
-        let query_time = UnixDateTime::from_seconds_since_epoch(seconds);
-        let prev_ms = unicode_time_zone::get_time_zone_transition(
-            view,
-            query_time,
-            TimeZoneTransitionOptions {
-                direction: TransitionDirection::Previous,
-                include_given_time: IncludeGivenTime::Yes,
-                transition_rule: TransitionRule::TransitionWhereUTCOffsetChanges,
-            },
-        );
-        let next_ms = unicode_time_zone::get_time_zone_transition(
-            view,
-            query_time,
-            TimeZoneTransitionOptions {
-                direction: TransitionDirection::Next,
-                include_given_time: IncludeGivenTime::No,
-                transition_rule: TransitionRule::TransitionWhereUTCOffsetChanges,
-            },
-        );
-        let start_sec = prev_ms
-            .map_or(TIME_ZONE_CACHE_MIN_SEC, |ms| ms.div_euclid(1_000).saturating_add(1))
-            .max(TIME_ZONE_CACHE_MIN_SEC);
-        let end_sec = next_ms
-            .map_or(TIME_ZONE_CACHE_MAX_SEC, |ms| ms.div_euclid(1_000))
-            .min(TIME_ZONE_CACHE_MAX_SEC);
-        if seconds < start_sec || seconds >= end_sec {
-            return;
-        }
-        self.insert_interval(TimeZoneInterval {
-            start_sec,
-            end_sec,
-            offset_nanoseconds,
-        });
+    /// Asks the time zone database for the offset period of a UTC time, remembers it, and returns its UTC offset in
+    /// nanoseconds.
+    #[cold]
+    fn look_up_offset_period(&mut self, time: i64) -> i64 {
+        let period = unicode_time_zone::time_zone_offset_period(
+            Utf16View::of_string(&self.identifier),
+            UnixDateTime::from_milliseconds_since_epoch(time),
+        )
+        .expect("offset.has_value()");
+        self.offset_periods.insert(period.into());
+        period.offset_nanoseconds
     }
 }
 
@@ -754,13 +717,7 @@ fn with_system_time_zone<R>(callback: impl FnOnce(&mut SystemTimeZone) -> R) -> 
                 generation,
                 identifier,
                 offset_minutes,
-                intervals: [TimeZoneInterval {
-                    start_sec: 0,
-                    end_sec: 0,
-                    offset_nanoseconds: 0,
-                }; TIME_ZONE_INTERVAL_CACHE_CAPACITY],
-                interval_count: 0,
-                last_index: 0,
+                offset_periods: OffsetPeriods::default(),
             });
         }
         callback(system_time_zone.as_mut().expect("the system time zone was just cached"))
@@ -783,15 +740,7 @@ pub fn local_time(time: f64) -> f64 {
 
         // 4. Else,
         //     a. Let offsetNs be GetNamedTimeZoneOffsetNanoseconds(systemTimeZoneIdentifier, ℤ(ℝ(t) × 10^6)).
-        // OPTIMIZATION: Cache transition-free UTC offset intervals so repeated Date lookups across days and years
-        //               skip ICU time zone queries completely.
-        let seconds = clip_double_to_sane_time(time / 1000.0);
-        if let Some(cached_offset_nanoseconds) = system_time_zone.lookup_utc_offset(seconds) {
-            return cached_offset_nanoseconds as f64;
-        }
-        let offset = get_named_time_zone_offset_milliseconds(Utf16View::of_string(&system_time_zone.identifier), time);
-        system_time_zone.cache_interval_for_utc(seconds, offset.offset_nanoseconds);
-        offset.offset_nanoseconds as f64
+        system_time_zone.offset_nanoseconds_at_utc_time(time as i64) as f64
     });
 
     // 5. Let offsetMs be truncate(offsetNs / 10^6).
@@ -816,7 +765,7 @@ pub fn utc_time(time: f64) -> f64 {
     // 2. Let systemTimeZoneIdentifier be SystemTimeZoneIdentifier().
     // 3. Let parseResult be ! ParseTimeZoneIdentifier(systemTimeZoneIdentifier).
     // NB: Both come from the per-thread system time zone cache.
-    let Some(offset_nanoseconds) = with_system_time_zone(|system_time_zone| {
+    let offset_nanoseconds = with_system_time_zone(|system_time_zone| {
         // 4. If parseResult.[[OffsetMinutes]] is not EMPTY, then
         if let Some(offset_minutes) = system_time_zone.offset_minutes {
             // a. Let offsetNs be parseResult.[[OffsetMinutes]] × (60 × 10**9).
@@ -824,33 +773,11 @@ pub fn utc_time(time: f64) -> f64 {
         }
 
         // 5. Else,
-        let local_ms = time as i64;
-        let local_sec = local_ms.div_euclid(1_000);
-        if let Some(cached_offset_nanoseconds) = system_time_zone.lookup_local_offset(local_sec) {
-            return Some(cached_offset_nanoseconds as f64);
-        }
-
         // Steps 5.a-f use the offset before the transition for both skipped and repeated local times.
-        let local_time = UnixDateTime::from_milliseconds_since_epoch(local_ms);
-        let offset = unicode_time_zone::time_zone_offset(
-            Utf16View::of_string(&system_time_zone.identifier),
-            local_time,
-            TimeZoneTime::Local,
-        )?;
-        let utc_sec = local_ms
-            .saturating_sub(offset.offset_nanoseconds / 1_000_000)
-            .div_euclid(1_000);
-        // Only populate the UTC interval cache when `utc_sec` agrees with the local offset (skipping transition gaps).
-        let utc_offset = unicode_time_zone::time_zone_offset(
-            Utf16View::of_string(&system_time_zone.identifier),
-            UnixDateTime::from_seconds_since_epoch(utc_sec),
-            TimeZoneTime::Utc,
-        );
-        if utc_offset.is_some_and(|u| u.offset_nanoseconds == offset.offset_nanoseconds) {
-            system_time_zone.cache_interval_for_utc(utc_sec, offset.offset_nanoseconds);
-        }
-        Some(offset.offset_nanoseconds as f64)
-    }) else {
+        let offset_nanoseconds = system_time_zone.offset_nanoseconds_at_local_time(time as i64)?;
+        Some(offset_nanoseconds as f64)
+    });
+    let Some(offset_nanoseconds) = offset_nanoseconds else {
         return f64::NAN;
     };
 
@@ -1114,84 +1041,4 @@ pub fn parse_date_time_utc_offset_from_parse_result(parse_result: &TimeZoneOffse
 
     // 17. Return sign × (((hours × 60 + minutes) × 60 + seconds) × 10^9 + nanoseconds).
     sign * (((hours * 60.0 + minutes) * 60.0 + seconds) * 1e9 + nanoseconds)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SystemTimeZone, TIME_ZONE_INTERVAL_CACHE_CAPACITY, TIME_ZONE_LOCAL_MARGIN_SEC, TimeZoneInterval};
-    use ak::Utf16String;
-
-    #[test]
-    fn system_time_zone_interval_cache_bounds_and_mru() {
-        let winter = TimeZoneInterval {
-            start_sec: 1_700_000_000,
-            end_sec: 1_710_000_000,
-            offset_nanoseconds: -5 * 3_600_000_000_000,
-        };
-        let summer = TimeZoneInterval {
-            start_sec: 1_710_000_001,
-            end_sec: 1_730_000_000,
-            offset_nanoseconds: -4 * 3_600_000_000_000,
-        };
-        let mut tz = SystemTimeZone {
-            generation: 0,
-            identifier: Utf16String::default(),
-            offset_minutes: None,
-            intervals: [TimeZoneInterval {
-                start_sec: 0,
-                end_sec: 0,
-                offset_nanoseconds: 0,
-            }; TIME_ZONE_INTERVAL_CACHE_CAPACITY],
-            interval_count: 0,
-            last_index: 0,
-        };
-        // Insert out of order to verify sorted insertion.
-        tz.insert_interval(summer);
-        tz.insert_interval(winter);
-        assert_eq!(tz.interval_count, 2);
-        assert_eq!(tz.intervals[0].start_sec, winter.start_sec);
-        assert_eq!(tz.intervals[1].start_sec, summer.start_sec);
-
-        // Exact UTC boundary semantics: [start_sec, end_sec).
-        assert_eq!(tz.lookup_utc_offset(1_699_999_999), None);
-        assert_eq!(tz.lookup_utc_offset(1_700_000_000), Some(winter.offset_nanoseconds));
-        assert_eq!(tz.last_index, 0);
-        assert_eq!(tz.lookup_utc_offset(1_709_999_999), Some(winter.offset_nanoseconds));
-        assert_eq!(tz.lookup_utc_offset(1_710_000_000), None);
-        assert_eq!(tz.lookup_utc_offset(1_710_000_001), Some(summer.offset_nanoseconds));
-        assert_eq!(tz.last_index, 1);
-
-        // Local lookup enforces the 48-hour transition safety margin on both ends.
-        let summer_offset_sec = summer.offset_nanoseconds / 1_000_000_000;
-        let near_start_local = summer.start_sec + summer_offset_sec + TIME_ZONE_LOCAL_MARGIN_SEC - 1;
-        let safe_start_local = summer.start_sec + summer_offset_sec + TIME_ZONE_LOCAL_MARGIN_SEC;
-        let safe_end_local = summer.end_sec + summer_offset_sec - TIME_ZONE_LOCAL_MARGIN_SEC - 1;
-        let near_end_local = summer.end_sec + summer_offset_sec - TIME_ZONE_LOCAL_MARGIN_SEC;
-        assert_eq!(tz.lookup_local_offset(near_start_local), None);
-        assert_eq!(
-            tz.lookup_local_offset(safe_start_local),
-            Some(summer.offset_nanoseconds)
-        );
-        assert_eq!(tz.lookup_local_offset(safe_end_local), Some(summer.offset_nanoseconds));
-        assert_eq!(tz.lookup_local_offset(near_end_local), None);
-
-        // Verify 64-entry capacity and sorted eviction when full.
-        for i in 0..(TIME_ZONE_INTERVAL_CACHE_CAPACITY + 10) {
-            let start = 1_000_000_000 + (i as i64) * 10_000_000;
-            tz.insert_interval(TimeZoneInterval {
-                start_sec: start,
-                end_sec: start + 9_999_999,
-                offset_nanoseconds: (i as i64) * 1_000_000_000,
-            });
-        }
-        assert_eq!(tz.interval_count, TIME_ZONE_INTERVAL_CACHE_CAPACITY);
-        for i in 1..tz.interval_count {
-            assert!(tz.intervals[i - 1].start_sec < tz.intervals[i].start_sec);
-        }
-        let newest_start = 1_000_000_000 + ((TIME_ZONE_INTERVAL_CACHE_CAPACITY + 9) as i64) * 10_000_000;
-        assert_eq!(
-            tz.lookup_utc_offset(newest_start + 123),
-            Some(((TIME_ZONE_INTERVAL_CACHE_CAPACITY + 9) as i64) * 1_000_000_000)
-        );
-    }
 }

@@ -31,7 +31,8 @@ fn is_details_element(node: NodeRef) -> bool {
 // NB: A details element hosts no shadow root but its internal one, whose only summary element is its default summary.
 fn associated_details_element(summary: NodeRef) -> Option<NodeRef> {
     if let Some(parent) = summary.parent().filter(|parent| is_details_element(*parent)) {
-        let first_summary_child = core::iter::successors(parent.first_child(), |child| child.next_sibling())
+        let first_summary_child = parent
+            .children()
             .find(|child| child.class_id().is_a(NodeClassId::HTMLSummaryElement));
         if first_summary_child == Some(summary) {
             return Some(parent);
@@ -46,7 +47,7 @@ fn associated_details_element(summary: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#summary-for-its-parent-details
-fn is_summary_for_its_parent_details(summary: NodeRef) -> bool {
+pub(crate) fn is_summary_for_its_parent_details(summary: NodeRef) -> bool {
     // A summary element is a summary for its parent details if the following algorithm returns true:
 
     // 1. If this summary element has no parent, then return false.
@@ -71,9 +72,7 @@ fn is_summary_for_its_parent_details(summary: NodeRef) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_summary_is_summary_for_its_parent_details(summary: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let summary = unsafe { NodeRef::from_cell(summary, &main_thread) };
+    let (_, summary) = unsafe { main_thread_and_node(summary) };
     is_summary_for_its_parent_details(summary)
 }
 

@@ -17,8 +17,9 @@ use crate::dom::collection;
 use crate::dom::collection::CollectionCell;
 use crate::dom::collection::CollectionFilter;
 use crate::dom::collection::cached_collection;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::pre_insert::PreInsertValidity;
@@ -83,7 +84,7 @@ pub(crate) fn named_item(main_thread: &mut MainThread<'_>, select: NodeRef, key:
 
 /// A new option element with no attributes and no child nodes, whose node document is that of `select`.
 fn create_an_option_element(main_thread: &mut MainThread<'_>, select: NodeRef) -> NodeRef {
-    hooks::create_html_element(main_thread, select.document(), CreatedElementName::Option)
+    element_factory::create_html_element(main_thread, select.document(), CreatedElementName::Option)
 }
 
 /// Appends `node` to `parent`.
@@ -355,8 +356,6 @@ pub unsafe extern "C" fn rust_html_options_set_value_of_indexed_property(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_select_item(select: &NodeCell, index: u32) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let select = unsafe { NodeRef::from_cell(select, &main_thread) };
+    let (mut main_thread, select) = unsafe { main_thread_and_node(select) };
     item(&mut main_thread, select, index).map_or(core::ptr::null(), |option| option.cell() as *const NodeCell)
 }

@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 
 use libgc_api::Trace;
 
-use crate::bytecode::executable::Executable;
 use crate::gc::class::{Finalize, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::interpreter::execution_context::OwnedExecutionContext;
@@ -23,7 +22,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call_function_object, get_prototype_from_constructor};
 use crate::runtime::async_generator_request::AsyncGeneratorRequest;
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
-use crate::runtime::generator_object::GeneratingFunction;
+use crate::runtime::generator_object::{GeneratingFunction, PendingCompletion};
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
@@ -50,12 +49,8 @@ pub struct AsyncGenerator {
     async_generator_queue: GcRefCell<VecDeque<AsyncGeneratorRequest>>, // [[AsyncGeneratorQueue]]
     generator_brand: Option<&'static str>,            // [[GeneratorBrand]]
 
-    generating_executable: Cell<Gc<Executable>>,
-    yield_continuation: Cell<u32>,
     current_promise: Cell<Option<Gc<Promise>>>,
-    pending_completion_value: Cell<Value>,
-    #[gc(untraced)]
-    pending_completion_type: Cell<CompletionType>,
+    pending_completion: PendingCompletion,
 }
 
 define_cell!(AsyncGenerator, Object, extends: [Object], finalize: finalize);
@@ -90,9 +85,6 @@ impl AsyncGenerator {
             })
             .must();
 
-        let generating_executable = generating_function.bytecode_executable(vm);
-
-        let yield_continuation = execution_context.yield_continuation.get();
         realm.create_object(vm, |_| AsyncGenerator {
             base: Object::new_with_prototype(
                 vm,
@@ -105,11 +97,8 @@ impl AsyncGenerator {
             async_generator_context: GcRefCell::new(Some(execution_context)),
             async_generator_queue: GcRefCell::new(VecDeque::new()),
             generator_brand: None,
-            generating_executable: Cell::new(generating_executable),
-            yield_continuation: Cell::new(yield_continuation),
             current_promise: Cell::new(None),
-            pending_completion_value: Cell::new(Value::UNDEFINED),
-            pending_completion_type: Cell::new(CompletionType::Normal),
+            pending_completion: PendingCompletion::default(),
         })
     }
 
@@ -117,19 +106,28 @@ impl AsyncGenerator {
         Gc::from_ref(self)
     }
 
-    /// [[AsyncGeneratorContext]]. It lives out of line until the generator is finalized, so the pointer stays valid for
-    /// as long as the generator does.
+    /// [[AsyncGeneratorContext]]. It lives out of line until the generator body can no longer be resumed, so the pointer
+    /// stays valid for as long as the body is suspended or executing.
     fn async_generator_context(&self) -> NonNull<ExecutionContext> {
         self.async_generator_context
             .borrow()
             .as_ref()
-            .expect("a live async generator has its execution context")
+            .expect("a resumable async generator has its execution context")
             .as_non_null()
     }
 
     fn async_generator_context_ref(&self) -> &ExecutionContext {
-        // SAFETY: Only finalizing the generator frees its context, and the generator outlives the reference.
+        // SAFETY: Only discarding the context frees it, which happens once the body can no longer be resumed, and the
+        //         reference is only taken while the body is executing.
         unsafe { self.async_generator_context().as_ref() }
+    }
+
+    /// Once the generator body has returned or thrown, or the generator completed before its body started, its context
+    /// is never resumed again. Any execution state associated with the generator can be discarded at this point.
+    /// NB: Draining the queue does not need the context, and releasing it right away stops a completed generator from
+    ///     keeping its frame (and everything the frame references) alive until the generator itself is collected.
+    pub fn discard_execution_context(&self) {
+        drop(self.async_generator_context.replace(None));
     }
 
     pub fn async_generator_state(&self) -> AsyncGeneratorState {
@@ -144,22 +142,8 @@ impl AsyncGenerator {
         self.generator_brand
     }
 
-    pub fn set_pending_completion(&self, completion: Completion) {
-        self.pending_completion_value.set(completion.value());
-        self.pending_completion_type.set(completion.completion_type());
-    }
-
-    pub fn pending_completion_value(&self) -> Value {
-        self.pending_completion_value.get()
-    }
-
-    pub fn pending_completion_type(&self) -> CompletionType {
-        self.pending_completion_type.get()
-    }
-
-    pub fn clear_pending_completion(&self) {
-        self.pending_completion_value.set(Value::UNDEFINED);
-        self.pending_completion_type.set(CompletionType::Normal);
+    pub fn pending_completion(&self) -> &PendingCompletion {
+        &self.pending_completion
     }
 
     // 27.6.3.4 AsyncGeneratorEnqueue ( generator, completion, promiseCapability ), https://tc39.es/ecma262/#sec-asyncgeneratorenqueue
@@ -286,35 +270,17 @@ impl AsyncGenerator {
 
     fn execute(&self, vm: &Vm, mut completion: Completion) {
         loop {
-            self.set_pending_completion(completion);
-
-            // We should never enter `execute` again after the generator is complete.
-            let yield_continuation = self.yield_continuation.get();
-            assert!(yield_continuation != ExecutionContext::NO_YIELD_CONTINUATION);
-
-            // Clear yield state so that a normal return (no yield) is detected as done.
-            self.async_generator_context_ref()
-                .yield_continuation
-                .set(ExecutionContext::NO_YIELD_CONTINUATION);
-
-            let result_value = vm.run_executable_with_initial_accumulator_value(
-                vm.running_execution_context()
-                    .expect("the async generator's context is running"),
-                self.generating_executable.get(),
-                yield_continuation,
-                Value::from_object(self.as_gc()),
-            );
-            self.clear_pending_completion();
+            let result_value =
+                vm.resume_generator(Value::from_object(self.as_gc()), &self.pending_completion, completion);
 
             let value = match result_value {
                 Err(exception) => {
-                    self.yield_continuation.set(ExecutionContext::NO_YIELD_CONTINUATION);
-
                     // 27.9.3.2 AsyncGeneratorStart ( gen, genBody ), https://tc39.es/ecma262/#sec-asyncgeneratorstart
                     // 4.e. Assert: If we return here, the async generator either threw an exception or performed either an implicit or explicit return.
                     // 4.f. Remove acGenContext from the execution context stack and restore the execution context
                     //      that is at the top of the execution context stack as the running execution context.
                     vm.pop_execution_context();
+                    self.discard_execution_context();
                     self.async_generator_state.set(AsyncGeneratorState::DrainingQueue);
                     self.complete_step(vm, Completion::new(CompletionType::Throw, exception), true, None);
                     self.drain_queue(vm);
@@ -323,13 +289,8 @@ impl AsyncGenerator {
                 Ok(value) => value,
             };
 
-            let value = if value.is_empty() { Value::UNDEFINED } else { value };
-
-            self.yield_continuation
-                .set(self.async_generator_context_ref().yield_continuation.get());
-            let is_await = self.async_generator_context_ref().yield_is_await.get();
-
-            if is_await {
+            let context = self.async_generator_context_ref();
+            if context.yield_is_await.get() {
                 if let Err(throw) = self.r#await(vm, value) {
                     completion = throw.into();
                     continue;
@@ -337,7 +298,7 @@ impl AsyncGenerator {
                 return;
             }
 
-            let done = self.yield_continuation.get() == ExecutionContext::NO_YIELD_CONTINUATION;
+            let done = !context.is_suspended();
             if !done {
                 // 27.6.3.8 AsyncGeneratorYield ( value ), https://tc39.es/ecma262/#sec-asyncgeneratoryield
                 // 1. Let genContext be the running execution context.
@@ -399,6 +360,7 @@ impl AsyncGenerator {
             // 4.e. Assert: If we return here, the async generator either threw an exception or performed either an implicit or explicit return.
             // 4.f. Remove acGenContext from the execution context stack and restore the execution context that is at the top of the execution context stack as the running execution context.
             vm.pop_execution_context();
+            self.discard_execution_context();
 
             // 4.g. Set acGen.[[AsyncGeneratorState]] to draining-queue.
             self.async_generator_state.set(AsyncGeneratorState::DrainingQueue);

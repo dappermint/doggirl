@@ -49,6 +49,12 @@ impl CommandPayloadBuilder {
         self.data_span_from(payload_relative_offset)
     }
 
+    fn append_path(&mut self, path: &libgfx_rust::path::Path) -> DisplayListDataSpan {
+        let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<u32>());
+        path.serialize_into(&mut self.inline_payload);
+        self.data_span_from(payload_relative_offset)
+    }
+
     pub fn append_objects<T: FfiBytes>(&mut self, objects: impl IntoIterator<Item = T>) -> DisplayListDataSpan {
         let payload_relative_offset = self.pad_payload_to_alignment(std::mem::align_of::<T>());
         let object_size = std::mem::size_of::<T>();
@@ -395,9 +401,6 @@ pub struct DisplayListRecorder {
 }
 
 impl DisplayListRecorder {
-    pub fn has_force_dark(&self) -> bool {
-        self.force_dark.is_some()
-    }
     /// Notes, for each record from now on, the box and phase that recorded it, and the text a glyph run draws.
     pub(crate) fn note_record_origins(&mut self) {
         self.record_noting = Some(Box::default());
@@ -1020,6 +1023,7 @@ impl DisplayListRecorder {
                 compositing_and_blending_operator: blend.operator,
                 isolated_backdrop_color,
                 apply_force_dark,
+                force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
             &[],
         );
@@ -1055,6 +1059,7 @@ impl DisplayListRecorder {
                 compositing_and_blending_operator: blend.operator,
                 isolated_backdrop_color,
                 apply_force_dark,
+                force_dark_as_fill: force_dark_role == ForceDarkRole::BackgroundFill,
             },
             &[],
         );
@@ -1353,9 +1358,9 @@ impl DisplayListRecorder {
     ) {
         let color = self.resolve_color(color, force_dark_role);
         let mut payload = CommandPayloadBuilder::new::<PaintPathBoxShadow>(&self.builder);
-        let shape_path_data = payload.append_data(&shape_path.serialize_to_bytes(), std::mem::align_of::<u32>());
+        let shape_path_data = payload.append_path(shape_path);
         let spread_shadow_shape_path_data = match spread_shadow_shape_path {
-            Some(path) => payload.append_data(&path.serialize_to_bytes(), std::mem::align_of::<u32>()),
+            Some(path) => payload.append_path(path),
             None => DisplayListDataSpan::default(),
         };
         let command = PaintPathBoxShadow {

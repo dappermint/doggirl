@@ -50,13 +50,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(done);
     }
 
-    /// Jumps to `yes` if the tagged `value` is a double, and to `no`
+    /// Jumps to `yes` if the tagged `value` is a double, falling through
     /// otherwise.
-    pub(in crate::codegen) fn emit_double_test(&mut self, value: Gpr, yes: Label, no: Label) {
+    pub(in crate::codegen) fn emit_double_test(&mut self, value: Gpr, yes: Label) {
         // NB: Canonical NaN has the tag bits other values have set.
         self.masm.branch_on_non_double_bits(Condition::NotEqual, value, yes);
         self.branch_on_tag(Condition::Equal, value, value::BASE_TAG, yes);
-        self.masm.jump(no);
     }
 
     /// `BoxFloat64`: the tagged number of a double.

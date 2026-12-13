@@ -13,8 +13,9 @@ use ak::Utf16String;
 use libjs_rust::api::wrappable_of;
 use libweb_rust::dom::bindings as dom_bindings;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_dom_live_node_list_update_nodes_for_kind(list: NonNull<c_void>);
@@ -30,14 +31,14 @@ fn list(this: &CppInterface) -> NonNull<c_void> {
 }
 
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
-pub(crate) fn value(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+pub(crate) fn value(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
     // SAFETY: The wrapper keeps the list alive, its nodes are up to date, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::radio_node_list_value(list(this)) })
+    Ok(unsafe { dom_bindings::radio_node_list_value(cx, list(this)) })
 }
 
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
-pub(crate) fn set_value(this: &CppInterface, _: &mut CallContext, value: Utf16String) -> WebIdlResult<()> {
+pub(crate) fn set_value(this: &CppInterface, cx: &BrandedCallContext<'_>, value: Utf16String) -> WebIdlResult<()> {
     // SAFETY: As above.
-    unsafe { dom_bindings::set_radio_node_list_value(list(this), &value) };
+    unsafe { dom_bindings::set_radio_node_list_value(cx, list(this), &value) };
     Ok(())
 }

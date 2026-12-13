@@ -40,6 +40,7 @@ public:
     void install_render_clock_channel(IPC::TransportHandle);
 
     WebContentClientId web_content_client_id() const { return m_web_content_client_id; }
+    void resume_after_preparing_message() { resume_handling_messages(); }
     void post_message_to_render_clock(IPC::MessageBuffer&);
     void create_video_edge(Media::VideoSinkHandle);
     void release_video_edge(Media::VideoSinkHandle);
@@ -56,6 +57,7 @@ private:
     explicit ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<CompositorState>, int client_id);
 
     virtual void die() override;
+    virtual void did_parse_raw_message(IPC::RawMessage&) override;
 
     virtual void connect_to_image_decoder(IPC::TransportHandle) override;
     virtual void add_animated_image(u64 frame_id, i64 session_id, Gfx::IntSize, Gfx::ColorSpace, Vector<u32> frame_durations_in_milliseconds, u32 loop_count) override;
@@ -82,8 +84,8 @@ private:
 
     virtual void synchronize_for_testing() override { }
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
-    virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin) override;
-    virtual void prepare_remote_descendants_for_screenshot(Web::CompositorContextId, u64 request_id) override;
+    virtual void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Web::CompositorContextId) override;
+    virtual void screenshot_frame_ready(Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin) override;
     virtual void did_paint_contexts_for_screenshot(u64 preparation_id) override;
 
     bool context_is_owned_by_this_connection(Web::CompositorContextId);

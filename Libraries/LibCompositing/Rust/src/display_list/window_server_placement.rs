@@ -545,7 +545,10 @@ impl WindowServerBackdropFilters {
 // Whether the backdrop holds what is drawn outside every layer, as the canvas color is, which what the window server
 // shows under the box always holds. A replay adds the canvas color under a backdrop read in the root group, and reads
 // the surface itself when there is no root group, but leaves it out of a backdrop read inside any other effect.
-fn backdrop_holds_what_is_drawn_outside_every_layer(tree: &VisualContextTree, effect: EffectNodeIndex) -> bool {
+pub(crate) fn backdrop_holds_what_is_drawn_outside_every_layer(
+    tree: &VisualContextTree,
+    effect: EffectNodeIndex,
+) -> bool {
     let mut enclosing_effect = tree.effect_nodes[effect.0 as usize].parent;
     while !enclosing_effect.is_none()
         && matches!(
@@ -594,7 +597,7 @@ fn window_server_backdrop_of_effect(
     if !backdrop_holds_what_is_drawn_outside_every_layer(tree, effect) {
         return Err(WhyWindowServerCannotCompositeEffect::BackdropReadInsideAnotherEffect);
     }
-    let matrix = world.draw_matrix(node.spatial);
+    let matrix = world.draw_matrix(node.spatial).flattened();
     let elements = &matrix.elements;
     let (scale_x, scale_y) = (elements[0][0], elements[1][1]);
     if !matrix.is_2d_affine()

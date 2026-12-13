@@ -124,15 +124,15 @@ void CompositorContextHandle::hurry_rendering_opportunity()
     m_host.hurry_rendering_opportunity(m_context_id);
 }
 
-void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Function<void()>&& callback)
 {
-    m_host.flush_canvas_2d_stream();
-    m_host.request_screenshot(m_context_id, move(target_bitmap), origin, move(callback));
+    m_host.prepare_remote_descendants_for_screenshot(m_context_id, request_id, move(callback));
 }
 
-void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Function<void()>&& callback)
+bool CompositorContextHandle::name_screenshot_frame(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
 {
-    m_host.prepare_remote_descendants_for_screenshot(m_context_id, move(callback));
+    m_host.flush_canvas_2d_stream();
+    return m_host.name_screenshot_frame(m_context_id, request_id, size, origin);
 }
 
 extern "C" {
@@ -161,6 +161,8 @@ OwnPtr<CompositorContextHandle> CompositorHost::create_context(Web::CompositorCo
 Optional<CompositorHost::Canvas2DTransport> CompositorHost::create_canvas_2d_transport()
 {
     auto* connection = compositor_connection();
+    if (!connection)
+        connection = wait_for_first_compositor_connection();
     if (!connection)
         return {};
     connection->ref();
@@ -220,12 +222,12 @@ bool CompositorHost::rasterize_last_recording(Layout::RustFFI::DocumentHost cons
     return connection->rasterize_last_recording(document_host, read, move(target));
 }
 
-bool CompositorHost::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+bool CompositorHost::rasterize_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, ReadonlySpan<GC::Ref<DOM::Range>> text_fragment_ranges, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
 {
     auto* connection = compositor_connection();
     if (!connection)
         return false;
-    return connection->rasterize_element(document_host, read, viewport, inputs, element, publish, maximum_size, point_in_viewport, target, size, point_in_raster);
+    return connection->rasterize_element(document, document_host, read, viewport, inputs, text_fragment_ranges, element, publish, maximum_size, point_in_viewport, target, size, point_in_raster);
 }
 
 void CompositorHost::destroy_context(Web::CompositorContextId context_id)
@@ -427,23 +429,19 @@ void CompositorHost::hurry_rendering_opportunity(Web::CompositorContextId contex
         connection->hurry_rendering_opportunity(context_id);
 }
 
-void CompositorHost::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Function<void()>&& callback)
+void CompositorHost::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Function<void()>&& callback)
 {
     if (auto* connection = compositor_connection()) {
-        connection->prepare_remote_descendants_for_screenshot(context_id, move(callback));
+        connection->prepare_remote_descendants_for_screenshot(context_id, request_id, move(callback));
         return;
     }
     callback();
 }
 
-void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+bool CompositorHost::name_screenshot_frame(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
 {
-    if (auto* connection = compositor_connection()) {
-        connection->request_screenshot(context_id, move(target_bitmap), origin, move(callback));
-        return;
-    }
-    if (callback)
-        callback(ScreenshotResult::Failed);
+    auto* connection = compositor_connection();
+    return connection && connection->name_screenshot_frame(context_id, request_id, size, origin);
 }
 
 }

@@ -13,7 +13,11 @@ jit.compile(count);
 
 // CHECK-FUNCTION: count
 // CHECK-PASS: enumerated keys
-// CHECK: [[CACHE:v[0-9]+]] = CallSlowPath GetObjectPropertyIterator
+// CHECK: [[CACHED:v[0-9]+]] = OpenPropertyIteration
+// CHECK: [[HIT:v[0-9]+]] = RefineNotTaggedEquals ([[CACHED]], #empty)
+// CHECK: [[MISS:v[0-9]+]] = CallSlowPath GetObjectPropertyIterator
+// CHECK: [[KEYS:v[0-9]+]] = Phi ([[HIT]], [[MISS]])
+// CHECK: [[CACHE:v[0-9]+]]:pointer = CellAddress ([[KEYS]])
 // CHECK: [[KEY:v[0-9]+]] = LoadPropertyIteratorKey ([[CACHE]], [[INDEX:v[0-9]+]])
 // CHECK: ProbeHasOwnProperty ({{v[0-9]+}}, [[KEY]], [[CACHE]], [[INDEX]])
 // CHECK: ProbeKeyedCache cache {{[0-9]+}} ({{v[0-9]+}}, [[KEY]], [[CACHE]], [[INDEX]])

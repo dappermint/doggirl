@@ -1,0 +1,81 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Optional.h>
+#include <AK/RefPtr.h>
+#include <AK/String.h>
+#include <LibRequests/NetworkError.h>
+#include <LibRequests/RequestControlClient.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/Forward.h>
+
+// The Hub's side of the webRequest API of extensions.
+//
+// RequestServer asks the Hub about each request that extensions may see before it starts the request, and waits for
+// the answer. The Hub sends the event to the documents of the extensions whose listeners the request matches, and
+// decides from what the blocking listeners answer: to cancel the request, to redirect it, or to let it go on. It waits
+// for them only so long, so that an extension that hangs cannot stall the browser's requests.
+namespace WebView::ExtensionWebRequests {
+
+// The events of requests that the RequestServers of a session ask the Hub about: those that a page of an extension has a
+// webRequest listener for, and none in a private session.
+struct ObservedEvents {
+    bool before_request { false };
+    bool before_send_headers { false };
+    bool headers_received { false };
+    bool finished { false };
+
+    bool operator==(ObservedEvents const&) const = default;
+};
+WEBVIEW_API ObservedEvents observed_events(IsPrivate);
+// The match patterns of the URLs whose requests a webRequest listener of an extension may see, whose responses the
+// processes of a session take from no memory cache. None in a private session.
+WEBVIEW_API ReadonlySpan<String> urls_that_extensions_observe(IsPrivate);
+// A page of an extension may have added or removed a webRequest listener, or registered or unregistered content scripts
+// with contentScripts, or gone away.
+void listeners_may_have_changed();
+// A document of an extension may have gone away, whose webRequest listeners, and content scripts that it registered
+// with contentScripts.register(), are forgotten once the current task ends.
+void documents_may_have_gone_away();
+
+// The URL of the document that a request of the RequestServer client is for, as far as the Hub knows it.
+Optional<URL::URL> document_url_of_request(int client_id, Optional<u64> page_id, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<URL::URL> document_url);
+
+// The request of a RequestServer client of the session is about to start, and waits for the decision.
+void will_start_request(RefPtr<BrowsingSession> const&, int client_id, u64 web_request_id, u64 web_request_chain_id, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+
+// The request, with the ID that the Hub gave it if it saw it before, is about to go out with its headers, and waits for
+// the decision.
+void will_send_headers(RefPtr<BrowsingSession> const&, u64 web_request_id, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+
+// The headers of the response to the request, with the ID that the Hub gave it if it saw it before, arrived, and the
+// response waits for the decision.
+void headers_received(RefPtr<BrowsingSession> const&, u64 web_request_id, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+
+// The request, with the ID that the Hub gave it if it saw it before, finished, failed with the error, or was stopped by
+// its client, while RequestServer waited for the decision with the ID, if any.
+enum class WasStopped : u8 {
+    No,
+    Yes,
+};
+void request_did_finish(RefPtr<BrowsingSession> const&, ExtensionWebRequest, Optional<Requests::NetworkError>, WasStopped, u64 awaited_web_request_id);
+
+// The documents of the page answer none of the events they got.
+void page_did_close(WebContentPage&);
+
+// The extension unloads, so the requests that wait for its blocking listeners go on as if it had none, and what it
+// answered no longer counts. listeners_may_have_changed() is for once it is gone.
+void extension_did_unload(Extension const&);
+
+// The document of the page answered an event with the token. Returns false if the token is not that of a webRequest
+// event.
+
+bool did_reply_to_event(WebContentPage&, Web::HTML::CrossProcessId document_id, u64 token, bool has_response, Optional<String> const& response_json);
+
+}

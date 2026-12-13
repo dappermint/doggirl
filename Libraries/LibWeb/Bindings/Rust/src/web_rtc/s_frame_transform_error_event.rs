@@ -9,13 +9,14 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredValue;
 use crate::dom::event::EventInit;
 use ak::Utf16String;
 use libjs_rust::api::Trace;
-use libjs_rust::api::Value;
 
 // https://w3c.github.io/webrtc-encoded-transform/#enumdef-sframetransformerroreventtype
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub(crate) enum SFrameTransformErrorEventType {
 pub(crate) struct SFrameTransformErrorEventInit {
     pub(crate) parent: EventInit,
     pub(crate) error_type: SFrameTransformErrorEventType,
-    pub(crate) frame: Value,
+    pub(crate) frame: StoredValue,
     pub(crate) key_id: Option<Option<u64>>,
 }
 
@@ -52,7 +53,7 @@ impl Wrappable for SFrameTransformErrorEvent {
 
 impl SFrameTransformErrorEvent {
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: SFrameTransformErrorEventInit,
     ) -> WebIdlResult<Ref<SFrameTransformErrorEvent>> {

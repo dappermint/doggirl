@@ -332,10 +332,6 @@ fn parameter_names_of(parameter_names: &[Utf16FlyString]) -> Option<Box<Paramete
     }))
 }
 
-fn source_text_offset_or_length(offset_or_length: usize) -> u32 {
-    u32::try_from(offset_or_length).expect("a source code fits u32 code units")
-}
-
 impl SharedFunctionInstanceData {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -415,36 +411,38 @@ impl SharedFunctionInstanceData {
         }
     }
 
-    /// Creates the shared data of a function the frontend described, which is strict if `strict`.
+    /// Creates the shared data of a function the frontend described, in its enclosing strict or non-strict code.
     pub fn create(
         vm: &Vm,
         description: &SharedFunctionDescription,
-        strict: bool,
+        enclosing_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        Self::create_from_owned_description(vm, description.clone(), strict, source_code)
+        Self::create_from_owned_description(vm, description.clone(), enclosing_strict, source_code)
     }
 
     fn create_from_owned_description(
         vm: &Vm,
         description: SharedFunctionDescription,
-        strict: bool,
+        enclosing_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let SharedFunctionDescription {
-            name,
-            function_kind,
-            function_length,
-            formal_parameter_count,
-            is_arrow,
-            has_simple_parameter_list,
-            source_text_offset,
-            source_text_length,
-            uses_this,
-            uses_this_from_environment,
-            payload,
-            ..
-        } = description;
+        use libjs_parser::columns::function_flag;
+
+        let SharedFunctionDescription { name, payload } = description;
+        let index = &payload.script.index;
+        let row = payload.row.0 as usize;
+        let flags = index.flags[row];
+        let function_kind = FunctionKind::from_async_generator(
+            flags & function_flag::ASYNC != 0,
+            flags & function_flag::GENERATOR != 0,
+        );
+        let function_length = i32::try_from(index.length[row]).expect("a function has a sane number of parameters");
+        let formal_parameter_count = index.parameter_count[row];
+        let is_arrow = flags & function_flag::ARROW != 0;
+        let uses_this_from_environment = flags & function_flag::INSIGHT_THIS_FROM_ENVIRONMENT != 0;
+        let source_text_offset = index.start[row];
+        let source_text_length = index.end[row] - source_text_offset;
         let shared = vm.heap().allocate(|defer| {
             Self::new(
                 defer,
@@ -452,9 +450,9 @@ impl SharedFunctionInstanceData {
                 name,
                 function_length,
                 formal_parameter_count,
-                strict,
+                enclosing_strict || flags & function_flag::STRICT != 0,
                 is_arrow,
-                has_simple_parameter_list,
+                flags & function_flag::SIMPLE_PARAMETERS != 0,
                 Vec::new(),
                 Some(payload),
             )
@@ -462,7 +460,7 @@ impl SharedFunctionInstanceData {
         shared.update_can_inline_call();
 
         // Set parsing insights that must be available before lazy compilation.
-        shared.set_uses_this(uses_this);
+        shared.set_uses_this(flags & function_flag::INSIGHT_USES_THIS != 0);
         shared.set_metadata_bit(
             asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION,
             uses_this_from_environment,
@@ -475,15 +473,6 @@ impl SharedFunctionInstanceData {
         shared.storage.source_text_offset.set(source_text_offset);
         shared.storage.source_text_length.set(source_text_length);
         shared
-    }
-
-    fn initialize_source_text_range(&self, source_text_offset: usize, source_text_length: usize) {
-        self.storage
-            .source_text_offset
-            .set(source_text_offset_or_length(source_text_offset));
-        self.storage
-            .source_text_length
-            .set(source_text_offset_or_length(source_text_length));
     }
 
     /// vm.heap().allocate<SharedFunctionInstanceData>(vm, kind, name, function_length, formal_parameter_count, strict,
@@ -528,7 +517,7 @@ impl SharedFunctionInstanceData {
         is_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let shared = Self::create(vm, &pending.description, pending.is_strict_in(is_strict), source_code);
+        let shared = Self::create(vm, &pending.description, is_strict, source_code);
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
@@ -546,8 +535,7 @@ impl SharedFunctionInstanceData {
         is_strict: bool,
         source_code: Option<&Rc<SourceCode>>,
     ) -> Gc<SharedFunctionInstanceData> {
-        let strict = pending.is_strict_in(is_strict);
-        let shared = Self::create_from_owned_description(vm, pending.description, strict, source_code);
+        let shared = Self::create_from_owned_description(vm, pending.description, is_strict, source_code);
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
@@ -568,7 +556,11 @@ impl SharedFunctionInstanceData {
         self.update_can_inline_call();
     }
 
-    pub fn set_is_class_constructor(&self) {
+    /// The constructor uses the source text of the entire class, including when its constructor is implicit.
+    pub fn initialize_class_constructor(&self, is_derived: bool, source_text_offset: u32, source_text_length: u32) {
+        self.storage.source_text_offset.set(source_text_offset);
+        self.storage.source_text_length.set(source_text_length);
+        self.set_metadata_bit(asm_call_metadata::IS_DERIVED_CONSTRUCTOR, is_derived);
         self.set_metadata_bit(asm_call_metadata::IS_CLASS_CONSTRUCTOR, true);
         self.update_can_inline_call();
     }
@@ -622,17 +614,6 @@ impl SharedFunctionInstanceData {
         self.storage.source_text_length.set(0);
     }
 
-    pub fn set_source_text_range(
-        &self,
-        source_code: &Rc<SourceCode>,
-        source_text_offset: usize,
-        source_text_length: usize,
-    ) {
-        self.rare_data().source_text_owner.replace(Utf16String::default());
-        self.storage.source_code.set(Some(source_code.clone()));
-        self.initialize_source_text_range(source_text_offset, source_text_length);
-    }
-
     pub fn source_code(&self) -> Option<Rc<SourceCode>> {
         let source_code = self.storage.source_code.take();
         self.storage.source_code.set(source_code.clone());
@@ -656,11 +637,11 @@ impl SharedFunctionInstanceData {
         self.set_function_environment_needed(metadata.function_environment_needed);
         self.storage
             .function_environment_bindings_count
-            .set(u32::try_from(metadata.function_environment_bindings_count).expect("the count fits in u32"));
+            .set(metadata.function_environment_bindings_count);
         if metadata.var_environment_bindings_count != 0 || self.storage.rare_data.get().is_some() {
             self.rare_data()
                 .var_environment_bindings_count
-                .set(u32::try_from(metadata.var_environment_bindings_count).expect("the count fits in u32"));
+                .set(metadata.var_environment_bindings_count);
         }
         self.set_metadata_bit(
             asm_call_metadata::MIGHT_NEED_ARGUMENTS_OBJECT,
@@ -828,11 +809,11 @@ impl SharedFunctionInstanceData {
             .map_or(&[], |names| &names.mapped_argument_names)
     }
 
-    pub fn parameter_binding_names(&self) -> Rc<[Utf16FlyString]> {
-        self.storage.parameter_names.get().map_or_else(
-            || Vm::of_cell(self).no_parameter_names.clone(),
-            |names| names.parameter_binding_names.clone(),
-        )
+    pub fn parameter_binding_names(&self) -> &[Utf16FlyString] {
+        self.storage
+            .parameter_names
+            .get()
+            .map_or(&[], |names| &names.parameter_binding_names)
     }
 
     pub fn strict(&self) -> bool {
@@ -865,13 +846,6 @@ impl SharedFunctionInstanceData {
         } else {
             ConstructorKind::Base
         }
-    }
-
-    pub fn set_constructor_kind(&self, constructor_kind: ConstructorKind) {
-        self.set_metadata_bit(
-            asm_call_metadata::IS_DERIVED_CONSTRUCTOR,
-            constructor_kind == ConstructorKind::Derived,
-        );
     }
 
     pub fn uses_this(&self) -> bool {

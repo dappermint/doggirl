@@ -1,0 +1,537 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/HashMap.h>
+#include <AK/HashTable.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
+#include <AK/NeverDestroyed.h>
+#include <LibFetch/Fetch/Fetching/EngineFetching.h>
+#include <LibGC/Heap.h>
+#include <LibGC/Weak.h>
+#include <LibURL/ExtensionScheme.h>
+#include <LibURL/Parser.h>
+#include <LibURL/PublicSuffixData.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/BrowsingContext.h>
+#include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Scripting/ClassicScript.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowProxy.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ExtensionAPI.h>
+#include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWebCommon/WebExtensions/MatchPatternSet.h>
+
+namespace Web::WebExtensions {
+
+extern String const& extension_api_surface_script_source;
+
+extern "C" {
+// Defined in Bindings/Rust/src/web_extensions/extension_api.rs.
+void web_extensions_call_handler(WebIDL::CallbackType&, FlatPtr kind, double id, FlatPtr text, FlatPtr json);
+}
+
+// What happens to the requests of a context that wait for their response as it is torn down.
+enum class PendingRequests : u8 {
+    // They fail, as the scripts of the context run on.
+    Reject,
+    // Nothing, as no script of the context runs any more.
+    Drop,
+};
+
+// The API of one document, or of the content scripts of one extension in a document: the handler that the surface
+// script gave, the IDs of the requests that wait for their response, and the tokens of the events that it did not
+// answer yet.
+class ExtensionContext final : public GC::Cell {
+    GC_CELL(ExtensionContext, GC::Cell);
+    GC_DECLARE_ALLOCATOR(ExtensionContext);
+
+public:
+    ExtensionContext(DOM::Document& document, Optional<String> content_script_extension_uuid, u64 extension_load_serial = 0)
+        : m_document(document)
+        , m_content_script_extension_uuid(move(content_script_extension_uuid))
+        , m_extension_load_serial(extension_load_serial)
+    {
+    }
+
+    DOM::Document& document() const { return m_document; }
+    // The UUID of the extension whose content scripts the context is for, or none for an extension page.
+    Optional<String> const& content_script_extension_uuid() const { return m_content_script_extension_uuid; }
+    // The load of the extension that the content scripts are of.
+    u64 extension_load_serial() const { return m_extension_load_serial; }
+    GC::Ptr<WebIDL::CallbackType> handler() const { return m_handler; }
+    void set_handler(GC::Ref<WebIDL::CallbackType> handler) { m_handler = handler; }
+
+    // Returns the ID of the request, or 0 if the context was torn down, as its scripts keep the API, which sends nothing
+    // any more.
+    u64 send_request(String namespace_name, String function_name, String arguments_json)
+    {
+        if (m_is_torn_down)
+            return 0;
+        // NB: The requests of all contexts have distinct IDs, so that the answer to a request of a context that was
+        //     replaced in its document, as by a later load of its extension, never settles a request of the context
+        //     that replaced it.
+        static u64 s_next_request_id = 1;
+        auto request_id = s_next_request_id++;
+        m_pending_requests.set(request_id);
+        m_document->page().client().page_did_send_extension_api_request(m_document->id(), m_content_script_extension_uuid, request_id, move(namespace_name), move(function_name), move(arguments_json));
+        return request_id;
+    }
+
+    // Returns whether the request is one of the context's that waits for its response, which it no longer does.
+    bool did_receive_response(u64 request_id) { return m_pending_requests.remove(request_id); }
+
+    void did_receive_event(u64 token) { m_unanswered_events.set(token); }
+    void did_retire_event(u64 token) { m_unanswered_events.remove(token); }
+
+    void reply(u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
+    {
+        if (!m_unanswered_events.remove(token))
+            return;
+        m_document->page().client().page_did_reply_to_extension_event(m_document->id(), m_content_script_extension_uuid, token, has_listeners, has_response, move(response_json), move(error));
+    }
+
+    // NB: The Hub waits for an answer to each event, which a context that goes away can no longer give.
+    void tear_down(PendingRequests pending_requests)
+    {
+        // NB: The context stops working first, so that nothing that its scripts do from here on reaches the Hub.
+        m_is_torn_down = true;
+        auto handler = exchange(m_handler, nullptr);
+        for (auto token : m_unanswered_events)
+            m_document->page().client().page_did_reply_to_extension_event(m_document->id(), m_content_script_extension_uuid, token, false, false, {}, {});
+        m_unanswered_events.clear();
+        Vector<u64> request_ids;
+        for (auto request_id : m_pending_requests)
+            request_ids.append(request_id);
+        m_pending_requests.clear();
+        if (pending_requests == PendingRequests::Reject && handler && !request_ids.is_empty()) {
+            // NB: No response reaches the context any more, so what its scripts wait for would never resume. They learn
+            //     of it in a task, so that none of their code runs while the caller still works with the document.
+            HTML::queue_global_task(HTML::Task::Source::Unspecified, handler->callback_context(), GC::create_function(m_document->heap(), GC::captures(*handler, move(request_ids)), [](auto& handler, auto& request_ids) {
+                for (auto request_id : request_ids)
+                    web_extensions_call_handler(handler, "response"_utf16.into_raw(), static_cast<double>(request_id), "The API of these scripts stopped working"_utf16.into_raw(), 0);
+            }));
+        }
+    }
+
+private:
+    virtual void visit_edges(Visitor& visitor) override
+    {
+        Base::visit_edges(visitor);
+        visitor.visit(m_document);
+        visitor.visit(m_handler);
+    }
+
+    GC::Ref<DOM::Document> m_document;
+    Optional<String> m_content_script_extension_uuid;
+    u64 m_extension_load_serial { 0 };
+    GC::Ptr<WebIDL::CallbackType> m_handler;
+    bool m_is_torn_down { false };
+    HashTable<u64> m_pending_requests;
+    HashTable<u64> m_unanswered_events;
+};
+
+GC_DEFINE_ALLOCATOR(ExtensionContext);
+
+struct HostedExtension {
+    String uuid;
+    String bootstrap_json;
+};
+
+static Optional<HostedExtension>& hosted_extension()
+{
+    static NeverDestroyed<Optional<HostedExtension>> extension;
+    return *extension;
+}
+
+// The contexts of each document: that of the document, if it is a page of the hosted extension, and those of the
+// content scripts in it, until the document goes away, or until a document that takes over its Window replaces them.
+// NB: The document keeps its contexts alive, so that a document that never becomes active or never goes away leaks
+//     nothing here.
+static HashMap<HTML::CrossProcessId, Vector<GC::Weak<ExtensionContext>>>& contexts()
+{
+    static NeverDestroyed<HashMap<HTML::CrossProcessId, Vector<GC::Weak<ExtensionContext>>>> contexts;
+    return *contexts;
+}
+
+// The latest load of each extension whose content scripts or injections reached each document. Those of an earlier
+// load get no API there any more.
+static HashMap<HTML::CrossProcessId, HashMap<String, u64>>& latest_load_serials()
+{
+    static NeverDestroyed<HashMap<HTML::CrossProcessId, HashMap<String, u64>>> serials;
+    return *serials;
+}
+
+static GC::Ptr<ExtensionContext> find_context(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid)
+{
+    auto document_contexts = contexts().get(document_id);
+    if (!document_contexts.has_value())
+        return nullptr;
+    for (auto const& context : *document_contexts) {
+        if (context && context->content_script_extension_uuid() == content_script_extension_uuid)
+            return context.ptr();
+    }
+    return nullptr;
+}
+
+extern "C" {
+// Defined in Bindings/Rust/src/web_extensions/extension_api.rs.
+void web_extensions_run_surface_script(HTML::ClassicScript&, ExtensionContext&, FlatPtr bootstrap_json, bool is_content_script);
+
+// Called by Bindings/Rust/src/web_extensions/extension_api.rs.
+double web_extensions_send_request(ExtensionContext&, FlatPtr namespace_name, FlatPtr function_name, FlatPtr arguments_json);
+void web_extensions_reply(ExtensionContext&, double token, bool has_listeners, bool has_response, FlatPtr response_json, FlatPtr error);
+void web_extensions_set_handler(ExtensionContext&, WebIDL::CallbackType&);
+u8 web_extensions_public_suffix(u8 query, FlatPtr hostname, u8 options, FlatPtr* result);
+void web_extensions_views(ExtensionContext&, u8 type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, u64 document_namespace_id, u64 document_local_id));
+}
+
+double web_extensions_send_request(ExtensionContext& context, FlatPtr namespace_name, FlatPtr function_name, FlatPtr arguments_json)
+{
+    auto string = [](FlatPtr raw) { return Utf16String::adopt_raw(raw).to_utf8(); };
+    return static_cast<double>(context.send_request(string(namespace_name), string(function_name), string(arguments_json)));
+}
+
+void web_extensions_reply(ExtensionContext& context, double token, bool has_listeners, bool has_response, FlatPtr response_json, FlatPtr error)
+{
+    auto string = [](FlatPtr raw) -> Optional<String> {
+        if (!raw)
+            return {};
+        return Utf16String::adopt_raw(raw).to_utf8();
+    };
+    auto response = string(response_json);
+    auto message = string(error);
+    if (!(token >= 0 && token <= static_cast<double>(1ull << 53)) || token != static_cast<double>(static_cast<u64>(token)))
+        return;
+    context.reply(static_cast<u64>(token), has_listeners, has_response, move(response), move(message));
+}
+
+void web_extensions_set_handler(ExtensionContext& context, WebIDL::CallbackType& handler)
+{
+    context.set_handler(handler);
+}
+
+// The publicSuffix API, which tells of the Public Suffix List without the Hub: isKnownSuffix(), getKnownSuffix() and
+// getDomain(), with the options of getDomain() as bits. A known suffix is one that the list names, without its default
+// rule that any top-level domain is a suffix.
+// NB: The query, the options and the answer are as Bindings/Rust/src/web_extensions/extension_api.rs gives them.
+enum class PublicSuffixQuery : u8 {
+    IsKnownSuffix,
+    GetKnownSuffix,
+    GetDomain,
+};
+
+enum class PublicSuffixAnswer : u8 {
+    InvalidHostname,
+    Null,
+    False,
+    True,
+    Text,
+};
+
+static constexpr u8 public_suffix_allow_ip_address = 1 << 0;
+static constexpr u8 public_suffix_allow_plain_suffix = 1 << 1;
+static constexpr u8 public_suffix_allow_unknown_suffix = 1 << 2;
+
+u8 web_extensions_public_suffix(u8 raw_query, FlatPtr raw_hostname, u8 options, FlatPtr* result)
+{
+    using enum PublicSuffixAnswer;
+    auto answer = [](PublicSuffixAnswer answer) { return to_underlying(answer); };
+    auto answer_string = [&](String const& string) {
+        *result = Utf16String::from_utf8(string).into_raw();
+        return answer(Text);
+    };
+    auto query = static_cast<PublicSuffixQuery>(raw_query);
+    auto hostname = Utf16String::adopt_raw(raw_hostname).to_utf8();
+    if (hostname.is_empty())
+        return answer(InvalidHostname);
+    auto host = URL::Parser::parse_host(hostname);
+    if (!host.has_value())
+        return answer(InvalidHostname);
+    if (host->has<IPv4Address>() || host->has<IPv6Address>()) {
+        if (query == PublicSuffixQuery::IsKnownSuffix)
+            return answer(False);
+        if (query == PublicSuffixQuery::GetDomain && (options & public_suffix_allow_ip_address))
+            return answer_string(hostname);
+        return answer(Null);
+    }
+    if (!host->is_domain())
+        return answer(InvalidHostname);
+    // NB: A wildcard is no host, though the host parser takes it, also percent-encoded. A domain is at most 253 bytes
+    //     long, as DNS has it, less the dot of the root that it may end with, which also bounds the work of the lookups
+    //     below.
+    if (auto domain = host->serialize(); domain.bytes().size() - (domain.ends_with('.') ? 1 : 0) > 253 || domain.contains('*'))
+        return answer(InvalidHostname);
+
+    using URL::PublicSuffixData;
+    using enum PublicSuffixData::IncludeStarRule;
+    switch (query) {
+    case PublicSuffixQuery::IsKnownSuffix:
+        return answer(PublicSuffixData::is_matching_public_suffix(*host, No) ? True : False);
+    case PublicSuffixQuery::GetKnownSuffix:
+        if (auto suffix = PublicSuffixData::find_matching_public_suffix(*host, No); suffix.has_value())
+            return answer_string(*suffix);
+        return answer(Null);
+    case PublicSuffixQuery::GetDomain:
+        // FIXME: Give the domain in Unicode for the "display" encoding, once there is a way to turn punycode back.
+        if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, No); domain.has_value())
+            return answer_string(*domain);
+        if (PublicSuffixData::is_matching_public_suffix(*host, No))
+            return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+        if (!(options & public_suffix_allow_unknown_suffix))
+            return answer(Null);
+        // NB: The suffix of a host without a known one is its last label, as by the default rule of the list.
+        if (auto domain = PublicSuffixData::find_matching_registrable_domain(*host, Yes); domain.has_value())
+            return answer_string(*domain);
+        return (options & public_suffix_allow_plain_suffix) ? answer_string(host->serialize()) : answer(Null);
+    }
+    return answer(InvalidHostname);
+}
+
+// https://developer.chrome.com/docs/extensions/reference/api/extension#method-getViews
+// The Windows of the top-level pages of the extension in this process that are of the type, in the tab, if it is not
+// negative, and in the window, if it is not -1, where -2 is the window of the context's page, which the context's
+// document can reach. A type of None is any. Each comes with its type, its tab and its window, or -1 if it is not in
+// one, and the ID of its document.
+void web_extensions_views(ExtensionContext& context, u8 raw_type, i64 tab_id, i64 window_id, void* ctx, void (*on_view)(void*, HTML::WindowProxy*, u8 type, i64 tab_id, i64 window_id, u64 document_namespace_id, u64 document_local_id))
+{
+    using enum ExtensionViewType;
+    auto type = static_cast<ExtensionViewType>(raw_type);
+    VERIFY(type == None || type == Tab || type == Popup || type == BackgroundPage);
+    if (context.content_script_extension_uuid().has_value())
+        return;
+    auto const& origin = context.document().origin();
+    // NB: The window of a background page is the one that it acts from, which the browser keeps up to date, and a page
+    //     that acts from no window, as when there is none, has none whose views it could ask for.
+    Optional<u64> wanted_window;
+    if (window_id == -2)
+        wanted_window = context.document().page().extension_window_id().value_or(0);
+    else if (window_id >= 0)
+        wanted_window = static_cast<u64>(window_id);
+    // NB: The WindowProxy of each view is at the same index of the rooted list, which keeps it alive while the callbacks
+    //     run script.
+    struct View {
+        ExtensionViewType type;
+        i64 tab_id;
+        i64 window_id;
+        HTML::CrossProcessId document_id;
+    };
+    Vector<View> views;
+    GC::RootVector<GC::Ref<HTML::WindowProxy>> window_proxies;
+    for (auto const& it : contexts()) {
+        for (auto const& weak_context : it.value) {
+            auto view_context = weak_context.ptr();
+            if (!view_context || view_context->content_script_extension_uuid().has_value())
+                continue;
+            auto& document = view_context->document();
+            auto navigable = document.navigable();
+            if (!document.is_fully_active() || !navigable || !navigable->is_top_level_traversable() || !document.browsing_context())
+                continue;
+            auto& page = document.page();
+            auto view_type = page.extension_view_type();
+            if (view_type == None || (type != None && view_type != type))
+                continue;
+            if (tab_id >= 0 && page.extension_tab_id() != static_cast<u64>(tab_id))
+                continue;
+            // NB: A background page acts from a window, but is in none.
+            auto view_window_id = view_type == BackgroundPage ? Optional<u64> {} : page.extension_window_id();
+            if (wanted_window.has_value() && view_window_id != wanted_window)
+                continue;
+            if (!document.origin().is_same_origin(origin))
+                continue;
+            auto* window_proxy = document.browsing_context()->window_proxy();
+            if (!window_proxy)
+                continue;
+            window_proxies.append(*window_proxy);
+            auto view_tab_id = view_type == Tab && page.extension_tab_id().has_value() ? static_cast<i64>(*page.extension_tab_id()) : -1;
+            views.append({ view_type, view_tab_id, view_window_id.has_value() ? static_cast<i64>(*view_window_id) : -1, document.optional_id().value_or({}) });
+        }
+    }
+    for (size_t i = 0; i < views.size(); ++i) {
+        auto const& view = views[i];
+        on_view(ctx, window_proxies[i].ptr(), to_underlying(view.type), view.tab_id, view.window_id, view.document_id.namespace_id, view.document_id.local_id);
+    }
+}
+
+// The URLs of the hosts that the extension has permissions for, whose responses its pages read without CORS.
+class URLsOfHostPermissions final : public Fetch::Fetching::URLSet {
+public:
+    explicit URLsOfHostPermissions(NonnullRefPtr<MatchPatternSet const> patterns)
+        : m_patterns(move(patterns))
+    {
+    }
+
+    virtual bool contains(URL::URL const& url) const override { return m_patterns->grants_host_of(url); }
+
+private:
+    NonnullRefPtr<MatchPatternSet const> m_patterns;
+};
+
+void set_hosted_extension(String uuid, String bootstrap_json)
+{
+    // https://developer.chrome.com/docs/extensions/develop/concepts/network-requests
+    // INTEROP: A page of the extension reads the responses of the hosts that the extension has permissions for, with
+    //          no CORS. Content scripts, which run with the origin of their page, do not.
+    // NB: The Hub sends the extension's own processes only, never a process of web pages, what the extension may read.
+    auto bootstrap = JsonValue::from_string(bootstrap_json);
+    if (!bootstrap.is_error() && bootstrap.value().is_object()) {
+        auto const& object = bootstrap.value().as_object();
+        auto base_url = object.get_string("baseURL"sv).map([](auto const& url) { return URL::Parser::basic_parse(url); });
+        auto permissions = object.get_object("permissions"sv);
+        auto hosts = permissions.has_value() ? permissions->get_array("hosts"sv) : Optional<JsonArray const&> {};
+        if (base_url.has_value() && base_url->has_value() && hosts.has_value()) {
+            Vector<String> patterns;
+            hosts->for_each([&](JsonValue const& host) {
+                if (host.is_string())
+                    patterns.append(host.as_string());
+            });
+            // NB: Patterns that are not valid let the extension's pages read no URL without CORS.
+            RefPtr<Fetch::Fetching::URLSet const> urls;
+            if (auto set = MatchPatternSet::create(patterns))
+                urls = adopt_ref(*new URLsOfHostPermissions(set.release_nonnull()));
+            Fetch::Fetching::set_urls_readable_by_origin((*base_url)->origin(), move(urls));
+        }
+    }
+    hosted_extension() = HostedExtension { move(uuid), move(bootstrap_json) };
+}
+
+void hosted_extension_did_unload()
+{
+    // NB: The origin does not matter, as no URL is readable.
+    Fetch::Fetching::set_urls_readable_by_origin(URL::Origin::create_opaque(), nullptr);
+}
+
+bool process_hosts_extension_pages()
+{
+    return hosted_extension().has_value();
+}
+
+void document_was_created(DOM::Document& document)
+{
+    auto const& extension = hosted_extension();
+    if (!extension.has_value())
+        return;
+    // Only the documents of the extension's own origin are its pages. A web page that one of them embeds is not.
+    auto const& origin = document.origin();
+    if (origin.is_opaque() || !URL::is_extension_scheme(origin.scheme().value_or({})) || origin.host().serialize() != extension->uuid)
+        return;
+    auto window = document.window();
+    if (!window || &window->associated_document() != &document)
+        return;
+
+    // NB: A document that takes over the Window of the initial about:blank document replaces that document's context,
+    //     as the surface script replaces its API objects.
+    for (auto& [document_id, document_contexts] : contexts()) {
+        document_contexts.remove_all_matching([&](auto const& context) {
+            if (!context)
+                return true;
+            if (context->content_script_extension_uuid().has_value() || context->document().window() != window)
+                return false;
+            context->tear_down(PendingRequests::Drop);
+            return true;
+        });
+    }
+    contexts().remove_all_matching([](auto const&, auto const& document_contexts) { return document_contexts.is_empty(); });
+
+    auto context = document.heap().allocate<ExtensionContext>(document, OptionalNone {});
+    document.web_extension_contexts().append(context);
+    contexts().ensure(document.id()).append(context);
+
+    auto& settings = document.relevant_settings_object();
+    HTML::TemporaryExecutionContext execution_context { settings };
+    auto script = HTML::ClassicScript::create("ladybird-extension-api.js", Utf16String::from_utf8(extension_api_surface_script_source), settings, settings.api_base_url());
+    web_extensions_run_surface_script(script, context, Utf16String::from_utf8(extension->bootstrap_json).into_raw(), false);
+}
+
+void load_reached_document(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial)
+{
+    auto& latest = latest_load_serials().ensure(document.id()).ensure(extension_uuid, [&] { return extension_load_serial; });
+    latest = max(latest, extension_load_serial);
+    auto existing = find_context(document.id(), extension_uuid);
+    if (!existing || existing->extension_load_serial() >= latest)
+        return;
+    // NB: The extension loaded again, so the API of its scripts of the load before stops working at once, even if the
+    //     scripts of the new load wait for their time to run. Until then, what the new load sends to the document's
+    //     content scripts of the extension finds no API there, rather than that of the load before.
+    contexts().get(document.id())->remove_all_matching([&](auto const& context) { return context.ptr() == existing; });
+    existing->tear_down(PendingRequests::Reject);
+}
+
+bool content_script_load_is_current(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial)
+{
+    load_reached_document(document, extension_uuid, extension_load_serial);
+    return extension_load_serial >= latest_load_serials().get(document.id())->get(extension_uuid).value();
+}
+
+bool create_content_script_context(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial, String const& bootstrap_json, GC::Cell& world_realm)
+{
+    if (!content_script_load_is_current(document, extension_uuid, extension_load_serial))
+        return false;
+    if (auto existing = find_context(document.id(), extension_uuid))
+        return true;
+    auto context = document.heap().allocate<ExtensionContext>(document, extension_uuid, extension_load_serial);
+    document.web_extension_contexts().append(context);
+    contexts().ensure(document.id()).append(context);
+
+    auto& settings = document.relevant_settings_object();
+    HTML::TemporaryExecutionContext execution_context { settings };
+    auto script = HTML::ClassicScript::create("ladybird-extension-api.js", Utf16String::from_utf8(extension_api_surface_script_source), settings, settings.api_base_url(), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
+    web_extensions_run_surface_script(script, context, Utf16String::from_utf8(bootstrap_json).into_raw(), true);
+    return true;
+}
+
+void document_is_going_away(DOM::Document& document)
+{
+    if (contexts().is_empty() && latest_load_serials().is_empty())
+        return;
+    latest_load_serials().remove(document.id());
+    auto document_contexts = contexts().take(document.id());
+    if (!document_contexts.has_value())
+        return;
+    for (auto const& context : *document_contexts) {
+        if (context)
+            context->tear_down(PendingRequests::Drop);
+    }
+}
+
+void deliver_response(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 request_id, Optional<String> error, Optional<String> result_json)
+{
+    // NB: The response goes to the context that sent the request, and to no other of the same extension, as that of
+    //     another load.
+    auto context = find_context(document_id, content_script_extension_uuid);
+    if (!context || !context->did_receive_response(request_id))
+        return;
+    auto handler = context->handler();
+    if (!handler)
+        return;
+    auto raw = [](Optional<String> const& string) -> FlatPtr { return string.has_value() ? Utf16String::from_utf8(*string).into_raw() : 0; };
+    web_extensions_call_handler(*handler, "response"_utf16.into_raw(), static_cast<double>(request_id), raw(error), raw(result_json));
+}
+
+bool deliver_event(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 token, String event_name, String arguments_json)
+{
+    auto context = find_context(document_id, content_script_extension_uuid);
+    if (!context || !context->handler())
+        return false;
+    if (token != 0)
+        context->did_receive_event(token);
+    auto raw = [](String const& string) { return Utf16String::from_utf8(string).into_raw(); };
+    web_extensions_call_handler(*context->handler(), "event"_utf16.into_raw(), static_cast<double>(token), raw(event_name), raw(arguments_json));
+    return true;
+}
+
+void retire_event(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 token)
+{
+    if (auto context = find_context(document_id, content_script_extension_uuid))
+        context->did_retire_event(token);
+}
+
+}

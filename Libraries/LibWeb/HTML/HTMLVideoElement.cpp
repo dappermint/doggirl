@@ -14,7 +14,6 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
@@ -31,14 +30,14 @@
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/PictureInPicture/PictureInPictureWindow.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/Promise.h>
 
@@ -379,7 +378,7 @@ WebIDL::ExceptionOr<void> HTMLVideoElement::determine_element_poster_frame(Optio
                     // algorithm to process an image that finished loading passing in element and its associated image
                     // request as inputs.
                     if (natural_size.has_value())
-                        PaintTiming::process_an_image_that_finished_loading(*weak_self, { .url = Utf16String::from_utf8(poster_url.serialize()), .natural_size = natural_size });
+                        web_rust_paint_timing_process_an_image_that_finished_loading(*weak_self, Utf16String::from_utf8(poster_url.serialize()).into_raw(), nullptr, true, natural_size->width().to_double(), natural_size->height().to_double());
                     return {};
                 },
                 [weak_self](auto&) {
@@ -511,7 +510,7 @@ void HTMLVideoElement::request_picture_in_picture(GC::Ref<WebIDL::Promise> promi
     if (is_picture_in_picture_element()) {
         // 1. Return a promise resolved with the Picture-in-Picture window associated with doc's Picture-in-Picture
         //    element.
-        WebIDL::resolve_promise(promise, GC::Ref<Bindings::Wrappable> { *m_picture_in_picture_window });
+        WebIDL::resolve_promise(promise, GC::Ref { *m_picture_in_picture_window });
         return;
     }
 

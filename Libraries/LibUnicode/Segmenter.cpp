@@ -516,7 +516,7 @@ public:
         auto view = m_segmented_text.get<String>().bytes_as_string_view();
 
         UText utext = UTEXT_INITIALIZER;
-        utext_openUTF8(&utext, view.characters_without_null_termination(), static_cast<i64>(view.length()), &status);
+        utext_openUTF8(&utext, view.characters_without_null_termination(), icu_length(view.length()), &status);
         verify_icu_success(status);
 
         m_segmenter->setText(&utext, status);
@@ -534,10 +534,7 @@ public:
         }
 
         // NB: Latin-1 that is not ASCII is segmented as UTF-16, so that the boundaries are code unit offsets.
-        if (text.has_latin1_storage())
-            m_segmented_text = icu_string(text);
-        else
-            m_segmented_text = icu::UnicodeString { text.utf16_span().data(), static_cast<i32>(text.length_in_code_units()) };
+        m_segmented_text = icu_string_copy(text);
         m_segmenter->setText(m_segmented_text.get<icu::UnicodeString>());
         m_can_step_forward = true;
     }
@@ -647,21 +644,20 @@ public:
 private:
     i32 align_boundary(size_t boundary)
     {
-        auto icu_boundary = static_cast<i32>(boundary);
-
         return m_segmented_text.visit(
             [&](String const& text) {
                 if (boundary >= text.byte_count())
-                    return static_cast<i32>(text.byte_count());
+                    return icu_length(text.byte_count());
 
+                auto icu_boundary = icu_length(boundary);
                 U8_SET_CP_START(text.bytes().data(), 0, icu_boundary);
                 return icu_boundary;
             },
             [&](icu::UnicodeString const& text) {
-                if (icu_boundary >= text.length())
+                if (boundary >= static_cast<size_t>(text.length()))
                     return text.length();
 
-                return text.getChar32Start(icu_boundary);
+                return text.getChar32Start(icu_length(boundary));
             },
             [](Empty) -> i32 { VERIFY_NOT_REACHED(); });
     }
@@ -747,6 +743,39 @@ bool Segmenter::should_continue_beyond_word(Utf16View const& word)
     return has_base;
 }
 
+// INTEROP: Like in other browsers, deleting backward deletes one code point at a time from a grapheme cluster that is
+//          typed that way, such as a letter with combining marks or a syllable of an Indic script. An emoji is deleted
+//          as a whole. UAX #29 gives this as an example of where grapheme clusters are not the unit of editing.
+// https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries
+size_t Segmenter::backward_deletion_offset(Utf16View const& grapheme_cluster)
+{
+    static constexpr u32 COMBINING_ENCLOSING_KEYCAP = 0x20E3;
+
+    if (grapheme_cluster.is_empty())
+        return 0;
+
+    // CR LF is a single line break, and the only grapheme cluster that is made of control characters.
+    // https://www.unicode.org/reports/tr29/#GB3
+    if (grapheme_cluster == u"\r\n"sv)
+        return 0;
+
+    for (auto code_point : grapheme_cluster) {
+        if (code_point == COMBINING_ENCLOSING_KEYCAP
+            || code_point_has_extended_pictographic_property(code_point)
+            || code_point_has_regional_indicator_property(code_point))
+            return 0;
+    }
+
+    auto offset = grapheme_cluster.length_in_code_units();
+    auto code_point = grapheme_cluster.previous_code_point_at(offset);
+
+    // A variation selector is not visible itself, but selects a variant of the code point before it.
+    if (offset > 0 && code_point_has_variation_selector_property(code_point))
+        (void)grapheme_cluster.previous_code_point_at(offset);
+
+    return offset;
+}
+
 }
 
 struct UnicodeLayoutSegmenterHandle {
@@ -770,6 +799,8 @@ void* unicode_layout_line_segmenter_create(u16 const*, size_t, UnicodeLayoutLine
 void unicode_layout_word_boundaries(u16 const*, size_t, size_t, size_t*, size_t*);
 i64 unicode_layout_segmenter_next_boundary(void*, size_t, bool);
 void unicode_layout_segmenter_destroy(void*);
+
+size_t unicode_backward_deletion_offset(u16 const*, size_t);
 }
 
 static Unicode::Segmenter& unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity granularity, UnicodeLayoutLineBreakMode line_break_mode = UnicodeLayoutLineBreakMode::Strict)
@@ -872,4 +903,9 @@ extern "C" void unicode_layout_segmenter_destroy(void* handle)
 {
     VERIFY(handle);
     delete static_cast<UnicodeLayoutSegmenterHandle*>(handle);
+}
+
+extern "C" size_t unicode_backward_deletion_offset(u16 const* grapheme_cluster, size_t length)
+{
+    return Unicode::Segmenter::backward_deletion_offset(Utf16View { reinterpret_cast<char16_t const*>(grapheme_cluster), length });
 }

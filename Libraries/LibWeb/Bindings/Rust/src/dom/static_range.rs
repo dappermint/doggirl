@@ -13,10 +13,11 @@ use libjs_rust::api::wrappable_of;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::{DomNode, dom_exception};
 use crate::bindings::interface::ConstructedCppCell;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// The dictionary StaticRangeInit of DOM/StaticRange.idl.
 pub(crate) struct StaticRangeInit {
@@ -35,6 +36,20 @@ unsafe extern "C" {
     ) -> *mut c_void;
 }
 
+/// A new StaticRange from (`start_container`, `start_offset`) to (`end_container`, `end_offset`).
+pub(crate) fn create_static_range(
+    start_container: &NodeCell,
+    start_offset: u32,
+    end_container: &NodeCell,
+    end_offset: u32,
+) -> NonNull<c_void> {
+    // SAFETY: The nodes are live, and LibWeb makes a new live StaticRange with them.
+    let range = unsafe {
+        web_dom_static_range_create_for_constructor(start_container, start_offset, end_container, end_offset)
+    };
+    NonNull::new(range).expect("LibWeb creates the range")
+}
+
 /// https://dom.spec.whatwg.org/#dom-node-attribute_node
 const ATTRIBUTE_NODE: u16 = 2;
 /// https://dom.spec.whatwg.org/#dom-node-document_type_node
@@ -48,26 +63,25 @@ fn node_of(node: CppInterface) -> DomNode {
 }
 
 /// Whether `node` is a DocumentType or Attr node.
-fn is_document_type_or_attr(node: &DomNode) -> bool {
-    // SAFETY: The node is live, and the bindings run on the main thread.
-    let node_type = unsafe { dom_bindings::node_type(node.cell()) };
+fn is_document_type_or_attr(node: &DomNode, cx: &BrandedCallContext<'_>) -> bool {
+    let node_type = dom_bindings::node_type(cx, node.cell());
     node_type == DOCUMENT_TYPE_NODE || node_type == ATTRIBUTE_NODE
 }
 
 /// https://dom.spec.whatwg.org/#dom-staticrange-staticrange
-pub(crate) fn construct(_: &mut CallContext, init: StaticRangeInit) -> WebIdlResult<ConstructedCppCell> {
+pub(crate) fn construct(cx: &BrandedCallContext<'_>, init: StaticRangeInit) -> WebIdlResult<ConstructedCppCell> {
     let start_container = node_of(init.start_container);
     let end_container = node_of(init.end_container);
 
     // 1. If init["startContainer"] or init["endContainer"] is a DocumentType or Attr node, then throw an
     //    "InvalidNodeTypeError" DOMException.
-    if is_document_type_or_attr(&start_container) {
+    if is_document_type_or_attr(&start_container, cx) {
         return Err(dom_exception(
             "InvalidNodeTypeError",
             "startContainer cannot be a DocumentType or Attribute node.",
         ));
     }
-    if is_document_type_or_attr(&end_container) {
+    if is_document_type_or_attr(&end_container, cx) {
         return Err(dom_exception(
             "InvalidNodeTypeError",
             "endContainer cannot be a DocumentType or Attribute node.",
@@ -76,16 +90,10 @@ pub(crate) fn construct(_: &mut CallContext, init: StaticRangeInit) -> WebIdlRes
 
     // 2. Set this’s start to (init["startContainer"], init["startOffset"]) and end to (init["endContainer"],
     //    init["endOffset"]).
-    // SAFETY: The nodes are live, and LibWeb makes a new live StaticRange with them.
-    let range = unsafe {
-        web_dom_static_range_create_for_constructor(
-            start_container.cell(),
-            init.start_offset,
-            end_container.cell(),
-            init.end_offset,
-        )
-    };
-    Ok(ConstructedCppCell(
-        NonNull::new(range).expect("LibWeb creates the range"),
-    ))
+    Ok(ConstructedCppCell(create_static_range(
+        start_container.cell(),
+        init.start_offset,
+        end_container.cell(),
+        init.end_offset,
+    )))
 }

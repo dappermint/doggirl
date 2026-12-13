@@ -18,6 +18,10 @@ fn spatial_nodes_of_clip_chain(
 
 type ReachByAnimationAndSpace = BTreeMap<(u32, RasterSpaceIndex), IntRect>;
 
+/// The most reaches of animated content a plan holds, one per animation and space. A plan holds none past it, and
+/// the compositor then makes a frame for every animation.
+const MAXIMUM_ANIMATED_CONTENT_REACH_COUNT_OF_PLAN: usize = 1 << 14;
+
 // Appends transform animations on `node` or its ancestors to `animations`, jumping from each animated ancestor to the
 // next via `nearest_animated_node_at_or_above`. Returns false if `node`'s parent chain is out of bounds or cyclic.
 fn add_transform_animations_at_or_above(
@@ -56,7 +60,7 @@ fn add_transform_animations_at_or_above(
 
 impl ListBeingPlaced<'_> {
     /// Per visual animation and raster space, the region where pixels affected by that animation can appear (sorted by
-    /// animation and space), or `None` if a spatial chain is invalid or the entry count exceeds the wire limit.
+    /// animation and space), or `None` if a spatial chain is invalid or the entry count exceeds the plan limit.
     pub(super) fn reach_of_animated_content(&self, placed: &PlacedScene) -> Option<Vec<AnimatedContentReach>> {
         if self.tree.visual_animations().is_empty() {
             return Some(Vec::new());
@@ -68,7 +72,7 @@ impl ListBeingPlaced<'_> {
             reach_by_animation_and_space,
             &first_run_index_by_animation_index,
         );
-        if widened_reach_by_animation_and_space.len() > MAXIMUM_ANIMATED_CONTENT_REACH_COUNT_OF_RECEIVED_STACK {
+        if widened_reach_by_animation_and_space.len() > MAXIMUM_ANIMATED_CONTENT_REACH_COUNT_OF_PLAN {
             return None;
         }
         Some(
@@ -94,7 +98,7 @@ impl ListBeingPlaced<'_> {
         &self,
         placed: &PlacedScene,
     ) -> Option<(ReachByAnimationAndSpace, Vec<usize>)> {
-        let tree = self.tree;
+        let (tree, list) = (self.tree, self.list);
         let animations = tree.visual_animations();
         let viewport_extent = self.geometries[RasterSpaceIndex::VIEWPORT.0].extent;
         let mut reach_by_animation_and_space = ReachByAnimationAndSpace::new();
@@ -127,8 +131,8 @@ impl ListBeingPlaced<'_> {
 
         let mut animations_of_run: Vec<u32> = Vec::new();
         let mut spatial_nodes_of_run: Vec<SpatialNodeIndex> = Vec::new();
-        for (run_index, &(run, _)) in self.runs.iter().enumerate() {
-            let context = run.context;
+        for run_index in 0..list.run_count() {
+            let context = list.run(run_index).context;
             animations_of_run.clear();
             spatial_nodes_of_run.clear();
             spatial_nodes_of_run.push(context.spatial);
@@ -237,7 +241,7 @@ impl ListBeingPlaced<'_> {
         let space = runs[run_index].location.raster_space_index;
         let space_is_animated = is_animated_space(&spaces[space.0]);
         let mut reach = runs[run_index].reach;
-        for effect in self.tree.effect_chain_from(self.run(run_index).context.effect) {
+        for effect in self.tree.effect_chain_from(self.list.run(run_index).context.effect) {
             let Some(indices) = placed.reads_by_effect.get(effect.0 as usize) else {
                 continue;
             };

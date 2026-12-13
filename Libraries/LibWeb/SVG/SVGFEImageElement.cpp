@@ -5,11 +5,14 @@
  */
 
 #include "SVGFEImageElement.h"
+#include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/Bindings/SVGFEImageElement.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Namespace.h>
 
 namespace Web::SVG {
@@ -22,18 +25,7 @@ SVGFEImageElement::SVGFEImageElement(DOM::RustMadePrefix prefix)
 void SVGFEImageElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGFilterPrimitiveStandardAttributes::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
     visitor.visit(m_resource_request);
-    visitor.visit(m_preserve_aspect_ratio);
-}
-
-// https://drafts.fxtf.org/filter-effects/#dom-svgfeimageelement-preserveaspectratio
-GC::Ref<SVGAnimatedPreserveAspectRatio> SVGFEImageElement::preserve_aspect_ratio_for_bindings()
-{
-    if (!m_preserve_aspect_ratio)
-        m_preserve_aspect_ratio = SVGAnimatedPreserveAspectRatio::create(*this);
-    return *m_preserve_aspect_ratio;
 }
 
 void SVGFEImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -103,6 +95,34 @@ GC::Ptr<HTML::DecodedImageData> SVGFEImageElement::image_data() const
     if (!m_resource_request)
         return {};
     return m_resource_request->image_data();
+}
+
+}
+
+namespace Web::Layout::RustFFI {
+
+// NB: The filter graph that Rust builds draws the image of an feImage with these, see Rust/src/svg/filter.rs.
+bool web_svg_fe_image_natural_size(DOM::Node const* node, float* width, float* height, float* aspect_ratio)
+{
+    auto image_data = as<SVG::SVGFEImageElement>(*node).image_data();
+    if (!image_data)
+        return false;
+    auto natural_size = image_data->natural_size();
+    *width = natural_size.width.map([](auto width) { return width.to_float(); }).value_or(0);
+    *height = natural_size.height.map([](auto height) { return height.to_float(); }).value_or(0);
+    *aspect_ratio = natural_size.aspect_ratio.map([](auto ratio) { return ratio.to_float(); }).value_or(0);
+    return true;
+}
+
+void* web_svg_fe_image_frame(DOM::Node const* node, i32 width, i32 height)
+{
+    auto image_data = as<SVG::SVGFEImageElement>(*node).image_data();
+    if (!image_data)
+        return nullptr;
+    auto frame = image_data->default_frame({ width, height });
+    if (!frame.has_value())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

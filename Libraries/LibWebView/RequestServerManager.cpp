@@ -17,6 +17,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
@@ -182,7 +183,9 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
 
     instance.m_control_client = move(control_client);
-    instance.m_ui_client = nullptr;
+    // NB: The client that is replaced may not have heard yet that its process went away.
+    if (auto old_ui_client = move(instance.m_ui_client))
+        old_ui_client->fail_host_lookups();
 
     auto connection = TRY(connect_new_client(instance, instance.session(), RequestServer::SiteBinding::Unrestricted));
     auto transport = TRY(connection.handle.create_transport());
@@ -380,6 +383,14 @@ void RequestServerManager::disk_cache_settings_changed()
         instance->control_client().async_set_disk_cache_settings(settings);
 
     evict_least_recently_used_cache_entries_if_needed();
+}
+
+void RequestServerManager::web_request_interception_changed()
+{
+    for (auto& instance : m_instances) {
+        auto events = ExtensionWebRequests::observed_events(instance->session().is_private());
+        instance->control_client().async_set_web_request_interception(events.before_request, events.before_send_headers, events.headers_received, events.finished);
+    }
 }
 
 void RequestServerManager::dns_settings_changed()

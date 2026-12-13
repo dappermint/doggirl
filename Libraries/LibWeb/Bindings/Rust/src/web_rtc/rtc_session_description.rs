@@ -11,12 +11,15 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, cell_into_abi, create_dictionary_object, set_dictionary_member,
 };
-use crate::bindings::promise::{promise_from_abi, promise_realm, resolve_promise};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::promise::promise_from_abi;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
+use crate::bindings::world::with_call_context;
 
 // https://w3c.github.io/webrtc-pc/#dom-rtcsdptype
 #[repr(u8)]
@@ -58,7 +61,7 @@ impl Wrappable for RTCSessionDescription {}
 impl RTCSessionDescription {
     // https://w3c.github.io/webrtc-pc/#dom-sessiondescription
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         description_init_dict: RTCSessionDescriptionInit,
     ) -> WebIdlResult<Ref<Self>> {
         Ok(allocate(cx.vm(), |_| Self {
@@ -68,17 +71,17 @@ impl RTCSessionDescription {
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-type
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<RTCSdpType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCSdpType> {
         Ok(self.r#type)
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-sdp
-    pub(crate) fn sdp(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn sdp(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.sdp.clone())
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-tojson
-    pub(crate) fn to_json(&self, _: &mut CallContext) -> WebIdlResult<RTCSessionDescriptionInit> {
+    pub(crate) fn to_json(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCSessionDescriptionInit> {
         Ok(RTCSessionDescriptionInit {
             r#type: self.r#type,
             sdp: self.sdp.clone(),
@@ -107,20 +110,21 @@ pub unsafe extern "C" fn web_rust_rtc_resolve_promise_with_session_description_i
 ) {
     let vm = Vm::of_this_thread();
     // SAFETY: The caller passes a live promise.
-    let promise = unsafe { promise_from_abi(promise) };
-    let cx = CallContext::new(vm, promise_realm(promise));
-    // NB: The object has its type before its sdp, unlike that of a converted dictionary, whose members are in
-    //     lexicographical order.
-    let init = create_dictionary_object(&cx);
-    let type_name: &str = match r#type {
-        RTCSdpType::Offer => "offer",
-        RTCSdpType::Pranswer => "pranswer",
-        RTCSdpType::Answer => "answer",
-        RTCSdpType::Rollback => "rollback",
-    };
-    let type_value = Value::from_string(PrimitiveString::create_from_ascii(vm, type_name.as_bytes()));
-    set_dictionary_member(&cx, init, &PropertyKey::from_utf8("type"), type_value).must();
-    let sdp_value = sdp.to_js(&cx).must();
-    set_dictionary_member(&cx, init, &PropertyKey::from_utf8("sdp"), sdp_value).must();
-    resolve_promise(vm, promise, Value::from_object(init));
+    let promise = StoredPromise::from(unsafe { promise_from_abi(promise) });
+    with_call_context(vm, promise.realm(), |cx| {
+        // NB: The object has its type before its sdp, unlike that of a converted dictionary, whose members are in
+        //     lexicographical order.
+        let init = create_dictionary_object(cx);
+        let type_name: &str = match r#type {
+            RTCSdpType::Offer => "offer",
+            RTCSdpType::Pranswer => "pranswer",
+            RTCSdpType::Answer => "answer",
+            RTCSdpType::Rollback => "rollback",
+        };
+        let type_value = Value::from_string(PrimitiveString::create_from_ascii(vm, type_name.as_bytes()));
+        set_dictionary_member(cx, init, &PropertyKey::from_utf8("type"), type_value).must();
+        let sdp_value = sdp.to_js(cx).must();
+        set_dictionary_member(cx, init, &PropertyKey::from_utf8("sdp"), sdp_value).must();
+        promise.resolve(vm, Value::from_object(init));
+    });
 }

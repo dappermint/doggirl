@@ -1437,11 +1437,14 @@ fn parse_specific_keyword(value: &ComponentValue, accepted: &[u16]) -> Option<St
 }
 
 fn keyword_sequence(values: &[ComponentValue]) -> Option<Vec<u16>> {
+    keywords_of(values).collect()
+}
+
+fn keywords_of(values: &[ComponentValue]) -> impl Iterator<Item = Option<u16>> {
     values
         .iter()
         .filter(|value| !value.is_whitespace())
         .map(|value| keyword_from_ascii_case_insensitive(value.ident()?))
-        .collect()
 }
 
 fn keyword_value_list(keywords: Vec<u16>) -> StyleValueData {
@@ -3986,7 +3989,7 @@ fn parse_generic_property_keyword(property: u16, values: &[ComponentValue]) -> P
 }
 
 fn parse_display_keyword(values: &[ComponentValue]) -> ParseOutcome {
-    let Some(keywords) = keyword_sequence(values) else {
+    let Some(keywords) = keywords_of(values).collect::<Option<smallvec::SmallVec<[u16; 4]>>>() else {
         return ParseOutcome::Invalid;
     };
     let display = if let [keyword] = keywords.as_slice() {
@@ -6770,9 +6773,10 @@ pub(crate) fn parse_css_value_from_source(
 }
 
 /// Parses an attribute value as a value of the property `property_id`, as C++'s parse_css_value() does with the parsing
-/// params of a document, which is in quirks mode or not.
+/// params of a document, which is in quirks mode or not, for an SVG presentation attribute or not.
 pub(crate) fn parse_attribute_as_css_value(
     in_quirks_mode: bool,
+    is_svg_presentation_attribute: bool,
     property_id: u16,
     source: &[u16],
 ) -> Option<StyleValueArc> {
@@ -6788,6 +6792,7 @@ pub(crate) fn parse_attribute_as_css_value(
     let random_function_index = RandomFunctionIndex::new(0);
     let context = ParseContext {
         in_quirks_mode,
+        is_svg_presentation_attribute,
         value_contexts: ak::Span::new(&value_contexts),
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
@@ -6811,6 +6816,28 @@ pub(crate) fn parse_attribute_as_css_type(
     let random_function_index = RandomFunctionIndex::new(0);
     let context = ParseContext {
         in_quirks_mode,
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    // NB: C++ accepts any value of the type that a float can hold.
+    parse_entire_css_primitive_from_source(
+        &context,
+        value_type,
+        TokenizerInput::Utf16(source),
+        f64::from(f32::MIN),
+        f64::from(f32::MAX),
+    )
+}
+
+/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as C++'s parse_css_type() does
+/// with the parsing params of an SVG presentation attribute, which name no document.
+pub(crate) fn parse_svg_presentation_attribute_as_css_type(value_type: u8, source: &[u16]) -> Option<StyleValueArc> {
+    if source.is_empty() {
+        return None;
+    }
+    let random_function_index = RandomFunctionIndex::new(0);
+    let context = ParseContext {
+        is_svg_presentation_attribute: true,
         random_function_index: Some(&random_function_index),
         ..ParseContext::default()
     };
@@ -6864,47 +6891,92 @@ pub unsafe extern "C" fn rust_parse_css_value(
     value
 }
 
-type VisitMarginComponent = unsafe extern "C" fn(*mut c_void, u8, f64, *const u16, usize);
+/// A pixel length or a percentage of a margin of an IntersectionObserver, as its [[rootMargin]] and [[scrollMargin]]
+/// slots hold them.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct IntersectionObserverMargin {
+    pub value: f64,
+    pub is_percentage: bool,
+}
 
-/// Visits the dimension and percentage components accepted by intersection margins.
-///
-/// # Safety
-/// The source must remain readable during the call. The callback and context must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_visit_margin_components(
-    source: FfiUtf16View,
-    context: *mut c_void,
-    visit: VisitMarginComponent,
-) -> bool {
-    let Some(source) = source.units() else {
-        return false;
-    };
-    let Ok(values) = component_values_from_source(source) else {
-        return false;
-    };
-    let values = values.iter().filter(|value| !value.is_whitespace()).collect::<Vec<_>>();
-    if values.len() > 4
-        || values.iter().any(|value| {
-            !matches!(
-                value.kind,
-                ComponentKind::Token(ParserTokenKind::Dimension { .. } | ParserTokenKind::Percentage { .. })
-            )
+// https://w3c.github.io/IntersectionObserver/#parse-a-margin
+pub fn parse_an_intersection_observer_margin(
+    margin_string: &ak::Utf16String,
+) -> Option<[IntersectionObserverMargin; 4]> {
+    // 1. Parse a list of component values marginString, storing the result as tokens.
+    let tokens = component_values_from_source(margin_string.as_units()).ok()?;
+
+    // 2. Remove all whitespace tokens from tokens.
+    let tokens = tokens.iter().filter(|token| !token.is_whitespace()).collect::<Vec<_>>();
+
+    // 3. If the length of tokens is greater than 4, return failure.
+    if tokens.len() > 4 {
+        return None;
+    }
+
+    // 4. If there are zero elements in tokens, set tokens to ["0px"].
+    // 5. Replace each token in tokens:
+    let mut margins = tokens
+        .into_iter()
+        .map(|token| match &token.kind {
+            // If token is an absolute length dimension token, replace it with a an equivalent pixel length.
+            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => {
+                let unit = unit_index(unit, &LENGTH_UNIT_NAMES)?;
+                let px = crate::css::style_compute::absolute_length_to_px(*value, unit)?;
+                // NB: A length in another unit is rounded to CSS pixels, as CSS::Length::absolute_length_to_px() does.
+                let value = if unit == px_length_unit() {
+                    px
+                } else {
+                    CssPixels::nearest_value_for(px).to_double()
+                };
+                Some(IntersectionObserverMargin {
+                    value,
+                    is_percentage: false,
+                })
+            }
+            // If token is a <percentage> token, replace it with an equivalent percentage.
+            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => Some(IntersectionObserverMargin {
+                value: *value,
+                is_percentage: true,
+            }),
+            // Otherwise, return failure.
+            _ => None,
         })
-    {
-        return false;
+        .collect::<Option<Vec<_>>>()?;
+    if margins.is_empty() {
+        margins.push(IntersectionObserverMargin::default());
     }
-    for value in values {
-        match &value.kind {
-            ComponentKind::Token(ParserTokenKind::Dimension { value, unit, .. }) => unsafe {
-                visit(context, 0, *value, unit.as_ptr(), unit.len());
-            },
-            ComponentKind::Token(ParserTokenKind::Percentage { value, .. }) => unsafe {
-                visit(context, 1, *value, std::ptr::null(), 0);
-            },
-            _ => unreachable!(),
+
+    // 6. If there is one element in tokens, append three duplicates of that element to tokens. Otherwise, if there are
+    //    two elements are tokens, append a duplicate of each element to tokens. Otherwise, if there are three elements
+    //    in tokens, append a duplicate of the second element to tokens.
+    // 7. Return tokens.
+    Some(match margins[..] {
+        [all] => [all; 4],
+        [vertical, horizontal] => [vertical, horizontal, vertical, horizontal],
+        [top, horizontal, bottom] => [top, horizontal, bottom, horizontal],
+        [top, right, bottom, left] => [top, right, bottom, left],
+        _ => unreachable!("a margin has one to four elements"),
+    })
+}
+
+/// The margins serialized space-separated, where pixel lengths serialize as the numeric value followed by "px", and
+/// percentages serialize as the numeric value followed by "%".
+pub fn serialize_intersection_observer_margins(margins: &[IntersectionObserverMargin; 4]) -> ak::Utf16String {
+    let mut sink = crate::css::serialize::TextSink::new();
+    for (index, margin) in margins.iter().enumerate() {
+        if index != 0 {
+            sink.push_ascii(" ");
         }
+        crate::css::serialize::serialize_a_number(
+            &mut sink,
+            margin.value,
+            crate::css::serialize::SerializationMode::Normal,
+        );
+        sink.push_ascii(if margin.is_percentage { "%" } else { "px" });
     }
-    true
+    sink.into_utf16_string()
 }
 
 fn parse_css_primitive_values(

@@ -28,7 +28,7 @@ use libcompositing_rust::webgl::wire::{HEADER_SIZE, read_header};
 use libcompositing_rust::webgl::{ImageSource, SHARED_DATA_REGION_OFFSET};
 use libgfx_rust::{IntRect, IntSize};
 
-use self::custom::{clear_buffer_to_default_values, supported_extensions};
+use self::custom::{clear_buffer_to_default_values, reading_the_resolved_drawing_buffer, supported_extensions};
 use self::gl::GlFunctions;
 use self::gl_constants::{GL_MAP_READ_BIT, GL_OUT_OF_MEMORY};
 use self::host::{ContextOptions, DefaultBuffers, MappedMemory, PresentOutcome, WebGLHost};
@@ -442,14 +442,15 @@ impl WebGLContexts {
         client: WebContentClientId,
         canvas_id: CanvasId,
         preserve_drawing_buffer: bool,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<bool, ReplayError> {
         let (context, _) = self.context_and_gl(client, canvas_id)?;
-        match host.present_webgl_context(
+        let outcome = host.present_webgl_context(
             client,
             canvas_id,
             preserve_drawing_buffer,
             context.needs_clear_before_next_frame,
-        ) {
+        );
+        match outcome {
             PresentOutcome::Presented => {
                 if !preserve_drawing_buffer {
                     context.needs_clear_before_next_frame = true;
@@ -460,7 +461,7 @@ impl WebGLContexts {
                 ak::warnln!("Compositor: Cannot present a WebGL context without a drawing buffer");
             }
         }
-        Ok(())
+        Ok(outcome == PresentOutcome::Presented)
     }
 
     /// A context that is gone already is left alone.
@@ -499,7 +500,7 @@ impl WebGLContexts {
         };
         let destination = pixels.map_or(core::ptr::null_mut(), |pixels| pixels.as_mut_ptr());
         // SAFETY: The context is current, and GL writes at most `buffer_size` bytes, which the mapping holds.
-        unsafe {
+        reading_the_resolved_drawing_buffer(host, client, canvas_id, gl, defaults, || unsafe {
             (gl.read_pixels_robust_angle)(
                 rect.x,
                 rect.y,
@@ -513,7 +514,7 @@ impl WebGLContexts {
                 &raw mut result.rows,
                 destination.cast(),
             );
-        }
+        });
         Ok(result)
     }
 

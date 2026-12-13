@@ -11,8 +11,9 @@ use core::cell::{Cell, RefCell};
 use libgfx_rust::text_layout::glyph_run_ink_bounding_box;
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::canvas_2d::text::ShapedRun;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,12 +54,9 @@ impl PendingActualBoundingBox {
             .map(|[x, y, width, height]| (x, x + width, y, y + height))
             .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)));
         let (text_left, text_right, text_top, text_bottom) = match ink_bounds {
-            Some((left, right, top, bottom)) => (
-                self.alignment_offset + left,
-                self.alignment_offset + right,
-                top,
-                bottom,
-            ),
+            Some((left, right, top, bottom)) => {
+                (self.alignment_offset + left, self.alignment_offset + right, top, bottom)
+            }
             None => (self.box_left, self.box_right, -self.ascent, self.descent),
         };
         ActualBoundingBox {
@@ -160,51 +158,51 @@ impl TextMetrics {
         resolved
     }
 
-    pub(crate) fn width(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn width(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.width)
     }
 
-    pub(crate) fn actual_bounding_box_left(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn actual_bounding_box_left(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.resolved_actual_bounding_box().left)
     }
 
-    pub(crate) fn actual_bounding_box_right(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn actual_bounding_box_right(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.resolved_actual_bounding_box().right)
     }
 
-    pub(crate) fn font_bounding_box_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn font_bounding_box_ascent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.font_bounding_box_ascent)
     }
 
-    pub(crate) fn font_bounding_box_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn font_bounding_box_descent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.font_bounding_box_descent)
     }
 
-    pub(crate) fn actual_bounding_box_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn actual_bounding_box_ascent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.resolved_actual_bounding_box().ascent)
     }
 
-    pub(crate) fn actual_bounding_box_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn actual_bounding_box_descent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.resolved_actual_bounding_box().descent)
     }
 
-    pub(crate) fn em_height_ascent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn em_height_ascent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.em_height_ascent)
     }
 
-    pub(crate) fn em_height_descent(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn em_height_descent(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.em_height_descent)
     }
 
-    pub(crate) fn hanging_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn hanging_baseline(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.hanging_baseline)
     }
 
-    pub(crate) fn alphabetic_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn alphabetic_baseline(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.alphabetic_baseline)
     }
 
-    pub(crate) fn ideographic_baseline(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn ideographic_baseline(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.ideographic_baseline)
     }
 }

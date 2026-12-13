@@ -87,6 +87,17 @@ pub struct CompositorScrollTable {
 }
 
 impl CompositorScrollTable {
+    /// The scroll nodes besides the document's that a wheel can scroll, in the order of their indices.
+    pub fn scrollers_a_wheel_can_scroll(&self) -> Vec<SpatialNodeIndex> {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                !node.is_viewport && (node.can_be_wheel_scrolled_horizontally || node.can_be_wheel_scrolled_vertically)
+            })
+            .map(|node| node.scroll_node_index)
+            .collect()
+    }
+
     pub(super) fn is_valid_for_tree(&self, tree: &VisualContextTree) -> bool {
         if !self
             .nodes

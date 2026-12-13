@@ -94,6 +94,13 @@ private:
     View& m_view;
 };
 
+// NB: The views of private windows may have a theme of their own, which is not that of the browser.
+static void take_browser_system_theme(View const& view, Core::AnonymousBuffer const& theme)
+{
+    if (view.is_private() == WebView::IsPrivate::No)
+        Application::the().set_browser_system_theme(theme);
+}
+
 View::View(InitialState initial_state)
     : ViewImplementation(initial_state.is_private)
     , m_system_theme(move(initial_state.system_theme))
@@ -102,6 +109,7 @@ View::View(InitialState initial_state)
     , m_is_tab(initial_state.is_tab)
 {
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
+    m_is_extension_popup = initial_state.is_extension_popup;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
     m_display_id = initial_state.display_id;
     m_high_dynamic_range_headroom = initial_state.high_dynamic_range_headroom;
@@ -114,6 +122,7 @@ View::View(InitialState initial_state)
             set_owner_view(*owner_view);
     }
     set_page_background_color_to_system_canvas(m_websites_prefer_dark);
+    take_browser_system_theme(*this, m_system_theme);
 }
 
 ErrorOr<void> View::initialize(Optional<WebView::CanonicalTraversable&> traversable)
@@ -155,6 +164,7 @@ void View::set_system_theme(Core::AnonymousBuffer theme)
 {
     m_system_theme = move(theme);
     update_system_theme(m_system_theme);
+    take_browser_system_theme(*this, m_system_theme);
 }
 
 void View::set_screen_rects(ScreenRects screen_rects)
@@ -196,10 +206,13 @@ void View::did_request_discard()
 
 void View::forward_callbacks_to_ui(bool is_tab)
 {
-    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon) {
+    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
-            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }));
+            Vector<URL::URL> redirect_sources;
+            if (favicon.has_value())
+                redirect_sources = traversable().active_document().favicon_redirect_sources();
+            ui->async_view_favicon_change(view_id(), favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url.copy(), move(redirect_sources));
         }
     };
 
@@ -334,6 +347,18 @@ void View::forward_callbacks_to_ui(bool is_tab)
             }
             return view.handle();
         };
+    } else if (is_extension_popup()) {
+        // A page that the popup of an extension opens, by window.open() or a link, opens in a tab of the window of the
+        // tab that the popup is part of, as the popup goes away when the user leaves it.
+        on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, WebView::CanonicalTraversable& traversable) -> String {
+            // NB: Without a window to show it in, the page gets no view, which nothing could close.
+            auto* ui = ConnectionFromUI::the();
+            if (!ui || !owner_view_id().has_value())
+                return {};
+            auto& view = Application::the().create_view(initial_state_for_related_view(), traversable);
+            ui->async_view_open_new_view(*owner_view_id(), view.view_id(), view.current_state(), Web::HTML::ActivateTab::Yes, {});
+            return view.handle();
+        };
     }
 
     on_finish_handling_key_event = [this](Web::KeyEvent const& event) {
@@ -387,6 +412,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
             ui->async_view_activate_tab(view_id());
+        }
+    };
+
+    on_activate_tab_and_window = [this] {
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            ui->async_view_activate_tab_and_window(view_id());
         }
     };
 
@@ -669,6 +701,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_show_validation_message = [this](auto position, auto const& message) {
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_show_validation_message(view_id(), position, message);
+    };
+
+    on_close_select_dropdown = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_close_select_dropdown(view_id());
     };
 
     on_request_select_dropdown = [this](auto const&... arguments) {

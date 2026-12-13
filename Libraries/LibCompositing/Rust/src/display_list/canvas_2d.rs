@@ -12,8 +12,8 @@ use super::commands::*;
 use super::ffi_bytes::FfiBytes;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, JoinStyle,
-    ScalingMode, WindingRule,
+    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, IntPoint, IntSize,
+    JoinStyle, ScalingMode, WindingRule,
 };
 
 /// The stops of a gradient, as parallel arrays of colors and positions.
@@ -48,6 +48,7 @@ pub enum Paint<'a> {
         image: Option<ImageFrameResourceId>,
         repetition: Canvas2DPatternRepetition,
         transform: Option<AffineTransform>,
+        smoothing_enabled: bool,
     },
 }
 
@@ -183,9 +184,11 @@ impl InlineData<'_> {
                 image,
                 repetition,
                 transform,
+                smoothing_enabled,
             } => {
                 record.kind = Canvas2DPaintKind::Pattern;
                 record.pattern_has_image = image.is_some();
+                record.pattern_smoothing_disabled = !smoothing_enabled;
                 record.pattern_image_id = image.unwrap_or_default();
                 record.pattern_repetition = repetition;
                 record.pattern_transform = transform.into();
@@ -437,6 +440,16 @@ impl<'a> TapeAppender<'a> {
     pub fn put_image_frame(&mut self, frame_id: ImageFrameResourceId, position: IntPoint) {
         self.append_plain(&Canvas2DPutImageFrame { frame_id, position });
     }
+
+    /// Writes `pixels`, the rows of unpremultiplied RGBA8888 pixels of a size, one after another, at the position.
+    pub fn put_pixels(&mut self, pixels: &[u8], position: IntPoint, size: IntSize, color_space: Canvas2DColorSpace) {
+        self.append_with_inline_data(|inline_data| Canvas2DPutPixels {
+            pixels: inline_data.append(pixels, 4),
+            position,
+            size,
+            color_space,
+        });
+    }
 }
 
 /// Writes the records of the commands of a 2D canvas to a tape, which a recorder hands on and clears.
@@ -560,6 +573,10 @@ impl TapeWriter {
 
     pub fn put_image_frame(&mut self, frame_id: ImageFrameResourceId, position: IntPoint) {
         self.appender().put_image_frame(frame_id, position);
+    }
+
+    pub fn put_pixels(&mut self, pixels: &[u8], position: IntPoint, size: IntSize, color_space: Canvas2DColorSpace) {
+        self.appender().put_pixels(pixels, position, size, color_space);
     }
 }
 
@@ -801,6 +818,7 @@ mod tests {
                 transform: Some(AffineTransform {
                     values: [1.0, 0.0, 0.0, 1.0, 3.0, 4.0],
                 }),
+                smoothing_enabled: true,
             },
             &Stroke {
                 thickness: 2.0,
@@ -985,5 +1003,38 @@ mod tests {
         assert_eq!(stroke.join_style, JoinStyle::Round);
         assert_eq!(stroke.dash_array.size, 8);
         assert_eq!(stroke.compositing.global_alpha, 0.75);
+    }
+
+    #[test]
+    fn pixels_that_do_not_fill_their_size_are_rejected() {
+        for (pixel_count, size, valid) in [
+            (4, IntSize { width: 2, height: 2 }, true),
+            (3, IntSize { width: 2, height: 2 }, false),
+            (5, IntSize { width: 2, height: 2 }, false),
+            (0, IntSize { width: 0, height: 0 }, false),
+            (4, IntSize { width: -2, height: -2 }, false),
+            (
+                4,
+                IntSize {
+                    width: i32::MAX,
+                    height: i32::MAX,
+                },
+                false,
+            ),
+        ] {
+            let mut writer = TapeWriter::default();
+            writer.put_pixels(
+                &vec![0; pixel_count * 4],
+                IntPoint { x: 0, y: 0 },
+                size,
+                Canvas2DColorSpace::Srgb,
+            );
+            let expected = if valid {
+                Ok(())
+            } else {
+                Err("Canvas 2D pixels do not fill their size")
+            };
+            assert_eq!(validate_canvas_2d_tape(writer.bytes()), expected);
+        }
     }
 }

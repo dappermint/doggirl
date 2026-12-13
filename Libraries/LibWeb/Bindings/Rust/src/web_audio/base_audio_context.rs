@@ -72,9 +72,9 @@ use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, Wrapped, cell_into_abi};
-use crate::bindings::promise::{WebIdlPromise, pending_steps, run_pending_steps};
-use crate::bindings::promise::{create_promise, exception_value, promise_realm, reject_promise, resolve_promise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::html::exception_reporting::report_the_exception;
 
@@ -97,7 +97,7 @@ impl Drop for MediaElementTaskSource {
 pub(crate) struct BaseAudioContext {
     event_target: CppEventTarget,
     pub(crate) destination: Cell<Option<Ref<AudioDestinationNode>>>,
-    pub(crate) pending_promises: GcRefCell<Vec<WebIdlPromise>>,
+    pub(crate) pending_promises: GcRefCell<Vec<StoredPromise>>,
     next_node_id: Cell<u64>,
     sample_rate: Cell<f32>,
     pub(crate) listener: Cell<Option<Ref<AudioListener>>>,
@@ -406,7 +406,7 @@ impl BaseAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet
-    pub(crate) fn audio_worklet(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn audio_worklet(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         let worklet = self.audio_worklet_cell(cx.vm());
         Ok(wrap_cpp_cell(cx, &worklet))
     }
@@ -426,31 +426,31 @@ impl BaseAudioContext {
         }
     }
 
-    pub(crate) fn destination(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioDestinationNode>> {
+    pub(crate) fn destination(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioDestinationNode>> {
         Ok(self.destination_value())
     }
 
-    pub(crate) fn sample_rate(&self, _: &mut CallContext) -> WebIdlResult<f32> {
+    pub(crate) fn sample_rate(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f32> {
         Ok(self.sample_rate_value())
     }
 
-    pub(crate) fn listener(&self, _: &mut CallContext) -> WebIdlResult<Ref<AudioListener>> {
+    pub(crate) fn listener(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioListener>> {
         Ok(self.listener_value())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-state
-    pub(crate) fn state(&self, _: &mut CallContext) -> WebIdlResult<AudioContextState> {
+    pub(crate) fn state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<AudioContextState> {
         // Getting this attribute returns the contents of the [[control thread state]] slot.
         // AD-HOC: The tasks queued by resume(), suspend() and close() set the state attribute after the
         //         [[control thread state]] has changed, so the attribute has its own slot.
         Ok(self.state_value())
     }
 
-    pub(crate) fn render_quantum_size(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn render_quantum_size(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(Self::RENDER_QUANTUM_SIZE)
     }
 
-    pub(crate) fn current_time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn current_time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.current_time_value())
     }
 
@@ -503,7 +503,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffer
     pub(crate) fn create_buffer(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         number_of_channels: u32,
         length: u32,
         sample_rate: f32,
@@ -530,64 +530,67 @@ impl BaseAudioContext {
 #[cfg(web_idl_bindings)]
 impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createanalyser
-    pub(crate) fn create_analyser(&self, cx: &mut CallContext) -> WebIdlResult<Ref<AnalyserNode>> {
+    pub(crate) fn create_analyser(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AnalyserNode>> {
         AnalyserNode::create(cx, self.this(), &AnalyserOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbiquadfilter
-    pub(crate) fn create_biquad_filter(&self, cx: &mut CallContext) -> WebIdlResult<Ref<BiquadFilterNode>> {
+    pub(crate) fn create_biquad_filter(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<BiquadFilterNode>> {
         // Factory method for a BiquadFilterNode representing a second order filter which can be configured as one of several common filter types.
         BiquadFilterNode::create(cx, self.this(), &BiquadFilterOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffersource
-    pub(crate) fn create_buffer_source(&self, cx: &mut CallContext) -> WebIdlResult<Ref<AudioBufferSourceNode>> {
+    pub(crate) fn create_buffer_source(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioBufferSourceNode>> {
         // Factory method for a AudioBufferSourceNode.
         AudioBufferSourceNode::create(cx, self.this(), &AudioBufferSourceOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createconstantsource
-    pub(crate) fn create_constant_source(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ConstantSourceNode>> {
+    pub(crate) fn create_constant_source(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ConstantSourceNode>> {
         ConstantSourceNode::create(cx, self.this(), &ConstantSourceOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createconvolver
-    pub(crate) fn create_convolver(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ConvolverNode>> {
+    pub(crate) fn create_convolver(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ConvolverNode>> {
         ConvolverNode::create(cx, self.this(), &ConvolverOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createoscillator
-    pub(crate) fn create_oscillator(&self, cx: &mut CallContext) -> WebIdlResult<Ref<OscillatorNode>> {
+    pub(crate) fn create_oscillator(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<OscillatorNode>> {
         // Factory method for an OscillatorNode.
         OscillatorNode::create(cx, self.this(), &OscillatorOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdynamicscompressor
-    pub(crate) fn create_dynamics_compressor(&self, cx: &mut CallContext) -> WebIdlResult<Ref<DynamicsCompressorNode>> {
+    pub(crate) fn create_dynamics_compressor(
+        &self,
+        cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<Ref<DynamicsCompressorNode>> {
         // Factory method for a DynamicsCompressorNode.
         DynamicsCompressorNode::create(cx, self.this(), &DynamicsCompressorOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-creategain
-    pub(crate) fn create_gain(&self, cx: &mut CallContext) -> WebIdlResult<Ref<GainNode>> {
+    pub(crate) fn create_gain(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<GainNode>> {
         // Factory method for GainNode.
         GainNode::create(cx, self.this(), &GainOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner
-    pub(crate) fn create_panner(&self, cx: &mut CallContext) -> WebIdlResult<Ref<PannerNode>> {
+    pub(crate) fn create_panner(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<PannerNode>> {
         // Factory method for a PannerNode.
         PannerNode::create(cx, self.this(), &PannerOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createstereopanner
-    pub(crate) fn create_stereo_panner(&self, cx: &mut CallContext) -> WebIdlResult<Ref<StereoPannerNode>> {
+    pub(crate) fn create_stereo_panner(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<StereoPannerNode>> {
         // Factory method for a StereoPannerNode.
         StereoPannerNode::create(cx, self.this(), &StereoPannerOptions::empty())
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createwaveshaper
-    pub(crate) fn create_wave_shaper(&self, cx: &mut CallContext) -> WebIdlResult<Ref<WaveShaperNode>> {
+    pub(crate) fn create_wave_shaper(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WaveShaperNode>> {
         // Factory method for a WaveShaperNode representing a non-linear distortion.
         WaveShaperNode::create(cx, self.this(), &WaveShaperOptions::empty())
     }
@@ -595,7 +598,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createchannelmerger
     pub(crate) fn create_channel_merger(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         number_of_inputs: u32,
     ) -> WebIdlResult<Ref<ChannelMergerNode>> {
         let mut options = ChannelMergerOptions::empty();
@@ -607,7 +610,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createchannelsplitter
     pub(crate) fn create_channel_splitter(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         number_of_outputs: u32,
     ) -> WebIdlResult<Ref<ChannelSplitterNode>> {
         let mut options = ChannelSplitterOptions::empty();
@@ -617,7 +620,11 @@ impl BaseAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdelay
-    pub(crate) fn create_delay(&self, cx: &mut CallContext, max_delay_time: f64) -> WebIdlResult<Ref<DelayNode>> {
+    pub(crate) fn create_delay(
+        &self,
+        cx: &BrandedCallContext<'_>,
+        max_delay_time: f64,
+    ) -> WebIdlResult<Ref<DelayNode>> {
         let mut options = DelayOptions::empty();
         options.max_delay_time = max_delay_time;
         DelayNode::validate_options(&options)?;
@@ -629,7 +636,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createiirfilter
     pub(crate) fn create_iir_filter(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         feedforward: Vec<f64>,
         feedback: Vec<f64>,
     ) -> WebIdlResult<Ref<IIRFilterNode>> {
@@ -644,7 +651,7 @@ impl BaseAudioContext {
 
     pub(crate) fn create_periodic_wave(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         real: Vec<f32>,
         imag: Vec<f32>,
         constraints: PeriodicWaveConstraints,
@@ -668,7 +675,7 @@ impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createscriptprocessor
     pub(crate) fn create_script_processor(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         mut buffer_size: u32,
         number_of_input_channels: u32,
         number_of_output_channels: u32,
@@ -711,7 +718,7 @@ impl Deref for AnyBaseAudioContext {
 }
 
 impl ToJs for AnyBaseAudioContext {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         match self {
             Self::BaseAudioContext(context) => context.to_js(cx),
             Self::AudioContext(context) => context.to_js(cx),
@@ -775,7 +782,7 @@ impl Drop for DecodedAudioData {
 #[derive(Trace)]
 struct DecodingOperation {
     context: AnyBaseAudioContext,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     success_callback: Option<CallbackFunction>,
     error_callback: Option<CallbackFunction>,
     #[gc(untraced)]
@@ -792,7 +799,7 @@ impl EmbedderValue for DecodingOperation {
 struct DetachedAudioDataError {
     realm: Gc<Realm>,
     callback: CallbackFunction,
-    error: Value,
+    error: StoredValue,
 }
 
 static DETACHED_AUDIO_DATA_ERROR_CLASS: EmbedderClass<DetachedAudioDataError> =
@@ -815,23 +822,23 @@ unsafe extern "C" {
 
 impl BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-decodeaudiodata
-    pub(crate) fn decode_audio_data(
+    pub(crate) fn decode_audio_data<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         audio_data: Gc<ArrayBuffer>,
         success_callback: Option<Option<CallbackFunction>>,
         error_callback: Option<Option<CallbackFunction>>,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         let vm = cx.vm();
         // NB: The promise and the decoded buffer are of the realm of the call, which is that of the world of the caller.
-        let promise = create_promise(vm, cx.realm());
+        let promise = StoredPromise::create(vm, cx.realm());
         if audio_data.is_detached() {
-            let error = exception_value(
+            let error = StoredValue::from(exception_value(
                 vm,
-                promise_realm(promise),
+                promise.realm(),
                 Exception::Dom("DataCloneError", Utf16String::from_ascii(b"Audio data is detached.")),
-            );
-            reject_promise(vm, promise, error);
+            ));
+            promise.reject(vm, error);
             if let Some(callback) = error_callback.flatten() {
                 let state = DETACHED_AUDIO_DATA_ERROR_CLASS.allocate(vm, |_| DetachedAudioDataError {
                     realm: cx.realm(),
@@ -839,12 +846,12 @@ impl BaseAudioContext {
                     error,
                 });
                 self.queue_a_media_element_task(vm, state, |vm, state| {
-                    if let Err(error) = state.callback.invoke(vm, None, &[state.error]) {
+                    if let Err(Exception::Thrown(error)) = state.callback.invoke_detached(vm, (), (state.error,)) {
                         report_the_exception(vm, error.value(), state.realm);
                     }
                 });
             }
-            return Ok(promise);
+            return Ok(promise.load(cx));
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(audio_data.byte_length()).map_err(|_| {
@@ -877,7 +884,7 @@ impl BaseAudioContext {
             decoded: RefCell::new(None),
         });
         self.queue_a_decoding_operation(vm, operation, &bytes);
-        Ok(promise)
+        Ok(promise.load(cx))
     }
 
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-decodeaudiodata
@@ -904,14 +911,14 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
     operation
         .context
         .queue_a_media_element_task(vm, operation, |vm, operation| {
-            let realm = promise_realm(operation.promise);
+            let realm = operation.promise.realm();
             with_temporary_execution_context_and_callbacks(realm, || {
-                let error = exception_value(
+                let error = StoredValue::from(exception_value(
                     vm,
                     realm,
                     Exception::Dom("EncodingError", Utf16String::from_ascii(b"Unable to decode.")),
-                );
-                reject_promise(vm, operation.promise, error);
+                ));
+                operation.promise.reject(vm, error);
                 {
                     let mut pending = operation.context.pending_promises.borrow_mut(vm);
                     if let Some(index) = pending.iter().position(|promise| *promise == operation.promise) {
@@ -919,7 +926,7 @@ fn queue_decode_error(vm: &Vm, operation: Gc<EmbedderCell<DecodingOperation>>) {
                     }
                 }
                 if let Some(callback) = &operation.error_callback {
-                    if let Err(error) = callback.invoke(vm, None, &[error]) {
+                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (error,)) {
                         report_the_exception(vm, error.value(), realm);
                     }
                 }
@@ -978,12 +985,9 @@ pub(crate) unsafe extern "C" fn web_rust_audio_context_decoded(operation: *mut c
                 let source = unsafe { ak::slice_from_raw_parts(samples.as_ptr().cast::<u8>(), byte_length) };
                 destination[..byte_length].copy_from_slice(source);
             }
-            let realm = promise_realm(operation.promise);
+            let realm = operation.promise.realm();
             with_temporary_execution_context_and_callbacks(realm, || {
-                let value = buffer
-                    .to_js(&CallContext::new(vm, realm))
-                    .expect("an AudioBuffer wraps");
-                resolve_promise(vm, operation.promise, value);
+                operation.promise.resolve(vm, buffer);
                 {
                     let mut pending = operation.context.pending_promises.borrow_mut(vm);
                     if let Some(index) = pending.iter().position(|promise| *promise == operation.promise) {
@@ -991,7 +995,7 @@ pub(crate) unsafe extern "C" fn web_rust_audio_context_decoded(operation: *mut c
                     }
                 }
                 if let Some(callback) = &operation.success_callback {
-                    if let Err(error) = callback.invoke(vm, None, &[value]) {
+                    if let Err(Exception::Thrown(error)) = callback.invoke_detached(vm, (), (buffer,)) {
                         report_the_exception(vm, error.value(), realm);
                     }
                 }

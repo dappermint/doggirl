@@ -31,7 +31,7 @@ enum class RuleContext : u8 {
     Margin,
     AtPositionTry,
     AtStartingStyle,
+    AtFontPaletteValues,
 };
-RuleContext rule_context_type_for_rule(CSSRule::Type);
 
 }

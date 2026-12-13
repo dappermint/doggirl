@@ -25,7 +25,6 @@
 #include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/MediaList.h>
 #include <LibWeb/CSS/RustStyleSheet.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/TraversalOrder.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -140,6 +139,10 @@ public:
 
     bool constructed() const { return m_native_sheet.flag(RustStyleSheet::Flag::Constructed); }
 
+    // Whether the sheet was injected into its document from outside of it, as by a WebExtension. See StyleScope.
+    bool is_injected() const { return m_is_injected; }
+    void set_injected() { m_is_injected = true; }
+
     GC::Ptr<DOM::Document const> constructor_document() const { return m_constructor_document; }
     void set_constructor_document(GC::Ptr<DOM::Document const> constructor_document) { m_constructor_document = constructor_document; }
 
@@ -250,6 +253,7 @@ private:
     SheetID m_style_engine_sheet_id;
     RefPtr<SharedCompiledStyleSheet> m_shared_compiled_style_sheet;
     bool m_compiled_style_sheet_is_unshareable { false };
+    bool m_is_injected { false };
     bool m_visiting_edges { false };
 };
 

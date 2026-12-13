@@ -15,6 +15,7 @@
 use ak::Utf16StringUnits;
 
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
 use crate::dom::element_core::BUTTON_TYPE_STATE_BUTTON;
 use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
@@ -30,8 +31,8 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
-use crate::dom::strings::BorrowedString;
 use crate::dom::strings::units_equal_ascii;
+use crate::dom::strings::{BorrowedString, units_start_with_ascii};
 use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::attr_associated::get_the_attr_associated_element;
@@ -46,11 +47,6 @@ use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The element of `element`, a node that is an element.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> crate::dom::element::Element<'a> {
-    element.read(main_thread).as_element().expect("a button is an element")
-}
 
 /// The type attribute state of `button`, a button element.
 fn type_state(button: NodeRef) -> u8 {
@@ -167,7 +163,6 @@ pub(crate) fn type_for_bindings(main_thread: &MainThread<'_>, button: NodeRef) -
 }
 
 /// A member of HTMLButtonElement that reads or writes a content attribute of the element.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonMember {
     /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-type
@@ -221,10 +216,7 @@ const COMMAND_KEYWORDS: [&str; 6] = [
 /// Whether `value` is a custom command keyword: a string that starts with "--".
 /// https://html.spec.whatwg.org/multipage/form-elements.html#attr-button-command-custom
 fn is_custom_command_keyword(value: Utf16StringUnits<'_>) -> bool {
-    match value {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.starts_with(b"--"),
-        Utf16StringUnits::Utf16(units) => units.starts_with(&[u16::from(b'-'), u16::from(b'-')]),
-    }
+    units_start_with_ascii(value, "--")
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-button-command
@@ -253,7 +245,7 @@ pub(crate) fn command(main_thread: &MainThread<'_>, button: NodeRef) -> ak::Utf1
 }
 
 /// Whether `command`, the value the command getter returns, is in the state whose keyword is `keyword`.
-fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
+pub(crate) fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
     units_equal_ascii(command.as_units(), keyword)
 }
 
@@ -308,7 +300,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
     }
 
     // AD-HOC: The cancel button of a search input element, a button element in its shadow tree, clears the input.
-    if hooks::clear_search_input_of_cancel_button(main_thread, element) {
+    if crate::html::input_interaction::clear_search_input_of_cancel_button(main_thread, element) {
         return;
     }
 
@@ -559,49 +551,6 @@ pub(crate) fn popover_target_attribute_activation_behavior(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_is_button(node: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     is_button(node)
-}
-
-/// The popover target element of `node`, for C++.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_target_element(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    let popover = popover_target_element(&main_thread, node)?;
-    // SAFETY: The popover is live as long as the tree or the caller keeps it.
-    Some(unsafe { &*core::ptr::from_ref(popover.cell()) })
-}
-
-/// Runs the popover target attribute activation behavior given `node` and `event_target`, for the activation behavior
-/// of input elements, which C++ runs.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-attribute-activation-behavior
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_popover_target_attribute_activation_behavior(
-    node: &NodeCell,
-    event_target: &NodeCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (node, event_target) = unsafe {
-        (
-            NodeRef::from_cell(node, &main_thread),
-            NodeRef::from_cell(event_target, &main_thread),
-        )
-    };
-    popover_target_attribute_activation_behavior(&mut main_thread, node, event_target);
 }

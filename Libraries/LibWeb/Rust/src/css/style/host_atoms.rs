@@ -582,7 +582,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
     use super::engine_calls::EngineWrite as Engine;
     use super::rule_writes::RuleWrite as Rule;
     match change {
-        ArenaChange::Rule(write) => match write {
+        ArenaChange::Rule { write, .. } => match write {
             Rule::PublishRules { rules, .. } => {
                 for declarations in rules.iter().filter_map(|rule| rule.declarations.as_ref()) {
                     note_attr_names_read_by_block(host, declarations);
@@ -618,7 +618,7 @@ pub(crate) fn note_attr_names_read_by_change(host: &DocumentHost, change: &Arena
                 }
             }
             Engine::PositionTryRules { row, .. } => {
-                for rule in row.values() {
+                for rule in row.values().flatten() {
                     note_attr_names_read_by_block(host, rule.declarations());
                 }
             }

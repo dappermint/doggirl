@@ -11,15 +11,17 @@ use core::cell::{Cell, RefCell};
 use ak::Utf16String;
 use libcrypto_rust::{HandleTag, KeyHandle, OkpCurve};
 use libjs_rust::api::{
-    Array, CellRoot, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, IntegrityLevel, MarkedVec, Must, Object,
-    PrimitiveString, PropertyKey, Trace, Value, Vm,
+    Array, CellRoot, ErrorKind, ErrorType, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString,
+    PropertyKey, Trace, Value, Vm,
 };
 
 use crate::bindings::conversions::create_uint8_array;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, create_dictionary_object};
+use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -112,10 +114,13 @@ impl InternalAlgorithmData {
     }
 }
 
+/// The algorithm object that the wrapper of the key in a wrapper world returns, which is an object of that world. It
+/// keeps the realm of the object alive, and with it the world.
 #[derive(Trace)]
 struct CachedAlgorithmObject {
-    wrapper: GcWeak<Object>,
-    object: Gc<Object>,
+    #[gc(untraced)]
+    world: WrapperWorld,
+    object: StoredValue,
 }
 
 #[derive(Trace)]
@@ -136,7 +141,7 @@ pub(crate) struct CryptoKey {
 
 impl Wrappable for CryptoKey {}
 
-fn create_key_algorithm_object(cx: &CallContext, name: &Utf16String) -> WebIdlResult<Gc<Object>> {
+fn create_key_algorithm_object(cx: &BrandedCallContext<'_>, name: &Utf16String) -> WebIdlResult<Gc<Object>> {
     let object = create_dictionary_object(cx);
     object.create_data_property_or_throw(
         cx.vm(),
@@ -146,7 +151,7 @@ fn create_key_algorithm_object(cx: &CallContext, name: &Utf16String) -> WebIdlRe
     Ok(object)
 }
 
-fn create_algorithm_object(cx: &CallContext, algorithm: &InternalAlgorithmData) -> WebIdlResult<Gc<Object>> {
+fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgorithmData) -> WebIdlResult<Gc<Object>> {
     let vm = cx.vm();
     match algorithm {
         InternalAlgorithmData::Key { name } => create_key_algorithm_object(cx, name),
@@ -302,40 +307,37 @@ impl CryptoKey {
             .expect("the key type is initialized before it is read")
     }
 
-    pub(crate) fn extractable(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn extractable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.extractable.get())
     }
 
-    pub(crate) fn bindings_type(&self, _: &mut CallContext) -> WebIdlResult<KeyType> {
+    pub(crate) fn bindings_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<KeyType> {
         Ok(self.key_type())
     }
 
-    pub(crate) fn algorithm(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
-        let wrapper = cx.vm().this_value().as_object();
-        self.cached_algorithm_objects
-            .borrow_mut(cx.vm())
-            .retain(|entry| entry.wrapper.get().is_some());
-
+    pub(crate) fn algorithm<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
+        // NB: The key has one wrapper in each wrapper world, so the cache of each world is that of its wrapper.
+        let world = wrapper_world_of(cx.vm(), cx.realm());
         let cached_object = self
             .cached_algorithm_objects
             .borrow()
             .iter()
-            .find_map(|entry| (entry.wrapper.get() == Some(wrapper)).then_some(entry.object));
+            .find_map(|entry| (entry.world == world).then_some(entry.object));
         if let Some(object) = cached_object {
-            return Ok(Value::from_object(object));
+            return Ok(object.load(cx));
         }
 
-        let object = create_algorithm_object(cx, &self.algorithm.borrow())?;
+        let object = StoredValue::from(Value::from_object(create_algorithm_object(
+            cx,
+            &self.algorithm.borrow(),
+        )?));
         self.cached_algorithm_objects
             .borrow_mut(cx.vm())
-            .push(CachedAlgorithmObject {
-                wrapper: GcWeak::new(cx.vm().heap(), wrapper),
-                object,
-            });
-        Ok(Value::from_object(object))
+            .push(CachedAlgorithmObject { world, object });
+        Ok(object.load(cx))
     }
 
-    pub(crate) fn usages(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn usages<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         let usages = self.cached_usages_objects.get_or_create(cx, || {
             let vm = cx.vm();
             let values = MarkedVec::new(vm);
@@ -349,7 +351,7 @@ impl CryptoKey {
             usages.cell().set_integrity_level(vm, IntegrityLevel::Frozen).must();
             usages.cell().upcast()
         });
-        Ok(Value::from_object(usages))
+        Ok(Value::from_object(usages).to_world_value(cx))
     }
 
     pub(crate) fn algorithm_name(&self) -> Utf16String {
@@ -410,7 +412,7 @@ fn decode_identifier(
 impl Serializable for CryptoKey {
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -484,7 +486,10 @@ impl Serializable for CryptoKey {
         Ok(())
     }
 
-    fn deserialization_steps(cx: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Ref<Self>> {
+    fn deserialization_steps(
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationReader,
+    ) -> WebIdlResult<Ref<Self>> {
         let for_storage = serialized.is_for_storage();
 
         // 1. Initialize the [[type]] internal slot of value to serialized.[[Type]].

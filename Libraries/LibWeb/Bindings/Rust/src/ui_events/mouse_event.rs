@@ -23,12 +23,13 @@ use libjs_rust::api::{Gc, Realm, Trace, Vm};
 use super::event_modifier::EventModifierInit;
 use super::pointer_event::PointerEvent;
 use super::wheel_event::WheelEvent;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::html::drag_event::DragEvent;
 
 unsafe extern "C" {
@@ -63,7 +64,7 @@ const MODIFIER_SYMBOL_LOCK: u16 = 1 << 13;
 /// The state of a MouseEvent, which C++ passes as UIEvents::MouseEventData when it creates one, and receives with the
 /// values of the attributes when it reads one.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct MouseEventData {
     screen_x: f64,
     screen_y: f64,
@@ -78,6 +79,35 @@ pub(crate) struct MouseEventData {
     button: i16,
     buttons: u16,
     modifiers: u16,
+}
+
+impl MouseEventData {
+    /// The state of a MouseEvent that the user agent creates for user interaction, with the movement left at zero.
+    #[allow(clippy::too_many_arguments, reason = "the members of the state")]
+    pub(crate) fn of_user_interaction(
+        screen: (f64, f64),
+        page: (f64, f64),
+        client: (f64, f64),
+        offset: (f64, f64),
+        button: i16,
+        buttons: u16,
+        modifiers: u16,
+    ) -> Self {
+        Self {
+            screen_x: screen.0,
+            screen_y: screen.1,
+            page_x: page.0,
+            page_y: page.1,
+            client_x: client.0,
+            client_y: client.1,
+            offset_x: offset.0,
+            offset_y: offset.1,
+            button,
+            buttons,
+            modifiers,
+            ..Self::default()
+        }
+    }
 }
 
 /// The dictionary MouseEventInit of UIEvents/MouseEvent.idl.
@@ -202,7 +232,7 @@ impl MouseEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: MouseEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -283,79 +313,79 @@ impl MouseEvent {
         self.data.get().modifiers & modifier != 0
     }
 
-    pub(crate) fn screen_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn screen_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().screen_x))
     }
 
-    pub(crate) fn screen_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn screen_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().screen_y))
     }
 
-    pub(crate) fn page_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn page_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().page_x))
     }
 
-    pub(crate) fn page_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn page_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().page_y))
     }
 
-    pub(crate) fn client_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn client_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().client_x))
     }
 
-    pub(crate) fn client_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn client_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().client_y))
     }
 
-    pub(crate) fn x(&self, cx: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn x(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         self.client_x(cx)
     }
 
-    pub(crate) fn y(&self, cx: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn y(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         self.client_y(cx)
     }
 
-    pub(crate) fn offset_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn offset_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().offset_x))
     }
 
-    pub(crate) fn offset_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn offset_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.coordinate(self.data.get().offset_y))
     }
 
-    pub(crate) fn ctrl_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.has_modifier(MODIFIER_CTRL))
     }
 
-    pub(crate) fn shift_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn shift_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.has_modifier(MODIFIER_SHIFT))
     }
 
-    pub(crate) fn alt_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn alt_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.has_modifier(MODIFIER_ALT))
     }
 
-    pub(crate) fn meta_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn meta_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.has_modifier(MODIFIER_META))
     }
 
-    pub(crate) fn movement_x(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn movement_x(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.data.get().movement_x)
     }
 
-    pub(crate) fn movement_y(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn movement_y(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.data.get().movement_y)
     }
 
-    pub(crate) fn button(&self, _: &mut CallContext) -> WebIdlResult<i16> {
+    pub(crate) fn button(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i16> {
         Ok(self.data.get().button)
     }
 
-    pub(crate) fn buttons(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn buttons(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         Ok(self.data.get().buttons)
     }
 
-    pub(crate) fn related_target(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn related_target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.event.related_target().map(|target| {
             // SAFETY: The event keeps its related target alive, an EventTarget, which is a
             //         Bindings::GCAllocatedWrappable.
@@ -363,7 +393,7 @@ impl MouseEvent {
         }))
     }
 
-    fn legacy_endpoint(&self, cx: &mut CallContext, to_element: bool) -> Option<CppInterface> {
+    fn legacy_endpoint(&self, cx: &BrandedCallContext<'_>, to_element: bool) -> Option<CppInterface> {
         // https://w3c.github.io/pointerevents/#attributes-and-default-actions
         // Many user agents expose non-standard attributes fromElement and toElement in MouseEvents to support legacy
         // content. We encourage those user agents to set the values of those (inherited) attributes in PointerEvents
@@ -381,15 +411,15 @@ impl MouseEvent {
         clippy::wrong_self_convention,
         reason = "the bindings call the getter of fromElement this"
     )]
-    pub(crate) fn from_element(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn from_element(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.legacy_endpoint(cx, false))
     }
 
-    pub(crate) fn to_element(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn to_element(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.legacy_endpoint(cx, true))
     }
 
-    pub(crate) fn get_modifier_state(&self, _: &mut CallContext, key_arg: Utf16String) -> WebIdlResult<bool> {
+    pub(crate) fn get_modifier_state(&self, _: &BrandedCallContext<'_>, key_arg: Utf16String) -> WebIdlResult<bool> {
         let modifier = if key_arg == "Control" {
             MODIFIER_CTRL
         } else if key_arg == "Shift" {
@@ -428,7 +458,7 @@ impl MouseEvent {
     #[allow(clippy::too_many_arguments, reason = "the arguments of the operation")]
     pub(crate) fn init_mouse_event(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         type_arg: Utf16String,
         bubbles_arg: bool,
         cancelable_arg: bool,
@@ -480,6 +510,11 @@ impl MouseEvent {
         self.event.set_related_target(related_target_arg);
         Ok(())
     }
+}
+
+/// Makes the RustUIEvent a MouseEvent whose members have their initial values, for createEvent().
+pub(crate) fn initialize_mouse_event_for_create_event(vm: &Vm, event: CppEvent) {
+    MouseEvent::create(vm, event, MouseEventData::default());
 }
 
 /// Makes the RustUIEvent a MouseEvent with the state.

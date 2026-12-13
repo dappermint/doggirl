@@ -13,11 +13,12 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 /// The dictionary HashChangeEventInit of HTML/HashChangeEvent.idl.
@@ -65,7 +66,7 @@ impl HashChangeEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: HashChangeEventInit,
     ) -> WebIdlResult<Ref<HashChangeEvent>> {
@@ -82,12 +83,12 @@ impl HashChangeEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-hashchangeevent-oldurl
-    pub(crate) fn old_url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn old_url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.old_url.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-hashchangeevent-newurl
-    pub(crate) fn new_url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn new_url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.new_url.clone())
     }
 }
@@ -102,11 +103,7 @@ pub extern "C" fn web_rust_hash_change_event_create(
 ) -> *mut c_void {
     let vm = Vm::of_this_thread();
     let event_init = HashChangeEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         old_url: UsvString::from_utf16_string(&old_url.to_utf16_string()),
         new_url: UsvString::from_utf16_string(&new_url.to_utf16_string()),
     };
@@ -117,15 +114,9 @@ pub extern "C" fn web_rust_hash_change_event_create(
 
 /// The Event of a new HashChangeEvent whose type is the empty string and whose attributes are their
 /// defaults, for createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_hash_change_event_create_for_create_event(time_stamp: f64) -> *mut c_void {
-    let vm = Vm::of_this_thread();
+pub(crate) fn create_hash_change_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
     let event_init = HashChangeEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         old_url: UsvString::from_ascii(b""),
         new_url: UsvString::from_ascii(b""),
     };

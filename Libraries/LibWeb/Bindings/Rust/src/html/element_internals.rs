@@ -22,7 +22,8 @@ use super::validity_state::ValidityState;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::{DomNode, dom_exception};
 use crate::bindings::interface::Ref;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document_or_shadow_root::{NodeObject, node_object, states_set};
 use crate::dom::node::node_of;
 
@@ -84,24 +85,24 @@ fn not_a_form_associated_custom_element() -> Exception {
 /// The target element of `this`, or the "NotSupportedError" DOMException where it is not a form-associated custom
 /// element.
 #[inline(always)]
-fn form_associated_custom_target_element(this: &CppInterface) -> WebIdlResult<DomNode> {
+fn form_associated_custom_target_element(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<DomNode> {
     let element = target_element(this);
-    // SAFETY: The element is live, and the bindings run on the main thread.
-    if !unsafe { dom_bindings::is_form_associated_custom_element(element.cell()) } {
+    if !dom_bindings::is_form_associated_custom_element(cx, element.cell()) {
         return Err(not_a_form_associated_custom_element());
     }
     Ok(element)
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-shadowroot
-pub(crate) fn shadow_root(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
+pub(crate) fn shadow_root(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
     // 1. Let target be this's target element.
     let target = target_element(this);
 
     // 2. If target is not a shadow host, then return null.
     // 3. Let shadow be target's shadow root.
-    // SAFETY: The element is live, and the bindings run on the main thread.
-    let Some(shadow) = (unsafe { dom_bindings::shadow_root(target.cell()) }) else {
+    // SAFETY: Reading the flag of the shadow root calls into no C++, and the shadow root is wrapped after it.
+    let shadow = unsafe { dom_bindings::shadow_root(cx, target.cell()) };
+    let Some(shadow) = shadow else {
         return Ok(None);
     };
 
@@ -116,26 +117,26 @@ pub(crate) fn shadow_root(this: &CppInterface, _: &mut CallContext) -> WebIdlRes
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-form
-pub(crate) fn form(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Option<DomNode>> {
+pub(crate) fn form(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DomNode>> {
     // Form-associated custom elements don't have form IDL attribute. Instead, their ElementInternals object has a form
     // IDL attribute. On getting, it must throw a "NotSupportedError" DOMException if the target element is not a
     // form-associated custom element. Otherwise, it must return the element's form owner, or null if there isn't one.
-    let element = form_associated_custom_target_element(this)?;
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::form_associated_element_form(element.cell()) }.map(node_of))
+    let element = form_associated_custom_target_element(this, cx)?;
+    // SAFETY: The node is wrapped before anything calls into C++.
+    Ok(unsafe { dom_bindings::form_associated_element_form(cx, element.cell()) }.map(node_of))
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setvalidity
 pub(crate) fn set_validity(
     this: &CppInterface,
-    _: &mut CallContext,
+    cx: &BrandedCallContext<'_>,
     flags: ValidityStateFlags,
     message: Option<Utf16String>,
     anchor: Option<DomNode>,
 ) -> WebIdlResult<()> {
     // 1. Let element be this's target element.
     // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
 
     // 3. If message is not given, then set it to the empty string.
     let message = message.unwrap_or_default();
@@ -154,8 +155,7 @@ pub(crate) fn set_validity(
     //    to message.
     // 8. If element's customError validity flag is true, then set element's custom validity error message to element's
     //    validation message. Otherwise, set element's custom validity error message to the empty string.
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    unsafe { dom_bindings::set_face_validity(element.cell(), flags, message) };
+    dom_bindings::set_face_validity(cx, element.cell(), flags, message);
 
     // 9. If anchor is not given, then set it to element.
     let anchor = match anchor {
@@ -163,9 +163,7 @@ pub(crate) fn set_validity(
         // 10. Otherwise, if anchor is not a shadow-including inclusive descendant of element, then throw a
         //     "NotFoundError" DOMException.
         // SAFETY: The nodes are live, and the bindings run on the main thread.
-        Some(anchor)
-            if !unsafe { dom_bindings::is_shadow_including_inclusive_ancestor_of(element.cell(), anchor.cell()) } =>
-        {
+        Some(anchor) if !dom_bindings::is_shadow_including_inclusive_ancestor_of(cx, element.cell(), anchor.cell()) => {
             return Err(dom_exception(
                 "NotFoundError",
                 "Anchor is not a shadow-including descendant of element",
@@ -181,69 +179,65 @@ pub(crate) fn set_validity(
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-willvalidate
-pub(crate) fn will_validate(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn will_validate(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     // The willValidate attribute of ElementInternals interface, on getting, must throw a "NotSupportedError"
     // DOMException if the target element is not a form-associated custom element. Otherwise, it must return true if
     // the target element is a candidate for constraint validation, and false otherwise.
-    let element = form_associated_custom_target_element(this)?;
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::constraint_validation_will_validate(element.cell()) })
+    let element = form_associated_custom_target_element(this, cx)?;
+    Ok(dom_bindings::constraint_validation_will_validate(cx, element.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-validity
-pub(crate) fn validity(this: &CppInterface, cx: &mut CallContext) -> WebIdlResult<Ref<ValidityState>> {
+pub(crate) fn validity(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ValidityState>> {
     // The validity attribute of ElementInternals interface, on getting, must throw a "NotSupportedError" DOMException
     // if the target element is not a form-associated custom element. Otherwise, it must return a ValidityState object
     // that represents the validity states of the target element. This object is live.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
     Ok(ValidityState::create(cx.vm(), element))
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-validationmessage
-pub(crate) fn validation_message(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+pub(crate) fn validation_message(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
     // 1. Let element be this's target element.
     // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
 
     // 3. Return element's validation message.
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::face_validation_message(element.cell()) })
+    Ok(dom_bindings::face_validation_message(cx, element.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-checkvalidity
-pub(crate) fn check_validity(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn check_validity(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     // 1. Let element be this ElementInternals's target element.
     // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
 
     // 3. Run the check validity steps on element.
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::constraint_validation_check_validity(element.cell()) })
+    Ok(dom_bindings::constraint_validation_check_validity(cx, element.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-elementinternals-reportvalidity
-pub(crate) fn report_validity(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<bool> {
+pub(crate) fn report_validity(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
     // 1. Let element be this ElementInternals's target element.
     // 2. If element is not a form-associated custom element, then throw a "NotSupportedError" DOMException.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
 
     // 3. Run the report validity steps on element.
-    // SAFETY: The element is a live form-associated custom element, and the bindings run on the main thread.
-    Ok(unsafe { dom_bindings::constraint_validation_report_validity(element.cell()) })
+    Ok(dom_bindings::constraint_validation_report_validity(cx, element.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-elementinternals-labels
-pub(crate) fn labels(this: &CppInterface, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+pub(crate) fn labels(this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
     // Form-associated custom elements don't have a labels IDL attribute. Instead, their ElementInternals object has a
     // labels IDL attribute. On getting, it must throw a "NotSupportedError" DOMException if the target element is not a
     // form-associated custom element. Otherwise, it must return that NodeList object, and that same value must always
     // be returned.
-    let element = form_associated_custom_target_element(this)?;
+    let element = form_associated_custom_target_element(this, cx)?;
     Ok(node_object(&element, cx, NodeObject::Labels).expect("a form-associated custom element is labelable"))
 }
 
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-states
-pub(crate) fn states(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Ref<CustomStateSet>> {
+pub(crate) fn states(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CustomStateSet>> {
     // The states getter steps are to return this's target element's states set.
     Ok(states_set(&target_element(this)))
 }

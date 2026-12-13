@@ -15,7 +15,7 @@ use libjs_runtime_macros::{jit_abi, jit_function_address};
 
 use super::code::EntryStatus;
 use super::entry_exit::{can_enter_jit_code, enter_jit_code};
-use super::{for_each_frame_above, frame_of};
+use super::{frame_of, visit_frames_above};
 use crate::bytecode::encoding::Operand;
 use crate::bytecode::executable::{Executable, PropertyLookupCache};
 use crate::bytecode::instruction::OpCode;
@@ -30,7 +30,8 @@ use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
 use crate::interpreter::slow_paths;
 use crate::interpreter::slow_paths::calls::{
-    ArgumentStorage, CallType, execute_asm_call, record_callback, throw_error, throw_if_needed_for_asm_call,
+    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_asm_call, record_callback, throw_error,
+    throw_if_needed_for_asm_call,
 };
 use crate::interpreter::slow_paths::feedback::record_forwarded_call;
 use crate::interpreter::vm::Vm;
@@ -40,7 +41,6 @@ use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::function_object::{
     DirectGetterFunction, EcmascriptFunctionObject, FunctionObject, NativeFunction, RawNativeFunction,
 };
-use libgc_api::member::COMPRESSED_POINTER_SHIFT;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::heap_region_base;
@@ -66,6 +66,7 @@ use crate::runtime::proxy_object::{
 };
 use crate::runtime::shared_function_instance_data::{ConstructorKind, FunctionKind, ThisMode};
 use crate::runtime::value_conversions;
+use libgc_api::member::COMPRESSED_POINTER_SHIFT;
 
 /// Calls through Function.prototype.call/apply and bound functions are unwrapped this many times before the generic
 /// call machinery takes over.
@@ -839,6 +840,24 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let control = Runtime::call_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
+        _ if opcode == OpCode::CallWithRestArguments as u8 => {
+            let call = instruction!(CallWithRestArguments);
+            let site = site(call.dst, op::CallWithRestArguments::LENGTH);
+            let callee = load(call.callee);
+            let this_value = load(call.this_value);
+            slow_paths::feedback::record_call(
+                vm,
+                call.call_feedback,
+                callee,
+                crate::bytecode::feedback::call_feedback_flags::NONE,
+            );
+            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), |arguments| {
+                if let Err(throw) = throw_if_needed_for_asm_call(vm, callee, CallType::Call) {
+                    return handle_asm_exception(vm, pc, throw.value());
+                }
+                call_from_jit_or_generic(vm, &site, callee, this_value, arguments, 0)
+            })
+        }
         _ if opcode == OpCode::CallDirectEvalWithArgumentArray as u8 => {
             let call = instruction!(CallDirectEvalWithArgumentArray);
             let site = site(call.dst, op::CallDirectEvalWithArgumentArray::LENGTH);
@@ -857,7 +876,6 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let mut values = op::CallConstructWithArgumentArrayValues {
                 dst: Value::EMPTY,
                 callee: load(call.callee),
-                this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
             let control = Runtime::call_construct_with_argument_array(vm, pc, call, &mut values);
@@ -1018,14 +1036,14 @@ pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
 }
 
 /// `i64 libjs_jit_finish_direct_call(VM*, ExecutionContext* frame, u32 pc, u64 status)`: finishes a direct call made
-/// for the Call instruction at `pc` of `frame` that did not return to JIT code: `status` is the `EntryStatus` the
+/// for the instruction at `pc` of `frame` that did not return to JIT code: `status` is the `EntryStatus` the
 /// callee's JIT code returned (Resume or ExitInterpreter), or Returned if JIT code did not enter the callee's frame,
 /// which is the running execution context. Runs the callee's frame to completion in the interpreter as needed, and
 /// returns a slow path control word for the call, whose result is in its destination slot.
 ///
 /// # Safety
 ///
-/// JIT code calls this with its VM and frame, and the pc of the Call instruction.
+/// JIT code calls this with its VM and frame, and the pc of a call or accessor handled by the call stub.
 #[jit_abi]
 pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     vm: *const Vm,
@@ -1042,6 +1060,9 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let (length, dst) = if opcode == OpCode::Call as u8 {
         let call = instruction_at::<op::Call>(&executable, pc);
         (call.length(), call.dst.0.into())
+    } else if opcode == OpCode::CallWithRestArguments as u8 {
+        let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
+        (op::CallWithRestArguments::LENGTH, call.dst.0.into())
     } else if opcode == OpCode::CallWithArgumentArray as u8 {
         let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
         (op::CallWithArgumentArray::LENGTH, call.dst.0.into())
@@ -1051,9 +1072,7 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     } else if opcode == OpCode::PutByValue as u8 {
         (op::PutByValue::LENGTH, crate::bytecode::operand::Operand::INVALID)
     } else {
-        unreachable!(
-            "libjs_jit_finish_direct_call runs Call, CallWithArgumentArray, GetById or PutByValue instructions only"
-        );
+        unreachable!("only a direct call or an accessor stub can finish a call here");
     };
     let site = JitCallSite {
         frame,
@@ -1074,19 +1093,13 @@ fn finish_direct_call_frames(
 ) -> SlowPathControl {
     // NB: The callee's frame, and the frames of the calls it inlined that its exit materialized, run in the
     //     interpreter from now on.
-    let running = vm.running_execution_context().expect("the callee frame is running");
-    let running_ref = frame_of(running);
-    if running_ref.caller_frame.get() == frame.as_ptr() {
-        running_ref.runs_jit_code.set(false);
-    } else {
-        assert!(
-            for_each_frame_above(vm, frame, |callee_frame| {
-                frame_of(callee_frame).runs_jit_code.set(false);
-            }),
-            "the calling frame is on the running frame's chain"
-        );
-    }
+    visit_frames_above(vm, frame, |callee_frame| {
+        frame_of(callee_frame).runs_jit_code.set(false);
+    })
+    .expect("the calling frame is on the running frame's chain");
     if status != EntryStatus::ExitInterpreter as u64 {
+        let running = vm.running_execution_context().expect("the callee frame is running");
+        let running_ref = frame_of(running);
         if running_ref.caller_frame.get() == frame.as_ptr()
             && running_ref.program_counter.get() == 0
             && !running_ref.frame_initialized.get()
@@ -1304,8 +1317,7 @@ pub unsafe extern "C" fn libjs_jit_prepare_construct(
                 );
                 return push_for_stub(function, new_target.as_function(), &arguments);
             }
-            if let Some(control) =
-                super_call_from_jit(vm_ref, &site, call.call_feedback, super_constructor, &arguments)
+            if let Some(control) = super_call_from_jit(vm_ref, &site, call.call_feedback, super_constructor, &arguments)
             {
                 return done(control);
             }
@@ -1986,7 +1998,7 @@ pub fn get_by_id_from_jit(
         values.dst = value;
         return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
     }
-    let Some(getter) = value.as_accessor().getter() else {
+    let Some(getter) = value.as_accessor().getter(vm) else {
         values.dst = Value::UNDEFINED;
         return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
     };

@@ -12,6 +12,7 @@
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/Optional.h>
+#include <AK/Span.h>
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Variant.h>
@@ -30,6 +31,7 @@ struct BookmarkItem {
         URL::URL url;
         Optional<String> title;
         Optional<String> favicon_hash;
+        bool favicon_is_site_fallback { false };
     };
 
     struct Folder {
@@ -78,16 +80,16 @@ public:
 
     void import_items(JsonArray const& items_array);
 
-    void add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {});
+    void add_bookmark(URL::URL url, Optional<String> title, Optional<String> favicon_hash, Optional<String const&> target_folder_id = {}, bool favicon_is_site_fallback = false);
     String add_folder(Optional<String> title, Optional<String const&> target_folder_id = {});
 
-    void edit_bookmark(StringView id, URL::URL url, Optional<String> title);
+    void edit_bookmark(StringView id, URL::URL url, Optional<String> title, Optional<String> favicon_hash, bool favicon_is_site_fallback = false);
     void edit_folder(StringView id, Optional<String> title);
 
     void move_item(StringView id, Optional<String const&> target_folder_id, size_t index);
     void remove_item(StringView id);
 
-    void update_favicon(URL::URL const& url, String favicon_hash);
+    void update_favicon(URL::URL const& page_url, String const& favicon_hash, Optional<URL::URL const&> icon_url, ReadonlySpan<URL::URL> redirect_sources);
     Optional<ByteBuffer> favicon_png(String const& favicon_hash) const;
 
     using FaviconReader = Function<Optional<ByteBuffer>(String const& favicon_hash)>;

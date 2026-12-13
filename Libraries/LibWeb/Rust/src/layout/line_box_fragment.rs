@@ -17,6 +17,8 @@ pub(crate) const GLYPH_TEXT_TYPE_RTL: u8 = 4;
 pub(crate) struct GlyphData {
     pub(crate) glyphs: libgfx_rust::text_layout::GlyphBuffer,
     pub(crate) font: libgfx_rust::font::FontHandle,
+    /// The language the glyphs were shaped in.
+    pub(crate) language: libgfx_rust::text_layout::ShapingLanguage,
     pub(crate) text_type: u8,
     // GlyphRun::width is not updated by the C++ fragment merge machine.
     pub(crate) width: f32,
@@ -30,6 +32,7 @@ pub(crate) struct GlyphData {
 pub(crate) struct ItemGlyphRun<'run> {
     pub(crate) glyphs: std::borrow::Cow<'run, libgfx_rust::text_layout::GlyphBuffer>,
     pub(crate) font: &'run libgfx_rust::font::FontHandle,
+    pub(crate) language: libgfx_rust::text_layout::ShapingLanguage,
     pub(crate) text_type: u8,
     pub(crate) width: f32,
     pub(crate) is_upright: bool,
@@ -42,6 +45,7 @@ impl ItemGlyphRun<'_> {
         GlyphData {
             glyphs: self.glyphs.into_owned(),
             font: self.font.clone(),
+            language: self.language,
             text_type: self.text_type,
             width: self.width,
             is_upright: self.is_upright,
@@ -315,11 +319,13 @@ impl LineBoxFragmentData {
                 word_spacing,
                 text_chunker::joining_context(full_text, start..run_end),
                 glyphs.is_upright,
+                glyphs.language,
             );
             let inline_size = CssPixels::nearest_value_for_f32(shape.width());
             let run = ItemGlyphRun {
                 glyphs: std::borrow::Cow::Borrowed(shape.glyphs()),
                 font: &glyphs.font,
+                language: glyphs.language,
                 text_type,
                 width: shape.width(),
                 is_upright: glyphs.is_upright,
@@ -347,6 +353,12 @@ impl LineBoxFragmentData {
     /// displaced doesn't, but content that a text-overflow ellipsis hides does.
     pub(crate) fn takes_part_in_line_alignment(&self) -> bool {
         !self.is_fully_truncated || self.is_hidden_by_text_overflow
+    }
+
+    /// Whether line alignment places the fragment on its line: The box of an atomic inline that a block overflow
+    /// ellipsis displaced is hidden but stays where its line puts it, even though it doesn't count toward the line.
+    pub(crate) fn is_placed_by_line_alignment(&self) -> bool {
+        self.takes_part_in_line_alignment() || self.is_atomic_inline
     }
 
     pub(crate) fn ends_in_whitespace(&self) -> bool {

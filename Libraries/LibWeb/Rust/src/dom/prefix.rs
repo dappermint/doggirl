@@ -284,7 +284,8 @@ impl WrappablePrefix {
 pub struct EventTargetPrefix {
     pub(super) wrappable: WrappablePrefix,
     pub(super) core: EventTargetCore,
-    /// The target's DOM::EventTarget::Data, which C++ allocates as the target first needs it, and frees.
+    /// The target's EventTargetData, which Rust allocates as the target first needs it, and frees as C++ destroys the
+    /// target.
     pub(super) data: EventTargetDataField,
 }
 
@@ -380,13 +381,13 @@ pub struct DocumentPrefix {
 #[repr(C)]
 pub struct ElementPrefix {
     pub(super) parent_node: ParentNodePrefix,
-    animations: OpaqueCxx<u64, 1>,
+    /// Animations::Animatable::m_animations, the element's lists of its animations, or null.
+    pub(super) animations: OpaqueCxx<u64, 1>,
     pub(super) core: ElementCore,
     installed_style: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
     style_flags: OpaqueCxx<u8, 2>,
-    /// DOM::Element::m_custom_element_state, a CustomElementState, which C++ keeps as the element's custom element state
-    /// changes, and which Rust reads and writes as it clones an element.
+    /// DOM::Element::m_custom_element_state, a CustomElementState, which Rust writes, see element.rs, and C++ reads.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
     pub(super) custom_element_state: Cell<u8>,
     /// DOM::Element::m_html_element_state, the state of an HTML::HTMLElement that fits in bits, see the
@@ -512,6 +513,8 @@ impl ParentNodePrefix {
 
 /// The custom element state that C++ gives a new element, CustomElementState::Undefined.
 pub const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
+/// CustomElementState::Failed.
+pub(super) const CUSTOM_ELEMENT_STATE_FAILED: u8 = 1;
 /// CustomElementState::Uncustomized.
 pub const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
 /// CustomElementState::Precustomized.
@@ -615,8 +618,8 @@ impl ElementPrefix {
         unsafe { !self.animations.holds([0]) }
     }
 
-    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, the event
-    /// handlers of its event target data, its rare data, its animations or the CSSOM object of its style attribute.
+    /// Whether C++ keeps cells in the slots of the element, which only it can visit: a preserved wrapper, its rare data,
+    /// its animations or the CSSOM object of its style attribute.
     ///
     /// # Safety
     ///
@@ -628,7 +631,6 @@ impl ElementPrefix {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             !event_target.wrappable.preservation_flags.holds([0])
-                || !event_target.data.is_null()
                 || !node.rare_data.is_null()
                 || !self.animations.holds([0])
                 || !self.inline_style.holds([0])
@@ -898,7 +900,7 @@ const _: () = assert!(
 );
 const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 248
+    size_of::<DocumentPrefix>() == 280
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );

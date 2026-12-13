@@ -15,9 +15,7 @@ use super::compositor_update::{
 use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{AnimationEffectCell, EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
-use super::ffi::{
-    FfiKeepAlive, HostEffectPerformer, host_tree_order, run_procedure, web_animation_compare_elements_in_tree_order,
-};
+use super::ffi::{FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure};
 use super::host_timing::FfiAnimationKind;
 use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
 use super::timing::{AnimationPlayState, OptionalNumber, TimeValueType};
@@ -136,41 +134,13 @@ unsafe fn sample_effects_in_composite_order(
     has_throttled: bool,
     host: &FfiAnimatedStyleSampleHost,
 ) -> bool {
-    // OPTIMIZATION: `AnimationUpdateContext` groups sampled effects into an unordered map keyed by target element and
-    //               pseudo-element, so relative order only matters among effects sharing the same target. Group by
-    //               target in pure Rust and only run `composite_order` (which may query DOM tree order over FFI) on
-    //               groups with two or more effects.
-    if effects.len() > 1 {
-        let target_key = |effect: &EffectHandle| -> (usize, u8, usize) {
-            let effect = effect.borrow();
-            let target = effect.target_element().map_or(0, |ptr| ptr.as_ptr() as usize);
-            match effect.pseudo_element() {
-                Some(pseudo) => (target, pseudo.kind, pseudo.serialization.raw()),
-                None => (target, 0, 0),
-            }
-        };
-        effects.sort_unstable_by_key(|(_, effect)| target_key(effect));
-        let mut tree_order = None;
-        let mut start = 0;
-        while start < effects.len() {
-            let key = target_key(&effects[start].1);
-            let mut end = start + 1;
-            while end < effects.len() && target_key(&effects[end].1) == key {
-                end += 1;
-            }
-            if end - start > 1 {
-                let tree_order =
-                    tree_order.get_or_insert_with(|| host_tree_order(web_animation_compare_elements_in_tree_order));
-                effects[start..end].sort_by(|(a, _), (b, _)| {
-                    if a.ptr_eq(b) {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    composite_order(&a.borrow(), &b.borrow(), tree_order)
-                });
-            }
-            start = end;
+    let mut tree_order = element_tree_order();
+    effects.sort_by(|(a, _), (b, _)| {
+        if a.ptr_eq(b) {
+            return std::cmp::Ordering::Equal;
         }
-    }
+        composite_order(&a.borrow(), &b.borrow(), &mut tree_order)
+    });
 
     let mut has_throttled_animation_style_update = !force_throttled && has_throttled;
     for (_, effect) in &effects {
@@ -297,10 +267,9 @@ pub enum DocumentAnimationsQuery {
     AssociatedCount,
     /// Whether the associated effect of one of them can skip its per-frame style update, as one or zero.
     AnyCanSkipPerFrameStyleUpdate,
-    /// Whether a scroll timeline is associated with the document, as one or zero.
+    /// Whether a scroll timeline is associated with the document, or an animation looked up the timelines its elements
+    /// declare by name, as one or zero.
     AnyScrollTimeline,
-    /// Whether updating compositor animations has any associated animation or forced frame to inspect.
-    HasCompositorUpdateWork,
 }
 
 /// Answers `query` of the animations associated with a document.
@@ -331,11 +300,8 @@ pub unsafe extern "C" fn animations_document_animations_query(
             document
                 .timelines
                 .iter()
-                .any(|timeline| timeline.borrow().scroll().is_some()),
-        ),
-        DocumentAnimationsQuery::HasCompositorUpdateWork => usize::from(
-            !document.forced_compositor_frames.is_empty()
-                || document.set_mut(DocumentAnimationSetKind::Associated).iter().next().is_some(),
+                .any(|timeline| timeline.borrow().scroll().is_some())
+                || document.named_timelines.is_some(),
         ),
     }
 }
@@ -475,15 +441,4 @@ pub extern "C" fn animations_document_timelines_hold_rendering_update_tasks(
                     .is_some_and(|effect| effect.borrow().has_flag(EffectFlag::CompositorDriven))
         })
     })
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_compare_elements_in_tree_order(
-        _first: *mut std::ffi::c_void,
-        _second: *mut std::ffi::c_void,
-    ) -> i32 {
-        unreachable!("the tests sample no animated style")
-    }
 }

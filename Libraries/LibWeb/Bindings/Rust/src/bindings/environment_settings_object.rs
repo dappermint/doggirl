@@ -65,7 +65,7 @@ unsafe extern "C" {
     );
 }
 
-unsafe extern "C" fn on_url(parsed_url: *mut c_void, url: *const RustUrl) {
+pub(crate) unsafe extern "C" fn on_url(parsed_url: *mut c_void, url: *const RustUrl) {
     // SAFETY: parsed_url is the URL of the caller, and LibWeb lends the URL for the call.
     unsafe { *parsed_url.cast::<Option<Url>>() = Some((*url).to_url()) };
 }
@@ -108,19 +108,6 @@ pub(crate) fn settings_object_of_realm(vm: &Vm, realm: Gc<Realm>) -> CppEnvironm
     });
     data.set_settings_object(&settings_object);
     settings_object
-}
-
-/// The settings object of the realm, that of its principal realm, for the C++ bindings that LibWeb generates.
-///
-/// # Safety
-///
-/// `realm` must be a live realm of LibWeb.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_settings_object_of_realm(realm: *mut c_void) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let (vm, realm) = unsafe { crate::bindings::interface::realm_argument(realm) };
-    // NB: The data of the realm keeps its settings object alive.
-    settings_object_of_realm(vm, realm).as_ptr()
 }
 
 /// The VM and the realm of a settings object that LibWeb's C++ passes an entry point.

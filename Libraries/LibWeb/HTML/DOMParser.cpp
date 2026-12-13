@@ -7,16 +7,14 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Bindings/DOMParser.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/DOMParser.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
-#include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
-#include <LibWeb/XML/XMLDocumentBuilder.h>
-#include <LibXML/Parser/Parser.h>
+#include <LibWeb/XML/XMLParser.h>
 
 namespace Web::HTML {
 
@@ -29,22 +27,34 @@ GC::Ref<DOMParser> DOMParser::create()
 
 DOMParser::~DOMParser() = default;
 
-// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
-// NB: relevant_settings_object is the relevant settings object of this.
-WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(EnvironmentSettingsObject& relevant_settings_object, TrustedTypes::TrustedHTMLOrString string, Bindings::DOMParserSupportedType type)
+extern "C" {
+
+// Called by the Rust bindings of DOMParser, see Bindings/Rust/src/html/dom_parser.rs.
+WEB_API DOMParser* web_html_dom_parser_create_for_constructor();
+WEB_API DOM::Document* web_html_dom_parser_parse_from_string(EnvironmentSettingsObject* relevant_settings_object, FlatPtr compliant_string, Bindings::DOMParserSupportedType);
+
+DOMParser* web_html_dom_parser_create_for_constructor()
 {
-    // 1. Let compliantString to the result of invoking the Get Trusted Type compliant string algorithm with
-    //    TrustedHTML, this's relevant global object, string, "DOMParser parseFromString", and "script".
-    auto const compliant_string = TRY(TrustedTypes::get_trusted_type_compliant_string(
-        TrustedTypes::TrustedTypeName::TrustedHTML,
-        relevant_settings_object,
-        move(string),
-        TrustedTypes::InjectionSink::DOMParser_parseFromString,
-        TrustedTypes::Script.view()));
+    return DOMParser::create().ptr();
+}
+
+// NB: DOMParserSupportedType in Bindings/Rust/src/html/dom_parser.rs has the values of these types.
+static_assert(to_underlying(Bindings::DOMParserSupportedType::Text_Html) == 0);
+static_assert(to_underlying(Bindings::DOMParserSupportedType::Text_Xml) == 1);
+static_assert(to_underlying(Bindings::DOMParserSupportedType::Application_Xml) == 2);
+static_assert(to_underlying(Bindings::DOMParserSupportedType::Application_XhtmlXml) == 3);
+static_assert(to_underlying(Bindings::DOMParserSupportedType::Image_SvgXml) == 4);
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
+// NB: relevant_settings_object is the relevant settings object of this, and compliant_string the result of step 1, which
+//     the Rust bindings run.
+DOM::Document* web_html_dom_parser_parse_from_string(EnvironmentSettingsObject* relevant_settings_object, FlatPtr raw_compliant_string, Bindings::DOMParserSupportedType type)
+{
+    auto const compliant_string = Utf16String::from_raw(raw_compliant_string);
 
     // 2. Let document be a new Document, whose content type is type and url is this's relevant global object's associated Document's URL.
     GC::Ptr<DOM::Document> document;
-    auto* window = as_if<Window>(relevant_settings_object.global_object_impl());
+    auto* window = as_if<Window>(relevant_settings_object->global_object_impl());
     VERIFY(window);
     auto& associated_document = window->associated_document();
 
@@ -59,18 +69,18 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(Enviro
         document->parse_html_from_a_string(compliant_string.utf16_view(), nullptr, compliant_string, associated_document.shared_element_data_cache_for_parser());
     } else {
         // -> Otherwise
-        document = DOM::Document::create(associated_document.page(), associated_document.relevant_global_event_target(), associated_document.url());
+        // AD-HOC: Creating an XMLDocument for the XML types matches the behavior of existing browsers.
+        // Spec issue: https://github.com/whatwg/html/issues/11372
+        document = DOM::XMLDocument::create(associated_document.page(), associated_document.relevant_global_event_target(), associated_document.url());
         document->set_content_type(Bindings::idl_enum_to_string(type));
         document->set_document_type(DOM::Document::Type::XML);
 
         // 1. Create an XML parser parse, associated with document, and with XML scripting support disabled.
         auto const utf8_complaint_string = compliant_string.to_utf8_but_should_be_ported_to_utf16();
-        XML::Parser parser(utf8_complaint_string, { .preserve_comments = true, .resolve_named_html_entity = resolve_named_html_entity });
-        XMLDocumentBuilder builder { *document, XMLScriptingSupport::Disabled };
         // 2. Parse compliantString using parser.
-        auto result = parser.parse_with_listener(builder);
+        auto error = XMLParser::parse_document(*document, utf8_complaint_string, XMLScriptingSupport::Disabled, PreserveXMLComments::Yes);
         // 3. If the previous step resulted in an XML well-formedness or XML namespace well-formedness error, then:
-        if (result.is_error() || builder.has_error()) {
+        if (error.has_value()) {
             // NOTE: The XML parsing can produce nodes before it hits an error, just remove them.
             // 1. Assert: document has no child nodes.
             document->remove_all_children(true);
@@ -88,21 +98,7 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(Enviro
     document->set_origin(associated_document.origin());
 
     // 3. Return document.
-    return document;
-}
-
-}
-
-namespace Web::HTML {
-
-extern "C" {
-
-// Called by the Rust bindings of DOMParser, see Bindings/Rust/src/html/dom_parser.rs.
-WEB_API DOMParser* web_html_dom_parser_create_for_constructor();
-
-DOMParser* web_html_dom_parser_create_for_constructor()
-{
-    return DOMParser::create().ptr();
+    return document.ptr();
 }
 }
 

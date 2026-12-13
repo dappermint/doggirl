@@ -19,6 +19,7 @@ use crate::css::descriptor_metadata::{CUSTOM_DESCRIPTOR_ID, descriptor_longhands
 use crate::css::ffi_support::{ArcRef, FfiUtf16View, OwnedArc};
 pub use crate::css::font_feature_values::FontFeatureValuesRuleKind;
 use crate::css::font_feature_values::{FontFeatureValuesData, FontFeatureValuesRule};
+use crate::css::font_palette_values::{FONT_PALETTE_VALUES_AT_RULE, FfiFontPaletteValues, FontPaletteValuesData};
 use crate::css::function_signature::{FunctionParameterData, FunctionSignature};
 use crate::css::import_rule::ImportRuleData;
 use crate::css::keyframes::{FfiKeyframe, KeyframeData};
@@ -43,8 +44,8 @@ use crate::css::parser::sheet_source_text::SheetSourceText;
 use crate::css::parser::stylesheet_cache::{CachedParseMetadata, parse_with_cache};
 use crate::css::parser::syntax::{SyntaxNode, parse_syntax, parse_with_syntax};
 use crate::css::parser::value_parser::{
-    FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, ParseOutcome, is_valid_custom_ident,
-    parse_css_value_with_utf16_source, parse_url_value,
+    FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, ParseOutcome, RandomFunctionIndex,
+    is_valid_custom_ident, parse_css_value_with_utf16_source, parse_url_value,
 };
 use crate::css::property_metadata::{property_id, property_id_from_name};
 use crate::css::property_rule::PropertyRuleData;
@@ -101,6 +102,7 @@ pub(crate) enum RuleContext {
     Margin,
     AtPositionTry,
     AtStartingStyle,
+    AtFontPaletteValues,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +125,7 @@ enum ParsedRuleKind {
     FontFace,
     FontFeatureValues,
     FontFeatureValuesRule,
+    FontPaletteValues,
     Function,
     Import,
     Keyframes,
@@ -1088,6 +1091,10 @@ where
                     name.starts_with(&[u16::from(b'-'), u16::from(b'-')]) && name.len() > 2
                 })
             }),
+        // https://drafts.csswg.org/css-fonts-4/#font-palette-values
+        (Rule::At(rule), ParsedRuleKind::FontPaletteValues) => parse_single_name(&rule.prelude, |name| {
+            name.starts_with(&[u16::from(b'-'), u16::from(b'-')])
+        }),
         (Rule::At(rule), ParsedRuleKind::CounterStyle) => parse_single_name(&rule.prelude, |name| {
             is_valid_custom_ident(name, &["none"])
                 && (parse_context.is_some_and(|context| context.is_ua_style_sheet)
@@ -1208,6 +1215,7 @@ fn context_rule_name(context: RuleContext) -> Option<ParserString> {
         RuleContext::Margin => b"@margin",
         RuleContext::AtPositionTry => b"@position-try",
         RuleContext::AtStartingStyle => b"@starting-style",
+        RuleContext::AtFontPaletteValues => b"@font-palette-values",
     };
     Some(utf16_from_ascii(name))
 }
@@ -1220,7 +1228,7 @@ fn at_rule_name(name: &[u16]) -> ParserString {
 }
 
 // https://drafts.csswg.org/css-anchor-position-1/#accepted-position-try-properties
-fn is_accepted_position_try_property(property: u16) -> bool {
+pub fn is_accepted_position_try_property(property: u16) -> bool {
     matches!(
         property,
         // inset properties
@@ -1341,6 +1349,8 @@ fn at_rule_kind(name: &[u16]) -> ParsedRuleKind {
         ParsedRuleKind::FontFeatureValues
     } else if font_feature_values_rule(name).is_some() {
         ParsedRuleKind::FontFeatureValuesRule
+    } else if equals_ascii_case_insensitive(name, b"font-palette-values") {
+        ParsedRuleKind::FontPaletteValues
     } else if equals_ascii_case_insensitive(name, b"function") {
         ParsedRuleKind::Function
     } else if equals_ascii_case_insensitive(name, b"import") {
@@ -1412,6 +1422,8 @@ fn context_for_at_rule(name: &[u16]) -> RuleContext {
         RuleContext::AtFontFeatureValues
     } else if is_font_feature_value_rule_name(name) {
         RuleContext::FontFeatureValue
+    } else if equals_ascii_case_insensitive(name, b"font-palette-values") {
+        RuleContext::AtFontPaletteValues
     } else if equals_ascii_case_insensitive(name, b"function") {
         RuleContext::AtFunction
     } else if equals_ascii_case_insensitive(name, b"keyframes")
@@ -1595,6 +1607,7 @@ pub enum FfiSyntaxDiagnosticCode {
     FontFaceMustBeBlock,
     FontFacePreludeNotAllowed,
     FontFeatureValuesMustBeBlock,
+    FontPaletteValuesMustBeBlock,
     FunctionMustBeBlock,
     PageMustBeBlock,
     MarginMustBeBlock,
@@ -1607,6 +1620,7 @@ pub enum FfiSyntaxDiagnosticCode {
     ImportInvalid,
     KeyframeSelectorsInvalid,
     FontFeatureValuesPreludeInvalid,
+    FontPaletteValuesInvalidName,
     FunctionPreludeInvalid,
     PagePreludeInvalid,
     PropertyPreludeInvalid,
@@ -1701,6 +1715,7 @@ enum ParsedRulePayload {
     Margin(Box<NamedBlockPayload>),
     PositionTry(Box<NamedBlockPayload>),
     CounterStyle(Arc<CounterStyleData>),
+    FontPaletteValues(Arc<FontPaletteValuesData>),
     Namespace(Arc<NamespaceRuleData>),
     Property(Arc<PropertyRuleData>),
     Function(Arc<FunctionSignature>),
@@ -1820,12 +1835,13 @@ impl ParsedRule {
         }
     }
 
-    /// The descriptors of a rule that holds them: `@font-face`, `@page` and `@counter-style`.
+    /// The descriptors of a rule that holds them: `@font-face`, `@page`, `@counter-style` and `@font-palette-values`.
     fn descriptor_block(&self) -> Option<&Arc<DescriptorBlockData>> {
         match &self.payload {
             ParsedRulePayload::FontFace(descriptors) => Some(descriptors),
             ParsedRulePayload::Page(payload) => Some(&payload.descriptors),
             ParsedRulePayload::CounterStyle(counter_style) => Some(&counter_style.descriptors),
+            ParsedRulePayload::FontPaletteValues(palette_values) => Some(&palette_values.descriptors),
             _ => None,
         }
     }
@@ -1861,6 +1877,13 @@ impl ParsedRule {
     fn counter_style(&self) -> Option<&Arc<CounterStyleData>> {
         match &self.payload {
             ParsedRulePayload::CounterStyle(counter_style) => Some(counter_style),
+            _ => None,
+        }
+    }
+
+    fn font_palette_values(&self) -> Option<&Arc<FontPaletteValuesData>> {
+        match &self.payload {
+            ParsedRulePayload::FontPaletteValues(palette_values) => Some(palette_values),
             _ => None,
         }
     }
@@ -2066,11 +2089,10 @@ pub struct ParsedStyleSheet {
     native_children: Box<[u32]>,
     items: Box<[ParsedRuleChild]>,
     native_roots: Box<[u32]>,
-    /// The positions among `native_roots` of the rules that are, or hold, a rule a media evaluation reads: all of the
-    /// sheet an evaluation reaches while the sheet's own media holds as it did.
-    media_holding_roots: Box<[u32]>,
-    /// The positions among `native_roots` of the rules that are, or hold, a `@layer` or `@import` rule.
-    layer_holding_roots: Box<[u32]>,
+    /// Positions in `native_roots` that media evaluation or layer ordering visits. The two lists share
+    /// an allocation, with the media positions first. A rule may occur in both lists.
+    media_and_layer_roots: Box<[u32]>,
+    media_root_count: u32,
     diagnostics: Box<[FfiSyntaxDiagnostic]>,
     declaration_errors: Box<[u32]>,
 }
@@ -2107,8 +2129,18 @@ impl ParsedStyleSheet {
             + size_of_val(&*self.roots)
             + size_of_val(&*self.children)
             + size_of_val(&*self.native_children)
+            + size_of_val(&*self.native_roots)
+            + size_of_val(&*self.media_and_layer_roots)
             + size_of_val(&*self.items)
             + declaration_lists * size_of::<ParsedDeclarationList>()
+    }
+
+    fn media_holding_roots(&self) -> &[u32] {
+        &self.media_and_layer_roots[..self.media_root_count as usize]
+    }
+
+    fn layer_holding_roots(&self) -> &[u32] {
+        &self.media_and_layer_roots[self.media_root_count as usize..]
     }
 
     /// The rule at `index` among the rules of the sheet.
@@ -2234,6 +2266,9 @@ impl ParsedStyleSheet {
             NativeRuleType::CounterStyle => {
                 RulePayload::CounterStyle(Box::new(FfiCounterStyle::new(rule.counter_style().unwrap().clone())))
             }
+            NativeRuleType::FontPaletteValues => RulePayload::FontPaletteValues(Box::new(FfiFontPaletteValues::new(
+                rule.font_palette_values().unwrap().clone(),
+            ))),
             NativeRuleType::Property => RulePayload::Property(rule.property_rule().unwrap().clone()),
             NativeRuleType::NestedDeclarations | NativeRuleType::FunctionDeclarations => unreachable!(),
         };
@@ -2347,6 +2382,7 @@ fn descriptor_at_rule(rule_context: RuleContext) -> Option<u8> {
         RuleContext::AtProperty => Some(2),
         RuleContext::AtCounterStyle => Some(3),
         RuleContext::AtFunction => Some(4),
+        RuleContext::AtFontPaletteValues => Some(FONT_PALETTE_VALUES_AT_RULE),
         _ => None,
     }
 }
@@ -2514,6 +2550,15 @@ fn structural_validation_code(
                 Some(FfiSyntaxDiagnosticCode::ContainerMustBeBlock)
             } else if !matches!(parsed_prelude, ParsedRulePrelude::ContainerConditions(_)) {
                 Some(FfiSyntaxDiagnosticCode::ContainerConditionsInvalid)
+            } else {
+                None
+            }
+        }
+        (Rule::At(rule), ParsedRuleKind::FontPaletteValues) => {
+            if !rule.has_block {
+                Some(FfiSyntaxDiagnosticCode::FontPaletteValuesMustBeBlock)
+            } else if !matches!(parsed_prelude, ParsedRulePrelude::Name(_)) {
+                Some(FfiSyntaxDiagnosticCode::FontPaletteValuesInvalidName)
             } else {
                 None
             }
@@ -2762,8 +2807,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             native_children: self.native_children.into_boxed_slice(),
             items: self.items.into_boxed_slice(),
             native_roots: Box::default(),
-            media_holding_roots: Box::default(),
-            layer_holding_roots: Box::default(),
+            media_and_layer_roots: Box::default(),
+            media_root_count: 0,
             diagnostics: self.diagnostics.into_boxed_slice(),
             declaration_errors: narrow(declaration_errors),
         };
@@ -2782,36 +2827,31 @@ impl<'a> SyntaxParseBuilder<'a> {
         } else {
             shared_rules::native_child_indices(&parsed.rules, &parsed.items, None).collect()
         };
-        parsed.media_holding_roots = (0..parsed.native_roots.len())
-            .filter(|&position| {
-                let index = parsed.native_roots[position] as usize;
-                if parsed.items.is_empty() {
-                    parsed.root(index).holds_media_rules(&parsed)
-                } else {
-                    let rule = match parsed.items[index] {
-                        ParsedRuleChild::Rule(rule) => parsed.rule(rule),
-                        ParsedRuleChild::Declarations(_) => return false,
-                    };
-                    rule.holds_media_rules(&parsed)
+        let mut media_roots = Vec::new();
+        let mut layer_roots = Vec::new();
+        for (position, &index) in parsed.native_roots.iter().enumerate() {
+            let rule = if parsed.items.is_empty() {
+                parsed.root(index as usize)
+            } else {
+                match parsed.items[index as usize] {
+                    ParsedRuleChild::Rule(rule) => parsed.rule(rule),
+                    ParsedRuleChild::Declarations(_) => continue,
                 }
-            })
-            .map(shared_rules::narrow_index)
-            .collect();
-        parsed.layer_holding_roots = (0..parsed.native_roots.len())
-            .filter(|&position| {
-                let index = parsed.native_roots[position] as usize;
-                if parsed.items.is_empty() {
-                    parsed.root(index).holds_layer_rules(&parsed)
-                } else {
-                    let rule = match parsed.items[index] {
-                        ParsedRuleChild::Rule(rule) => parsed.rule(rule),
-                        ParsedRuleChild::Declarations(_) => return false,
-                    };
-                    rule.holds_layer_rules(&parsed)
-                }
-            })
-            .map(shared_rules::narrow_index)
-            .collect();
+            };
+            if rule.holds_media_rules(&parsed) {
+                media_roots.push(shared_rules::narrow_index(position));
+            }
+            if rule.holds_layer_rules(&parsed) {
+                layer_roots.push(shared_rules::narrow_index(position));
+            }
+        }
+        parsed.media_root_count = shared_rules::narrow_index(media_roots.len());
+        if media_roots.is_empty() {
+            parsed.media_and_layer_roots = layer_roots.into_boxed_slice();
+        } else {
+            media_roots.extend(layer_roots);
+            parsed.media_and_layer_roots = media_roots.into_boxed_slice();
+        }
         parsed
     }
 
@@ -3307,7 +3347,10 @@ impl<'a> SyntaxParseBuilder<'a> {
         if data.as_ref().is_none_or(|data| data.descriptors.is_empty())
             && !matches!(
                 kind,
-                ParsedRuleKind::FontFace | ParsedRuleKind::Page | ParsedRuleKind::CounterStyle
+                ParsedRuleKind::FontFace
+                    | ParsedRuleKind::Page
+                    | ParsedRuleKind::CounterStyle
+                    | ParsedRuleKind::FontPaletteValues
             )
         {
             return None;
@@ -3733,6 +3776,14 @@ impl<'a> SyntaxParseBuilder<'a> {
         } else {
             None
         };
+        let font_palette_values = if rule_kind == ParsedRuleKind::FontPaletteValues {
+            Some(Arc::new(FontPaletteValuesData {
+                name: CssString::from_utf16(parsed_prelude_name.as_deref().unwrap()),
+                descriptors: descriptor_block.as_ref().unwrap().clone(),
+            }))
+        } else {
+            None
+        };
         let first_native_child = self.native_children.len();
         if keyframe.is_none() {
             self.native_children.extend(shared_rules::native_child_indices(
@@ -3795,6 +3846,8 @@ impl<'a> SyntaxParseBuilder<'a> {
             }))
         } else if let Some(counter_style) = counter_style {
             ParsedRulePayload::CounterStyle(counter_style)
+        } else if let Some(palette_values) = font_palette_values {
+            ParsedRulePayload::FontPaletteValues(palette_values)
         } else if let Some(namespace) = namespace_rule {
             ParsedRulePayload::Namespace(namespace)
         } else if let Some(property) = property_rule {
@@ -3925,7 +3978,7 @@ pub(crate) fn parse_stylesheet_uncached(
 }
 
 /// Every rule context, at the index of its discriminant.
-const RULE_CONTEXTS: [RuleContext; RuleContext::AtStartingStyle as usize + 1] = {
+const RULE_CONTEXTS: [RuleContext; RuleContext::AtFontPaletteValues as usize + 1] = {
     use RuleContext::*;
     let contexts = [
         Unknown,
@@ -3948,6 +4001,7 @@ const RULE_CONTEXTS: [RuleContext; RuleContext::AtStartingStyle as usize + 1] = 
         Margin,
         AtPositionTry,
         AtStartingStyle,
+        AtFontPaletteValues,
     ];
     let mut index = 0;
     while index < contexts.len() {
@@ -4012,6 +4066,48 @@ pub(crate) fn parse_shared_rule(
     }
     parse.diagnostics.splice(0..0, parser.token_diagnostics());
     Arc::new(parse.finish())
+}
+
+pub(crate) fn parse_one_native_rule(
+    source: TokenizerInput<'_>,
+    contexts: Vec<RuleContext>,
+    nested: bool,
+    parse_context: &ParseContext<'_>,
+) -> Option<Rc<NativeRule>> {
+    let parse = parse_shared_rule(source, contexts, nested, Some(parse_context));
+    if rust_css_syntax_root_count(&parse) != 1 {
+        return None;
+    }
+    let rules = NativeRuleList::from_parsed(parse);
+    (rules.len() == 1).then(|| rules.rule_at(0))
+}
+
+pub(crate) fn parse_keyframe_rule(source: TokenizerInput<'_>) -> Option<Rc<NativeRule>> {
+    let random_function_index = RandomFunctionIndex::default();
+    let parse_context = ParseContext {
+        random_function_index: Some(&random_function_index),
+        ..ParseContext::default()
+    };
+    let parse = parse_shared_block(source, vec![RuleContext::AtKeyframes], Some(&parse_context), false);
+    if rust_css_syntax_root_count(&parse) != 1 {
+        return None;
+    }
+    let rules = NativeRuleList::from_parsed(parse);
+    (rules.len() == 1)
+        .then(|| rules.rule_at(0))
+        .filter(|rule| rule.cssom_type() == NativeRuleType::Keyframe)
+}
+
+pub(crate) fn parse_declaration_block_contents(
+    source: TokenizerInput<'_>,
+    contexts: Vec<RuleContext>,
+    parse_context: &ParseContext<'_>,
+) -> SharedDeclarationBlock {
+    let parsed = parse_shared_block(source, contexts, Some(parse_context), false);
+    declaration_block_from_blocks(parsed.items.iter().filter_map(|item| match item {
+        ParsedRuleChild::Declarations(list) => list.declaration_block.as_ref(),
+        ParsedRuleChild::Rule(_) => None,
+    }))
 }
 
 pub(crate) fn parse_keyframe_selector_list(source: TokenizerInput<'_>) -> Option<Vec<f64>> {
@@ -4097,12 +4193,16 @@ pub extern "C" fn rust_css_syntax_parse_declaration_block(
     Box::into_raw(Box::new(DeclarationBlock::new(declarations)))
 }
 
-/// Retains parsed descriptor lists from block contents, ignoring rules.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_syntax_parse_descriptor_block(
-    parsed: &ParsedStyleSheet,
-) -> *mut crate::css::descriptor_block::FfiDescriptorBlock {
-    use crate::css::descriptor_block::FfiDescriptorBlock;
+/// The descriptors that the text parses to as the block of an at-rule, in an empty context.
+pub(crate) fn parse_descriptor_block_text(at_rule: u8, text: &[u16]) -> Arc<DescriptorBlockData> {
+    let context = match at_rule {
+        0 => RuleContext::AtFontFace,
+        1 => RuleContext::AtPage,
+        2 => RuleContext::AtProperty,
+        4 => RuleContext::AtFunction,
+        _ => unreachable!("only these at-rules have a CSSOM block of descriptors"),
+    };
+    let parsed = parse_shared_block(text.into(), vec![context], Some(&ParseContext::default()), false);
     // https://drafts.csswg.org/cssom/#parse-a-css-declaration-block
     // 2. Let parsed declarations be a new empty list.
     let mut descriptors: Option<Arc<DescriptorBlockData>> = None;
@@ -4127,7 +4227,7 @@ pub extern "C" fn rust_css_syntax_parse_descriptor_block(
         }
     }
     // 4. Return parsed declarations.
-    Box::into_raw(Box::new(FfiDescriptorBlock::new(descriptors.unwrap_or_default())))
+    descriptors.unwrap_or_default()
 }
 
 /// Parses block contents into a Rust-owned arena.
@@ -4204,7 +4304,18 @@ mod tests {
               c { d { color: green } @media print { color: red } } @supports (color: red) { e { color: red } } \
               f { color: red }",
         );
-        assert_eq!(&*parsed.media_holding_roots, &[1, 2]);
+        assert_eq!(parsed.media_holding_roots(), &[1, 2]);
+        assert!(parsed.layer_holding_roots().is_empty());
+    }
+
+    #[test]
+    fn a_sheet_indexes_media_and_layer_rules_in_source_order() {
+        let parsed = parse_test_stylesheet(
+            b"@import url(theme.css); @layer base; @media print { @layer print { a { color: red } } } \
+              b { color: green } @media screen { a { color: blue } }",
+        );
+        assert_eq!(parsed.media_holding_roots(), &[0, 2, 4]);
+        assert_eq!(parsed.layer_holding_roots(), &[0, 1, 2]);
     }
 
     #[test]

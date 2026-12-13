@@ -17,6 +17,15 @@ ConnectionFromWebContent::ConnectionFromWebContent(NonnullOwnPtr<IPC::Transport>
     , m_web_content_client_id(m_compositor_state->register_web_content_client(*this))
     , m_canvas_host(m_compositor_state->skia_backend_context(), m_compositor_state->canvas_surface_registry(), m_video_frame_holds)
 {
+    set_message_readiness_check([this](IPC::Message const& message) {
+        return m_compositor_state->is_web_content_message_ready(m_web_content_client_id, message.message_id());
+    });
+}
+
+void ConnectionFromWebContent::did_parse_raw_message(IPC::RawMessage& message)
+{
+    if (message.endpoint_magic() == CompositorWebContentServerEndpoint::static_magic())
+        m_compositor_state->prepare_message_from_web_content(m_web_content_client_id, message);
 }
 
 void ConnectionFromWebContent::die()
@@ -300,25 +309,19 @@ Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse Connect
     return { move(result.pixels), result.origin_clean };
 }
 
-void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, u64 request_id)
-{
-    if (!context_is_owned_by_this_connection(context_id)) {
-        async_remote_descendants_prepared_for_screenshot(request_id);
-        return;
-    }
-    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, context_id, request_id);
-}
-
 void ConnectionFromWebContent::did_paint_contexts_for_screenshot(u64 preparation_id)
 {
     m_compositor_state->did_paint_contexts_for_screenshot(*this, preparation_id);
 }
 
-void ConnectionFromWebContent::request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
+void ConnectionFromWebContent::prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id)
 {
-    if (!context_is_owned_by_this_connection(context_id))
-        return;
-    m_compositor_state->request_screenshot(*this, context_id, request_id, move(target_bitmap), origin);
+    m_compositor_state->prepare_remote_descendants_for_screenshot(*this, request_id, context_id);
+}
+
+void ConnectionFromWebContent::screenshot_frame_ready(Compositing::ScreenshotRequestId request_id, Web::CompositorContextId context_id, Gfx::IntSize size, Gfx::IntPoint origin)
+{
+    m_compositor_state->screenshot_frame_ready(*this, request_id, context_id, size, origin);
 }
 
 }

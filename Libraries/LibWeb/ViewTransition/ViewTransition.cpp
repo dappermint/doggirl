@@ -24,6 +24,7 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/ViewTransition/ViewTransition.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::ViewTransition {
@@ -31,7 +32,7 @@ namespace Web::ViewTransition {
 static bool has_more_than_one_box_fragment(Layout::BegunRead const& read, DOM::Element const& element)
 {
     auto const* layout_node = element.layout_node(read);
-    return layout_node && Painting::has_committed_box(*layout_node) && Painting::box_fragment_count(*layout_node) > 1;
+    return layout_node && Painting::has_committed_box(*layout_node) && Layout::RustFFI::layout_script_paintable_box_fragment_count(layout_node->document_host(), Layout::Node::slot_id(layout_node)) > 1;
 }
 
 CSS::RustStyleValueHandle make_translation_transform(CSSPixels x, CSSPixels y)
@@ -350,7 +351,7 @@ ErrorOr<void> ViewTransition::capture_the_old_state()
         capture->old_mix_blend_mode = element.layout_node(read)->mix_blend_mode();
 
         // 11. Set capture’s old backdrop-filter to the computed value of backdrop-filter on element.
-        capture->old_backdrop_filter = element.layout_node(read)->backdrop_filter().filter_list();
+        capture->old_backdrop_filter = element.layout_node(read)->backdrop_filter();
 
         // 12. Set capture’s old color-scheme to the computed value of color-scheme on element.
         capture->old_color_scheme = element.layout_node(read)->color_scheme();
@@ -939,7 +940,7 @@ ErrorOr<void> ViewTransition::update_pseudo_element_styles()
             mix_blend_mode = captured_element->new_element->layout_node(read)->mix_blend_mode();
 
             // 10. Set backdropFilter to the computed value of backdrop-filter on capturedElement’s new element.
-            backdrop_filter = captured_element->new_element->layout_node(read)->backdrop_filter().filter_list();
+            backdrop_filter = captured_element->new_element->layout_node(read)->backdrop_filter();
 
             // 11. Set colorScheme to the computed value of color-scheme on capturedElement’s new element.
             color_scheme = captured_element->new_element->layout_node(read)->color_scheme();

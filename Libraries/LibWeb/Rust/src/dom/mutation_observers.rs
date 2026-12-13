@@ -25,10 +25,9 @@
 //! works out the interested observers here, and calls into C++ only when there are some, or when something but the
 //! observers hears of the mutation.
 
-use core::alloc::Layout;
+use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::mem::offset_of;
 
 use libgc_api::Trace;
 use libgc_api::member::write_barrier;
@@ -46,6 +45,7 @@ use super::node_core::TextCore;
 use super::node_ref::NodeRef;
 use super::rare_extras::RARE_DATA_EXTRAS_OFFSET;
 use super::rare_extras::RareExtrasField;
+use super::raw_buffer::RawBuffer;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
 
@@ -271,17 +271,8 @@ impl RegisteredObserver {
 /// many as the size, with room for the capacity. Only Rust writes it. C++ has Rust free the buffer as it destroys the
 /// rare data.
 /// https://dom.spec.whatwg.org/#registered-observer-list
-#[repr(C)]
-pub struct RegisteredObserverList {
-    items: Cell<*mut RegisteredObserver>,
-    size: Cell<u32>,
-    capacity: Cell<u32>,
-}
-
-const _: () = assert!(size_of::<RegisteredObserverList>() == 16 && align_of::<RegisteredObserverList>() == 8);
-const _: () = assert!(offset_of!(RegisteredObserverList, items) == 0);
-const _: () = assert!(offset_of!(RegisteredObserverList, size) == 8);
-const _: () = assert!(offset_of!(RegisteredObserverList, capacity) == 12);
+#[repr(transparent)]
+pub struct RegisteredObserverList(RawBuffer<RegisteredObserver>);
 
 // SAFETY: Visits the observer and the source of every entry of the list in place.
 unsafe impl Trace for RegisteredObserverList {
@@ -296,24 +287,22 @@ unsafe impl Trace for RegisteredObserverList {
 impl RegisteredObserverList {
     #[inline(always)]
     fn len(&self) -> usize {
-        self.size.get() as usize
+        self.0.len()
     }
 
     /// The entries, read for as long as the list is borrowed, during which nothing may call into C++.
     #[inline(always)]
     fn entries(&self) -> &[RegisteredObserver] {
-        // SAFETY: The buffer holds `size` entries, which only Rust writes, or is null where the list never had any.
-        unsafe { ak::slice_from_raw_parts(self.items.get(), self.len()) }
+        // SAFETY: Nothing grows or frees the buffer while the list is borrowed.
+        unsafe { self.0.as_slice() }
     }
 
     fn push(&self, init: RegisteredObserverInit) {
         let size = self.len();
-        if size == self.capacity.get() as usize {
-            self.grow();
-        }
+        self.0.reserve(size + 1, 2);
         // SAFETY: The buffer has room for one more entry past the `size` it holds.
         let entry = unsafe {
-            let slot = self.items.get().add(size);
+            let slot = self.0.as_ptr().add(size);
             slot.write(RegisteredObserver {
                 observer: MutationObserverMember(Cell::new(0)),
                 source: NodeMember::null(),
@@ -327,13 +316,14 @@ impl RegisteredObserverList {
         entry.source.set(init.source.map(NodeRef::pointer));
         entry.set_options(init.options, init.attribute_filter);
         // NB: The entry counts, and so the node traces it, only once it is written.
-        self.size.set(size as u32 + 1);
+        // SAFETY: The entry past the `size` the buffer held is written.
+        unsafe { self.0.set_len(size + 1) };
     }
 
     /// Removes the entries for which `predicate` answers true, keeping the order of the others.
     fn remove_all_matching(&self, mut predicate: impl FnMut(&RegisteredObserver) -> bool) {
         let size = self.len();
-        let items = self.items.get();
+        let items = self.0.as_ptr();
         let mut kept = 0;
         for index in 0..size {
             // SAFETY: The buffer holds `size` entries, and `kept` is at most `index`.
@@ -349,32 +339,8 @@ impl RegisteredObserverList {
             }
             kept += 1;
         }
-        self.size.set(kept as u32);
-    }
-
-    #[cold]
-    fn grow(&self) {
-        let capacity = self.capacity.get() as usize;
-        let new_capacity = (capacity * 2).max(2);
-        let new_layout =
-            Layout::array::<RegisteredObserver>(new_capacity).expect("a registered observer list is never that long");
-        // SAFETY: The buffer was allocated with the layout of `capacity` entries, or is null where `capacity` is 0, and
-        //         neither layout is zero-sized.
-        let items = unsafe {
-            match capacity {
-                0 => std::alloc::alloc(new_layout),
-                _ => std::alloc::realloc(
-                    self.items.get().cast(),
-                    Layout::array::<RegisteredObserver>(capacity).unwrap(),
-                    new_layout.size(),
-                ),
-            }
-        };
-        if items.is_null() {
-            std::alloc::handle_alloc_error(new_layout);
-        }
-        self.items.set(items.cast());
-        self.capacity.set(new_capacity as u32);
+        // SAFETY: The buffer holds the `kept` entries that moved down.
+        unsafe { self.0.set_len(kept) };
     }
 }
 
@@ -493,6 +459,17 @@ fn note_observed_types(node: NodeRef, options: u8) {
         flags |= DOCUMENT_OBSERVES_CHARACTER_DATA;
     }
     node.document_core().add_flags(flags);
+}
+
+/// Has the node document of `node` note the record types the registered observers of `node` ask for, as the node is
+/// adopted into it.
+pub(super) fn note_observed_types_of_registered_observers(node: NodeRef) {
+    let options = registered_observer_list(node).map_or(0, |list| {
+        list.entries()
+            .iter()
+            .fold(0, |options, entry| options | entry.options.get())
+    });
+    note_observed_types(node, options);
 }
 
 /// Removes the registered observers for which `predicate` answers true from `node`'s registered observer list.
@@ -807,9 +784,7 @@ pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
     local_name: usize,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, target) = unsafe { main_thread_and_node(element) };
     if !record_may_reach_an_observer(target, MutationRecordType::Attributes) {
         return false;
     }
@@ -845,15 +820,12 @@ pub unsafe extern "C" fn rust_dom_attribute_mutation_reaches_an_observer(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_queue_an_attribute_mutation_record(element: &NodeCell, facts: &MutationRecordFacts) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, target) = unsafe { main_thread_and_node(element) };
     debug_assert!(facts.record_type == MutationRecordType::Attributes);
     queue_a_mutation_record(&mut main_thread, target, facts, &[], &[], None, None);
 }
 
 /// Which registered observers remove_registered_observers_of() removes.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegisteredObserversToRemove {
     /// Every registered observer whose observer is the observer.
@@ -868,15 +840,8 @@ pub enum RegisteredObserversToRemove {
 /// Whether `target`'s registered observer list holds a registered observer that is not a transient registered
 /// observer and whose observer is `observer`, for step 7 of observe().
 /// https://dom.spec.whatwg.org/#dom-mutationobserver-observe
-///
-/// # Safety
-///
-/// The node and the observer must be live, and the call must be made on the main thread.
-pub unsafe fn has_registered_observer_of(target: &NodeCell, observer: &MutationObserverCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+pub fn has_registered_observer_of(cx: impl OnMainThread, target: &NodeCell, observer: &MutationObserverCell) -> bool {
+    let (_, target) = crate::dom::bindings::main_thread_and_node(cx, target);
     let observer = compress_observer(observer);
     registered_observer_list(target).is_some_and(|list| {
         list.entries()
@@ -893,18 +858,15 @@ pub unsafe fn has_registered_observer_of(target: &NodeCell, observer: &MutationO
 ///
 /// # Safety
 ///
-/// The node and the observer must be live, the strings must be live for the call, and the call must be made on the main
-/// thread.
+/// The node and the observer must be live, the strings must be live for the call.
 pub unsafe fn set_registered_observer(
+    cx: impl OnMainThread,
     target: &NodeCell,
     observer: &MutationObserverCell,
     options: u8,
     attribute_filter: ak::Span<'_, usize>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+    let (mut main_thread, target) = crate::dom::bindings::main_thread_and_node(cx, target);
     let observer = compress_observer(observer);
     let attribute_filter: Vec<ak::Utf16FlyString> = attribute_filter
         .as_slice()
@@ -937,20 +899,14 @@ pub unsafe fn set_registered_observer(
 
 /// Removes the registered observers `which` names whose observer is `observer` from `node`'s registered observer
 /// list. `source` is the source node of RegisteredObserversToRemove::TransientWithSource, and null otherwise.
-///
-/// # Safety
-///
-/// The nodes and the observer must be live, and the call must be made on the main thread.
-pub unsafe fn remove_registered_observers_of(
+pub fn remove_registered_observers_of(
+    cx: impl OnMainThread,
     node: &NodeCell,
     observer: &MutationObserverCell,
     which: RegisteredObserversToRemove,
     source: Option<&NodeCell>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
+    let reference = |cell| crate::dom::bindings::node(cx, cell);
     let (node, source) = (reference(node), source.map(reference));
     let observer = compress_observer(observer);
     remove_registered_observers(node, |entry| {
@@ -965,26 +921,6 @@ pub unsafe fn remove_registered_observers_of(
     });
 }
 
-/// Has the node document of `node` note the record types the registered observers of `node` ask for, as the node is
-/// adopted into it.
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_note_observed_types(node: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    let options = registered_observer_list(node).map_or(0, |list| {
-        list.entries()
-            .iter()
-            .fold(0, |options, entry| options | entry.options.get())
-    });
-    note_observed_types(node, options);
-}
-
 /// Frees the buffer of a registered observer list, and the attribute filters of its entries, as C++ destroys the rare
 /// data that holds it.
 ///
@@ -997,19 +933,7 @@ pub unsafe extern "C" fn rust_dom_registered_observer_list_destroy(list: &Regist
     for entry in list.entries() {
         entry.release_attribute_filter();
     }
-    let capacity = list.capacity.get() as usize;
-    if capacity != 0 {
-        // SAFETY: The buffer was allocated with the layout of `capacity` entries, and nothing reads it after this.
-        unsafe {
-            std::alloc::dealloc(
-                list.items.get().cast(),
-                Layout::array::<RegisteredObserver>(capacity).unwrap(),
-            );
-        }
-    }
-    list.items.set(core::ptr::null_mut());
-    list.size.set(0);
-    list.capacity.set(0);
+    list.0.free();
 }
 
 #[cfg(test)]
@@ -1054,11 +978,7 @@ mod tests {
 
     #[test]
     fn a_list_removes_the_entries_that_match_and_keeps_the_order_of_the_rest() {
-        let list = RegisteredObserverList {
-            items: Cell::new(core::ptr::null_mut()),
-            size: Cell::new(0),
-            capacity: Cell::new(0),
-        };
+        let list = RegisteredObserverList(RawBuffer::new());
         for observer in 1..=5 {
             list.push(RegisteredObserverInit {
                 observer,

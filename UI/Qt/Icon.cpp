@@ -9,6 +9,7 @@
 #include <AK/QuickSort.h>
 #include <AK/Vector.h>
 #include <LibCore/Resource.h>
+#include <LibGfx/Bitmap.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Motion.h>
@@ -35,6 +36,31 @@ QIcon load_icon_from_uri(StringView uri)
     auto path = qstring_from_ak_string(resource->filesystem_path());
 
     return QIcon { path };
+}
+
+QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
+{
+    auto is_premultiplied = bitmap.alpha_type() == Gfx::AlphaType::Premultiplied;
+    // NB: The bytes of BGRA8888 pixels are those of ARGB32 on a little-endian machine, while the decoders of some
+    //     formats give RGBA8888 pixels.
+    QImage::Format format;
+    switch (bitmap.format()) {
+    case Gfx::BitmapFormat::BGRx8888:
+        format = QImage::Format_RGB32;
+        break;
+    case Gfx::BitmapFormat::BGRA8888:
+        format = is_premultiplied ? QImage::Format_ARGB32_Premultiplied : QImage::Format_ARGB32;
+        break;
+    case Gfx::BitmapFormat::RGBx8888:
+        format = QImage::Format_RGBX8888;
+        break;
+    case Gfx::BitmapFormat::RGBA8888:
+        format = is_premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888;
+        break;
+    default:
+        return {};
+    }
+    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format);
 }
 
 // Favicons get slightly rounded corners, so that square ones sit well in the round shapes of the chrome around them.
@@ -73,6 +99,72 @@ QIcon favicon_from_png(ReadonlyBytes favicon_png, int logical_size)
         icon.addPixmap(favicon_with_rounded_corners(scaled_pixmap));
     }
     return icon;
+}
+
+// Draws an icon in a single color, as it draws for each size and device pixel ratio.
+class RecoloredIconEngine : public QIconEngine {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    RecoloredIconEngine(QIcon icon, QColor color)
+        : m_icon(AK::move(icon))
+        , m_color(color)
+    {
+    }
+
+    virtual QIconEngine* clone() const override { return new RecoloredIconEngine(m_icon, m_color); }
+    virtual QSize actualSize(QSize const& size, QIcon::Mode mode, QIcon::State state) override { return m_icon.actualSize(size, mode, state); }
+    virtual QList<QSize> availableSizes(QIcon::Mode mode, QIcon::State state) override { return m_icon.availableSizes(mode, state); }
+    virtual QPixmap pixmap(QSize const& size, QIcon::Mode mode, QIcon::State state) override { return scaledPixmap(size, mode, state, 1); }
+
+    virtual QPixmap scaledPixmap(QSize const& size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        auto pixmap = m_icon.pixmap(size, scale, mode, state);
+        QPainter painter(&pixmap);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(pixmap.rect(), m_color);
+        return pixmap;
+    }
+
+    virtual void paint(QPainter* painter, QRect const& rect, QIcon::Mode mode, QIcon::State state) override
+    {
+        auto device_pixel_ratio = painter->device() ? painter->device()->devicePixelRatio() : 1;
+        painter->drawPixmap(rect, scaledPixmap(rect.size(), mode, state, device_pixel_ratio));
+    }
+
+private:
+    QIcon m_icon;
+    QColor m_color;
+};
+
+QIcon favicon_in_color(QIcon const& favicon, QColor const& color)
+{
+    auto is_close = [](QRgb first, QRgb second) {
+        return abs(qRed(first) - qRed(second)) <= 8 && abs(qGreen(first) - qGreen(second)) <= 8 && abs(qBlue(first) - qBlue(second)) <= 8;
+    };
+
+    auto sizes = favicon.availableSizes();
+    if (sizes.isEmpty())
+        return favicon;
+    for (auto size : sizes) {
+        auto image = favicon.pixmap(size, 1).toImage().convertToFormat(QImage::Format_ARGB32);
+        Optional<QRgb> ink;
+        for (int y = 0; y < image.height(); ++y) {
+            auto const* line = reinterpret_cast<QRgb const*>(image.constScanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                // The faint edges of the drawing are left out, as their colors are the least exact.
+                if (qAlpha(line[x]) < 192)
+                    continue;
+                if (!ink.has_value())
+                    ink = line[x];
+                else if (!is_close(*ink, line[x]))
+                    return favicon;
+            }
+        }
+        if (!ink.has_value())
+            return favicon;
+    }
+    return QIcon(new RecoloredIconEngine(favicon, color));
 }
 
 // Parses the path data of an SVG <path> element. Only the commands used by the icons below are understood: moveto,
@@ -266,6 +358,8 @@ static QPainterPath parse_svg_path(StringView data)
 // shape with a line through its middle is centered on 7.5 for the same reason. Lines keep a pixel between them.
 static constexpr auto BACK_ICON_PATH = "M10.5 2.5l-5 5 5 5"sv;
 static constexpr auto FORWARD_ICON_PATH = "M5.5 2.5l5 5-5 5"sv;
+// A house: its roof, and the door in the middle of its front.
+static constexpr auto HOME_ICON_PATH = "M2.75 7.25 8 2.75l5.25 4.5v5.25a1 1 0 0 1-1 1h-2.5v-3.5h-3.5v3.5h-2.5a1 1 0 0 1-1-1z"sv;
 static constexpr auto RELOAD_ICON_PATH = "M13.41 9a5.5 5.5 0 0 1-5.41 4.5a5.5 5.5 0 1 1 3.89-9.39L13.5 5.5M13.5 2v3.5H10"sv;
 static constexpr auto SITE_SETTINGS_ICON_PATH = "M1.5 4.5h7M12.5 4.5h1M1.5 11.5h1M6.5 11.5h7M12.5 4.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0M6.5 11.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0"sv;
 static constexpr auto MICROPHONE_ICON_PATH = "M7.5 1.5a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0v-4a2 2 0 0 1 2-2zM2.5 7.5a5 5 0 0 0 10 0M7.5 12.5v2M5.5 14.5h4"sv;
@@ -305,6 +399,8 @@ static constexpr auto HUB_ICON_PATH = "M7.5 5.5a2 2 0 1 1 0 4a2 2 0 1 1 0-4zM7.5
 static constexpr auto IMAGE_ICON_PATH = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM1.5 11.5l3.5-3.5 5.5 5.5M9.5 9.5l2-2 3 3M10.5 5.5v.01"sv;
 static constexpr auto FOLDER_ICON_PATH = "M2.5 2.5h3l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"sv;
 static constexpr auto FEEDBACK_ICON_PATH = "M4 1.5h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5H7l-2.5 2.5v-2.5H4a2.5 2.5 0 0 1-2.5-2.5V4a2.5 2.5 0 0 1 2.5-2.5zM7.5 4.25v1.6M7.5 8.75v.01"sv;
+// A puzzle piece, with a knob on its top and its right.
+static constexpr auto EXTENSIONS_ICON_PATH = "M2.5 4.5h3a1.5 1.5 0 1 1 3 0h3v3a1.5 1.5 0 1 1 0 3v3h-9z"sv;
 static constexpr auto EXTERNAL_LINK_ICON_PATH = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3M9.5 1.5h4v4M13.5 1.5l-6 6"sv;
 
 // The window controls of Windows and Linux are drawn on a 10 px box in the middle of the icon.
@@ -332,6 +428,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return FORWARD_ICON_PATH;
     case ChromeIcon::Reload:
         return RELOAD_ICON_PATH;
+    case ChromeIcon::Home:
+        return HOME_ICON_PATH;
     case ChromeIcon::NewTab:
         return NEW_TAB_ICON_PATH;
     case ChromeIcon::AllTabs:
@@ -400,6 +498,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return PAUSE_ICON_PATH;
     case ChromeIcon::Feedback:
         return FEEDBACK_ICON_PATH;
+    case ChromeIcon::Extensions:
+        return EXTENSIONS_ICON_PATH;
     case ChromeIcon::ExternalLink:
         return EXTERNAL_LINK_ICON_PATH;
     case ChromeIcon::ZoomOut:
@@ -1153,7 +1253,7 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
 
 static constexpr QRectF LOGOMARK_BOUNDS { 168, 194, 688, 618 };
 
-void paint_logomark(QPainter& painter, QRectF const& rect, QColor const& color, [[maybe_unused]] qreal stroke_width)
+void paint_logomark(QPainter& painter, QRectF const& rect, QBrush const& brush)
 {
     static auto const main_pad = [] {
         QPainterPath path;
@@ -1191,7 +1291,7 @@ void paint_logomark(QPainter& painter, QRectF const& rect, QColor const& color, 
     painter.scale(scale, scale);
     painter.translate(-LOGOMARK_BOUNDS.center());
     painter.setPen(Qt::NoPen);
-    painter.setBrush(color);
+    painter.setBrush(brush);
     for (auto const& toe : toe_pads) {
         painter.save();
         painter.translate(toe.cx, toe.cy);

@@ -17,7 +17,7 @@ use crate::bytecode::encoding::IdentifierTableIndex;
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryType};
 use crate::bytecode::op;
 use crate::bytecode::operand::UNCACHED_SITE;
-use crate::bytecode::property_access::{Strict, get_cached_property_value};
+use crate::bytecode::property_access::{Strict, get_cached_property_value, is_shared_accessor};
 use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -746,31 +746,6 @@ pub fn dynamic_get_initialized_binding(
     advance_or_continue(pc, next_pc, op::DynamicGetInitializedBinding::LENGTH)
 }
 
-pub fn get_callee_and_this(
-    vm: &Vm,
-    pc: u32,
-    instruction: &op::GetCalleeAndThisFromEnvironment,
-    values: &mut op::GetCalleeAndThisFromEnvironmentValues,
-) -> SlowPathControl {
-    let cache = instruction.cache.get();
-    assert!(cache.is_valid());
-
-    let environment = environment_at_hops(running_lexical_environment(vm), cache.hops);
-
-    let callee = asm_try!(
-        vm,
-        pc,
-        as_declarative(&environment).get_binding_value_direct(vm, cache.index as usize)
-    );
-    values.callee = callee;
-    let mut this_value = Value::UNDEFINED;
-    if let Some(base_object) = environment.with_base_object() {
-        this_value = Value::from_object(base_object);
-    }
-    values.this_value = this_value;
-    SlowPathControl::continue_at(pc + op::GetCalleeAndThisFromEnvironment::LENGTH)
-}
-
 pub fn dynamic_get_callee_and_this(
     vm: &Vm,
     pc: u32,
@@ -897,7 +872,9 @@ fn global_variable_value(
             && entry.shape == Some(ShapeKey::of(shape))
         {
             let value = binding_object.get_direct(entry.property_offset);
-            return get_cached_property_value(vm, value, Value::from_object(binding_object)).map(Some);
+            if !is_shared_accessor(value) {
+                return get_cached_property_value(vm, value, Value::from_object(binding_object)).map(Some);
+            }
         }
 
         if cache.has_environment_binding_index.get() {
@@ -967,13 +944,15 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
             && entry.shape == Some(ShapeKey::of(shape))
         {
             let value = binding_object.get_direct(entry.property_offset);
-            if value.is_accessor() {
+            if is_shared_accessor(value) {
+                // NB: The put without the cache gives the property an accessor of its own.
+            } else if value.is_accessor() {
                 // 10.1.9.2 OrdinarySetWithOwnDescriptor ( O, P, V, Receiver, ownDesc ), https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor
                 // NB: Steps 4 to 7, for the accessor that the cache found.
                 // 4. Let setter be ownDesc.[[Set]].
                 // 5. If setter is undefined, return false.
                 // NB: The path with no cache does that.
-                if let Some(setter) = value.as_accessor().setter() {
+                if let Some(setter) = value.as_accessor().setter(vm) {
                     let this_value = accessor_this_value(&setter, Value::from_object(binding_object));
                     let setter = Value::from_object(setter);
 

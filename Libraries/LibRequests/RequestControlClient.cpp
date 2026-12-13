@@ -80,6 +80,54 @@ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, R
     async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie);
 }
 
+RequestControlClient::DecideWebRequest RequestControlClient::decide_web_request(u64 web_request_id)
+{
+    return [weak_this = make_weak_ptr<RequestControlClient>(), web_request_id](WebRequestDecision decision) {
+        auto self = weak_this.strong_ref();
+        if (!self)
+            return;
+        auto replaces_headers = decision.headers.has_value();
+        auto headers = move(decision.headers).value_or({});
+        self->async_decided_web_request(web_request_id, decision.cancel, move(decision.redirect_url), replaces_headers, move(headers), decision.extension_request_id);
+    };
+}
+
+void RequestControlClient::web_request_will_start(int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_will_start) {
+        decide({});
+        return;
+    }
+    on_web_request_will_start(client_id, page_id, web_request_id, web_request_chain_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, move(decide));
+}
+
+void RequestControlClient::web_request_will_send_headers(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> request_headers)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_will_send_headers) {
+        decide({});
+        return;
+    }
+    on_web_request_will_send_headers(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, request_headers, move(decide));
+}
+
+void RequestControlClient::web_request_finished(int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> response_headers, Optional<NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id)
+{
+    if (on_web_request_finished)
+        on_web_request_finished(client_id, page_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, response_headers, network_error, was_stopped, awaited_web_request_id);
+}
+
+void RequestControlClient::web_request_headers_received(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> response_headers)
+{
+    auto decide = decide_web_request(web_request_id);
+    if (!on_web_request_headers_received) {
+        decide({});
+        return;
+    }
+    on_web_request_headers_received(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, response_headers, move(decide));
+}
+
 void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)
 {
     auto is_known = on_look_up_known_hsts_host ? on_look_up_known_hsts_host(client_id, host) : true;

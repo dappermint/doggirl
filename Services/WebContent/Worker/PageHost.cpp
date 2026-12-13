@@ -171,6 +171,12 @@ void PageHost::request_file(Web::FileRequest request)
     m_client.request_file(move(request));
 }
 
+// NB: The Hub knows the worker that asks, so it needs no document.
+void PageHost::request_extension_resource(URL::URL const& url, Optional<Web::HTML::CrossProcessId>, Optional<URL::URL> const& url_that_redirected, ExtensionResourceCallback on_complete)
+{
+    m_client.request_extension_resource(url, url_that_redirected, move(on_complete));
+}
+
 Web::FileSystem::Response PageHost::page_did_request_file_system_operation(Web::HTML::EnvironmentSettingsObject const& environment, Web::FileSystem::Request const& request)
 {
     auto response = m_client.send_sync_but_allow_failure<Messages::WebWorkerClient::DidRequestFileSystemOperation>(environment.id, request);

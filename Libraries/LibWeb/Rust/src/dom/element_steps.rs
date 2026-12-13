@@ -62,16 +62,23 @@ use crate::html::form_owner::is_form_associated_element;
 use crate::html::frameset;
 use crate::html::gauges;
 use crate::html::hyperlink;
+use crate::html::image;
+use crate::html::input_activation;
+use crate::html::input_attributes;
 use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
+use crate::html::link;
 use crate::html::map;
 use crate::html::marquee;
 use crate::html::meta;
 use crate::html::option;
 use crate::html::output;
 use crate::html::presentational_hints as html;
+use crate::html::radio_button_group;
+use crate::html::script;
 use crate::html::select;
+use crate::html::select_rendering;
 use crate::html::selected_content;
 use crate::html::source;
 use crate::html::summary;
@@ -80,6 +87,8 @@ use crate::html::text_area;
 use crate::html::title;
 use crate::mathml::presentational_hints as mathml;
 use crate::stage::MainThread;
+use crate::svg;
+use crate::svg::conditional_processing::conditional_processing_attributes_evaluate_to_true;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -112,9 +121,24 @@ pub(crate) type RemovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, N
 pub(crate) type MovingStep = fn(&mut MainThread<'_>, NodeRef, IsSubtreeRoot, NodeRef);
 
 /// The children changed steps of a class, which run after those of every node and every element, with the node whose
-/// children changed, and the child that was removed where the change removed one child.
+/// children changed, the kind of the change, and the child that was removed where the change removed one child.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
-pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, Option<NodeRef>);
+pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, ChildrenChangeKind, Option<NodeRef>);
+
+/// The kind of a change to the children of a node, laid out as C++'s DOM::Node::ChildrenChangedMetadata::Type, whose
+/// values Node.cpp asserts are these.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildrenChangeKind {
+    /// A child was inserted.
+    Inserted,
+    /// A child was removed.
+    Removal,
+    /// All children were removed.
+    AllChildrenRemoved,
+    /// The data of a CharacterData child changed.
+    Mutation,
+}
 
 /// The activation behavior of a class, with the element, the event, and whether the target of the event was an
 /// interactive content descendant of the element as a label element, before listeners ran. Every element of a class
@@ -123,6 +147,10 @@ pub(crate) type ChildrenChangedStep = fn(&mut MainThread<'_>, NodeRef, Option<No
 pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, bool);
 /// Whether an element of a class with activation behavior in Rust has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
+/// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior in
+/// Rust, with the element.
+/// https://dom.spec.whatwg.org/#eventtarget-legacy-pre-activation-behavior
+pub(crate) type LegacyActivationStep = fn(&mut MainThread<'_>, NodeRef);
 
 /// The creation steps of a class, which run for a new element of the class once Rust made it, before anything else can
 /// reach it.
@@ -169,6 +197,10 @@ pub(crate) struct ElementSteps {
     /// The attribute change steps of a class that Rust has none for are those of its C++ class, which the C++
     /// attribute change steps of every element run.
     pub(crate) attribute_change_steps: Option<AttributeChangeStep>,
+    /// Whether the attribute change steps of the class run before the C++ attribute change steps of every element,
+    /// which tell the style engine of the change, as the steps decide state that the style engine reads then. Those of
+    /// other classes run after them.
+    pub(crate) attribute_change_steps_precede_cxx: bool,
     /// The insertion steps, the removing steps and the moving steps of a class, which its C++ class forwards to, see
     /// RUST_FORWARDED_STEPS. Those of a class that Rust has none for are those of its C++ class.
     pub(crate) insertion_steps: Option<InsertionStep>,
@@ -185,6 +217,9 @@ pub(crate) struct ElementSteps {
     pub(crate) activation_behavior: Option<ActivationBehaviorStep>,
     /// Which elements of a class with activation behavior in Rust have it, or none where all of them do.
     pub(crate) has_activation_behavior: Option<HasActivationBehaviorStep>,
+    /// The legacy-pre-activation behavior and the legacy-canceled-activation behavior of a class with activation
+    /// behavior in Rust, if it has them.
+    pub(crate) legacy_activation_behaviors: Option<(LegacyActivationStep, LegacyActivationStep)>,
     /// The adopting steps of a class, which its C++ class forwards to, see RUST_FORWARDED_STEPS. Those of a class that
     /// Rust has none for are those of its C++ class.
     pub(crate) adopting_steps: Option<AdoptingStep>,
@@ -217,6 +252,7 @@ impl ElementSteps {
         presentational_hints: None,
         box_kind: None,
         attribute_change_steps: None,
+        attribute_change_steps_precede_cxx: false,
         insertion_steps: None,
         removing_steps: None,
         moving_steps: None,
@@ -224,6 +260,7 @@ impl ElementSteps {
         children_changed_steps: None,
         activation_behavior: None,
         has_activation_behavior: None,
+        legacy_activation_behaviors: None,
         adopting_steps: None,
         cloning_steps: None,
         creation_steps: None,
@@ -242,6 +279,16 @@ impl ElementSteps {
     const fn with_attribute_change_steps(self, attribute_change_steps: AttributeChangeStep) -> Self {
         Self {
             attribute_change_steps: Some(attribute_change_steps),
+            ..self
+        }
+    }
+
+    /// These steps, with `attribute_change_steps` as the attribute change steps, which run before the C++ attribute
+    /// change steps of every element, see attribute_change_steps_precede_cxx.
+    const fn with_attribute_change_steps_before_cxx(self, attribute_change_steps: AttributeChangeStep) -> Self {
+        Self {
+            attribute_change_steps: Some(attribute_change_steps),
+            attribute_change_steps_precede_cxx: true,
             ..self
         }
     }
@@ -304,6 +351,19 @@ impl ElementSteps {
         Self {
             activation_behavior: Some(activation_behavior),
             has_activation_behavior: Some(has_activation_behavior),
+            ..self
+        }
+    }
+
+    /// These steps, with `legacy_pre_activation_behavior` and `legacy_canceled_activation_behavior` as the
+    /// legacy-pre-activation behavior and the legacy-canceled-activation behavior.
+    const fn with_legacy_activation_behaviors(
+        self,
+        legacy_pre_activation_behavior: LegacyActivationStep,
+        legacy_canceled_activation_behavior: LegacyActivationStep,
+    ) -> Self {
+        Self {
+            legacy_activation_behaviors: Some((legacy_pre_activation_behavior, legacy_canceled_activation_behavior)),
             ..self
         }
     }
@@ -476,10 +536,22 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (NodeClassId::HTMLHRElement, html::HR),
     (NodeClassId::HTMLHeadingElement, html::HEADING),
-    (NodeClassId::HTMLImageElement, html::IMAGE),
+    (
+        NodeClassId::HTMLImageElement,
+        html::IMAGE.with_attribute_change_steps(image::attribute_change_steps),
+    ),
     (
         NodeClassId::HTMLInputElement,
         html::INPUT
+            .with_activation_behavior_where(
+                input_activation::activation_behavior,
+                input_activation::has_activation_behavior,
+            )
+            .with_legacy_activation_behaviors(
+                radio_button_group::legacy_pre_activation_behavior,
+                radio_button_group::legacy_canceled_activation_behavior,
+            )
+            .with_attribute_change_steps_before_cxx(input_attributes::attribute_change_steps)
             .with_reset_algorithm(input_state::reset_algorithm)
             .with_clear_algorithm(input_state::clear_algorithm)
             .with_cloning_steps(input_state::cloning_steps)
@@ -498,6 +570,12 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::box_kind(ElementBoxKind::Legend)
             .with_insertion_steps(legend::insertion_steps)
             .with_moving_steps(legend::moving_steps),
+    ),
+    (
+        NodeClassId::HTMLLinkElement,
+        ElementSteps::NONE
+            .with_attribute_change_steps(link::attribute_change_steps)
+            .with_insertion_steps(link::insertion_steps),
     ),
     (
         NodeClassId::HTMLMapElement,
@@ -570,9 +648,24 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_insertion_steps(gauges::progress_insertion_steps),
     ),
     (
+        NodeClassId::HTMLScriptElement,
+        ElementSteps::NONE
+            .with_payload(&script::PAYLOAD)
+            .with_attribute_change_steps(script::attribute_change_steps)
+            .with_post_connection_steps(script::post_connection_steps)
+            .with_children_changed_steps(script::children_changed_steps)
+            .with_adopting_steps(script::adopting_steps)
+            .with_cloning_steps(script::cloning_steps),
+    ),
+    (
         NodeClassId::HTMLSelectElement,
         html::SELECT
+            .with_payload(&select::PAYLOAD)
             .with_attribute_change_steps(select::attribute_change_steps)
+            .with_insertion_steps(select_rendering::insertion_steps)
+            .with_removing_steps(select_rendering::removing_steps)
+            .with_children_changed_steps(select_rendering::children_changed_steps)
+            .with_activation_behavior(select_rendering::activation_behavior)
             .with_reset_algorithm(select::reset_algorithm)
             .with_form_value(select::form_value),
     ),
@@ -618,6 +711,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         html::TEXT_AREA
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::TextArea))
             .with_reset_algorithm(text_area::reset_algorithm)
+            .with_clear_algorithm(text_area::clear_algorithm)
             .with_cloning_steps(text_area::cloning_steps),
     ),
     (
@@ -648,11 +742,20 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (NodeClassId::MathMLMiElement, mathml::MI),
     (NodeClassId::MathMLMspaceElement, mathml::MSPACE),
     (NodeClassId::SVGElement, ElementSteps::box_kind(ElementBoxKind::NoBox)),
+    (NodeClassId::SVGAnimateElement, SVG_ANIMATION_ELEMENT),
+    (NodeClassId::SVGAnimateMotionElement, SVG_ANIMATION_ELEMENT),
+    (NodeClassId::SVGSetElement, SVG_ANIMATION_ELEMENT),
     (
         NodeClassId::SVGAElement,
-        ElementSteps::NONE.with_activation_behavior(hyperlink::activation_behavior),
+        ElementSteps::NONE
+            .with_box_kind(BoxKindStep::Of(svg::box_kinds::a))
+            .with_attribute_change_steps(hyperlink::svg_a_attribute_change_steps)
+            .with_activation_behavior(hyperlink::activation_behavior),
     ),
-    (NodeClassId::SVGForeignObjectElement, ElementSteps::NONE),
+    (
+        NodeClassId::SVGForeignObjectElement,
+        ElementSteps::NONE.with_box_kind(BoxKindStep::Of(svg::box_kinds::foreign_object)),
+    ),
     (
         NodeClassId::SVGGElement,
         ElementSteps::box_kind(ElementBoxKind::SvgGraphics),
@@ -667,24 +770,64 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (
         NodeClassId::SVGSVGElement,
-        ElementSteps::box_kind(ElementBoxKind::SvgSvg),
+        ElementSteps::box_kind(ElementBoxKind::SvgSvg)
+            .with_insertion_steps(svg::animation::svg_insertion_steps)
+            .with_moving_steps(svg::animation::svg_moving_steps)
+            .with_adopting_steps(svg::animation::svg_adopting_steps),
     ),
     (
         NodeClassId::SVGSwitchElement,
         ElementSteps::box_kind(ElementBoxKind::SvgGraphics),
     ),
-    (NodeClassId::SVGSymbolElement, ElementSteps::NONE),
+    (
+        NodeClassId::SVGSymbolElement,
+        ElementSteps::NONE.with_box_kind(BoxKindStep::Of(svg::box_kinds::symbol)),
+    ),
     (
         NodeClassId::SVGTextPathElement,
         ElementSteps::box_kind(ElementBoxKind::SvgTextPath),
     ),
-    (NodeClassId::SVGTSpanElement, ElementSteps::NONE),
-    (NodeClassId::SVGTextElement, ElementSteps::NONE),
+    (
+        NodeClassId::SVGTSpanElement,
+        ElementSteps::NONE.with_box_kind(BoxKindStep::Of(svg::box_kinds::tspan)),
+    ),
+    (
+        NodeClassId::SVGTextElement,
+        ElementSteps::NONE.with_box_kind(BoxKindStep::Of(svg::box_kinds::text)),
+    ),
     (
         NodeClassId::SVGUseElement,
         ElementSteps::box_kind(ElementBoxKind::SvgGraphics),
     ),
+    (
+        NodeClassId::SVGMPathElement,
+        ElementSteps::box_kind(ElementBoxKind::NoBox)
+            .with_insertion_steps(svg::animation::mpath_insertion_steps)
+            .with_removing_steps(svg::animation::mpath_removing_steps)
+            .with_moving_steps(svg::animation::mpath_moving_steps)
+            .with_attribute_change_steps(svg::animation::mpath_attribute_change_steps),
+    ),
+    (
+        NodeClassId::SVGScriptElement,
+        ElementSteps::box_kind(ElementBoxKind::NoBox)
+            .with_attribute_change_steps(script::svg_attribute_change_steps)
+            .with_post_connection_steps(script::post_connection_steps)
+            .with_children_changed_steps(script::children_changed_steps)
+            .with_adopting_steps(script::adopting_steps)
+            .with_cloning_steps(script::cloning_steps),
+    ),
+    (
+        NodeClassId::SVGTitleElement,
+        ElementSteps::box_kind(ElementBoxKind::NoBox)
+            .with_children_changed_steps(title::svg_title_children_changed_steps),
+    ),
 ];
+
+const SVG_ANIMATION_ELEMENT: ElementSteps = ElementSteps::box_kind(ElementBoxKind::NoBox)
+    .with_insertion_steps(svg::animation::animation_insertion_steps)
+    .with_removing_steps(svg::animation::animation_removing_steps)
+    .with_moving_steps(svg::animation::animation_moving_steps)
+    .with_attribute_change_steps(svg::animation::animation_attribute_change_steps);
 
 static ELEMENT_STEPS: [ElementSteps; NODE_CLASS_ID_COUNT] = ELEMENT_STEPS_BY_CLASS;
 
@@ -791,9 +934,17 @@ fn element_steps(class: NodeClassId) -> &'static ElementSteps {
 /// run, and that the C++ class of each class with forwarded steps in Rust forwards to them, and to no others.
 pub(super) fn verify_class_steps() {
     for index in 0..NODE_CLASS_ID_COUNT {
-        let cxx_steps = NodeClassId::from_index(index).cxx_steps();
+        let class = NodeClassId::from_index(index);
+        // NB: Every SVG element has the attribute change steps of SVG::SVGElement in C++, which run before those that
+        //     Rust has for its class.
+        let shared_cxx_steps = if class.is_a(NodeClassId::SVGElement) {
+            NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
+        } else {
+            0
+        };
+        let cxx_steps = class.cxx_steps();
         assert!(
-            cxx_steps & RUST_CLASS_STEPS[index] == 0,
+            cxx_steps & RUST_CLASS_STEPS[index] & !shared_cxx_steps == 0,
             "a class has a step both in Rust and in C++"
         );
         assert!(
@@ -847,6 +998,13 @@ pub(super) fn activation_behavior(class: NodeClassId) -> Option<ActivationBehavi
     element_steps(class).activation_behavior
 }
 
+/// The legacy-pre-activation behavior and the legacy-canceled-activation behavior that Rust has for the class `class`,
+/// if any.
+#[inline(always)]
+pub(super) fn legacy_activation_behaviors(class: NodeClassId) -> Option<(LegacyActivationStep, LegacyActivationStep)> {
+    element_steps(class).legacy_activation_behaviors
+}
+
 /// The activation behavior that Rust has for `element`, if it has any: that of its class, where the class says the
 /// element has it.
 #[inline(always)]
@@ -868,9 +1026,7 @@ pub(super) fn activation_behavior_of(main_thread: &MainThread<'_>, element: Node
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_has_activation_behavior(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     activation_behavior_of(&main_thread, element).is_some()
 }
 
@@ -879,6 +1035,23 @@ pub unsafe extern "C" fn rust_dom_has_activation_behavior(element: &NodeCell) ->
 /// value where `value_changed` says so. The caller has checked that the class has attribute change steps, or that the
 /// element is a form-associated custom element.
 #[inline(always)]
+/// Runs the attribute change steps that Rust has for the class of `element` where they run before the C++ attribute
+/// change steps of every element, see attribute_change_steps_precede_cxx.
+pub(super) fn run_attribute_change_steps_before_cxx(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    name: &QualifiedNameImpl,
+    old_value: Option<BorrowedString>,
+    value_changed: bool,
+) {
+    let steps = element_steps(element.class_id());
+    if let Some(attribute_change_steps) = steps.attribute_change_steps
+        && steps.attribute_change_steps_precede_cxx
+    {
+        attribute_change_steps(main_thread, element, name, old_value, value_changed);
+    }
+}
+
 pub(super) fn run_attribute_change_steps(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
@@ -886,7 +1059,10 @@ pub(super) fn run_attribute_change_steps(
     old_value: Option<BorrowedString>,
     value_changed: bool,
 ) {
-    if let Some(attribute_change_steps) = element_steps(element.class_id()).attribute_change_steps {
+    let steps = element_steps(element.class_id());
+    if let Some(attribute_change_steps) = steps.attribute_change_steps
+        && !steps.attribute_change_steps_precede_cxx
+    {
         attribute_change_steps(main_thread, element, name, old_value, value_changed);
     }
     if name.namespace().is_none() && is_form_associated_element(element) {
@@ -903,9 +1079,7 @@ pub(super) fn run_attribute_change_steps(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_run_class_insertion_steps(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     let insertion_steps = element_steps(node.class_id())
         .insertion_steps
         .expect("only the C++ class of a class with insertion steps in Rust forwards to them");
@@ -977,9 +1151,7 @@ pub unsafe extern "C" fn rust_dom_run_class_moving_steps(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_run_class_post_connection_steps(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     let post_connection_steps = element_steps(node.class_id())
         .post_connection_steps
         .expect("only the C++ class of a class with post-connection steps in Rust forwards to them");
@@ -987,24 +1159,26 @@ pub unsafe extern "C" fn rust_dom_run_class_post_connection_steps(node: &NodeCel
 }
 
 /// Runs the children changed steps that Rust has for the class of `node`, for the override of
-/// DOM::Node::children_changed() in its C++ class, after those of its base class, with `removed_child`, the child that
-/// was removed where the change removed one child.
+/// DOM::Node::children_changed() in its C++ class, after those of its base class, with `kind`, the kind of the change,
+/// and `removed_child`, the child that was removed where the change removed one child.
 ///
 /// # Safety
 ///
 /// The nodes must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_run_class_children_changed_steps(node: &NodeCell, removed_child: Option<&NodeCell>) {
+pub unsafe extern "C" fn rust_dom_run_class_children_changed_steps(
+    node: &NodeCell,
+    kind: ChildrenChangeKind,
+    removed_child: Option<&NodeCell>,
+) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The child is live.
     let removed_child = removed_child.map(|child| unsafe { NodeRef::from_cell(child, &main_thread) });
     let children_changed_steps = element_steps(node.class_id())
         .children_changed_steps
         .expect("only the C++ class of a class with children changed steps in Rust forwards to them");
-    children_changed_steps(&mut main_thread, node, removed_child);
+    children_changed_steps(&mut main_thread, node, kind, removed_child);
 }
 
 /// Runs the adopting steps that Rust has for the class of `node`, with `old_document`, for the override of
@@ -1080,6 +1254,15 @@ impl PresentationalHints {
         self.0
             .push((property_id, HintValue::NavigableContainerPixelLength(attribute)));
     }
+
+    /// The value that the first hint for the property `property_id` sets it to, if it has one and sets it to a value.
+    pub(crate) fn value_of(&self, property_id: u16) -> Option<&StyleValueArc> {
+        let (_, value) = self.0.iter().find(|(id, _)| *id == property_id)?;
+        match value {
+            HintValue::Value(value) => Some(value),
+            HintValue::EncodingParsedUrlImage(_) | HintValue::NavigableContainerPixelLength(_) => None,
+        }
+    }
 }
 
 /// The hints that the steps of a class appended for `element`, as C++ takes them, with the values that need C++ worked
@@ -1122,9 +1305,7 @@ fn presentational_hints_for_cxx(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_is_presentational_hint(element: &NodeCell, name: usize) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The string is live for the call.
     let name = unsafe { BorrowedString::from_raw(name) };
     let class = element.class_id();
@@ -1147,9 +1328,7 @@ pub unsafe extern "C" fn rust_dom_element_is_presentational_hint(element: &NodeC
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_has_presentational_hint_attribute(element: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let class = element.class_id();
     if let Some(is_presentational_hint) = element_steps(class).is_presentational_hint {
         let element = element
@@ -1188,9 +1367,7 @@ pub unsafe extern "C" fn rust_dom_element_has_presentational_hint_attribute(elem
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_append_presentational_hints(element: &NodeCell, hints: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let class = element.class_id();
     if let Some(presentational_hints) = element_steps(class).presentational_hints {
         let mut collected = PresentationalHints::default();
@@ -1221,10 +1398,21 @@ pub unsafe extern "C" fn rust_dom_element_append_presentational_hints(element: &
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_box_kind(element: &NodeCell) -> u8 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let class = element.class_id();
+    // https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing
+    // NB: An element whose conditional processing attributes evaluate to false, and its children, are skipped and thus
+    //     will not be rendered.
+    if class.is_a(NodeClassId::SVGGraphicsElement)
+        && !conditional_processing_attributes_evaluate_to_true(
+            element
+                .read(&main_thread)
+                .as_element()
+                .expect("an SVG graphics element is an element"),
+        )
+    {
+        return ElementBoxKind::NoBox as u8;
+    }
     let box_kind = match element_steps(class).box_kind {
         Some(BoxKindStep::Is(box_kind)) => box_kind,
         Some(BoxKindStep::Of(box_kind)) => box_kind(

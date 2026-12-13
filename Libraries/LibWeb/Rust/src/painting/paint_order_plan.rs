@@ -60,12 +60,13 @@ impl PaintScope {
 
     /// Whether every box the scope paints has the owner on its containing block chain, so that what the owner
     /// gathers along that chain covers the whole scope. A walk below the owner only meets boxes laid out against it
-    /// when the owner forms the containing block of its children: an inline box or a table row does not.
+    /// when the owner forms the containing block of its children: an inline box or a table row does not. An owner
+    /// that cannot have children, as a canvas or an image, has no box below it to paint.
     pub(crate) fn paints_only_what_its_owner_contains(self, arena: &impl PaintRead) -> bool {
         let Some(row) = arena.node(self.owner) else {
             return false;
         };
-        if row.kind() == NodeKind::Viewport {
+        if row.kind() == NodeKind::Viewport || !node_facts::node_can_have_children(&row) {
             return true;
         }
         if !node_facts::node_forms_containing_block_for_children(&row, row.style()) {
@@ -329,7 +330,7 @@ enum PaintOrderFlag {
     Box,
     SvgRoot,
     CollapsedBorders,
-    HiddenColumns,
+    HiddenFromDisplay,
     HasZIndex,
     AtomicInlineContent,
     FormsContainingBlockForChildren,
@@ -379,12 +380,12 @@ impl PaintOrderInputs {
         let display = style_queries::display(arena, row);
         let kind = arena.node_kind_if_live(row);
         let z_index = style_queries::z_index(arena, row);
-        let (collapsed_borders, hidden_columns, committed_containing_block) =
+        let (collapsed_borders, hidden_from_display, committed_containing_block) =
             arena.with_committed_fragment_link(row, |link| {
                 link.map_or((false, false, NodeSlotId::INVALID), |link| {
                     (
                         link.fragment.collapsed_table_borders().is_some(),
-                        link.placement.hidden_by_collapsed_columns(),
+                        link.placement.hidden_by_collapsed_columns() || link.placement.hidden_by_position_visibility(),
                         link.placement.containing_block,
                     )
                 })
@@ -422,7 +423,7 @@ impl PaintOrderInputs {
             (Box, kind == Some(NodeKind::Box)),
             (SvgRoot, kind == Some(NodeKind::SVGSVGBox)),
             (CollapsedBorders, collapsed_borders),
-            (HiddenColumns, hidden_columns),
+            (HiddenFromDisplay, hidden_from_display),
             (HasZIndex, z_index.is_some()),
             (AtomicInlineContent, atomic_inline_content),
             (

@@ -13,6 +13,8 @@ use super::microsyntaxes::parse_legacy_color_value;
 use super::presentational_hints::attribute;
 use super::title::body_element;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
+use crate::dom::event_handlers;
 use crate::dom::hooks;
 use crate::dom::hooks::LinkColor;
 use crate::dom::node_class::NodeClassId;
@@ -80,7 +82,14 @@ pub(crate) fn attribute_change_steps(
     }
     if WINDOW_EVENT_HANDLER_CONTENT_ATTRIBUTES.contains(&local_name) {
         let value = changed_attribute_value(main_thread, element, name, |value| value.raw());
-        hooks::event_handler_content_attribute_changed(main_thread, element, name, value);
+        let local_name = BorrowedString::of(name.local_name());
+        event_handlers::element_event_handler_attribute_changed(
+            main_thread,
+            element,
+            event_handlers::EventHandlerContentAttributes::GlobalAndWindow,
+            &local_name,
+            value,
+        );
     }
 }
 
@@ -92,10 +101,7 @@ pub(super) fn changed_attribute_value<R>(
     name: &QualifiedNameImpl,
     read: impl FnOnce(&StringField) -> R,
 ) -> Option<R> {
-    let element = element
-        .read(main_thread)
-        .as_element()
-        .expect("only an element has attributes");
+    let element = as_element(main_thread, element);
     element
         .attributes()
         .iter()

@@ -15,11 +15,12 @@ use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 
 use super::media_stream_track_event::MediaStreamTrackEvent;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::crypto::crypto::generate_random_uuid;
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::event::EventInit;
@@ -104,7 +105,10 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#mediastream
-    pub(crate) fn construct(cx: &mut CallContext, tracks: MarkedVec<'_, CppInterface>) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(
+        cx: &BrandedCallContext<'_>,
+        tracks: MarkedVec<'_, CppInterface>,
+    ) -> WebIdlResult<Ref<Self>> {
         // 1. Let stream be a newly constructed MediaStream object.
         // 2. Initialize stream.id attribute to a newly generated value.
         let stream = Self::create(cx.vm());
@@ -140,7 +144,7 @@ impl MediaStream {
             .any(|existing| existing.as_ptr() == track.as_ptr())
     }
 
-    fn wrap_tracks<'vm>(&self, cx: &mut CallContext<'vm>, kind: TrackKind) -> MarkedVec<'vm, CppInterface> {
+    fn wrap_tracks<'vm>(&self, cx: &BrandedCallContext<'vm>, kind: TrackKind) -> MarkedVec<'vm, CppInterface> {
         let tracks = self.tracks_of_kind(cx.vm(), kind);
         let result = MarkedVec::with_capacity(cx.vm(), tracks.len());
         for track in tracks.values().iter() {
@@ -150,14 +154,14 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-id
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.id.clone())
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-getaudiotracks
     pub(crate) fn get_audio_tracks<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         // The getAudioTracks method MUST return a sequence that represents a snapshot of all the MediaStreamTrack objects in this stream's track set whose [[Kind]] is equal to "audio".
         Ok(self.wrap_tracks(cx, TrackKind::Audio))
@@ -166,14 +170,14 @@ impl MediaStream {
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-getvideotracks
     pub(crate) fn get_video_tracks<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         // The getVideoTracks method MUST return a sequence that represents a snapshot of all the MediaStreamTrack objects in this stream's track set whose [[Kind]] is equal to "video".
         Ok(self.wrap_tracks(cx, TrackKind::Video))
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-gettracks
-    pub(crate) fn get_tracks<'vm>(&self, cx: &mut CallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
+    pub(crate) fn get_tracks<'vm>(&self, cx: &BrandedCallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         // The getTracks method MUST return a sequence that represents a snapshot of all the MediaStreamTrack objects in this stream's track set, regardless of [[Kind]].
         Ok(self.wrap_tracks(cx, TrackKind::Any))
     }
@@ -181,7 +185,7 @@ impl MediaStream {
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-gettrackbyid
     pub(crate) fn get_track_by_id(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         track_id: Utf16String,
     ) -> WebIdlResult<Option<CppInterface>> {
         // The getTrackById method MUST return either a MediaStreamTrack object from this stream's track set whose [[Id]] is equal to trackId, or null.
@@ -197,7 +201,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-addtrack
-    pub(crate) fn add_track(&self, cx: &mut CallContext, track: CppInterface) -> WebIdlResult<()> {
+    pub(crate) fn add_track(&self, cx: &BrandedCallContext<'_>, track: CppInterface) -> WebIdlResult<()> {
         self.add_track_steps(cx.vm(), track.cell());
         Ok(())
     }
@@ -233,7 +237,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-removetrack
-    pub(crate) fn remove_track(&self, cx: &mut CallContext, track: CppInterface) -> WebIdlResult<()> {
+    pub(crate) fn remove_track(&self, cx: &BrandedCallContext<'_>, track: CppInterface) -> WebIdlResult<()> {
         // 1. Let track be the methods argument and stream the MediaStream object on which the method was called.
         // 2. If track is not in stream's track set, then abort these steps.
         // 3. Remove track from stream's track set.
@@ -285,7 +289,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-clone
-    pub(crate) fn clone(&self, cx: &mut CallContext) -> WebIdlResult<Ref<MediaStream>> {
+    pub(crate) fn clone(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaStream>> {
         // 1. Let streamClone be a newly constructed MediaStream object.
         let stream_clone = Self::create(cx.vm());
 
@@ -302,7 +306,7 @@ impl MediaStream {
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastream-active
-    pub(crate) fn active(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn active(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The active attribute MUST return true if this MediaStream is active and false otherwise.
         Ok(self.is_active())
     }

@@ -37,7 +37,7 @@ use crate::runtime::set::Set;
 use crate::runtime::shape::ShapeKey;
 use crate::runtime::special_property_cache;
 use crate::runtime::string_prototype::{StringPrototype, trim_primitive_string};
-use crate::runtime::value::{append_number_to_string, same_value};
+use crate::runtime::value::append_number_to_string;
 use crate::runtime::weak_map::WeakMap;
 use crate::runtime::weak_set::WeakSet;
 use crate::utf16::{TrimMode, Utf16StringBuilder, Utf16View};
@@ -70,6 +70,9 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::RegExpPrototypeExec => jit_function_address!(regexp_exec),
         Intrinsic::RegExpPrototypeTest => jit_function_address!(regexp_test),
         Intrinsic::MapPrototypeGet => jit_function_address!(map_get),
+        Intrinsic::ObjectIs => jit_function_address!(object_is),
+        Intrinsic::ObjectKeys => jit_function_address!(object_keys),
+        Intrinsic::ObjectKeysLength => jit_function_address!(object_keys_length),
         Intrinsic::MapPrototypeHas => jit_function_address!(map_has),
         Intrinsic::MapPrototypeSet => jit_function_address!(map_set),
         Intrinsic::MapPrototypeDelete => jit_function_address!(map_delete),
@@ -83,8 +86,6 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         Intrinsic::WeakSetPrototypeHas => jit_function_address!(weak_set_has),
         Intrinsic::WeakSetPrototypeAdd => jit_function_address!(weak_set_add),
         Intrinsic::WeakSetPrototypeDelete => jit_function_address!(weak_set_delete),
-        Intrinsic::ObjectIs => jit_function_address!(object_is),
-        Intrinsic::ObjectKeys => jit_function_address!(object_keys),
         Intrinsic::ObjectValues => jit_function_address!(object_values),
         Intrinsic::ObjectEntries => jit_function_address!(object_entries),
         Intrinsic::ObjectCreate => jit_function_address!(object_create),
@@ -108,6 +109,41 @@ pub fn address(intrinsic: Intrinsic) -> u64 {
         | Intrinsic::MathMin
         | Intrinsic::MathImul => 0,
     }
+}
+
+/// Object.keys(argument) when enumeration only needs the shape. The builder checks
+/// that the builtin belongs to the calling realm, which supplies the array prototype.
+#[jit_abi]
+extern "C" fn object_keys(vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let argument = Value::from_bits(argument);
+    if !argument.is_object() {
+        return Value::EMPTY.0;
+    }
+    let realm = vm.current_realm().expect("JIT code runs in a realm");
+    crate::runtime::object_constructor::try_keys_from_shape(vm, realm, argument.as_object())
+        .unwrap_or(Value::EMPTY)
+        .0
+}
+
+/// Object.keys(argument).length, or -1 to resume at the call without running any user code.
+#[jit_abi]
+extern "C" fn object_keys_length(_vm: &Vm, _receiver: u64, argument: u64) -> u64 {
+    let argument = Value::from_bits(argument);
+    if argument.is_object() {
+        let object = argument.as_object();
+        if object.own_property_keys_are_those_of_its_shape()
+            && let Some(count) = object.shape().cached_enumerable_string_key_count()
+        {
+            return count as u64;
+        }
+    }
+    u64::from(u32::MAX)
+}
+
+/// Object.is compares even NaN to itself. Identical bits always suffice, including for signed zero.
+#[jit_abi]
+extern "C" fn object_is(_vm: &Vm, _receiver: u64, lhs: u64, rhs: u64) -> u64 {
+    u64::from(lhs == rhs || crate::runtime::value::same_value(Value::from_bits(lhs), Value::from_bits(rhs)))
 }
 
 /// The string of a value JIT code checked to be a string.
@@ -253,6 +289,7 @@ extern "C" fn string_replace(vm: &Vm, string_value: u64, search_value: u64, repl
         string(search_value).as_string(),
         string(replace_value).as_string(),
     )
+    .unwrap_or(Value::EMPTY)
     .0
 }
 
@@ -754,33 +791,6 @@ extern "C" fn weak_set_delete(vm: &Vm, weak_set_value: u64, key: u64) -> u64 {
     Value::from_bool(weak_set.weak_set_remove(vm, key.as_cell())).0
 }
 
-/// `Object.is(lhs, rhs)` fallback when the two NaN-boxed bit patterns differ.
-#[jit_abi]
-extern "C" fn object_is(_vm: &Vm, _receiver: u64, lhs: u64, rhs: u64) -> u64 {
-    u64::from(same_value(Value::from_bits(lhs), Value::from_bits(rhs)))
-}
-
-/// `Object.keys(value)` for an ordinary object whose own keys are those of its shape; declines with empty otherwise.
-#[jit_abi]
-extern "C" fn object_keys(vm: &Vm, _receiver: u64, value: u64) -> u64 {
-    let value = Value::from_bits(value);
-    if !value.is_object() {
-        return Value::EMPTY.0;
-    }
-    let object = value.as_object();
-    if !object.own_property_keys_are_those_of_its_shape() {
-        return Value::EMPTY.0;
-    }
-    let Some(realm) = vm.current_realm() else {
-        return Value::EMPTY.0;
-    };
-    let array = Array::create_empty(vm, realm);
-    object
-        .shape()
-        .with_own_enumerable_string_keys(vm, |keys, _| array.set_indexed_property_elements(keys));
-    Value::from_object(array).0
-}
-
 /// `Object.values(value)` for an ordinary non-dictionary object with no own accessors; declines with empty otherwise.
 #[jit_abi]
 extern "C" fn object_values(vm: &Vm, _receiver: u64, value: u64) -> u64 {
@@ -892,7 +902,10 @@ extern "C" fn reflect_get(vm: &Vm, _this: u64, target: u64, key: u64) -> u64 {
         return Value::EMPTY.0;
     }
     let target_object = target.as_object();
-    if !core::ptr::fn_addr_eq(target_object.methods().internal_get, ORDINARY_OBJECT_METHODS.internal_get) {
+    if !core::ptr::fn_addr_eq(
+        target_object.methods().internal_get,
+        ORDINARY_OBJECT_METHODS.internal_get,
+    ) {
         return Value::EMPTY.0;
     }
     let key = Value::from_bits(key);
@@ -940,13 +953,7 @@ extern "C" fn reflect_get(vm: &Vm, _this: u64, target: u64, key: u64) -> u64 {
     match entry.entry_type {
         PropertyLookupCacheEntryType::GetOwnProperty => {
             let value = target_object.get_direct(entry.property_offset);
-            if !value.is_accessor() {
-                return value.0;
-            }
-            if value.as_accessor().getter().is_none() {
-                return Value::UNDEFINED.0;
-            }
-            Value::EMPTY.0
+            if value.is_accessor() { Value::EMPTY.0 } else { value.0 }
         }
         PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
             if !entry
@@ -957,13 +964,7 @@ extern "C" fn reflect_get(vm: &Vm, _this: u64, target: u64, key: u64) -> u64 {
             }
             let prototype = entry.prototype.expect("an inherited property has a holder");
             let value = prototype.get_direct(entry.property_offset);
-            if !value.is_accessor() {
-                return value.0;
-            }
-            if value.as_accessor().getter().is_none() {
-                return Value::UNDEFINED.0;
-            }
-            Value::EMPTY.0
+            if value.is_accessor() { Value::EMPTY.0 } else { value.0 }
         }
         PropertyLookupCacheEntryType::GetMissingProperty
             if target_object.is_cacheable_for_property_absence()

@@ -4,9 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The C ABI through which LibWeb's C++ creates and reads the ImageData, ImageBitmap and MessagePort objects that it
-//! handles, which Libraries/LibWeb/HTML/ImageData.cpp, Libraries/LibWeb/HTML/ImageBitmap.cpp and
-//! Libraries/LibWeb/HTML/MessagePort.cpp declare. A cell is the cell of an object of the interface that the name of
+//! The C ABI through which LibWeb's C++ creates and reads the ImageBitmap and MessagePort objects that it handles,
+//! which Libraries/LibWeb/HTML/ImageBitmap.cpp and Libraries/LibWeb/HTML/MessagePort.cpp declare. A cell is the cell of an object of the interface that the name of
 //! the function says. Libraries/LibWeb/HTML/BroadcastChannel.cpp hands the BroadcastChannel objects the messages that
 //! other processes post, and Libraries/LibWeb/HTML/Window.cpp runs the window post message steps.
 //! Libraries/LibWeb/HTML/TextTrackCue.cpp reads and updates the TextTrackCue objects that its text tracks hold.
@@ -23,22 +22,20 @@ use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel
 use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::image_bitmap_rendering_context::ImageBitmapRenderingContext;
-use super::image_data::ImageData;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
 use super::storage::{Storage, StorageType};
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
-use crate::bindings::CallContext;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{InterfaceCell, allocate, cell_from_abi, cell_into_abi, wrap};
+use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
-use crate::canvas_2d::canvas::Canvas;
+use crate::bindings::world::with_call_context;
 use crate::dom::event::EventInit;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
@@ -49,35 +46,6 @@ use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::storage_api::storage_area_mirror::StorageEndpointType;
 use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
 use crate::storage_api::storage_key::StorageKey;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_width(image_data: &InterfaceCell) -> u32 {
-    image_data.object::<ImageData>().size().0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_height(image_data: &InterfaceCell) -> u32 {
-    image_data.object::<ImageData>().size().1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_is_detached(image_data: &InterfaceCell) -> bool {
-    image_data.object::<ImageData>().is_detached()
-}
-
-/// The colorSpace of the ImageData, as the underlying value of a Web::Bindings::PredefinedColorSpace.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_color_space(image_data: &InterfaceCell) -> u8 {
-    image_data.object::<ImageData>().predefined_color_space() as u8
-}
-
-/// The first byte of the pixels of the ImageData, or null if its buffer is detached or its data has no room for them.
-/// The pixels are valid until script runs.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_image_data_pixels(image_data: &InterfaceCell) -> *mut u8 {
-    let image_data = image_data.object::<ImageData>();
-    image_data.pixels().map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
 /// bitmap data, or null for none.
@@ -196,15 +164,16 @@ pub extern "C" fn web_rust_message_port_transfer_steps(
     let vm = settings.vm();
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let port = port.object::<MessagePort>();
-    let mut cx = CallContext::new(vm, realm);
-    let data_holder = TransferDataHolder::new();
-    let result = MessagePort::transfer_steps(&port, &mut cx, &mut TransferDataWriter::new(&data_holder, realm, None));
-    if result.is_ok() {
-        let mut payload = data_holder.finish();
-        *out_parked_end_token = payload.park_channel_end(may_leave_process);
-        *out_data_holder = payload.into_cpp();
-    }
-    completed_normally(&cx, result)
+    with_call_context(vm, realm, |cx| {
+        let data_holder = TransferDataHolder::new();
+        let result = MessagePort::transfer_steps(&port, cx, &mut TransferDataWriter::new(&data_holder, realm, None));
+        if result.is_ok() {
+            let mut payload = data_holder.finish();
+            *out_parked_end_token = payload.park_channel_end(may_leave_process);
+            *out_data_holder = payload.into_cpp();
+        }
+        completed_normally(cx, result)
+    })
 }
 
 /// Tells that nobody in this process is going to claim the channel end of the token, unless somebody did.
@@ -249,13 +218,14 @@ pub unsafe extern "C" fn web_rust_message_port_transfer_receiving_steps(
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     // SAFETY: The caller hands over the data holder.
     let mut payload = unsafe { TransferPayload::from_cpp(data_holder) };
-    let mut cx = CallContext::new(vm, realm);
-    let mut data_holder = TransferDataReader::new(&mut payload, realm);
-    let Ok(port) = MessagePort::transfer_receiving_steps(&mut cx, &mut data_holder) else {
-        panic!("the transfer-receiving steps of a MessagePort do not throw");
-    };
-    wrap(&cx, port);
-    cell_into_abi(port)
+    with_call_context(vm, realm, |cx| {
+        let mut data_holder = TransferDataReader::new(&mut payload, realm);
+        let Ok(port) = MessagePort::transfer_receiving_steps(cx, &mut data_holder) else {
+            panic!("the transfer-receiving steps of a MessagePort do not throw");
+        };
+        wrap(cx, port);
+        cell_into_abi(port)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -412,15 +382,9 @@ pub unsafe extern "C" fn web_rust_html_storage_for_each_item(
 
 /// The Event of a new StorageEvent whose type is the empty string and whose attributes are their defaults, for
 /// createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage_event(time_stamp: f64) -> *mut c_void {
-    let vm = Vm::of_this_thread();
+pub(crate) fn create_storage_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
     let event_init = StorageEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         key: None,
         old_value: None,
         new_value: None,
@@ -454,7 +418,7 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     let mut event_init = MessageEventInit::new(vm);
     // SAFETY: C++ gives up the string.
     let data = unsafe { Utf16String::from_raw_owned(data) };
-    event_init.data = Value::from_string(PrimitiveString::create(vm, data));
+    event_init.data = Value::from_string(PrimitiveString::create(vm, data)).into();
     // SAFETY: The caller lends the ports for the call.
     for &port in unsafe { ak::slice_from_raw_parts(ports, count) } {
         // SAFETY: Each port is a live MessagePort.
@@ -468,14 +432,6 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
     let event = MessageEvent::create_at(vm, time_stamp, &r#type, event_init, origin);
     event.event().as_ptr()
-}
-
-/// The Event of a new MessageEvent whose time stamp is the given one and whose type is the empty string, for
-/// createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_message_event_for_create_event(time_stamp: f64) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    MessageEvent::create_for_create_event(vm, time_stamp).event().as_ptr()
 }
 
 /// # Safety
@@ -501,29 +457,6 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
         };
         queue_posted_message(vm, posted_message);
     }
-}
-
-/// Creates the ImageBitmapRenderingContext of the HTMLCanvasElement whose cell is `canvas` and whose
-/// Web::HTML::CanvasHost is `canvas_host`, and returns its cell.
-///
-/// # Safety
-///
-/// `canvas` must be the live cell of the canvas, and `canvas_host` the same object as a Web::HTML::CanvasHost.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_image_bitmap_rendering_context_create(
-    canvas: *mut c_void,
-    canvas_host: *mut c_void,
-    alpha: bool,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let canvas = Canvas {
-        cell: NonNull::new(canvas).expect("C++ passes the canvas"),
-        host: NonNull::new(canvas_host).expect("C++ passes the canvas"),
-        is_offscreen: false,
-    };
-    cell_into_abi(allocate(vm, |defer_gc| {
-        ImageBitmapRenderingContext::new(defer_gc, canvas, alpha)
-    }))
 }
 
 /// The Gfx::DecodedImageFrame of the output bitmap of the context, which stays valid until the output bitmap changes,

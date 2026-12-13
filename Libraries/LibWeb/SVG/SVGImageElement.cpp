@@ -18,7 +18,6 @@
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Namespace.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 
@@ -27,6 +26,7 @@ namespace Web::SVG {
 SVGImageElement::SVGImageElement(DOM::RustMadePrefix prefix)
     : SVGGraphicsElement(prefix)
 {
+    static_assert(offsetof(SVGImageElement, m_image_provider_core) == DOM::RustFFI::SVG_IMAGE_ELEMENT_IMAGE_PROVIDER_CORE_OFFSET);
 }
 
 SVGImageElement::~SVGImageElement() = default;
@@ -34,23 +34,13 @@ SVGImageElement::~SVGImageElement() = default;
 void SVGImageElement::finalize()
 {
     Base::finalize();
-    unregister_with_decoded_image_data_if_needed();
+    HTML::web_rust_image_client_unregister(this, &m_image_provider_core.registered_image_data);
 }
 
 void SVGImageElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
-    visitor.visit(m_resource_request);
-    visitor.visit(m_preserve_aspect_ratio);
-}
-
-// https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__preserveAspectRatio
-GC::Ref<SVGAnimatedPreserveAspectRatio> SVGImageElement::preserve_aspect_ratio_for_bindings()
-{
-    if (!m_preserve_aspect_ratio)
-        m_preserve_aspect_ratio = SVGAnimatedPreserveAspectRatio::create(*this);
-    return *m_preserve_aspect_ratio;
+    visitor.visit(resource_request());
 }
 
 void SVGImageElement::adopted_from(DOM::Document& old_document)
@@ -94,17 +84,7 @@ void SVGImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
     }
 
     if (name == SVG::AttributeNames::preserveAspectRatio)
-        Painting::push_replaced_image_paint_facts(*this, *this);
-}
-
-// https://svgwg.org/svg2-draft/embedded.html#ImageElement
-SVG::PreserveAspectRatio SVGImageElement::preserve_aspect_ratio() const
-{
-    // An unparseable value is the initial value, xMidYMid meet.
-    auto value = get_attribute(SVG::AttributeNames::preserveAspectRatio);
-    if (!value.has_value())
-        return {};
-    return parse_preserve_aspect_ratio(*value).value_or({});
+        Painting::push_replaced_image_paint_facts(*this);
 }
 
 // https://www.w3.org/TR/SVG2/linking.html#processingURL
@@ -138,12 +118,12 @@ void SVGImageElement::abandon_the_current_fetch()
     //         element's image.
     ++m_current_fetch_id;
     m_load_event_delayer.clear();
-    if (!m_resource_request)
+    if (!resource_request())
         return;
-    unregister_with_decoded_image_data_if_needed();
-    m_resource_request = nullptr;
+    HTML::web_rust_image_client_unregister(this, &m_image_provider_core.registered_image_data);
+    set_resource_request(nullptr);
     CSS::record_element_replaced_content_input(*this);
-    Painting::push_replaced_image_paint_facts(*this, *this);
+    Painting::push_replaced_image_paint_facts(*this);
     set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGImageElementFetchTheDocument);
 }
 
@@ -153,9 +133,9 @@ void SVGImageElement::fetch_the_document(URL::URL const& url)
     // NB: Replacing the delayer releases the one held for the previous request, so the document only waits for the
     //     current request.
     m_load_event_delayer.emplace(document());
-    unregister_with_decoded_image_data_if_needed();
+    HTML::web_rust_image_client_unregister(this, &m_image_provider_core.registered_image_data);
     auto resource_request = HTML::SharedResourceRequest::get_or_create(document(), url, HTML::CORSSettingAttribute::NoCORS);
-    m_resource_request = resource_request;
+    set_resource_request(resource_request);
     auto fetch_id = ++m_current_fetch_id;
     CSS::record_element_replaced_content_input(*this);
 
@@ -167,16 +147,16 @@ void SVGImageElement::fetch_the_document(URL::URL const& url)
             if (fetch_id != self.m_current_fetch_id)
                 return;
 
-            self.register_with_decoded_image_data_if_needed();
+            HTML::web_rust_image_client_register(&self, &self.m_image_provider_core.registered_image_data, self.decoded_image_data().ptr());
             CSS::record_element_replaced_content_input(self);
-            Painting::push_replaced_image_paint_facts(self, self);
+            Painting::push_replaced_image_paint_facts(self);
             self.set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGImageElementFetchTheDocument);
 
             // https://w3c.github.io/paint-timing/#sec-modifications-dom
             // When an Element element's associated image request has become completely available, run the algorithm
             // to process an image that finished loading passing in element and its associated image request as
             // inputs.
-            PaintTiming::process_an_image_that_finished_loading(self, PaintTiming::image_request_info(Utf16String::from_utf8(self.m_resource_request->url().serialize()), self.m_resource_request->image_data()));
+            HTML::web_rust_paint_timing_process_an_image_that_finished_loading(self, Utf16String::from_utf8(self.resource_request()->url().serialize()).into_raw(), self.resource_request()->image_data().ptr(), false, 0, 0);
 
             self.fire_event_for_fetch(fetch_id, HTML::EventNames::load);
         }),
@@ -218,9 +198,10 @@ void SVGImageElement::fire_event_for_fetch(u64 fetch_id, Utf16FlyString const& e
 
 GC::Ptr<HTML::DecodedImageData> SVGImageElement::decoded_image_data() const
 {
-    if (!m_resource_request)
+    auto request = resource_request();
+    if (!request)
         return nullptr;
-    return m_resource_request->image_data();
+    return request->image_data();
 }
 
 }

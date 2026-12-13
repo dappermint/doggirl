@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/StackUnwinder.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/CrashHandlerPlatform.h>
 #include <LibCore/System.h>
@@ -90,24 +91,16 @@ bool CrashHandler::write_record(void const* data, size_t size, u64 offset)
     return true;
 }
 
-static bool read_stack_frame(FlatPtr address, FlatPtr (&frame)[2])
+static bool read_stack_frame(void*, FlatPtr address, FlatPtr* frame)
 {
+    constexpr size_t frame_size = 2 * sizeof(FlatPtr);
 #if defined(AK_OS_MACOS)
     mach_vm_size_t size = 0;
-    return mach_vm_read_overwrite(mach_task_self(), address, sizeof(frame), reinterpret_cast<mach_vm_address_t>(frame), &size) == KERN_SUCCESS && size == sizeof(frame);
+    return mach_vm_read_overwrite(mach_task_self(), address, frame_size, reinterpret_cast<mach_vm_address_t>(frame), &size) == KERN_SUCCESS && size == frame_size;
 #else
-    return pread(s_memory_fd, frame, sizeof(frame), address) == sizeof(frame);
+    return pread(s_memory_fd, frame, frame_size, address) == static_cast<ssize_t>(frame_size);
 #endif
 }
-
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-static FlatPtr strip_return_address(FlatPtr address)
-{
-    register FlatPtr link_register asm("x30") = address;
-    asm("xpaclri" : "+r"(link_register));
-    return link_register;
-}
-#endif
 
 ReportFrame CrashHandler::frame_for_address(FlatPtr address)
 {
@@ -124,6 +117,77 @@ ReportFrame CrashHandler::frame_for_address(FlatPtr address)
         }
     }
     return frame;
+}
+
+struct WrittenFrames {
+    size_t count { 0 };
+    bool has_binary_identity { false };
+};
+
+// The walk has nothing to check the step to the outermost caller against, whose frame pointer is 0, so a report leaves
+// that caller out.
+static bool move_to_caller_with_frame_pointer(AK::StackFrameWalk& walk)
+{
+    return walk.move_to_caller() && walk.frame_pointer();
+}
+
+// Writes the frames that a walk finds, from the one it is at on, as the report's frames from `count` on.
+static WrittenFrames write_frames_of_walk(AK::StackFrameWalk& walk, size_t count)
+{
+    WrittenFrames written { count };
+    while (written.count < maximum_frames && walk.program_counter()) {
+        auto frame = CrashHandler::frame_for_address(walk.program_counter());
+        if (!CrashHandler::write_record(&frame, sizeof(frame), sizeof(ReportHeader) + written.count * sizeof(frame)))
+            break;
+        written.has_binary_identity |= frame.binary.size != 0;
+        ++written.count;
+        if (!move_to_caller_with_frame_pointer(walk))
+            break;
+    }
+    return written;
+}
+
+// Continues a backtrace that lost its way at generated code with a walk's frames, and returns the report's frame count.
+size_t CrashHandler::continue_backtrace_past_generated_code(ReadonlySpan<AK::AssertionBacktraceFrame> frames)
+{
+    // The walk starts in this function's own frame, a few frames below the one the backtrace starts at.
+    AK::StackFrameWalk walk { reinterpret_cast<FlatPtr>(&continue_backtrace_past_generated_code), reinterpret_cast<FlatPtr>(__builtin_frame_address(0)), read_stack_frame, nullptr };
+    constexpr size_t maximum_frames_below_backtrace = 16;
+    for (size_t i = 0; walk.program_counter() != frames[0].address; ++i) {
+        if (i == maximum_frames_below_backtrace || !move_to_caller_with_frame_pointer(walk) || !walk.program_counter())
+            return frames.size();
+    }
+
+    // Keep the frames of the backtrace for as long as the walk finds them too.
+    size_t count = 0;
+    auto left_frame_of_walker = false;
+    auto left_frame_in_no_image = false;
+    auto left_first_frame_on_another_stack = false;
+    for (;;) {
+        // Inline entries precede their enclosing physical frame, and have its address.
+        auto physical_frame = count;
+        while (physical_frame < frames.size() && frames[physical_frame].is_inline)
+            ++physical_frame;
+        auto backtrace_ended = physical_frame == frames.size();
+        if (backtrace_ended || frames[physical_frame].address != walk.program_counter()) {
+            // A backtrace that goes on from a frame in no image had unwind information for it, as it has for a library
+            // that was loaded after the images were listed. One that ends at the first frame on another stack stopped at
+            // the switch of stacks, as macOS's does.
+            auto backtrace_lost_its_way = left_frame_of_walker || ((left_frame_in_no_image || left_first_frame_on_another_stack) && backtrace_ended);
+            if (!backtrace_lost_its_way || !walk.program_counter())
+                return frames.size();
+            break;
+        }
+        count = physical_frame + 1;
+
+        left_frame_in_no_image = frame_for_address(walk.program_counter()).binary.size == 0;
+        left_first_frame_on_another_stack = walk.moved_to_another_stack();
+        if (!move_to_caller_with_frame_pointer(walk))
+            return frames.size();
+        left_frame_of_walker = walk.left_frame_of_walker();
+    }
+
+    return write_frames_of_walk(walk, count).count;
 }
 
 u32 CrashHandler::capture_native_stack(void* context)
@@ -160,33 +224,8 @@ u32 CrashHandler::capture_native_stack(void* context)
     (void)context;
 #endif
 
-    // On RISC-V, the frame pointer points just past the saved frame pointer and return address.
-    constexpr FlatPtr saved_frame_offset = ARCH(RISCV64) ? 2 * sizeof(FlatPtr) : 0;
-
-    u32 frame_count = 0;
-    [[maybe_unused]] bool has_binary_identity = false;
-    for (; frame_count < maximum_frames && program_counter;) {
-        auto frame = frame_for_address(program_counter);
-        if (!write_record(&frame, sizeof(frame), sizeof(ReportHeader) + frame_count * sizeof(frame)))
-            break;
-        has_binary_identity |= frame.binary.size != 0;
-        ++frame_count;
-        FlatPtr saved_frame[2];
-        if (!frame_pointer || frame_pointer % alignof(FlatPtr) || !read_stack_frame(frame_pointer - saved_frame_offset, saved_frame))
-            break;
-        // Stacks grow downwards on the supported architectures. Bound both the
-        // depth and each step, and stop at corrupt/cyclic frame chains.
-        if (saved_frame[0] <= frame_pointer || saved_frame[0] - frame_pointer > 8 * 1024 * 1024)
-            break;
-        frame_pointer = saved_frame[0];
-        program_counter = saved_frame[1];
-#if defined(AK_OS_MACOS) && ARCH(AARCH64)
-        // Return addresses in system libraries may be pointer-authenticated.
-        program_counter = strip_return_address(program_counter);
-#endif
-        if (program_counter)
-            --program_counter; // Attribute return addresses to their call sites.
-    }
+    AK::StackFrameWalk walk { program_counter, frame_pointer, read_stack_frame, nullptr };
+    [[maybe_unused]] auto [frame_count, has_binary_identity] = write_frames_of_walk(walk, 0);
 
 #if defined(AK_OS_LINUX)
     // Without a usable frame chain, retain bounded candidate code addresses from the stack.
@@ -271,11 +310,13 @@ ErrorOr<void> CrashHandler::initialize(int fd)
 #endif
     collect_images(s_image_lists[0]);
     __atomic_store_n(&s_published_image_list, &s_image_lists[0], __ATOMIC_RELEASE);
-    // Resolve the memory-read and file-write entry points before a crash can
+    // Resolve the memory-read, frame-walk and file-write entry points before a crash can
     // encounter lazy binding while the dynamic loader's locks are held.
     FlatPtr frame[2] {};
-    if (!read_stack_frame(reinterpret_cast<FlatPtr>(&frame), frame))
+    if (!read_stack_frame(nullptr, reinterpret_cast<FlatPtr>(&frame), frame))
         return Error::from_string_literal("Could not prepare crash stack capture");
+    AK::StackFrameWalk walk { 0, reinterpret_cast<FlatPtr>(__builtin_frame_address(0)), read_stack_frame, nullptr };
+    (void)walk.move_to_caller();
     if (pwrite(fd, frame, 0, 0) < 0)
         return Error::from_errno(errno);
     // Alternate stacks are per-thread. This protects main-thread stack overflow;

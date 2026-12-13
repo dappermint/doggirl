@@ -8,20 +8,15 @@
  */
 
 #include "CalculatedStyleValue.h"
+#include <LibWeb/CSS/Angle.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/Percentage.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputeFFI.h>
-#include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FlexStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FrequencyStyleValue.h>
-#include <LibWeb/CSS/StyleValues/IntegerStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ResolutionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
 
 namespace Web::CSS {
 
@@ -88,20 +83,10 @@ struct CalcResolutionSnapshot {
                 ffi_context.basis_value = angle.raw_value();
                 ffi_context.basis_unit = to_underlying(angle.unit());
             },
-            [&](Frequency const& frequency) {
-                ffi_context.basis_kind = 2;
-                ffi_context.basis_value = frequency.raw_value();
-                ffi_context.basis_unit = to_underlying(frequency.unit());
-            },
             [&](Length const& length) {
                 ffi_context.basis_kind = 3;
                 ffi_context.basis_value = length.raw_value();
                 ffi_context.basis_unit = to_underlying(length.unit());
-            },
-            [&](Time const& time) {
-                ffi_context.basis_kind = 4;
-                ffi_context.basis_value = time.raw_value();
-                ffi_context.basis_unit = to_underlying(time.unit());
             });
     }
 

@@ -31,7 +31,7 @@ use crate::runtime::disposable_resource_stack::{AsyncDisposeResourcesStep, Dispo
 use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::generator_object::GeneratorObject;
+use crate::runtime::generator_object::{GeneratorObject, PendingCompletion};
 use crate::runtime::iterator::{
     IteratorHint, IteratorRecord, IteratorRecordImpl, get_iterator_from_method_impl, get_iterator_impl_with_cache,
     get_iterator_values, get_sync_iterator_method, iterator_close_with_cache, iterator_hint_from_bytecode,
@@ -523,6 +523,11 @@ pub fn iterator_close_slow_path(
 }
 
 pub fn iterator_next_unpack(vm: &Vm, pc: u32, values: &mut op::IteratorNextUnpackValues) -> SlowPathControl {
+    if values.iterator_done.as_bool() {
+        values.dst_value = Value::UNDEFINED;
+        return SlowPathControl::continue_at(pc + op::IteratorNextUnpack::LENGTH);
+    }
+
     if let Some(index) = fast_array_mode_index(values.iterator_object) {
         let element = fast_array_mode_next(
             vm,
@@ -575,14 +580,16 @@ pub fn iterator_to_array(vm: &Vm, pc: u32, values: &mut op::IteratorToArrayValue
     let array = Array::create(vm, current_realm(vm), 0, None).must();
     let mut index: u64 = 0;
 
+    // NB: The elements of a pattern before its rest element can run out the iterator, which then has nothing left.
+    if values.iterator_done_property.as_bool() {
+        values.dst = Value::from_object(array);
+        return SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH);
+    }
+
     if let Some(mut iterated_index) = fast_array_mode_index(values.iterator_object) {
-        let was_done = values.iterator_done_property.as_bool();
-        // NB: Every step either throws or reaches the end, which both make the iteration done.
-        values.iterator_done_property = Value::TRUE;
         let iterated_array = values.iterator_next_method.as_object();
-        while !was_done
-            && let Some((element, next_index)) =
-                asm_try!(vm, pc, fast_array_mode_step(vm, &iterated_array, iterated_index))
+        while let Some((element, next_index)) =
+            asm_try!(vm, pc, fast_array_mode_step(vm, &iterated_array, iterated_index))
         {
             array
                 .create_data_property_or_throw(vm, &PropertyKey::from_number(index), element)
@@ -601,12 +608,7 @@ pub fn iterator_to_array(vm: &Vm, pc: u32, values: &mut op::IteratorToArrayValue
     );
 
     loop {
-        let value_or_error = iterator_step_value(vm, &iterator_record);
-        if iterator_record.done() {
-            values.iterator_done_property = Value::TRUE;
-        }
-        let value = asm_try!(vm, pc, value_or_error);
-        let Some(value) = value else {
+        let Some(value) = asm_try!(vm, pc, iterator_step_value(vm, &iterator_record)) else {
             values.dst = Value::from_object(array);
             return SlowPathControl::continue_at(pc + op::IteratorToArray::LENGTH);
         };
@@ -734,17 +736,20 @@ pub fn async_dispose_resources_step(
 
 pub fn get_completion_fields(_vm: &Vm, pc: u32, values: &mut op::GetCompletionFieldsValues) -> SlowPathControl {
     let completion_source = values.completion.as_object();
-    if let Some(generator) = completion_source.downcast::<GeneratorObject>() {
-        values.value_dst = generator.pending_completion_value();
-        values.type_dst = Value::from_i32(generator.pending_completion_type() as i32);
-        return SlowPathControl::continue_at(pc + op::GetCompletionFields::LENGTH);
-    }
-
-    let async_generator = completion_source
-        .downcast::<AsyncGenerator>()
-        .expect("a completion source is a generator or an async generator");
-    values.value_dst = async_generator.pending_completion_value();
-    values.type_dst = Value::from_i32(async_generator.pending_completion_type() as i32);
+    let read = |pending_completion: &PendingCompletion| {
+        (pending_completion.value.get(), pending_completion.completion_type.get())
+    };
+    let (value, completion_type) = match completion_source.downcast::<GeneratorObject>() {
+        Some(generator) => read(generator.pending_completion()),
+        None => read(
+            completion_source
+                .downcast::<AsyncGenerator>()
+                .expect("a completion source is a generator or an async generator")
+                .pending_completion(),
+        ),
+    };
+    values.value_dst = value;
+    values.type_dst = Value::from_i32(completion_type as i32);
     SlowPathControl::continue_at(pc + op::GetCompletionFields::LENGTH)
 }
 

@@ -54,9 +54,8 @@ pub struct CompiledCode {
     pub non_relinkable_reasons: u8,
     /// Whether the compiled code checks the realm's array iterator watchpoint sets inline.
     pub has_array_iterator_watchpoints: bool,
-    /// Constant-pool `(code_byte_offset, embedded_cell_index)` entries holding direct-call JIT entry-table slot
-    /// addresses so cross-realm template relinking can patch them with zero runtime overhead.
-    pub direct_call_entries: Column<(u32, u32)>,
+    /// Constant-pool slots to rebind when installing a template in a different realm.
+    pub executable_addresses: Column<(u32, crate::relocation::ExecutableAddress)>,
     /// The tables of the code (see `artifact()`), which have `layout`.
     pub words: Column<u32>,
     pub layout: Layout,
@@ -77,7 +76,7 @@ impl CompiledCode {
     const MAX_CODE_BYTES: usize = 1 << 27;
 
     /// The most direct-call entry relocations one compile can have.
-    const MAX_DIRECT_CALL_ENTRIES: usize = 1 << 20;
+    const MAX_EXECUTABLE_ADDRESSES: usize = 1 << 20;
 
     /// What a compile writes its code into (see `compile()`). It takes no memory before then.
     pub fn new() -> Self {
@@ -89,7 +88,7 @@ impl CompiledCode {
             register_dump_frame_offset: 0,
             non_relinkable_reasons: 0,
             has_array_iterator_watchpoints: false,
-            direct_call_entries: Column::new(Self::MAX_DIRECT_CALL_ENTRIES, c"JIT direct call entries"),
+            executable_addresses: Column::new(Self::MAX_EXECUTABLE_ADDRESSES, c"JIT executable addresses"),
             words: Column::new(MAX_WORDS, c"JIT compiled tables"),
             layout: Layout::default(),
             dump: None,
@@ -108,7 +107,7 @@ impl CompiledCode {
         self.layout = Layout::default();
         self.non_relinkable_reasons = 0;
         self.has_array_iterator_watchpoints = false;
-        self.direct_call_entries.clear();
+        self.executable_addresses.clear();
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.clear();
         }
@@ -144,7 +143,7 @@ impl CompiledCode {
     pub fn trim(&mut self, code_bytes: usize, words: usize) {
         self.code.trim(code_bytes);
         self.words.trim(words);
-        self.direct_call_entries.trim(0);
+        self.executable_addresses.trim(0);
         for text in [&mut self.dump, &mut self.coverage].into_iter().flatten() {
             text.trim(0);
         }

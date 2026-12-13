@@ -15,7 +15,8 @@ use libjs_rust::api::{Gc, Realm, Vm};
 
 use crate::bindings::conversions::{BufferSource, UsvString};
 use crate::bindings::interface::{InterfaceCell, Ref, allocate, with_temporary_execution_context_and_callbacks};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::domurl::url_search_params::URLSearchParams;
 use crate::fetch::infrastructure::http::bodies::{BodySource, CppBody};
 use crate::file_api::blob::AnyBlob;
@@ -57,13 +58,15 @@ pub(crate) struct BodyWithType {
 pub(crate) fn new_stream_with_byte_reading_support(vm: &Vm, realm: Gc<Realm>) -> Ref<ReadableStream> {
     // 4. Otherwise, set stream to a new ReadableStream object, and set up stream with byte reading support.
     let stream = allocate(vm, |_| ReadableStream::new(realm));
-    ReadableStream::set_up_with_byte_reading_support(
-        stream,
-        &CallContext::new(vm, realm),
-        PullAlgorithm::WithByteReadingSupport(None),
-        CancelAlgorithm::ReturnsResolvedUndefined,
-        0.0,
-    );
+    with_call_context(vm, realm, |cx| {
+        ReadableStream::set_up_with_byte_reading_support(
+            stream,
+            cx,
+            PullAlgorithm::WithByteReadingSupport(None),
+            CancelAlgorithm::ReturnsResolvedUndefined,
+            0.0,
+        );
+    });
     stream
 }
 
@@ -281,7 +284,11 @@ fn extract_into_stream(
                 else {
                     unreachable!("a stream set up with byte reading support has a ReadableByteStreamController");
                 };
-                readable_byte_stream_controller_enqueue_native_bytes(&stream.context(vm), controller, bytes).must();
+                stream
+                    .with_context(vm, |cx| {
+                        readable_byte_stream_controller_enqueue_native_bytes(cx, controller, bytes)
+                    })
+                    .must();
             }
 
             // When running action is done, close stream.

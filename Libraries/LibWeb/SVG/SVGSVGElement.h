@@ -12,59 +12,31 @@
 #include <LibWeb/Geometry/DOMPointReadOnly.h>
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/Geometry/DOMRectReadOnly.h>
-#include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGFitToViewBox.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGLength.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
 namespace Web::SVG {
 
-class SVGSVGElement final : public SVGGraphicsElement
-    , public SVGFitToViewBox {
+class SVGSVGElement final : public SVGGraphicsElement {
     WEB_WRAPPABLE(SVGSVGElement, SVGGraphicsElement);
 
 public:
-    virtual Optional<ViewBox> active_view_box() const override;
-    virtual SVGFitToViewBox const* fit_to_view_box() const override { return this; }
+    // The view box that the viewBox attribute gives, if it is present and valid.
+    Optional<Layout::RustFFI::FfiSvgViewBox> view_box() const;
+    Optional<Layout::RustFFI::FfiSvgViewBox> active_view_box() const;
 
-    void set_active_view(GC::Ptr<SVGViewElement>, Optional<ViewBox> view_specification_view_box);
+    void set_active_view(GC::Ptr<SVGViewElement>, Optional<Layout::RustFFI::FfiSvgViewBox> view_specification_view_box);
 
     // AD-HOC: The spec states that the x, y, width and height IDL attributes reflect the respective computed values and their
     //         corresponding presentation attributes but other browsers reflect the attribute values instead - see
     //         https://github.com/w3c/svgwg/issues/1153
 
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__x
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(x, Horizontal, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__y
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(y, Vertical, SVGLengthValue::number(0));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__width
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(width, Horizontal, SVGLengthValue::percentage(100));
-
-    // https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__height
-    REFLECT_ANIMATED_LENGTH_ATTRIBUTE(height, Vertical, SVGLengthValue::percentage(100));
-
-    float current_scale() const;
-    void set_current_scale(float);
-
     GC::Ref<Geometry::DOMPointReadOnly> current_translate() const;
 
     GC::Ref<DOM::NodeList> get_intersection_list() const;
     GC::Ref<DOM::NodeList> get_enclosure_list() const;
-    bool check_intersection() const;
-    bool check_enclosure() const;
-
-    void deselect_all() const;
-
-    void pause_animations();
-    void unpause_animations();
-    bool animations_paused();
-    float get_current_time();
-    void set_current_time(float seconds);
-
-    GC::Ptr<SMILTimeContainer> time_container() const { return m_time_container; }
 
     // The width/height attributes parsed as the CSS width/height properties, when that yields a
     // plain <length> - the only case the natural size negotiation can use.
@@ -78,22 +50,20 @@ public:
 private:
     explicit SVGSVGElement(DOM::RustMadePrefix);
 
-    virtual void initialize_element() override;
     virtual void visit_edges(Visitor&) override;
     virtual void inserted() override;
     virtual void adopted_from(DOM::Document&) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
 
     // The view box of the active SVG view, given by a view element or a view specification.
-    Optional<ViewBox> active_view_box_of_svg_view() const;
+    Optional<Layout::RustFFI::FfiSvgViewBox> active_view_box_of_svg_view() const;
 
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual void children_changed(ChildrenChangedMetadata const&) override;
 
-    Optional<ViewBox> fallback_view_box_for_svg_as_image() const;
-    void create_time_container_if_outermost();
+    void update_fallback_view_box_for_svg_as_image();
 
-    mutable Optional<Optional<ViewBox>> m_cached_fallback_view_box_for_svg_as_image;
+    Optional<Layout::RustFFI::FfiSvgViewBox> m_fallback_view_box_for_svg_as_image;
 
     mutable Optional<Optional<CSS::Length>> m_cached_width_attribute_length;
     mutable Optional<Optional<CSS::Length>> m_cached_height_attribute_length;
@@ -101,9 +71,7 @@ private:
     mutable GC::Ptr<Geometry::DOMPointReadOnly> m_current_translate;
 
     GC::Ptr<SVGViewElement> m_active_view_element;
-    Optional<ViewBox> m_view_specification_view_box;
-
-    GC::Ptr<SMILTimeContainer> m_time_container;
+    Optional<Layout::RustFFI::FfiSvgViewBox> m_view_specification_view_box;
 };
 
 }

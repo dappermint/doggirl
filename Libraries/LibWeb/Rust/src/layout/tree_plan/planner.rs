@@ -1454,7 +1454,9 @@ impl<'a> Planner<'a> {
                         {
                             continue;
                         }
-                        if planner.has_unrendered_flat_tree_ancestor(member) {
+                        if planner.has_unrendered_flat_tree_ancestor(member)
+                            || planner.layout_parent_holds_no_children(member)
+                        {
                             planner
                                 .stale_subtrees
                                 .push((member, StaleSubtreeScope::InclusiveBoundedToRoot));
@@ -3392,7 +3394,14 @@ impl<'a> Planner<'a> {
         if resolved.renders_list_item_counter_value {
             self.report_list_item_counter_rendering(element);
         }
-        let decision_makes_items = resolved.is_list && shape.decision != PseudoElementDecision::ContentReplacement;
+        // INTEROP: Other engines only generate a content list's text and quotes in ::before, ::after and ::marker. A
+        //          ::backdrop takes an image from `content`, but nothing else.
+        let generates_content = matches!(
+            generated_for,
+            GENERATED_FOR_BEFORE | GENERATED_FOR_AFTER | GENERATED_FOR_MARKER
+        ) || view.content_is_single_image();
+        let decision_makes_items =
+            generates_content && resolved.is_list && shape.decision != PseudoElementDecision::ContentReplacement;
         let flags_before_items = self.tree.node(node).flags();
         let mut rows = Vec::new();
         let mut is_pending = matches!(resolved.accessible_text, AccessibleText::Pending);
@@ -3932,6 +3941,28 @@ impl<'a> Planner<'a> {
         false
     }
 
+    /// Whether the box that would hold `element` outside the top layer holds no children, as a replaced box or a table
+    /// column does. A top layer member there is not rendered.
+    /// https://github.com/w3c/csswg-drafts/issues/6939#issuecomment-1016671534
+    fn layout_parent_holds_no_children(&self, element: StyleNodeID) -> bool {
+        let mut ancestor = self.arena.flat_tree_parent(element);
+        while let Some(current) = ancestor {
+            let prepared = prepare_element(self.engine, self.arena, current, false, false);
+            let Some(style) = prepared.style else {
+                return false;
+            };
+            if style.display.is_contents() {
+                ancestor = self.arena.flat_tree_parent(current);
+                continue;
+            }
+            let Some(principal_box) = style.principal_box else {
+                return false;
+            };
+            return !kind_can_have_children(principal_box.kind, principal_box.flags) || style.display.is_table_column();
+        }
+        false
+    }
+
     /// Whether the element published a record for a highlight pseudo-element.
     fn holds_highlight_style(&self, element: StyleNodeID) -> bool {
         element_holds_highlight_style(self.engine, element)
@@ -4324,7 +4355,7 @@ fn prepare_element(
 }
 
 /// Whether a box of `kind`, with `flags`, holds the boxes of its children. See `node_facts::node_can_have_children`.
-fn kind_can_have_children(kind: NodeKind, flags: u32) -> bool {
+pub(crate) fn kind_can_have_children(kind: NodeKind, flags: u32) -> bool {
     match kind {
         NodeKind::BreakNode | NodeKind::WordBreakOpportunityNode => false,
         NodeKind::AudioBox | NodeKind::VideoBox => flags & NodeFlag::ReplacedBoxCanHaveChildren as u32 != 0,

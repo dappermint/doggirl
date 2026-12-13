@@ -13,7 +13,11 @@
 #include <LibCore/ArgsParser.h>
 #include <LibCore/EventLoop.h>
 #include <LibIPC/Decoder.h>
+#include <LibURL/URL.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/UpdateCheck.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 
@@ -95,6 +99,12 @@ void Application::set_ui_info(Hub::UIInfo info)
     }
 }
 
+Application::~Application()
+{
+    // NB: The popup of an extension destroys its view here, which must happen while the views are.
+    close_all_extension_popups();
+}
+
 View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
 {
     auto view = make<View>(move(initial_state));
@@ -137,11 +147,155 @@ void Application::ui_did_start()
     m_webdriver_windows_awaiting_ui.clear();
     if (m_openssl_mismatch_awaiting_ui.has_value())
         display_openssl_mismatch(m_openssl_mismatch_awaiting_ui.release_value());
+    send_extension_actions_to_ui();
+}
+
+void Application::extensions_did_change()
+{
+    send_extension_actions_to_ui();
+}
+
+void Application::show_extension_install_prompt(WebView::ExtensionInstallPrompt const& prompt)
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui) {
+        WebView::Application::show_extension_install_prompt(prompt);
+        return;
+    }
+    auto groups_of = [](Vector<WebView::ExtensionPermissionGroup> const& groups) {
+        Vector<Hub::ExtensionPermissionGroup> result;
+        for (auto const& group : groups)
+            result.append({ .heading = group.heading, .lines = group.lines });
+        return result;
+    };
+    ui->async_extension_install_prompt({
+        .request_id = prompt.request_id,
+        .is_update = prompt.is_update,
+        .title = prompt.title,
+        .version_line = prompt.version_line,
+        .intro = prompt.intro,
+        .groups = groups_of(prompt.groups),
+        .kept_intro = prompt.kept_intro,
+        .kept_groups = groups_of(prompt.kept_groups),
+        .notice = prompt.notice,
+        .replaces_folder_copy = prompt.replaces_folder_copy,
+    });
+}
+
+void Application::show_extension_notice(String const& title, String const& text)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_extension_notice(title, text);
+    else
+        WebView::Application::show_extension_notice(title, text);
+}
+
+void Application::choose_extension_to_install()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->async_choose_extension_to_install();
+}
+
+// The icon that the toolbar button shows: the one that the extension set, as pixels that the Hub only copies, or that
+// of the manifest, once it is decoded. The icons that the extension set are kept by their serials while they show.
+Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Extension const& extension, WebView::ExtensionActionState const& state, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use)
+{
+    if (state.icon_serial == 0)
+        return m_extension_toolbar_icons.icon_of(extension);
+    if (auto icon = icons_in_use.get(state.icon_serial); icon.has_value())
+        return *icon;
+    Optional<Gfx::ShareableBitmap> icon;
+    if (auto kept_icon = m_extension_action_icons.get(state.icon_serial); kept_icon.has_value())
+        icon = *kept_icon;
+    if (!icon.has_value()) {
+        // NB: The size is at most 256 pixels wide and high, as the Hub checked.
+        auto size = Gfx::IntSize { static_cast<int>(state.icon_width), static_cast<int>(state.icon_height) };
+        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size);
+        if (bitmap.is_error() || state.icon_rgba.size() != static_cast<size_t>(size.width()) * size.height() * 4)
+            return m_extension_toolbar_icons.icon_of(extension);
+        for (int y = 0; y < size.height(); ++y)
+            memcpy(bitmap.value()->scanline_u8(y), state.icon_rgba.offset_pointer(y * size.width() * 4), size.width() * 4);
+        icon = bitmap.value()->to_shareable_bitmap();
+    }
+    icons_in_use.set(state.icon_serial, *icon);
+    return icon;
+}
+
+void Application::send_extension_actions_to_ui()
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui || !m_ui_did_start)
+        return;
+    Vector<ExtensionAction> actions;
+    Vector<u64> load_serials;
+    HashMap<u64, Gfx::ShareableBitmap> action_icons;
+    bool has_loaded_extensions = false;
+    for (auto const& extension : extension_registry().extensions()) {
+        if (!extension->is_loaded())
+            continue;
+        has_loaded_extensions = true;
+        if (!extension->has_browser_action())
+            continue;
+        load_serials.append(extension->load_serial());
+        auto state_of = [&](Optional<u64> tab_id) -> Optional<ExtensionActionState> {
+            auto state = extension->action_state(tab_id);
+            if (!state.has_value())
+                return {};
+            auto color_of = [](Optional<Array<u8, 4>> const& rgba) -> Optional<Gfx::Color> {
+                if (!rgba.has_value())
+                    return {};
+                return Gfx::Color((*rgba)[0], (*rgba)[1], (*rgba)[2], (*rgba)[3]);
+            };
+            return ExtensionActionState {
+                .title = move(state->title),
+                .icon = extension_action_icon(*extension, *state, action_icons),
+                .badge_text = move(state->badge_text),
+                .badge_background_color = color_of(state->badge_background_color),
+                .badge_text_color = color_of(state->badge_text_color),
+                .enabled = state->enabled,
+            };
+        };
+        auto state = state_of({});
+        if (!state.has_value())
+            continue;
+        Vector<ExtensionActionTab> tabs;
+        // NB: The UI gets the values of only the tabs that windows show, and those of another tab once one shows it.
+        for (auto tab_id : extension->action_tabs()) {
+            auto view = WebView::ViewImplementation::find_view_by_id(tab_id);
+            if (!view.has_value() || !view->is_current_tab_of_window())
+                continue;
+            if (auto tab_state = state_of(tab_id); tab_state.has_value())
+                tabs.append({ .tab_id = tab_id, .state = tab_state.release_value() });
+        }
+        actions.append({
+            .extension_id = extension->id(),
+            .display_name = extension->name(),
+            .state = state.release_value(),
+            .tabs = move(tabs),
+            .pinned = extension_registry().is_pinned_to_toolbar(extension->id()),
+            .is_page_action = extension->action_namespace() == "pageAction"sv,
+        });
+    }
+    m_extension_toolbar_icons.keep_only(load_serials);
+    m_extension_action_icons = move(action_icons);
+    ui->async_extension_actions_changed(move(actions), has_loaded_extensions);
+}
+
+void Application::set_extension_pinned(StringView extension_id, bool pinned)
+{
+    if (auto result = extension_registry().set_pinned_to_toolbar(extension_id, pinned); result.is_error())
+        warnln("Could not change where the toolbar button of the extension {} shows: {}", extension_id, result.error());
+    send_extension_actions_to_ui();
 }
 
 void Application::set_active_view(Optional<u64> view_id)
 {
     m_active_view_id = view_id;
+}
+
+bool Application::ui_places_tabs_in_windows() const
+{
+    return ConnectionFromUI::the() != nullptr;
 }
 
 Optional<WebView::ViewImplementation&> Application::active_web_view() const
@@ -151,11 +305,11 @@ Optional<WebView::ViewImplementation&> Application::active_web_view() const
     return WebView::ViewImplementation::find_view_by_id(*m_active_view_id);
 }
 
-Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view) const
+Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view, MayBePrivate may_be_private) const
 {
     auto* ui = ConnectionFromUI::the();
     if (!ui)
-        return WebView::Application::open_blank_new_tab(activate_tab, related_view);
+        return WebView::Application::open_blank_new_tab(activate_tab, related_view, may_be_private);
 
     // NB: A tab opened for a page starts out like that page's view, with its privacy, whichever view is active by now.
     View::InitialState initial_state;
@@ -163,6 +317,9 @@ Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML
         initial_state = static_cast<View const&>(*related_view).initial_state_for_related_view();
     else if (auto active_view = active_web_view(); active_view.has_value())
         initial_state = static_cast<View&>(*active_view).initial_state_for_related_view();
+    // NB: The UI puts a tab that is not private in a window that is not private, opening one if it has to.
+    if (may_be_private == MayBePrivate::No)
+        initial_state.is_private = WebView::IsPrivate::No;
     auto* view = const_cast<Application&>(*this).create_view_for_new_tab(move(initial_state));
     if (!view)
         return {};
@@ -194,14 +351,6 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
     } else {
         WebView::Application::open_url_in_new_tab(url, activate_tab, source_view);
     }
-}
-
-void Application::activate_or_open_tab_with_url(URL::URL const& url) const
-{
-    if (auto* ui = ConnectionFromUI::the())
-        ui->async_app_activate_or_open_tab_with_url(url);
-    else
-        WebView::Application::activate_or_open_tab_with_url(url);
 }
 
 void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
@@ -301,12 +450,14 @@ void Application::display_update_check_result(WebView::UpdateCheckResult const& 
         return;
 
     Optional<String> version;
+    Optional<URL::URL> release_notes;
     auto install_method = WebView::InstallMethod::Source;
     if (result.update.has_value()) {
         version = result.update->version;
+        release_notes = result.update->release_notes;
         install_method = result.update->install_method;
     }
-    ui->async_app_display_update_check_result(result.kind, move(version), install_method, trigger);
+    ui->async_app_display_update_check_result(result.kind, move(version), move(release_notes), install_method, trigger);
 }
 #endif
 
@@ -386,7 +537,18 @@ void Application::quit_for_signal()
 
 void Application::destroy_view(u64 view_id)
 {
+    // NB: The popup of an extension destroys its view as it closes, and has no view before then.
+    if (auto* popup = extension_popup_with_view(view_id)) {
+        close_extension_popup(popup->owner_view_id());
+        return;
+    }
     m_views.remove(view_id);
+}
+
+void Application::destroy_all_views()
+{
+    close_all_extension_popups();
+    m_views.clear();
 }
 
 Core::EventLoop& Application::create_platform_event_loop()
@@ -407,6 +569,10 @@ NonnullOwnPtr<WebView::DefaultBrowser> Application::create_default_browser()
 {
     if (ui_info())
         return make<DefaultBrowserInUI>();
+    if (m_host) {
+        if (auto default_browser = m_host->create_default_browser())
+            return default_browser.release_nonnull();
+    }
     return WebView::Application::create_default_browser();
 }
 
@@ -509,6 +675,26 @@ OwnPtr<WebView::PictureInPictureWindow> Application::create_picture_in_picture_w
     auto screen_size = owner_view.screen_size();
     auto& view = create_view(move(initial_state), traversable);
     return make<PictureInPictureWindowInUI>(view, owner_view.view_id(), video_size, WebView::PictureInPictureWindow::initial_size(video_size, screen_size));
+}
+
+OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id)
+{
+    if (!ConnectionFromUI::the())
+        return WebView::Application::create_extension_popup(owner_view, move(extension_id));
+
+    auto& owner = static_cast<View&>(owner_view);
+    auto initial_state = owner.initial_state_for_related_view();
+    initial_state.owner_view_id = owner.view_id();
+    initial_state.is_tab = false;
+    initial_state.is_extension_popup = true;
+    auto device_pixel_ratio = initial_state.device_pixel_ratio;
+    auto* view = create_view_for_new_tab(move(initial_state));
+    if (!view)
+        return {};
+    // NB: The page is laid out at the popup's size until the UI shows it.
+    auto size = WebView::ExtensionPopup::minimum_size.to_type<double>() * device_pixel_ratio;
+    view->set_viewport(size.to_rounded<int>().to_type<Web::DevicePixels>(), device_pixel_ratio);
+    return make<ExtensionPopupInUI>(*view, owner.view_id(), move(extension_id));
 }
 
 void Application::focus_page_from_notification(WebView::WebContentPage& page)

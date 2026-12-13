@@ -19,7 +19,7 @@ use crate::display_list::effect_geometry::{
     nearest_effects_at_or_above_where,
 };
 use crate::display_list::nested_records::{holds_nested_records, span_bytes};
-use crate::display_list::placement::{enclosing_int_rect_within_extent_limit, is_finite_rect};
+use crate::display_list::placement::{CompositeClipPath, enclosing_int_rect_within_extent_limit, is_finite_rect};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
     CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
@@ -1019,9 +1019,9 @@ pub struct ReplaySelection<'a> {
     /// The effect that the compositor composites the replayed records inside. The replay leaves it out, with the
     /// effects around it and the clips it is entered within, which the compositor applies as it composites.
     pub composited_effect: Option<EffectNodeIndex>,
-    /// Where the frame is, in the coordinates of the list before the target's own transform, where the target is not
-    /// the frame: a blur of a backdrop mirrors at the edge of the frame there, as it does at the edge of the frame's
-    /// surface in a raster of the frame.
+    /// Where the frame is, in the coordinates of the list before the target's own transform, where the target is the
+    /// surface of an effect the compositor precomposites: a blur of a backdrop composited into it mirrors at the edge
+    /// of the frame there, as one composited into the frame's surface does at the edge of that surface.
     pub frame_edge_backdrop_blurs_mirror_at: Option<FloatRect>,
     /// The node whose subtree the replay draws in its own coordinates, for rasters of a space whose anchor the
     /// compositor animates.
@@ -1747,14 +1747,9 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                     chunk
                         .runs()
                         .iter()
-                        .enumerate()
                         .skip(first_run_index_in_chunk)
-                        .take_while(|(_, run)| run.offset < end_offset)
-                        .any(|(run_index_in_chunk, _)| {
-                            depth_sorting.run_is_sorted_by_depth(
-                                display_list.first_run_of_chunk(chunk_index) + run_index_in_chunk,
-                            )
-                        })
+                        .take_while(|run| run.offset < end_offset)
+                        .any(|run| depth_sorting.run_is_sorted_by_depth(run))
                 })
         })
     }
@@ -1974,7 +1969,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
     ) {
         let filtered = target_to_surface.is_some()
             || !matrix_translates_by_whole_device_pixels(&self.canvas_matrix_of_raster_pixels);
-        self.draw_at_raster_pixels_inside_innermost_effect(clips, target_to_surface, |painter| {
+        self.draw_at_raster_pixels_inside_innermost_effect(clips, target_rect, target_to_surface, |painter| {
             painter.draw_surface(&SurfaceDraw {
                 surface,
                 source_rect,
@@ -1993,7 +1988,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         clips: CompositeClipsOfRaster<'_>,
         rect_to_surface: Option<AffineTransform>,
     ) {
-        self.draw_at_raster_pixels_inside_innermost_effect(clips, rect_to_surface, |painter| {
+        self.draw_at_raster_pixels_inside_innermost_effect(clips, rect, rect_to_surface, |painter| {
             painter.fill_rect(&ResolvedFillRect {
                 rect,
                 color,
@@ -2003,10 +1998,11 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
     }
 
     /// Draws through `drawn_to_raster_pixels`, which maps what `draw` draws to the surface's pixels, where it does not
-    /// draw at them, within `clips`, which are at them.
+    /// draw at them, within `clips`, which are at them. `draw` draws within `drawn_rect`.
     fn draw_at_raster_pixels_inside_innermost_effect(
         &mut self,
         clips: CompositeClipsOfRaster<'_>,
+        drawn_rect: IntRect,
         drawn_to_raster_pixels: Option<AffineTransform>,
         draw: impl FnOnce(&mut Painter),
     ) {
@@ -2028,10 +2024,33 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
             });
             pushed_clip_count += 1;
         }
-        if let Some(drawn_to_raster_pixels) = drawn_to_raster_pixels {
+        // Clipping to a path costs more than clipping to a rect, and most rasters under a path lie well inside it.
+        let raster_pixels_drawn_into = {
+            let drawn_rect = drawn_rect.to_float();
+            let drawn = drawn_to_raster_pixels.map_or(drawn_rect, |transform| transform.map_rect(drawn_rect));
+            clips
+                .rect
+                .map_or(drawn, |clip_rect| drawn.intersected(clip_rect.to_float()))
+        };
+        let paths_that_may_cut_what_is_drawn = clips
+            .paths
+            .iter()
+            .filter(|path| !path.leaves_all_of(raster_pixels_drawn_into));
+        let mut canvas_matrix_is_of_raster_pixels = true;
+        for path in paths_that_may_cut_what_is_drawn {
             let matrix = self
                 .canvas_matrix_of_raster_pixels
-                .multiplied(affine_to_matrix(drawn_to_raster_pixels));
+                .multiplied(affine_to_matrix(path.path_to_clipped_pixels));
+            self.driver.canvas.set_matrix(&matrix, None);
+            self.driver.canvas.push_clip_path(&path.path, path.fill_rule);
+            pushed_clip_count += 1;
+            canvas_matrix_is_of_raster_pixels = false;
+        }
+        if drawn_to_raster_pixels.is_some() || !canvas_matrix_is_of_raster_pixels {
+            let matrix = drawn_to_raster_pixels.map_or(self.canvas_matrix_of_raster_pixels, |transform| {
+                self.canvas_matrix_of_raster_pixels
+                    .multiplied(affine_to_matrix(transform))
+            });
             self.driver.canvas.set_matrix(&matrix, None);
         }
         draw(self.driver.canvas.painter);
@@ -2048,11 +2067,12 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
 }
 
 /// The clips a raster is composited within, in the pixels of the surface it is composited into: a rect, and rounded
-/// rects within it.
+/// rects and paths within it.
 #[derive(Clone, Copy, Default)]
 pub struct CompositeClipsOfRaster<'a> {
     pub rect: Option<IntRect>,
     pub rounded_rects: &'a [(IntRect, CornerRadii)],
+    pub paths: &'a [CompositeClipPath],
 }
 
 /// What rasters of a frame are composited into.

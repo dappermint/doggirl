@@ -15,8 +15,9 @@ use core::ptr::NonNull;
 use libjs_rust::api::{Gc, Object, Realm, Vm, wrappable_of};
 
 use super::dom_exception::{self, DOMExceptionFields};
+use crate::bindings::WebIdlResult;
 use crate::bindings::dom_node::wrap_wrappable;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::with_call_context;
 use crate::html::structured_serialize::reader::StructuredSerializeReader;
 use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 
@@ -91,7 +92,7 @@ pub(crate) fn create(realm: Gc<Realm>, fields: &QuotaExceededErrorFields) -> Gc<
     };
     let error = NonNull::new(error).expect("LibWeb creates the error");
     // SAFETY: LibWeb returns a live QuotaExceededError.
-    unsafe { wrap_wrappable(&CallContext::new(Vm::of_this_thread(), realm), error) }
+    unsafe { with_call_context(Vm::of_this_thread(), realm, |cx| wrap_wrappable(cx, error)) }
 }
 
 // https://webidl.spec.whatwg.org/#ref-for-quotaexceedederror⑦
@@ -144,7 +145,8 @@ mod members {
     use super::{QuotaExceededErrorFields, QuotaExceededErrorOptions};
     use crate::bindings::conversions::CppInterface;
     use crate::bindings::interface::ConstructedCppCell;
-    use crate::bindings::{CallContext, Exception, WebIdlResult};
+    use crate::bindings::world::BrandedCallContext;
+    use crate::bindings::{Exception, WebIdlResult};
 
     unsafe extern "C" {
         fn web_quota_exceeded_error_create_for_constructor(
@@ -158,7 +160,7 @@ mod members {
 
     /// https://webidl.spec.whatwg.org/#dom-quotaexceedederror-quotaexceedederror
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         message: Utf16String,
         options: QuotaExceededErrorOptions,
     ) -> WebIdlResult<ConstructedCppCell> {
@@ -214,13 +216,13 @@ mod members {
     }
 
     /// https://webidl.spec.whatwg.org/#dom-quotaexceedederror-quota
-    pub(crate) fn quota(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn quota(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         // The quota getter steps are to return this’s quota.
         Ok(QuotaExceededErrorFields::quota_and_requested(this.wrapper()).0)
     }
 
     /// https://webidl.spec.whatwg.org/#dom-quotaexceedederror-requested
-    pub(crate) fn requested(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn requested(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         // The requested getter steps are to return this’s requested.
         Ok(QuotaExceededErrorFields::quota_and_requested(this.wrapper()).1)
     }

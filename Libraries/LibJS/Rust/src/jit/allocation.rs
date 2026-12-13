@@ -38,6 +38,7 @@ use crate::layout::primitive_string::PrimitiveString;
 use crate::layout::realm::Realm;
 use crate::layout::shape::Shape;
 use crate::layout::value::Value;
+use crate::runtime::abstract_operations::MAX_JS_STRING_LENGTH;
 use crate::runtime::array::Array;
 use crate::runtime::completion::Must;
 use crate::runtime::declarative_environment::{DECLARATIVE_ENVIRONMENT_CELL_SIZES, inline_binding_size_class};
@@ -257,7 +258,8 @@ pub(crate) fn build_cached_allocation_info(vm: &Vm) -> CachedAllocationInfo {
         rhs_offset: offset(ROPE_STRING_RHS_OFFSET),
         length_offset: offset(core::mem::offset_of!(PrimitiveString, length_in_utf16_code_units)),
         min_length: ROPE_STRING_MIN_LENGTH,
-        slow_path: jit_function_address!(libjs_jit_create_rope_string),
+        max_length: MAX_JS_STRING_LENGTH,
+        slow_path: jit_function_address!(libjs_jit_concatenate_strings),
     };
 
     let function = FunctionAllocationInfo {
@@ -815,18 +817,17 @@ pub extern "C" fn libjs_jit_allocate_object(vm: &Vm, shape: Gc<Shape>, reserve: 
     Object::create_with_premade_shape_and_reserve(vm, shape, reserve).as_ptr()
 }
 
-/// `PrimitiveString* libjs_jit_create_rope_string(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`: the rope string of
+/// `PrimitiveString* libjs_jit_concatenate_strings(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`: the concatenation of
 /// `lhs` and `rhs`.
 ///
-/// JIT code calls this with its VM and live non-empty strings, whose lengths add up to at least `ROPE_STRING_MIN_LENGTH`
-/// and less than `u32::MAX`.
+/// JIT code calls this with its VM and live non-empty strings, whose lengths add up to at most `MAX_JS_STRING_LENGTH`.
 #[jit_abi]
-pub extern "C" fn libjs_jit_create_rope_string(
+pub extern "C" fn libjs_jit_concatenate_strings(
     vm: &Vm,
     lhs: Gc<PrimitiveString>,
     rhs: Gc<PrimitiveString>,
 ) -> *mut PrimitiveString {
-    PrimitiveString::create_rope(vm, lhs, rhs).as_ptr()
+    PrimitiveString::concatenate_non_empty(vm, lhs, rhs).as_ptr()
 }
 
 /// `Array* libjs_jit_allocate_array(VM*, u32 count)`: an array of the running realm with `count` packed undefined
