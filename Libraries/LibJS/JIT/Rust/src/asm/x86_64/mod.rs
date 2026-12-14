@@ -198,18 +198,18 @@ pub trait BranchGroups<'a>: Sized {
     ///
     /// NB: `emit` runs again after the padding, so it may not bind labels or have other effects.
     fn branch_group(&mut self, emit: impl Fn(&mut Self)) {
-        if self.branch_assembler().in_branch_group {
+        let assembler = self.branch_assembler();
+        if !assembler.pad_branches || assembler.in_branch_group {
             emit(self);
             return;
         }
-        let assembler = self.branch_assembler();
         assembler.in_branch_group = true;
         let checkpoint = assembler.buffer.checkpoint();
         emit(self);
         let assembler = self.branch_assembler();
         let (start, end) = (checkpoint.offset(), assembler.offset());
         let crosses = start / BRANCH_WINDOW != (end - 1) / BRANCH_WINDOW || end.is_multiple_of(BRANCH_WINDOW);
-        if assembler.pad_branches && end > start && end - start < BRANCH_WINDOW && crosses {
+        if end > start && end - start < BRANCH_WINDOW && crosses {
             assembler.buffer.rewind(checkpoint);
             assembler.nops(start.next_multiple_of(BRANCH_WINDOW) - start);
             emit(self);
@@ -377,25 +377,28 @@ impl<'a> Assembler<'a> {
                 } else {
                     0b10
                 };
-                match address.index {
-                    None if base != 4 => {
-                        self.buffer.emit_u8((mode << 6) | reg | base);
-                    }
+                // Emit the displacement with the byte that precedes it, either the ModR/M or the SIB.
+                let modrm = (mode << 6) | reg;
+                let last = match address.index {
+                    None if base != 4 => modrm | base,
                     None => {
                         // [rsp]/[r12] as base need a SIB byte with no index.
-                        self.buffer.emit_u8((mode << 6) | reg | 0b100);
-                        self.buffer.emit_u8(0b00_100_100);
+                        self.buffer.emit_u8(modrm | 0b100);
+                        0b00_100_100
                     }
                     Some((index, scale)) => {
                         assert_ne!(index.0, 4, "rsp cannot be an index register");
-                        self.buffer.emit_u8((mode << 6) | reg | 0b100);
-                        self.buffer.emit_u8((scale.log2() << 6) | ((index.0 & 7) << 3) | base);
+                        self.buffer.emit_u8(modrm | 0b100);
+                        (scale.log2() << 6) | ((index.0 & 7) << 3) | base
                     }
-                }
+                };
                 match mode {
-                    0b01 => self.buffer.emit_u8(displacement as i8 as u8),
-                    0b10 => self.buffer.emit_u32(displacement as u32),
-                    _ => {}
+                    0b01 => self.buffer.emit_bytes(&[last, displacement as u8]),
+                    0b10 => {
+                        let [a, b, c, d] = displacement.to_le_bytes();
+                        self.buffer.emit_bytes(&[last, a, b, c, d]);
+                    }
+                    _ => self.buffer.emit_u8(last),
                 }
             }
         }

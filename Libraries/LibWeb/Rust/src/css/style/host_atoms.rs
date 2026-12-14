@@ -91,6 +91,11 @@ impl HostAtoms {
             + map_bytes(&self.withheld_attribute_names)
     }
 
+    #[cfg(test)]
+    pub(crate) fn language_has_text(&self, language: StyleAtomID) -> bool {
+        self.languages_with_text.contains(&language)
+    }
+
     /// Forgets the atoms the engine reclaimed, whose numbers may name other names from now on.
     pub(crate) fn forget(&mut self, reclaimed: &[ReclaimedStyleAtom]) {
         if reclaimed.is_empty() {
@@ -214,15 +219,13 @@ pub unsafe extern "C" fn document_host_intern_atom(host: &DocumentHost, raw: usi
 
 /// How many times the engine reclaimed atoms the host interned, which tells apart what the host keyed by the atoms
 /// before and after.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_atom_generation(host: &DocumentHost) -> u64 {
+pub(crate) fn atom_generation(host: &DocumentHost) -> u64 {
     host.engine_memo().atoms.borrow().generation
 }
 
 /// Records the language the element `node` resolves to, or none for no element. The first time the host names a
 /// language, the engine is also given its tag: a range is not a name, so `:lang()` compares against the tag itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_set_element_language(host: &DocumentHost, node: u32, language: u32, text: FfiUtf16View) {
+pub(crate) fn set_element_language(host: &DocumentHost, node: u32, language: u32, text: FfiUtf16View) {
     let tag_is_new = language != 0
         && !text.is_empty()
         && host

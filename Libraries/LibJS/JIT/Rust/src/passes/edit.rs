@@ -49,18 +49,13 @@ impl<'w> Replacements<'w> {
     }
 
     /// What a use of `value` uses after the replacements.
-    #[inline(always)]
     pub fn resolve(&self, mut value: NodeId) -> NodeId {
-        if self.map.is_empty() {
-            return value;
-        }
         while let Some(Some(replacement)) = self.map.get(value.index()) {
             value = *replacement;
         }
         value
     }
 
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -91,24 +86,26 @@ pub fn remove_refinements(graph: &mut Graph, work: &Zone) -> bool {
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
     let mut checks = ZoneVec::new_in(work);
+    let mut changed = false;
     for block in &graph.blocks {
         for node in &block.body {
             let data = graph.node(*node);
-            if !data.op.refines_input_0() {
+            let Some(index) = data.op.refined_input() else {
                 continue;
-            }
+            };
             if data.repr.is_some() {
-                replacements.replace(*node, data.inputs[0]);
+                replacements.replace(*node, data.inputs[index]);
+                changed = true;
             }
             match data.op {
                 Op::Refine { .. } => {
                     removed.insert(node.index());
+                    changed = true;
                 }
                 _ => checks.push(*node),
             }
         }
     }
-    let changed = !replacements.is_empty() || !removed.is_empty() || !checks.is_empty();
     if !changed {
         return false;
     }
@@ -146,29 +143,26 @@ pub fn make_wrapping(graph: &mut Graph, node: NodeId) {
 
 /// The constant nodes of a graph by their bits and representation, for
 /// passes that need constants: `get()` and `get_typed()` add those the
-/// graph does not have yet. Populated lazily on first lookup so passes that
-/// never materialize constants avoid scanning all nodes.
+/// graph does not have yet.
 pub struct Constants<'w> {
     nodes: ZoneMap<'w, (u64, Repr), NodeId>,
-    populated: bool,
 }
 
 impl<'w> Constants<'w> {
     /// The constants of `graph`, with their table in `work`.
-    pub fn new(_graph: &Graph, work: &'w Zone) -> Self {
-        Self {
-            nodes: ZoneMap::new_in(work),
-            populated: false,
-        }
-    }
-
-    fn populate(&mut self, graph: &Graph) {
-        self.populated = true;
-        for (index, node) in graph.nodes.iter().enumerate() {
-            if let (Op::Constant(bits), Some(repr)) = (&node.op, node.repr) {
-                self.nodes.insert((*bits, repr), NodeId::from_index(index));
-            }
-        }
+    pub fn new(graph: &Graph, work: &'w Zone) -> Self {
+        let nodes = ZoneMap::from_iter_in(
+            graph
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, node)| match (&node.op, node.repr) {
+                    (Op::Constant(bits), Some(repr)) => Some(((*bits, repr), NodeId::from_index(index))),
+                    _ => None,
+                }),
+            work,
+        );
+        Self { nodes }
     }
 
     /// The tagged constant node with `bits`.
@@ -178,9 +172,6 @@ impl<'w> Constants<'w> {
 
     /// The constant node with `bits` in representation `repr`.
     pub fn get_typed(&mut self, graph: &mut Graph, bits: u64, repr: Repr) -> NodeId {
-        if !self.populated {
-            self.populate(graph);
-        }
         *self
             .nodes
             .entry((bits, repr))
@@ -188,36 +179,33 @@ impl<'w> Constants<'w> {
     }
 }
 
-/// Whether an entry reaches each block over the edges the control nodes
-/// have.
-fn reachable_blocks<'w>(graph: &Graph, work: &'w Zone) -> ZoneVec<'w, bool> {
-    let block_count = graph.blocks.len();
-    let mut reachable = ZoneVec::from_elem_in(false, block_count, work);
-    // NB: A loop header that only its back edges would reach has no
-    //     predecessors if none of them was built, but is no entry.
-    let mut pending = ZoneVec::with_capacity_in(block_count, work);
-    pending.extend(graph.entries().map(BlockId::index));
-    while let Some(block) = pending.pop() {
-        if core::mem::replace(&mut reachable[block], true) {
-            continue;
+/// The number of incoming edges of each block reachable from an entry.
+/// An entry may have none, so only unreached blocks have no count.
+fn incoming_edges<'w>(graph: &Graph, work: &'w Zone) -> &'w [Option<usize>] {
+    let incoming = work.alloc_slice_fill(graph.blocks.len(), None);
+    let mut pending = ZoneVec::new_in(work);
+    for entry in graph.entries() {
+        if incoming[entry.index()].replace(0).is_none() {
+            pending.push(entry);
         }
-        graph
-            .control(BlockId::from_index(block))
-            .op
-            .for_each_successor(|successor| {
-                let index = successor.index();
-                if !reachable[index] {
-                    pending.push(index);
-                }
-            });
     }
-    reachable
+    while let Some(block) = pending.pop() {
+        graph.control(block).op.for_each_successor(|successor| {
+            let count = incoming[successor.index()].get_or_insert_with(|| {
+                pending.push(successor);
+                0
+            });
+            *count += 1;
+        });
+    }
+    incoming
 }
 
 /// Drops the blocks no entry reaches, if there are any.
 pub fn remove_unreachable_blocks(graph: &mut Graph, work: &Zone) {
-    if reachable_blocks(graph, work).iter().any(|reachable| !reachable) {
-        clean_up_control_flow(graph, work);
+    let incoming = incoming_edges(graph, work);
+    if incoming.iter().any(Option::is_none) {
+        remove_edges_and_blocks(graph, incoming, work);
     }
 }
 
@@ -225,60 +213,46 @@ pub fn remove_unreachable_blocks(graph: &mut Graph, work: &Zone) {
 /// passes changed them to branch to fewer blocks, then drops the blocks no
 /// entry reaches anymore and the phis left with a single distinct input.
 pub fn clean_up_control_flow(graph: &mut Graph, work: &Zone) {
-    let block_count = graph.blocks.len();
-    let reachable = reachable_blocks(graph, work);
+    remove_edges_and_blocks(graph, incoming_edges(graph, work), work);
+}
 
-    // Keep the predecessor entries (and their phi inputs) of reachable
-    // blocks that still branch here, as many times as they do.
+fn remove_edges_and_blocks(graph: &mut Graph, incoming: &[Option<usize>], work: &Zone) {
+    let block_count = graph.blocks.len();
+    let remaining_edges = work.alloc_slice_fill(block_count, (None, 0usize));
     let mut keep = ZoneVec::new_in(work);
-    for block in 0..block_count {
-        if !reachable[block] {
+    for (block, count) in incoming.iter().enumerate() {
+        let Some(count) = count else {
             continue;
-        }
-        let block_id = BlockId::from_index(block);
-        let predecessors = &graph.blocks[block].predecessors;
-        if predecessors.is_empty() {
-            continue;
-        }
-        // Fast check when all predecessors are distinct (the common case): avoid allocating per-block edge copies.
-        let has_duplicates = match predecessors.as_slice() {
-            [_] => false,
-            [a, b] => a == b,
-            slice => slice.iter().enumerate().any(|(i, pred)| slice[..i].contains(pred)),
         };
-        if !has_duplicates {
-            let mut all_kept = true;
-            for &predecessor in predecessors {
-                if !reachable[predecessor.index()] || !graph.control(predecessor).op.has_successor(block_id) {
-                    all_kept = false;
-                    break;
-                }
-            }
-            if all_kept {
-                continue;
-            }
-            keep.clear();
-            keep.extend(predecessors.iter().map(|&predecessor| {
-                reachable[predecessor.index()] && graph.control(predecessor).op.has_successor(block_id)
-            }));
-        } else {
-            keep.clear();
-            for (index, &predecessor) in predecessors.iter().enumerate() {
-                if !reachable[predecessor.index()] {
-                    keep.push(false);
-                    continue;
-                }
-                let seen_before = predecessors[..index]
-                    .iter()
-                    .filter(|&prev| *prev == predecessor)
-                    .count();
-                let available = graph.control(predecessor).op.count_successor(block_id);
-                keep.push(seen_before < available);
-            }
-            if keep.iter().all(|keep| *keep) {
-                continue;
-            }
+        // Edges can only disappear. If the count hasn't changed, neither
+        // the predecessors nor any of the phi inputs need filtering.
+        let predecessors = &graph.blocks[block].predecessors;
+        if *count == predecessors.len() {
+            continue;
         }
+        keep.clear();
+        keep.extend(predecessors.iter().map(|predecessor| {
+            if incoming[predecessor.index()].is_none() {
+                return false;
+            }
+            // Keep the first n occurrences of a predecessor that still
+            // has n edges here, along with the corresponding phi inputs.
+            let (target, remaining) = &mut remaining_edges[predecessor.index()];
+            if *target != Some(BlockId::from_index(block)) {
+                *target = Some(BlockId::from_index(block));
+                *remaining = graph
+                    .successors(*predecessor)
+                    .iter()
+                    .filter(|to| to.index() == block)
+                    .count();
+            }
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            true
+        }));
+        debug_assert_eq!(keep.iter().filter(|keep| **keep).count(), *count);
         let mut index = 0;
         graph.blocks[block].predecessors.retain(|_| {
             let retained = keep[index];
@@ -295,14 +269,8 @@ pub fn clean_up_control_flow(graph: &mut Graph, work: &Zone) {
         }
     }
 
-    let order = ZoneVec::from_iter_in(
-        (0..block_count)
-            .filter(|block| reachable[*block])
-            .map(BlockId::from_index),
-        work,
-    );
-    if order.len() != block_count {
-        graph.reorder_blocks(&order, work);
+    if incoming.iter().any(Option::is_none) {
+        graph.retain_blocks(|block| incoming[block.index()].is_some(), work);
     }
     remove_trivial_phis(graph, work);
 }
@@ -456,23 +424,13 @@ pub fn move_cold_blocks_last(graph: &mut Graph, work: &Zone) {
 /// Replaces phis whose inputs are all one value (or the phi itself) by
 /// that value, until none is left.
 pub fn remove_trivial_phis(graph: &mut Graph, work: &Zone) {
-    let mut phi_blocks = ZoneVec::new_in(work);
-    for (index, block) in graph.blocks.iter().enumerate() {
-        if !block.phis.is_empty() {
-            phi_blocks.push(index);
-        }
-    }
-    if phi_blocks.is_empty() {
-        return;
-    }
     // NB: Nothing adds nodes here.
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
     loop {
         replacements.clear();
         removed.clear();
-        for &block_index in &phi_blocks {
-            let block = &graph.blocks[block_index];
+        for block in &graph.blocks {
             for phi in &block.phis {
                 let mut distinct = graph.nodes[phi.index()]
                     .inputs
@@ -492,14 +450,7 @@ pub fn remove_trivial_phis(graph: &mut Graph, work: &Zone) {
             return;
         }
         replacements.apply(graph);
-        phi_blocks.retain(|&block_index| {
-            let phis = &mut graph.blocks[block_index].phis;
-            phis.retain(|phi| !removed.contains(phi.index()));
-            !phis.is_empty()
-        });
-        if phi_blocks.is_empty() {
-            return;
-        }
+        remove_nodes(graph, &removed);
     }
 }
 

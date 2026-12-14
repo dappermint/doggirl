@@ -17,6 +17,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 
+use crate::css::style::language_inputs;
 use crate::dom::character_data;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
@@ -82,6 +83,9 @@ pub const INPUT_INDETERMINATE: u16 = 1 << 5;
 /// Whether the API value of a textarea element differs from its raw value, which it does where the raw value holds a
 /// CR.
 pub const TEXT_AREA_API_VALUE_DIFFERS: u16 = 1 << 6;
+/// Whether the picker of an input element that supports one is open, which C++ sets as it opens and closes it. Only an
+/// input element has it, so it shares its bit with TEXT_AREA_API_VALUE_DIFFERS.
+pub const INPUT_PICKER_IS_OPEN: u16 = 1 << 6;
 /// Whether the element keeps an inline coordinate for moves of the selection end to other lines.
 pub const TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE: u16 = 1 << 7;
 /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
@@ -342,13 +346,7 @@ pub(crate) fn relevant_value_was_changed(main_thread: &mut MainThread<'_>, text_
         .and_then(|element| attribute_in_no_namespace(element, "dir"))
         .is_some_and(|dir| equals_ignoring_case(dir.units(), "auto"));
     if has_auto_dir {
-        hooks::text_control_step(
-            main_thread,
-            text_control,
-            TextControlStep::InvalidateStyleAfterDirectionalityChange,
-            false,
-            SelectionSource::ValueChange,
-        );
+        language_inputs::invalidate_style_after_directionality_change(main_thread, text_control);
     }
 
     let core = text_control_core(&text_control);

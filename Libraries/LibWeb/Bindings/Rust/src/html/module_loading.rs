@@ -5,8 +5,7 @@
  */
 
 //! HostLoadImportedModule, https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule, which the VM
-//! of every agent calls. Resolving a module specifier and fetching the module script stay in LibWeb's C++ code, which
-//! runs onSingleFetchComplete here once the fetch completes.
+//! of every agent calls, and fetching the descendants of and linking a module script, which calls it through LibJS.
 
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -16,69 +15,32 @@ use ak::Utf16String;
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ForeignCellSlot, Gc, ImportedModulePayload,
     ImportedModuleReferrer, Module, ModuleRequest, Object, OwnedExecutionContext, Realm, ScriptOrModule, Throw,
-    ThrowCompletionOr, Trace, Value, Vm, finish_loading_imported_module,
+    ThrowCompletionOr, Trace, Utf16View, Value, Vm, finish_loading_imported_module, utf16_formatted,
 };
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, current_settings_object};
 use crate::bindings::interface::with_temporary_execution_context;
 use crate::bindings::promise::{ReactionSteps, react_to_promise};
-use crate::bindings::realm_data::{realm_data, wrapper_world_if_set_up};
+use crate::bindings::realm_data::wrapper_world_if_set_up;
 use crate::bindings::world::BrandedCallContext;
+use crate::fetch::infrastructure::http::requests::Destination;
 use crate::html::environments::{
-    clean_up_after_running_a_callback, prepare_to_run_a_callback, realm_execution_context,
+    clean_up_after_running_a_callback, module_type_allowed, prepare_to_run_a_callback, realm_execution_context,
 };
+use crate::html::fetch_client::FetchClient;
+use crate::html::fetching::{
+    OnFetchScriptComplete, base_url_of_script, fetch_a_single_imported_module_script,
+    get_the_descendant_script_fetch_options, resolve_a_module_specifier, settings_object_of_script,
+};
+use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::html::scripts::javascript_state_of;
 
 unsafe extern "C" {
     /// Whether the global object of the settings object implements WorkletGlobalScope or ServiceWorkerGlobalScope.
     fn web_html_global_object_is_worklet_or_service_worker_global_scope(settings_object: *mut c_void) -> bool;
-
-    /// The settings object of the HTML::Script.
-    pub(crate) fn web_html_script_settings_object(script: *mut c_void) -> *mut c_void;
-
-    /// Sets the [[ErrorToRethrow]] of the HTML::FetchContext to the error if it is null.
-
-    /// Steps 7.2 to 7.5 of HostLoadImportedModule, given the HTML::Script (or null), the settings object, the realm of
-    /// a wrapper world other than the main one that the load is for (or null), and the [[Specifier]] of the module
-    /// request, an AK::Utf16FlyString, and its module type, an AK::Utf16String, which the caller lends. Returns 1 if
-    /// resolving the module specifier throws and 2 if the module type is not allowed, writing the message of the
-    /// TypeError to throw as an AK::Utf16String that the caller owns, and 0 otherwise.
-    fn web_html_validate_module_request(
-        referencing_script: *mut c_void,
-        settings_object: *mut c_void,
-        world_realm: *mut c_void,
-        specifier: usize,
-        module_type: usize,
-        error_message: *mut usize,
-    ) -> u8;
-
-    /// Steps 8 and 10 to 16 of HostLoadImportedModule, given the HTML::Script (or null), the settings object, the realm
-    /// of a wrapper world other than the main one that the module script is of (or null), the HTML::FetchContext (or
-    /// null), the [[Specifier]] of the module request and its module type, as for web_html_validate_module_request(),
-    /// and the cell that onSingleFetchComplete is given. Returns false, writing the message of the TypeError to throw
-    /// as an AK::Utf16String that the caller owns, if resolving the module specifier throws. Otherwise, the fetch runs
-    /// web_html_finish_loading_imported_module() once it completes.
-    #[allow(clippy::too_many_arguments, reason = "the inputs of the fetch pass one by one")]
-    fn web_html_fetch_imported_module(
-        referencing_script: *mut c_void,
-        settings_object: *mut c_void,
-        world_realm: *mut c_void,
-        load_state: *mut c_void,
-        specifier: usize,
-        module_type: usize,
-        load: *mut c_void,
-        error_message: *mut usize,
-    ) -> bool;
-
-    /// Runs the steps, an HTML::OnFetchScriptComplete, given the HTML::Script, or null.
-    fn web_html_run_on_fetch_script_complete(on_complete: *mut c_void, script: *mut c_void);
 }
-
-/// What web_html_validate_module_request() finds of a module request.
-const MODULE_REQUEST_VALID: u8 = 0;
-const MODULE_REQUEST_RESOLUTION_THREW: u8 = 1;
 
 /// The TypeError that resolving a module specifier threw, with the message.
 fn resolution_error(vm: &Vm, world_realm: Option<Gc<Realm>>, message: Utf16String) -> Value {
@@ -129,11 +91,18 @@ fn world_realm_of_module_load(
 }
 
 /// The state that fetching the descendants of a module script loads its requested modules with, which
-/// HostLoadImportedModule is given as loadState: its [[ErrorToRethrow]], and the HTML::FetchContext that holds the rest.
+/// HostLoadImportedModule is given as loadState.
 #[derive(Trace)]
 struct LoadState {
+    /// [[ErrorToRethrow]]
     error_to_rethrow: Cell<Value>,
-    fetch_context: CppCell,
+    /// [[Destination]]
+    #[gc(untraced)]
+    destination: Destination,
+    /// [[PerformFetch]]
+    perform_fetch: Option<CppCell>,
+    /// [[FetchClient]]
+    fetch_client: FetchClient,
 }
 
 static LOAD_STATE_CLASS: EmbedderClass<LoadState> = EmbedderClass::new("HTMLModuleLoadState");
@@ -154,7 +123,7 @@ unsafe fn load_state_from_host_defined(load_state: NonNull<c_void>) -> Gc<Embedd
 
 /// What onSingleFetchComplete is given besides the module script.
 #[derive(Trace)]
-struct ImportedModuleLoad {
+pub(crate) struct ImportedModuleLoad {
     referrer: ImportedModuleReferrer,
     settings_object: CppEnvironmentSettingsObject,
     /// The realm of a wrapper world other than the main one that the module script is of, if the referrer is of one.
@@ -242,8 +211,11 @@ pub(crate) fn host_load_imported_module(
 
     // 3. Let referencingScript be null.
     // 4. Let originalFetchOptions be the default script fetch options.
+    let mut original_fetch_options = ScriptFetchOptions::default();
+
     // 5. Let fetchReferrer be "client".
-    // NB: LibWeb reads originalFetchOptions and fetchReferrer from referencingScript when it fetches, in steps 10 and 16.
+    let mut fetch_referrer = None;
+
     // 6. If referrer is a Script Record or a Cyclic Module Record, then:
     //    1. Set referencingScript to referrer.[[HostDefined]].
     // NB: A record that LibWeb creates has its script as [[HostDefined]]. One that it does not, such as a script that
@@ -267,16 +239,17 @@ pub(crate) fn host_load_imported_module(
         referrer = ImportedModuleReferrer::Realm(world_realm.unwrap_or_else(|| settings_object.realm()));
         referencing_script = None;
     }
-    let referencing_script_pointer = referencing_script.map_or(core::ptr::null_mut(), NonNull::as_ptr);
     if let Some(referencing_script) = referencing_script {
         // 2. Set settingsObject to referencingScript's settings object.
-        // SAFETY: The [[HostDefined]] of a record that LibWeb creates is its live HTML::Script, which keeps its live
-        //         settings object.
-        settings_object = unsafe {
-            CppEnvironmentSettingsObject::from_raw(web_html_script_settings_object(referencing_script.as_ptr()))
-        };
+        settings_object = settings_object_of_script(referencing_script);
+
+        // 3. Set fetchReferrer to referencingScript's base URL.
+        fetch_referrer =
+            Some(base_url_of_script(referencing_script).expect("a script that imports modules has a base URL"));
+
+        // 4. Set originalFetchOptions to referencingScript's fetch options.
+        original_fetch_options = javascript_state_of(referencing_script).fetch_options();
     }
-    let world_realm_pointer = world_realm.map_or(core::ptr::null_mut(), |realm| realm.as_ptr().cast());
     let realm = world_realm.unwrap_or_else(|| settings_object.realm());
 
     // 7. If referrer is a Cyclic Module Record and moduleRequest is equal to the first element of
@@ -311,41 +284,43 @@ pub(crate) fn host_load_imported_module(
         // 2. Resolve a module specifier given referencingScript and moduleRequest.[[Specifier]], catching any
         //    exceptions. If they throw an exception, let resolutionError be the thrown exception.
         // 3. If the previous step threw an exception, then:
-        //    1. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set
-        //       loadState.[[ErrorToRethrow]] to resolutionError.
-        //    2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(resolutionError)).
-        //    3. Return.
+        if let Err(message) = resolve_a_module_specifier(
+            vm,
+            referencing_script,
+            Utf16View::of_fly_string(&module_request.module_specifier),
+            world_realm,
+        ) {
+            let resolution_error = resolution_error(vm, world_realm, message);
+
+            // 1. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set
+            //    loadState.[[ErrorToRethrow]] to resolutionError.
+            set_error_to_rethrow_if_null(load_state, resolution_error);
+
+            // 2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload,
+            //    ThrowCompletion(resolutionError)).
+            finish_loading_imported_module(vm, referrer, module_request, payload, Err(Throw::new(resolution_error)));
+
+            // 3. Return.
+            return;
+        }
+
         // 4. Let moduleType be the result of running the module type from module request steps given moduleRequest.
-        // 5. If the result of running the module type allowed steps given moduleType and settingsObject is false, then:
-        //    1. Let error be a new TypeError exception.
-        //    2. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set
-        //       loadState.[[ErrorToRethrow]] to error.
-        //    3. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(error)).
-        //    4. Return
         let module_type = module_type_from_module_request(module_request);
-        let mut error_message = 0;
-        // SAFETY: The script and the settings object are live, the module request and the module type lend their
-        //         strings for the call, and the out parameter outlives it.
-        let validity = unsafe {
-            web_html_validate_module_request(
-                referencing_script_pointer,
-                settings_object.as_ptr(),
-                world_realm_pointer,
-                module_request.module_specifier.raw_identity(),
-                module_type.raw_identity(),
-                &raw mut error_message,
-            )
-        };
-        if validity != MODULE_REQUEST_VALID {
-            // SAFETY: LibWeb writes a string that it gives up.
-            let error_message = unsafe { Utf16String::from_raw_owned(error_message) };
-            let error = if validity == MODULE_REQUEST_RESOLUTION_THREW {
-                resolution_error(vm, world_realm, error_message)
-            } else {
-                Value::from_object(ErrorKind::TypeError.create(vm, realm, error_message).upcast::<Object>())
-            };
+
+        // 5. If the result of running the module type allowed steps given moduleType and settingsObject is false, then:
+        if !module_type_allowed(&module_type, settings_object.realm()) {
+            // 1. Let error be a new TypeError exception.
+            let message = utf16_formatted("Module type '{}' is not supported", &[&module_type]);
+            let error = Value::from_object(ErrorKind::TypeError.create(vm, realm, message).upcast::<Object>());
+
+            // 2. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set
+            //    loadState.[[ErrorToRethrow]] to error.
             set_error_to_rethrow_if_null(load_state, error);
+
+            // 3. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(error)).
             finish_loading_imported_module(vm, referrer, module_request, payload, Err(Throw::new(error)));
+
+            // 4. Return
             return;
         }
 
@@ -356,16 +331,63 @@ pub(crate) fn host_load_imported_module(
         //       in both cases, a syntactic issue makes it impossible to ever contemplate linking the module later.
     }
 
-    // NB: Fetching a single imported module script asserts this, as HostGetSupportedImportAttributes only asks for "type"
-    //     attributes.
-    assert!(
-        module_request
-            .attributes
-            .iter()
-            .all(|attribute| attribute.key == "type"),
-        "a module request that is fetched only has \"type\" attributes"
-    );
+    // 8. Let url be the result of resolving a module specifier given referencingScript and moduleRequest.[[Specifier]],
+    //    catching any exceptions. If they throw an exception, let resolutionError be the thrown exception.
+    let url = match resolve_a_module_specifier(
+        vm,
+        referencing_script,
+        Utf16View::of_fly_string(&module_request.module_specifier),
+        world_realm,
+    ) {
+        Ok(url) => url,
+        // 9. If the previous step threw an exception, then:
+        Err(message) => {
+            let resolution_error = resolution_error(vm, world_realm, message);
 
+            // 1. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set
+            //    loadState.[[ErrorToRethrow]] to resolutionError.
+            set_error_to_rethrow_if_null(load_state, resolution_error);
+
+            // 2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload,
+            //    ThrowCompletion(resolutionError)).
+            with_temporary_execution_context(realm, || {
+                finish_loading_imported_module(
+                    vm,
+                    referrer,
+                    module_request,
+                    payload,
+                    Err(Throw::new(resolution_error)),
+                );
+            });
+
+            // 3. Return.
+            return;
+        }
+    };
+
+    // 10. Let fetchOptions be the result of getting the descendant script fetch options given originalFetchOptions,
+    //     url, and settingsObject.
+    let fetch_options =
+        get_the_descendant_script_fetch_options(vm, &original_fetch_options, &url, &settings_object, world_realm);
+
+    // 11. Let destination be "script".
+    let mut destination = Destination::Script;
+
+    // 12. Let fetchClient be settingsObject.
+    let mut fetch_client = FetchClient::SettingsObject(settings_object.clone());
+
+    // 15. If loadState is not undefined, then:
+    if let Some(load_state) = load_state {
+        // 1. Set destination to loadState.[[Destination]].
+        destination = load_state.destination;
+
+        // 2. Set fetchClient to loadState.[[FetchClient]].
+        fetch_client = load_state.fetch_client.clone();
+    }
+
+    // 16. Fetch a single imported module script given url, fetchClient, destination, fetchOptions, settingsObject,
+    //     fetchReferrer, moduleRequest, and onSingleFetchComplete as defined below. If loadState is not undefined and
+    //     loadState.[[PerformFetch]] is not null, pass loadState.[[PerformFetch]] along as well.
     let load = IMPORTED_MODULE_LOAD_CLASS.allocate(vm, |_| ImportedModuleLoad {
         referrer,
         settings_object: settings_object.clone(),
@@ -374,97 +396,26 @@ pub(crate) fn host_load_imported_module(
         module_request: module_request.clone(),
         payload,
     });
-
-    // 8. Let url be the result of resolving a module specifier given referencingScript and moduleRequest.[[Specifier]],
-    //    catching any exceptions. If they throw an exception, let resolutionError be the thrown exception.
-    // 10. Let fetchOptions be the result of getting the descendant script fetch options given originalFetchOptions,
-    //     url, and settingsObject.
-    // 11. Let destination be "script".
-    // 12. Let fetchClient be settingsObject.
-    // 15. If loadState is not undefined, then:
-    //     1. Set destination to loadState.[[Destination]].
-    //     2. Set fetchClient to loadState.[[FetchClient]].
-    // 16. Fetch a single imported module script given url, fetchClient, destination, fetchOptions, settingsObject,
-    //     fetchReferrer, moduleRequest, and onSingleFetchComplete as defined below. If loadState is not undefined and
-    //     loadState.[[PerformFetch]] is not null, pass loadState.[[PerformFetch]] along as well.
-    // NB: The steps of fetching a single imported module script that run the module type from module request steps
-    //     given moduleRequest are given the result.
-    let module_type = module_type_from_module_request(module_request);
-    let mut error_message = 0;
-    // SAFETY: The script, the settings object, the load state and the cell are live, the module request and the module
-    //         type lend their strings for the call, and the out parameter outlives it.
-    let fetching = unsafe {
-        web_html_fetch_imported_module(
-            referencing_script_pointer,
-            settings_object.as_ptr(),
-            world_realm_pointer,
-            load_state.map_or(core::ptr::null_mut(), |load_state| load_state.fetch_context.as_ptr()),
-            module_request.module_specifier.raw_identity(),
-            module_type.raw_identity(),
-            load.as_ptr().cast(),
-            &raw mut error_message,
-        )
-    };
-
-    // 9. If the previous step threw an exception, then:
-    if !fetching {
-        // SAFETY: LibWeb writes a string that it gives up.
-        let error_message = unsafe { Utf16String::from_raw_owned(error_message) };
-        let resolution_error = resolution_error(vm, world_realm, error_message);
-
-        // 1. If loadState is not undefined and loadState.[[ErrorToRethrow]] is null, set loadState.[[ErrorToRethrow]]
-        //    to resolutionError.
-        set_error_to_rethrow_if_null(load_state, resolution_error);
-
-        // 2. Perform FinishLoadingImportedModule(referrer, moduleRequest, payload, ThrowCompletion(resolutionError)).
-        with_temporary_execution_context(realm, || {
-            finish_loading_imported_module(vm, referrer, module_request, payload, Err(Throw::new(resolution_error)));
-        });
-
-        // 3. Return.
-    }
-}
-
-/// The HTML::ModuleMap of the realm, a realm of a wrapper world other than the main one, or null if it has none yet.
-///
-/// # Safety
-///
-/// `world_realm` must be a live realm of LibWeb.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_module_map_of_world_realm(world_realm: NonNull<c_void>) -> *mut c_void {
-    // SAFETY: The caller passes a live realm.
-    let realm = unsafe { Gc::<Realm>::from_non_null(world_realm.cast()) };
-    realm_data(Vm::of_this_thread(), realm)
-        .module_map
-        .borrow()
-        .as_ref()
-        .map_or(core::ptr::null_mut(), CppCell::as_ptr)
-}
-
-/// Sets the HTML::ModuleMap of the realm, a realm of a wrapper world other than the main one, which keeps it alive.
-///
-/// # Safety
-///
-/// `world_realm` must be a live realm of LibWeb, and `module_map` a live HTML::ModuleMap.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_html_set_module_map_of_world_realm(
-    world_realm: NonNull<c_void>,
-    module_map: NonNull<c_void>,
-) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live realm and a live module map.
-    let (realm, module_map) = unsafe {
-        (
-            Gc::<Realm>::from_non_null(world_realm.cast()),
-            CppCell::from_raw(module_map.as_ptr()),
-        )
-    };
-    *realm_data(vm, realm).module_map.borrow_mut(vm) = Some(module_map);
+    fetch_a_single_imported_module_script(
+        vm,
+        url,
+        &fetch_client,
+        destination,
+        fetch_options,
+        &settings_object,
+        fetch_referrer.as_ref(),
+        module_request,
+        load_state
+            .and_then(|load_state| load_state.perform_fetch.clone())
+            .as_ref(),
+        OnFetchScriptComplete::FinishLoadingImportedModule(load),
+        world_realm,
+    );
 }
 
 /// onSingleFetchComplete of HostLoadImportedModule given moduleScript.
 /// https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-fn on_single_fetch_complete(vm: &Vm, load: &ImportedModuleLoad, module_script: Option<NonNull<c_void>>) {
+pub(crate) fn on_single_fetch_complete(vm: &Vm, load: &ImportedModuleLoad, module_script: Option<NonNull<c_void>>) {
     let realm = load.world_realm.unwrap_or_else(|| load.settings_object.realm());
     let mut module = None;
 
@@ -521,23 +472,13 @@ fn on_single_fetch_complete(vm: &Vm, load: &ImportedModuleLoad, module_script: O
     vm.pop_execution_context();
 }
 
-/// Runs onSingleFetchComplete of HostLoadImportedModule given the HTML::Script, a module script, or null, for the
-/// fetch that web_html_fetch_imported_module() started with the cell.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_finish_loading_imported_module(load: NonNull<c_void>, module_script: *mut c_void) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: LibWeb passes the cell that host_load_imported_module() made, which the fetch kept alive.
-    let load = unsafe { Gc::from_non_null(load.cast::<EmbedderCell<ImportedModuleLoad>>()) };
-    on_single_fetch_complete(vm, &load, NonNull::new(module_script));
-}
-
 /// What the reactions to the promise of loading the descendants of a module script are given.
 #[derive(Trace)]
 struct ModuleScriptGraphLoad {
     module_script: CppCell,
     record: Gc<Module>,
     state: Gc<EmbedderCell<LoadState>>,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 }
 
 static MODULE_SCRIPT_GRAPH_LOAD_CLASS: EmbedderClass<ModuleScriptGraphLoad> =
@@ -548,18 +489,7 @@ impl EmbedderValue for ModuleScriptGraphLoad {
 }
 
 fn set_error_to_rethrow(module_script: &CppCell, error: Value) {
-    let module_script = NonNull::new(module_script.as_ptr()).expect("the module script is live");
-    javascript_state_of(module_script).set_error_to_rethrow(error);
-}
-
-fn run_on_complete(on_complete: &CppCell, module_script: Option<&CppCell>) {
-    // SAFETY: The steps and the module script are live.
-    unsafe {
-        web_html_run_on_fetch_script_complete(
-            on_complete.as_ptr(),
-            module_script.map_or(core::ptr::null_mut(), CppCell::as_ptr),
-        );
-    }
+    javascript_state_of(module_script.non_null()).set_error_to_rethrow(error);
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
@@ -576,14 +506,14 @@ fn on_loading_fulfilled(
     }
 
     //     2. Run onComplete given moduleScript.
-    run_on_complete(&load.on_complete, Some(&load.module_script));
+    load.on_complete.run(cx.vm(), Some(&load.module_script));
 
     Ok(Value::UNDEFINED)
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
 fn on_loading_rejected(
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     load: Gc<EmbedderCell<ModuleScriptGraphLoad>>,
     _: Value,
 ) -> WebIdlResult<Value> {
@@ -594,39 +524,27 @@ fn on_loading_rejected(
     //        and run onComplete given moduleScript.
     if !error_to_rethrow.is_null() {
         set_error_to_rethrow(&load.module_script, error_to_rethrow);
-        run_on_complete(&load.on_complete, Some(&load.module_script));
+        load.on_complete.run(cx.vm(), Some(&load.module_script));
     }
     //     2. Otherwise, run onComplete given null.
     else {
-        run_on_complete(&load.on_complete, None);
+        load.on_complete.run(cx.vm(), None);
     }
 
     Ok(Value::UNDEFINED)
 }
 
-/// Fetches the descendants of and links the HTML::ModuleScript that C++ lends, given the HTML::FetchContext that holds
-/// the [[Destination]], the [[PerformFetch]] and the [[FetchClient]] of the state, the settings object that the steps
-/// run as a callback of, and the steps to run on completion:
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_fetch_descendants_of_and_link_a_module_script(
-    module_script: NonNull<c_void>,
-    fetch_context: NonNull<c_void>,
-    callback_settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    on_complete: NonNull<c_void>,
+pub(crate) fn fetch_the_descendants_of_and_link_a_module_script(
+    vm: &Vm,
+    module_script: &CppCell,
+    fetch_client: &FetchClient,
+    destination: Destination,
+    perform_fetch: Option<&CppCell>,
+    on_complete: OnFetchScriptComplete,
 ) {
-    let vm = Vm::of_this_thread();
-    // SAFETY: C++ lends a live module script and steps.
-    let (module_script, on_complete) = unsafe {
-        (
-            CppCell::from_raw(module_script.as_ptr()),
-            CppCell::from_raw(on_complete.as_ptr()),
-        )
-    };
-
     // 1. Let record be moduleScript's record.
-    let module_script_state =
-        javascript_state_of(NonNull::new(module_script.as_ptr()).expect("the module script is live"));
+    let module_script_state = javascript_state_of(module_script.non_null());
     let record = module_script_state.module_record();
 
     // 2. If record is null, then:
@@ -635,7 +553,7 @@ pub extern "C" fn web_html_fetch_descendants_of_and_link_a_module_script(
         module_script_state.set_error_to_rethrow(module_script_state.parse_error());
 
         // 2. Run onComplete given moduleScript.
-        run_on_complete(&on_complete, Some(&module_script));
+        on_complete.run(vm, Some(module_script));
 
         // 3. Return.
         return;
@@ -644,12 +562,19 @@ pub extern "C" fn web_html_fetch_descendants_of_and_link_a_module_script(
     // 3. Let state be Record { [[ErrorToRethrow]]: null, [[Destination]]: destination, [[PerformFetch]]: null,
     //    [[FetchClient]]: fetchClient }.
     // 4. If performFetch was given, set state.[[PerformFetch]] to performFetch.
-    // NB: LibWeb's C++ code set the other fields in the fetch context.
     let state = LOAD_STATE_CLASS.allocate(vm, |_| LoadState {
         error_to_rethrow: Cell::new(Value::NULL),
-        // SAFETY: C++ lends a live fetch context.
-        fetch_context: unsafe { CppCell::from_raw(fetch_context.as_ptr()) },
+        destination,
+        perform_fetch: perform_fetch.cloned(),
+        fetch_client: fetch_client.clone(),
     });
+
+    // AD-HOC: A fetch client another process hosts has no realm here, so the callback runs in the module script's
+    //         settings object.
+    let callback_settings = match fetch_client {
+        FetchClient::SettingsObject(settings_object) => settings_object.clone(),
+        FetchClient::Remote(_) => settings_object_of_script(module_script.non_null()),
+    };
 
     // FIXME: These should most likely be steps in the spec.
     // NB: For reasons beyond my understanding, we cannot use a temporary execution context here. Performing a
@@ -657,7 +582,6 @@ pub extern "C" fn web_html_fetch_descendants_of_and_link_a_module_script(
     //     properly. The end of the HTML parser would be run before an HTMLScriptElement's prepare the script element
     //     had a chance to set up the callback to mark it as ready properly, resulting in the event loop hanging
     //     forever awaiting for the script to be ready for parser execution.
-    let callback_settings = CppEnvironmentSettingsObject::from_lent(callback_settings);
     vm.push_execution_context(realm_execution_context(&callback_settings));
     prepare_to_run_a_callback(vm, &callback_settings);
 
@@ -668,7 +592,7 @@ pub extern "C" fn web_html_fetch_descendants_of_and_link_a_module_script(
     let loading_promise = record.load_requested_modules(vm, host_defined);
 
     let load = MODULE_SCRIPT_GRAPH_LOAD_CLASS.allocate(vm, |_| ModuleScriptGraphLoad {
-        module_script,
+        module_script: module_script.clone(),
         record,
         state,
         on_complete,

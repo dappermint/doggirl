@@ -1312,8 +1312,25 @@ RefPtr<WebContentPage> CanonicalTraversable::page_hosting(CanonicalNavigable con
     return {};
 }
 
+bool CanonicalTraversable::is_checking_if_unloading_is_canceled() const
+{
+    if (!m_pending_beforeunload_checks.is_empty())
+        return true;
+    // NB: A navigation runs the part of its population page after the Hub's part is over.
+    return for_each_in_inclusive_subtree([](CanonicalNavigable const& navigable) {
+        auto navigation_id = navigable.ongoing_navigation_id();
+        auto navigation = navigation_id.has_value() ? navigable.navigation_with_id(*navigation_id) : nullptr;
+        if (navigation && navigation->state.has<CanonicalNavigation::CheckingIfUnloadingIsCanceled>())
+            return IterationDecision::Break;
+        return IterationDecision::Continue;
+    }) == IterationDecision::Break;
+}
+
 void CanonicalTraversable::did_lose_page(WebContentPage& page, WebContentProcessLost process_lost)
 {
+    // NB: A dialog goes away with the page that opened it.
+    if (m_dialog_page == &page)
+        m_dialog_page = nullptr;
     if (auto view = this->view(); view.has_value())
         view->did_lose_page({}, page, process_lost);
 }
@@ -2483,10 +2500,16 @@ void CanonicalTraversable::finalize_a_same_document_navigation(HistoryOperation&
     auto previous_url = target_navigable->active_document_url();
     target_navigable->set_active_session_history_entry(target_entry);
     target_navigable->send_replicated_state();
-    // NB: window.open() updates the URL of the initial about:blank document of the window it makes, before extensions
-    //     are told of that document's load, which tells of it as a navigation.
-    auto const& document = target_navigable->active_document();
-    if (!document.is_initial_about_blank() || document.extensions_were_told_of_completion()) {
+    // NB: Extensions hear nothing of an initial about:blank document before they are told of its load, which tells of it
+    //     as a navigation. The update that is part of its creation is part of that load, which a process can only hide.
+    //     Other updates before it, as of history.replaceState() or document.open(), are told of right after it, unless
+    //     extensions heard of the navigable already from a navigation that it started, as a new window's first one.
+    auto& document = target_navigable->active_document();
+    auto is_update_of_creation = request.kind == Web::SameDocumentNavigationKind::URLAndHistoryUpdateOfCreation;
+    if (document.is_initial_about_blank() && !document.extensions_were_told_of_completion() && (is_update_of_creation || !target_navigable->ongoing_navigation_id().has_value())) {
+        if (!is_update_of_creation)
+            document.keep_url_update_before_completion({ target_navigable->active_document_url(), request.kind == Web::SameDocumentNavigationKind::Fragment });
+    } else if (!is_update_of_creation) {
         ExtensionWebNavigation::navigation_did_commit(*target_navigable, previous_url,
             request.kind == Web::SameDocumentNavigationKind::Fragment ? ExtensionWebNavigation::Commit::Fragment : ExtensionWebNavigation::Commit::URLAndHistoryUpdate);
     }

@@ -9,7 +9,6 @@
 use libjs_abi::PutKind;
 
 use crate::ast::Name;
-use crate::utf16::Utf16StringBuilder;
 use crate::utf16::Utf16View;
 
 use crate::bytecode::instruction::typed as op;
@@ -79,6 +78,24 @@ pub(super) fn emit_get_by_value_with_this(
     });
 }
 
+pub(super) fn emit_put_normal_by_id_with_this(
+    generator: &mut Generator<'_>,
+    base: Operand,
+    property: PropertyKeyTableIndex,
+    this_value: Operand,
+    src: Operand,
+) {
+    let cache = generator.next_property_lookup_cache();
+    generator.put(op::PutByIdWithThis {
+        base,
+        this_value,
+        property,
+        src,
+        cache,
+        kind: PutKind::Normal as u8,
+    });
+}
+
 /// Emit a normal property write by value with explicit this, optimizing constant string properties.
 pub(super) fn emit_put_normal_by_value_with_this(
     generator: &mut Generator<'_>,
@@ -88,15 +105,7 @@ pub(super) fn emit_put_normal_by_value_with_this(
     src: Operand,
 ) {
     if let Some(key) = generator.try_constant_string_to_property_key(property) {
-        let cache = generator.next_property_lookup_cache();
-        generator.put(op::PutByIdWithThis {
-            base,
-            this_value,
-            property: key,
-            src,
-            cache,
-            kind: PutKind::Normal as u8,
-        });
+        emit_put_normal_by_id_with_this(generator, base, key, this_value, src);
         return;
     }
     generator.put(op::PutByValueWithThis {
@@ -105,6 +114,23 @@ pub(super) fn emit_put_normal_by_value_with_this(
         this_value,
         src,
         kind: PutKind::Normal as u8,
+    });
+}
+
+pub(super) fn emit_put_by_id(
+    generator: &mut Generator<'_>,
+    base: Operand,
+    property: PropertyKeyTableIndex,
+    src: Operand,
+    kind: PutKind,
+) {
+    let cache = generator.next_property_lookup_cache();
+    generator.put(op::PutById {
+        base,
+        property,
+        src,
+        cache,
+        kind: kind as u8,
     });
 }
 
@@ -117,14 +143,7 @@ pub(super) fn emit_put_by_value(
     kind: PutKind,
 ) {
     if let Some(key) = generator.try_constant_string_to_property_key(property) {
-        let cache = generator.next_property_lookup_cache();
-        generator.put(op::PutById {
-            base,
-            property: key,
-            src,
-            cache,
-            kind: kind as u8,
-        });
+        emit_put_by_id(generator, base, key, src, kind);
         return;
     }
     let keyed_feedback = generator.next_keyed_feedback();
@@ -141,9 +160,6 @@ pub(super) fn emit_put_by_value(
 
 /// A private name as the tables hold it, with its `#`.
 pub(super) fn intern_private_name(generator: &mut Generator<'_>, name: Name) -> IdentifierTableIndex {
-    let mut text = Utf16StringBuilder::new();
-    text.append_ascii("#");
-    text.append(generator.tree.name_text(name));
-    let text = text.to_utf16_string();
+    let text = generator.tree.private_name_text(name);
     generator.intern_identifier_text(Utf16View::of_string(&text))
 }

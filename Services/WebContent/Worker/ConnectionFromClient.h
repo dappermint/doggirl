@@ -48,7 +48,7 @@ public:
     virtual void close_worker() override;
 
     void request_file(Web::FileRequest);
-    void request_extension_resource(URL::URL const&, Optional<URL::URL> const& url_that_redirected, Web::PageClient::ExtensionResourceCallback);
+    void request_extension_resource(URL::URL const&, StringView method, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback);
 
     DedicatedWorkerThreadLink* dedicated_worker_thread_link() { return m_dedicated_worker_thread_link.ptr(); }
     NonnullRefPtr<Web::HTML::ScriptAbortHandle> script_abort_handle() const { return m_script_abort_handle; }
@@ -59,7 +59,7 @@ public:
     Web::Compositor::CompositorConnection* compositor_process_connection();
 
     // Asks the Browser to spawn this worker's MediaServer if it has none, and to connect a client to it.
-    ErrorOr<NonnullOwnPtr<IPC::Transport>> request_media_server_transport();
+    ErrorOr<IPC::TransportHandle> request_media_server_transport_handle();
     // Asks the Browser to connect this worker to the ImageDecoder of its process.
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
 

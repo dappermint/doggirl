@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::display_list::commands::{ClipMode, DisplayListCommandType, ReplayClip, ReplayLayer, ReplayMask};
-use crate::display_list::replay::ReplayPainter;
+use crate::display_list::commands::{ClipMode, DisplayListCommandType, ReplayClip, ReplayLayer};
+use crate::display_list::replay::{PaintRaster, ReplayPainter};
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{
     AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatRect, FloatVector3,
-    IntRect, IntSize, MaskKind, ScalingMode, WindingRule,
+    IntRect, IntSize, ScalingMode, WindingRule,
 };
 use std::ffi::c_void;
 
@@ -81,17 +81,6 @@ pub struct SurfaceDraw {
     pub filtered: bool,
 }
 
-/// A group of records that is composited as one: inside `clip_rect`, with the opacity, the blend mode and the filter.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct IsolatedGroup {
-    pub clip_rect: FloatRect,
-    pub opacity: f32,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub filter_bytes: *const u8,
-    pub filter_bytes_size: usize,
-}
-
 /// A raster of tile records that a command repeats, or that a pattern paints with. A cacheable raster stays the same
 /// for as long as its key does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,18 +110,6 @@ pub struct VectorImagePlacement {
     pub apply_force_dark: bool,
 }
 
-/// How the painter takes the records of an SVG image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum VectorImageReplay {
-    /// The painter drew the image from a raster it keeps, or it draws nothing of it.
-    Skipped,
-    /// The records are replayed into a raster the painter keeps, which it draws once the replay ends.
-    IntoRaster,
-    /// The records are replayed in place.
-    Directly,
-}
-
 /// The matrix of the canvas of a target and the bounds of its clip, in pixels of the target, where a paint begins.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
@@ -143,7 +120,7 @@ pub struct CanvasAtStart {
 
 /// The raster primitives the replay drives a C++ painter through. The painter knows nothing of the visual context
 /// tree, of scroll offsets or of the frame: every value it gets is resolved for what it draws. It answers nothing but
-/// how it takes a tile raster or a vector image.
+/// whether it drew a vector image from a raster.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiRasterPainter {
@@ -155,34 +132,57 @@ pub struct FfiRasterPainter {
     /// Takes the contours of the path, the identity of the path, and the fill rule.
     pub push_clip_path: unsafe extern "C" fn(*mut c_void, *const PathGeometryData, u64, WindingRule),
     pub push_layer: unsafe extern "C" fn(*mut c_void, *const ReplayLayer),
-    // Arguments: the mask, and the layer whose backdrop filter the mask's layer starts with, or null.
-    pub push_mask: unsafe extern "C" fn(*mut c_void, *const ReplayMask, *const ReplayLayer),
-    /// Starts the content that masks the layer `push_mask` opened; `pop_mask` closes both.
-    pub begin_mask_content: unsafe extern "C" fn(*mut c_void, *const ReplayMask),
-    pub pop_mask: unsafe extern "C" fn(*mut c_void),
     pub pop: unsafe extern "C" fn(*mut c_void),
     pub push_device_space_plane_clip: unsafe extern "C" fn(*mut c_void, *const FloatVector3, usize),
     pub push_transform: unsafe extern "C" fn(*mut c_void, *const AffineTransform),
     pub push_clip_path_bytes: unsafe extern "C" fn(*mut c_void, *const u8, usize, WindingRule, ClipMode),
-    // Arguments: the command type, the command struct, and the payload its spans point into, with its size.
-    pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, *const u8, *const u8, usize),
+    // Arguments: the command type, and the payload that starts with the command struct, with its size.
+    pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, *const u8, usize),
     pub fill_rect: unsafe extern "C" fn(*mut c_void, *const ResolvedFillRect),
     pub fill_rect_with_rounded_corners: unsafe extern "C" fn(*mut c_void, *const ResolvedFillRectWithRoundedCorners),
     pub paint_scrollbar: unsafe extern "C" fn(*mut c_void, *const PresentedScrollbar),
     pub draw_composited_context: unsafe extern "C" fn(*mut c_void, *const CompositedContextDraw),
-    pub begin_isolated_group: unsafe extern "C" fn(*mut c_void, *const IsolatedGroup),
-    pub begin_isolated_group_mask: unsafe extern "C" fn(*mut c_void, MaskKind),
-    pub end_isolated_group_mask: unsafe extern "C" fn(*mut c_void),
-    pub end_isolated_group: unsafe extern "C" fn(*mut c_void),
-    /// Answers whether the tile records are to be replayed into the raster, which `end_tile_raster` then finishes.
-    /// The command that draws the tiles comes next.
-    pub begin_tile_raster: unsafe extern "C" fn(*mut c_void, *const TileRaster) -> bool,
-    pub end_tile_raster: unsafe extern "C" fn(*mut c_void),
-    /// Arguments: the placement, and whether a raster of the image's records can differ from replaying them. Unless
-    /// the image is skipped, the replay of its records is followed by `end_vector_image`.
-    pub begin_vector_image: unsafe extern "C" fn(*mut c_void, *const VectorImagePlacement, bool) -> VectorImageReplay,
-    pub end_vector_image: unsafe extern "C" fn(*mut c_void),
+    /// Plays a command that draws with a raster of a tile. Arguments: the command type, the payload with its size, the
+    /// tile, and what paints the tile with the context that it takes. A painter that holds no raster of the tile makes
+    /// one, and calls that with a painter of the raster, which it made for the call.
+    pub play_command_with_tile: unsafe extern "C" fn(
+        *mut c_void,
+        DisplayListCommandType,
+        *const u8,
+        usize,
+        *const TileRaster,
+        unsafe extern "C" fn(*mut c_void, *mut FfiRasterPainter),
+        *mut c_void,
+    ),
+    /// Draws a vector image from a raster of its records. Arguments: the placement, whether a raster may be made of
+    /// records that the painter holds none of, and what paints the records with the context that it takes. A painter
+    /// that makes the raster calls that with a painter of the raster, which it made for the call. Answers whether
+    /// nothing is left to draw of the image; otherwise the replay paints the records in place.
+    pub draw_vector_image_from_raster: unsafe extern "C" fn(
+        *mut c_void,
+        *const VectorImagePlacement,
+        bool,
+        unsafe extern "C" fn(*mut c_void, *mut FfiRasterPainter),
+        *mut c_void,
+    ) -> bool,
     pub draw_surface: unsafe extern "C" fn(*mut c_void, *const SurfaceDraw),
+}
+
+/// What a C++ painter calls to have a raster painted, with the painter that it made for the raster.
+///
+/// # Safety
+/// `paint_raster` points to the `PaintRaster` that the C++ painter was handed this function with, and `painter` to a
+/// painter. Both live through the call, and nothing else uses them during it.
+unsafe extern "C" fn paint_raster_through_its_painter(paint_raster: *mut c_void, painter: *mut FfiRasterPainter) {
+    // SAFETY: See above.
+    let (paint_raster, painter) = unsafe {
+        (
+            &mut *paint_raster.cast::<PaintRaster<'_, FfiRasterPainter>>(),
+            &mut *painter,
+        )
+    };
+    let start = painter.start;
+    paint_raster(painter, start);
 }
 
 impl ReplayPainter for FfiRasterPainter {
@@ -207,23 +207,6 @@ impl ReplayPainter for FfiRasterPainter {
         unsafe { (self.push_layer)(self.context, layer) };
     }
 
-    fn push_mask(&mut self, mask: &ReplayMask, backdrop: Option<&ReplayLayer>) {
-        let backdrop = backdrop.map_or(std::ptr::null(), |backdrop| backdrop as *const ReplayLayer);
-        // SAFETY: The C++ painter reads the mask, the layer and its filter bytes synchronously; the tree keeps
-        //         them alive.
-        unsafe { (self.push_mask)(self.context, mask, backdrop) };
-    }
-
-    fn begin_mask_content(&mut self, mask: &ReplayMask) {
-        // SAFETY: The C++ painter reads the mask synchronously.
-        unsafe { (self.begin_mask_content)(self.context, mask) };
-    }
-
-    fn pop_mask(&mut self) {
-        // SAFETY: The C++ painter pops synchronously.
-        unsafe { (self.pop_mask)(self.context) };
-    }
-
     fn pop(&mut self) {
         // SAFETY: The C++ painter pops synchronously.
         unsafe { (self.pop)(self.context) };
@@ -244,17 +227,9 @@ impl ReplayPainter for FfiRasterPainter {
         unsafe { (self.push_clip_path_bytes)(self.context, path_bytes.as_ptr(), path_bytes.len(), winding_rule, mode) };
     }
 
-    fn play_command(&mut self, command_type: DisplayListCommandType, command: &[u8], payload: &[u8]) {
-        // SAFETY: The C++ painter copies the command struct out of `command` and reads the payload synchronously.
-        unsafe {
-            (self.play_command)(
-                self.context,
-                command_type,
-                command.as_ptr(),
-                payload.as_ptr(),
-                payload.len(),
-            );
-        }
+    fn play_command(&mut self, command_type: DisplayListCommandType, payload: &[u8]) {
+        // SAFETY: The C++ painter reads the payload synchronously.
+        unsafe { (self.play_command)(self.context, command_type, payload.as_ptr(), payload.len()) };
     }
 
     fn fill_rect(&mut self, fill: &ResolvedFillRect) {
@@ -277,48 +252,43 @@ impl ReplayPainter for FfiRasterPainter {
         unsafe { (self.draw_composited_context)(self.context, draw) };
     }
 
-    fn begin_isolated_group(&mut self, group: &IsolatedGroup) {
-        // SAFETY: The C++ painter reads the group and its filter bytes synchronously; the tape keeps them alive.
-        unsafe { (self.begin_isolated_group)(self.context, group) };
+    fn play_command_with_tile(
+        &mut self,
+        command_type: DisplayListCommandType,
+        payload: &[u8],
+        tile: &TileRaster,
+        mut paint_tile: PaintRaster<'_, Self>,
+    ) {
+        // SAFETY: The C++ painter reads the payload and the tile, and has the tile painted, before it returns.
+        unsafe {
+            (self.play_command_with_tile)(
+                self.context,
+                command_type,
+                payload.as_ptr(),
+                payload.len(),
+                tile,
+                paint_raster_through_its_painter,
+                (&raw mut paint_tile).cast(),
+            );
+        };
     }
 
-    fn begin_isolated_group_mask(&mut self, kind: MaskKind) {
-        // SAFETY: The C++ painter starts the mask synchronously.
-        unsafe { (self.begin_isolated_group_mask)(self.context, kind) };
-    }
-
-    fn end_isolated_group_mask(&mut self) {
-        // SAFETY: The C++ painter ends the mask synchronously.
-        unsafe { (self.end_isolated_group_mask)(self.context) };
-    }
-
-    fn end_isolated_group(&mut self) {
-        // SAFETY: The C++ painter ends the group synchronously.
-        unsafe { (self.end_isolated_group)(self.context) };
-    }
-
-    fn begin_tile_raster(&mut self, tile: &TileRaster) -> bool {
-        // SAFETY: The C++ painter answers synchronously.
-        unsafe { (self.begin_tile_raster)(self.context, tile) }
-    }
-
-    fn end_tile_raster(&mut self) {
-        // SAFETY: The C++ painter finishes the raster synchronously.
-        unsafe { (self.end_tile_raster)(self.context) };
-    }
-
-    fn begin_vector_image(
+    fn draw_vector_image_from_raster(
         &mut self,
         placement: &VectorImagePlacement,
-        requires_direct_replay: bool,
-    ) -> VectorImageReplay {
-        // SAFETY: The C++ painter answers synchronously.
-        unsafe { (self.begin_vector_image)(self.context, placement, requires_direct_replay) }
-    }
-
-    fn end_vector_image(&mut self) {
-        // SAFETY: The C++ painter finishes the image synchronously.
-        unsafe { (self.end_vector_image)(self.context) };
+        may_make_raster: bool,
+        mut paint_image: PaintRaster<'_, Self>,
+    ) -> bool {
+        // SAFETY: The C++ painter reads the placement, and has the image painted, before it returns.
+        unsafe {
+            (self.draw_vector_image_from_raster)(
+                self.context,
+                placement,
+                may_make_raster,
+                paint_raster_through_its_painter,
+                (&raw mut paint_image).cast(),
+            )
+        }
     }
 
     fn draw_surface(&mut self, draw: &SurfaceDraw) {

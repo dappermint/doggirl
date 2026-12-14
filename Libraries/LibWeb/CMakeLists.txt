@@ -45,7 +45,6 @@ set(SOURCES
     CSS/CSSFontFeatureValuesRule.cpp
     CSS/CSSGroupingRule.cpp
     CSS/CSSImportRule.cpp
-    CSS/CSSKeyframesRule.cpp
     CSS/CSSNestedDeclarations.cpp
     CSS/CSSRule.cpp
     CSS/CSSRuleList.cpp
@@ -64,16 +63,12 @@ set(SOURCES
     CSS/FontResolution.cpp
     CSS/FontFaceSet.cpp
     CSS/HighlightRegistry.cpp
-    CSS/Invalidation/AdoptedStyleSheetInvalidator.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
-    CSS/Invalidation/CustomElementInvalidator.cpp
     CSS/Invalidation/EmbeddedContentInvalidator.cpp
     CSS/Invalidation/ElementStateInvalidator.cpp
     CSS/Invalidation/FormControlInvalidator.cpp
-    CSS/Invalidation/LanguageInvalidator.cpp
     CSS/Invalidation/LinkInvalidator.cpp
     CSS/Invalidation/MediaQueryInvalidator.cpp
-    CSS/Invalidation/PartInvalidator.cpp
     CSS/Invalidation/PseudoClassInvalidator.cpp
     CSS/Length.cpp
     CSS/MediaList.cpp
@@ -89,7 +84,6 @@ set(SOURCES
     CSS/Screen.cpp
     CSS/ScrollStateContainerQuery.cpp
     CSS/Selector.cpp
-    CSS/SelectorMatching.cpp
     CSS/Serialize.cpp
     CSS/Sizing.cpp
     CSS/DevToolsAppliedStyleRules.cpp
@@ -318,14 +312,12 @@ set(SOURCES
     HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
     HTML/Parser/IncrementalDocumentParser.cpp
-    HTML/Parser/SpeculativeHTMLParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PluginArray.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
     HTML/PopStateEvent.cpp
     HTML/PotentialCORSRequest.cpp
-    HTML/PreloadEntry.cpp
     HTML/RadioNodeList.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
@@ -338,9 +330,6 @@ set(SOURCES
     HTML/Scripting/Environments.cpp
     HTML/Scripting/FetchClient.cpp
     HTML/Scripting/Fetching.cpp
-    HTML/Scripting/ImportMap.cpp
-    HTML/Scripting/ImportMapParseResult.cpp
-    HTML/Scripting/ModuleMap.cpp
     HTML/Scripting/ModuleScript.cpp
     HTML/Scripting/Script.cpp
     HTML/Scripting/ScriptAbortHandle.cpp
@@ -411,6 +400,12 @@ set(SOURCES
     MathML/MathMLElement.cpp
     MathML/TagNames.cpp
     MediaCapabilitiesAPI/MediaCapabilities.cpp
+    MediaClient/AudioDecoder.cpp
+    MediaClient/Client.cpp
+    MediaClient/RemoteLiveSource.cpp
+    MediaClient/RemoteMediaStream.cpp
+    MediaClient/RemotePlaybackManager.cpp
+    MediaClient/StreamFormatTracker.cpp
     MediaCapture/CameraVideoSource.cpp
     MediaCapture/CanvasCaptureMediaStreamTrack.cpp
     MediaCapture/EncodedVideoSource.cpp
@@ -423,7 +418,6 @@ set(SOURCES
     MediaSession/ActiveMediaSessionTracker.cpp
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
-    MediaSourceExtensions/SourceBuffer.cpp
     MixedContent/SettingsObject.cpp
     Namespace.cpp
     NavigationTiming/PerformanceNavigationTiming.cpp
@@ -517,6 +511,7 @@ set(SOURCES
     WebAudio/AudioWorkletNode.cpp
     WebAudio/AudioWorkletProcessor.cpp
     WebAudio/AudioContext.cpp
+    WebAudio/AudioServerConnection.cpp
     WebAudio/BaseAudioContext.cpp
     WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
@@ -603,7 +598,7 @@ target_sources(LibWeb PRIVATE $<TARGET_OBJECTS:LibJSObjects>)
 target_compile_definitions(LibWeb PRIVATE LibJS_EXPORTS)
 target_link_libraries(LibWeb PUBLIC LibCompositing LibFetch LibWebCommon LibJSHeaders)
 
-target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaClient LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading LibWebRTCClient)
+target_link_libraries(LibWeb PRIVATE LibCore LibCrypto LibHTTP LibGfx LibIPC LibRegex LibSyntax LibTextCodec LibUnicode LibAudio LibCamera LibMedia LibMediaCodecs LibXML LibURL LibRequests LibGC LibImageDecoderClient LibThreading LibWebRTCClient)
 
 # libweb_rust writes the prefix of a node, and the id of its class in the cell header, before C++ constructs the node
 # over them with a constructor that leaves them as they are (see DOM::RustMadePrefix and GC::Cell's
@@ -641,8 +636,6 @@ sync_rust_crate_ffi_headers(
         ValueParserRustFFI.h
         ComputedValuesRustFFI.h
         StyleEngineRustFFI.h
-        StyleEngineStateFactsGenerated.inc
-        SelectorStateFactsGenerated.inc
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
         Compositor/RenderClockRustFFI.h
@@ -767,6 +760,14 @@ sync_rust_crate_ffi_headers(
         SVG/SVGTitleElement.h
 )
 add_dependencies(LibWeb libweb_rust-ffi-headers)
+# The header of the media client's C ABI, which the build script of libmediaclient_rust, in the archive, writes.
+sync_rust_crate_ffi_headers(
+    CRATE_NAME libmediaclient_rust
+    PRODUCED_BY libweb_bindings_rust
+    FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
+    FFI_HEADERS MediaClient/RustFFI.h
+)
+add_dependencies(LibWeb libmediaclient_rust-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
@@ -776,7 +777,6 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)
 set_property(SOURCE HTML/Parser/HTMLParser.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-set_property(SOURCE HTML/Parser/SpeculativeHTMLParser.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
     target_link_options(LibWeb INTERFACE LINKER:--allow-multiple-definition)
 endif()

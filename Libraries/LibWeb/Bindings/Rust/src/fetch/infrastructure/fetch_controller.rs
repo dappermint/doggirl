@@ -12,7 +12,7 @@ use libjs_rust::api::{Gc, Realm, Root, Trace, Value, Vm};
 use crate::bindings::Exception;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::promise::exception_value;
+use crate::bindings::promise::{exception_value, pending_steps, run_pending_steps};
 use crate::html::structured_serialize::cpp::IPCSerializationRecord;
 use crate::html::structured_serialize::exports::structured_serialize_to_ipc_writer;
 
@@ -23,7 +23,14 @@ unsafe extern "C" {
     fn web_fetch_controller_reset_serialized_abort_reason(controller: *mut c_void) -> *mut c_void;
     fn web_fetch_controller_stop_request(controller: *mut c_void);
     fn web_fetch_controller_has_report_timing_steps(controller: *mut c_void) -> bool;
+    fn web_fetch_controller_set_stop_steps(
+        controller: *mut c_void,
+        cell: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void),
+    );
     fn web_fetch_controller_report_timing(controller: *mut c_void, global_settings_object: *mut c_void);
+    fn web_fetch_controller_response_arrived(controller: *mut c_void) -> bool;
+    fn web_fetch_controller_retarget_for_sync_xhr(controller: *mut c_void);
 }
 
 /// https://fetch.spec.whatwg.org/#fetch-controller
@@ -112,6 +119,13 @@ impl CppFetchController {
         unsafe { web_fetch_controller_stop_request(self.as_ptr()) };
     }
 
+    /// Sets the steps to run, once, if the fetch is stopped.
+    pub(crate) fn set_stop_steps<C: Trace + Clone + 'static>(&self, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
+        let cell = pending_steps(vm, captures, steps);
+        // SAFETY: The fetch controller and the cell are live.
+        unsafe { web_fetch_controller_set_stop_steps(self.as_ptr(), cell, run_pending_steps) };
+    }
+
     pub(crate) fn has_report_timing_steps(&self) -> bool {
         // SAFETY: The fetch controller is live.
         unsafe { web_fetch_controller_has_report_timing_steps(self.as_ptr()) }
@@ -122,6 +136,18 @@ impl CppFetchController {
     pub(crate) fn report_timing(&self, global_settings_object: &CppEnvironmentSettingsObject) {
         // SAFETY: The fetch controller and the settings object are live.
         unsafe { web_fetch_controller_report_timing(self.as_ptr(), global_settings_object.as_ptr()) };
+    }
+
+    /// Whether the response of the fetch has arrived, which may not have been processed yet.
+    pub(crate) fn response_arrived(&self) -> bool {
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_response_arrived(self.as_ptr()) }
+    }
+
+    /// Moves the fetch onto a parallel queue of its own, with the body intent of a sync XHR.
+    pub(crate) fn retarget_for_sync_xhr(&self) {
+        // SAFETY: The fetch controller is live.
+        unsafe { web_fetch_controller_retarget_for_sync_xhr(self.as_ptr()) };
     }
 }
 

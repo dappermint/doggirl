@@ -355,12 +355,32 @@ impl ArrayPrototype {
             if spreadable {
                 assert!(arg.is_object());
                 let obj = arg.as_object();
-                let mut k: u64 = 0;
                 let length = length_of_array_like(vm, &obj)?;
 
                 if (n + length) as f64 > MAX_ARRAY_LIKE_INDEX {
                     return vm.throw_completion(ErrorKind::TypeError, ErrorType::ArrayMaxSize, &[]);
                 }
+
+                // Even when another argument needs the general path, a packed Array has only own data
+                // properties to copy. Recheck the result here, after any spreadability and length getters:
+                // a species constructor can expose it to those getters, or return an input itself.
+                if n + length <= u64::from(u32::MAX)
+                    && let Some(source) = obj.downcast::<Array>()
+                    && source.is_simple_packed_array()
+                    && let Some(result) = fast_array_species_result(new_array)
+                    && result != source
+                    && u64::from(result.indexed_array_like_size()) == n
+                    && matches!(
+                        result.indexed_storage_kind(),
+                        IndexedStorageKind::None | IndexedStorageKind::Packed
+                    )
+                {
+                    result.indexed_append_packed_elements_of(&source);
+                    n += length;
+                    return Ok(());
+                }
+
+                let mut k: u64 = 0;
                 while k < length {
                     let k_exists = obj.has_property(vm, &property_key(k))?;
                     if k_exists {
@@ -1974,6 +1994,7 @@ pub(crate) fn can_use_holey_shift_fast_path(array: &Array) -> bool {
 fn fast_array_species_result(object: Gc<Object>) -> Option<Gc<Array>> {
     let array = object.downcast::<Array>()?;
     if array.is_proxy_target()
+        || array.may_interfere_with_indexed_property_access()
         || array.indexed_storage_kind() == IndexedStorageKind::Dictionary
         || !array.default_prototype_chain_intact()
         || !array.extensible()
@@ -2051,9 +2072,10 @@ fn insertion_sort_range(
     arr: &MarkedVec<'_, Value>,
     start: usize,
     end: usize,
+    sorted_prefix: usize,
     compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
 ) -> ThrowCompletionOr<()> {
-    for i in (start + 1)..end {
+    for i in (start + 1).max(sorted_prefix)..end {
         let key = arr.get(i).expect("i is below end");
         let mut j = i;
         while j > start {
@@ -2078,17 +2100,21 @@ fn merge_sort_range(
     scratch: &MarkedVec<'_, Value>,
     start: usize,
     end: usize,
+    sorted_prefix: usize,
     compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
 ) -> ThrowCompletionOr<()> {
     const INSERTION_SORT_THRESHOLD: usize = 16;
+    if end <= sorted_prefix {
+        return Ok(());
+    }
     let len = end - start;
     if len <= INSERTION_SORT_THRESHOLD {
-        return insertion_sort_range(arr, start, end, compare_func);
+        return insertion_sort_range(arr, start, end, sorted_prefix, compare_func);
     }
 
     let mid = start + len / 2;
-    merge_sort_range(arr, scratch, start, mid, compare_func)?;
-    merge_sort_range(arr, scratch, mid, end, compare_func)?;
+    merge_sort_range(arr, scratch, start, mid, sorted_prefix, compare_func)?;
+    merge_sort_range(arr, scratch, mid, end, sorted_prefix, compare_func)?;
 
     // Fast path for already-ordered runs: if `right[0]` does not compare below `left[last]`, no merge is needed.
     let left_last = arr.get(mid - 1).expect("mid - 1 is within range");
@@ -2230,15 +2256,38 @@ pub fn array_merge_sort(
     arr_to_sort: &MarkedVec<'_, Value>,
 ) -> ThrowCompletionOr<()> {
     let size = arr_to_sort.len();
-    if size <= 1 {
+    if size < 2 {
+        return Ok(());
+    }
+
+    // A sorted collection often gets sorted again after an insertion. Find the first run
+    // before allocating scratch space. Only reverse a strictly descending run, so elements
+    // that compare equal stay in their original order.
+    let mut sorted_prefix = 2;
+    {
+        let values = arr_to_sort.values();
+        let descending = compare_func(values[1], values[0])? < 0.0;
+        while sorted_prefix < size {
+            let less = compare_func(values[sorted_prefix], values[sorted_prefix - 1])? < 0.0;
+            if less != descending {
+                break;
+            }
+            sorted_prefix += 1;
+        }
+        drop(values);
+        if descending {
+            arr_to_sort.values_mut()[..sorted_prefix].reverse();
+        }
+    }
+    if sorted_prefix == size {
         return Ok(());
     }
     if size <= 16 {
-        return insertion_sort_range(arr_to_sort, 0, size, compare_func);
+        return insertion_sort_range(arr_to_sort, 0, size, sorted_prefix, compare_func);
     }
 
     // Allocate one reusable GC-rooted scratch buffer of half the input size for all merge levels.
     let scratch = MarkedVec::with_capacity(vm, size / 2);
     scratch.resize(size / 2, Value::UNDEFINED);
-    merge_sort_range(arr_to_sort, &scratch, 0, size, compare_func)
+    merge_sort_range(arr_to_sort, &scratch, 0, size, sorted_prefix, compare_func)
 }

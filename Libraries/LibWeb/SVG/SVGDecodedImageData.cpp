@@ -13,8 +13,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibMedia/Sinks/AudioOutputFactory.h>
-#include <LibMediaClient/RemotePlaybackManager.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -25,6 +23,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/PaintableTypes.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
@@ -132,7 +131,7 @@ ScopedSVGImageDocument::~ScopedSVGImageDocument()
 
 NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
 {
-    auto encoding = determine_xml_encoding(data, {});
+    auto encoding = determine_xml_encoding(data);
     auto source = TextCodec::decode_to_utf8(data, *TextCodec::decoder_for(encoding), TextCodec::ErrorMode::Fatal);
     if (source.is_error())
         return SVGImageDecodePromise::rejected(source.release_error());
@@ -495,17 +494,17 @@ void SVGPageClient::request_frame_for(DOM::Document const& document)
         image_data_of_document->did_request_frame();
 }
 
-NonnullRefPtr<Media::AudioOutputFactory> SVGPageClient::create_audio_output_factory()
+Audio::PlaybackGroupId SVGPageClient::audio_context_playback_group()
 {
-    return m_host_page->client().create_audio_output_factory();
+    return m_host_page->client().audio_context_playback_group();
 }
 
-NonnullOwnPtr<MediaClient::RemotePlaybackManager> SVGPageClient::create_media_playback_manager(Media::PlaybackMode mode)
+MediaClient::OwnedRemotePlaybackManager SVGPageClient::create_media_playback_manager(MediaClient::PlaybackMode mode)
 {
     return m_host_page->client().create_media_playback_manager(mode);
 }
 
-void SVGPageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager& playback_manager)
+void SVGPageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const& playback_manager)
 {
     m_host_page->client().rebind_media_playback_manager(playback_manager);
 }

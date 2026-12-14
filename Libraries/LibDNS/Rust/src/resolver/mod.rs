@@ -159,6 +159,10 @@ pub struct LookupOptions {
     /// Asks the system resolver for AAAA records even when no global IPv6 route exists, as a host on the local
     /// network may still be reachable over IPv6.
     pub query_aaaa_without_global_ipv6: bool,
+    /// Answers only from the cache, and fails for a name that it does not hold.
+    pub cache_only: bool,
+    /// Asks again past what the cache holds, which the answer then replaces.
+    pub bypass_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +268,8 @@ struct PendingSystemResolution {
     id: u64,
     // Where the result goes in the cache, if it goes there at all.
     cache_key: Option<String>,
+    // Whether a caller that bypasses the cache waits for the result, which then replaces what the cache holds.
+    replaces_cached: bool,
     // The configured server whose addresses these are, if they are, and its name still names it.
     server_host: Option<String>,
     entry: CacheEntry,
@@ -591,11 +597,15 @@ impl Resolver {
             .collect();
 
         if !is_server_address
+            && !options.bypass_cache
             && let Some(entry) = self.cache.lookup(name, &queried_types, now)
             && (!options.validate_dnssec_locally || is_system_resolver_name || Cache::was_validated(entry))
         {
             let result = entry.snapshot_for(&queried_types);
             return self.settle_lookup_waiter(waiter, Ok(result), now);
+        }
+        if options.cache_only {
+            return self.settle_lookup_waiter(waiter, Err(Error::new("The name is not in the cache")), now);
         }
 
         if uses_system_resolver {
@@ -611,7 +621,7 @@ impl Resolver {
             } else {
                 SystemResolutionPurpose::Lookup
             };
-            return self.resolve_with_system_resolver(waiter, name, queried_types, purpose, now);
+            return self.resolve_with_system_resolver(waiter, name, queried_types, purpose, options.bypass_cache, now);
         }
 
         // Nothing to ask for is answered at once, with nothing.
@@ -881,6 +891,7 @@ impl Resolver {
         name: &str,
         mut queried_types: Vec<ResourceType>,
         purpose: SystemResolutionPurpose,
+        bypass_cache: bool,
         now: Instant,
     ) {
         // The system resolver only knows addresses.
@@ -907,14 +918,15 @@ impl Resolver {
 
         if let Some(state) = self.system_resolutions.get_mut(&key) {
             if !state.settled {
+                state.replaces_cached |= bypass_cache;
                 state.waiters.push(waiter);
                 return;
             }
             // The grace window settled the resolution while the slower side is still going. Serve the joining
             // caller from what is there, as long as some of it is still fresh. The slower side may never answer, so
-            // once nothing is, start over.
+            // once nothing is, start over. A caller that bypasses the cache wants a new answer, so it starts over too.
             state.entry.expire(now);
-            if state.entry.has_records() {
+            if !bypass_cache && state.entry.has_records() {
                 let result = Ok(state.entry.snapshot());
                 return self.settle_lookup_waiter(waiter, result, now);
             }
@@ -931,6 +943,7 @@ impl Resolver {
             PendingSystemResolution {
                 id,
                 cache_key: (purpose == SystemResolutionPurpose::Lookup).then(|| name.to_owned()),
+                replaces_cached: bypass_cache,
                 server_host: (purpose == SystemResolutionPurpose::ServerAddress).then(|| name.to_owned()),
                 entry,
                 waiters: vec![waiter],
@@ -971,6 +984,18 @@ impl Resolver {
 
     /// The system resolver answered a `SystemResolve` action.
     pub fn on_system_resolved(&mut self, request: SystemRequestId, result: Result<Vec<IpAddr>, String>, now: Instant) {
+        self.on_system_resolved_with_canonical_name(request, result, None, now);
+    }
+
+    /// The system resolver answered a `SystemResolve` action, with the canonical name of the name, which the aliases of
+    /// the name lead to, if it told it.
+    pub fn on_system_resolved_with_canonical_name(
+        &mut self,
+        request: SystemRequestId,
+        result: Result<Vec<IpAddr>, String>,
+        canonical_name: Option<&str>,
+        now: Instant,
+    ) {
         let Some((key, id, family)) = self.system_requests.remove(&request) else {
             return;
         };
@@ -986,6 +1011,20 @@ impl Resolver {
         match family {
             AddressFamily::V4 => state.a = outcome,
             AddressFamily::V6 => state.aaaa = outcome,
+        }
+
+        // NB: The system resolver tells only where the aliases lead, which a record of an alias of the name to it keeps.
+        if result.is_ok()
+            && let Some(canonical_name) = canonical_name.map(DomainName::from_string)
+            && !canonical_name.eq_ignore_case(state.entry.name())
+        {
+            let mut record = synthetic_record(
+                ResourceType::CNAME,
+                RecordData::Cname(canonical_name),
+                SYSTEM_RESOLVER_SYNTHETIC_TTL_SECONDS,
+            );
+            record.name = state.entry.name().clone();
+            state.entry.add_record(record, now);
         }
 
         // Late-arriving records still populate the cache for later lookups.
@@ -1090,9 +1129,13 @@ impl Resolver {
         }
 
         // What the resolution found first may be older than what another one has cached since, so it only fills in
-        // what the cache does not know.
+        // what the cache does not know, unless a caller bypassed the cache for a new answer.
         if let Some(cache_key) = state.cache_key {
-            self.cache.fill_in(cache_key, state.entry, now);
+            if state.replaces_cached {
+                self.cache.replace_answered_types(cache_key, state.entry, state.id, now);
+            } else {
+                self.cache.fill_in(cache_key, state.entry, state.id, now);
+            }
         }
         if let Some(result) = result {
             self.settle_system_waiters(waiters, result, now);

@@ -197,7 +197,7 @@ public:
     bool has_selectable_text() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT); }
 
     bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER); }
-    bool is_open() const { return m_type_specific_state && m_type_specific_state->is_open; }
+    bool is_open() const { return has_text_control_flag(DOM::RustFFI::INPUT_PICKER_IS_OPEN); }
     void set_is_open(bool);
 
     // ^FormAssociatedTextControlElement
@@ -208,9 +208,6 @@ public:
     bool suffering_from_a_pattern_mismatch() const;
 
     virtual bool is_mutable() const override;
-
-    // Whether the element holds the editable text of a text input, inside the input's internal shadow tree.
-    static bool is_inner_editor_of_text_input(DOM::Element const&);
 
     virtual bool uses_button_layout() const override { return has_type_fact(DOM::RustFFI::INPUT_FACT_USES_BUTTON_LAYOUT); }
     bool is_allowed_to_be_readonly() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_READONLY_APPLIES); }
@@ -279,9 +276,6 @@ private:
         // The selected files of a file input.
         // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
         GC::Ptr<FileAPI::FileList> selected_files;
-
-        // Whether the picker of an input that supports one is open.
-        bool is_open { false };
     };
     TypeSpecificState& ensure_type_specific_state();
     OwnPtr<TypeSpecificState> m_type_specific_state;

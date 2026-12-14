@@ -744,27 +744,13 @@ pub unsafe extern "C" fn render_state_dump_box_visual_context_nodes(
     }
 }
 
-/// Brings the paint and hit testing properties of `host`'s document up to date, for a test.
+/// Brings the paint and hit testing properties of `host`'s document up to date.
 ///
 /// # Safety
 ///
 /// `host` must be a live document host, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_prepare_paint_properties_for_testing(
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { prepare_paint_properties(host, read) };
-}
-
-/// Brings the paint and hit testing properties of `host`'s document up to date before the document hit tests.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_prepare_paint_properties_before_hit_test(
+pub unsafe extern "C" fn render_state_prepare_paint_properties(
     host: &crate::render_state::DocumentHost,
     read: &crate::render_state::BegunRead,
 ) {
@@ -1777,66 +1763,6 @@ pub(crate) fn hit_caret_position(
     Some(position)
 }
 
-/// The focus outline the image whose rendering makes the shape of the focused area element of `document` a focusable
-/// area paints along that shape, where that element's outline-style is auto, as of every write `host` made, spending
-/// `read`.
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-///
-/// # Safety
-///
-/// `host` must be the live document host of the live document `document`, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_focused_area_outline(
-    document: &crate::dom::node::NodeCell,
-    host: &crate::render_state::DocumentHost,
-    read: &crate::render_state::BegunRead,
-) -> crate::painting::host::FfiFocusedAreaOutline {
-    let no_outline = crate::painting::host::FfiFocusedAreaOutline {
-        image: NodeSlotId::INVALID,
-        area: 0,
-    };
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread(host) };
-    // SAFETY: Guaranteed by the caller.
-    let document = unsafe { crate::dom::node_ref::NodeRef::from_cell(document, &main_thread) };
-    let Some(area) = crate::html::focus::focused_area(document)
-        .filter(|area| area.class_id() == crate::dom::node_class::NodeClassId::HTMLAreaElement)
-    else {
-        return no_outline;
-    };
-    let outline_is_auto = area
-        .read(&main_thread)
-        .as_element()
-        .and_then(|element| element.installed_style())
-        .is_some_and(|style| {
-            style.computed_values().misc_layout().outline_style == crate::css::css_enums::outline_style::AUTO
-        });
-    if !outline_is_auto {
-        return no_outline;
-    }
-    // The shapes of area elements in an image map associated with an img element that is being rendered and is not
-    // inert. Focused area elements have no box of their own, so the image whose rendering makes the area's shape a
-    // focusable area paints the focus outline along that shape.
-    let identities = host.row_identities(read);
-    let image_row = |img| {
-        crate::html::hyperlink::row_of_box(&main_thread, &identities, img)
-            .filter(|&row| crate::painting::ffi::render_state_has_paintable_row(host, row))
-    };
-    let outline = crate::html::image::first_image_associated_with_area(&main_thread, area, |img| {
-        image_row(img).is_some() && !crate::html::focus::is_inert(img)
-    })
-    .and_then(image_row)
-    .zip(area.read(&main_thread).core().style_node_id());
-    match outline {
-        Some((image, area)) => crate::painting::host::FfiFocusedAreaOutline {
-            image,
-            area: area.raw(),
-        },
-        None => no_outline,
-    }
-}
-
 /// The flex layout the paintable recorded, as the devtools protocol serializes it, which names each flex item by its
 /// DOM node's unique id while the row that recorded the item names it by its style node.
 ///
@@ -1870,7 +1796,7 @@ pub unsafe extern "C" fn render_state_paintable_flex_layout_json(
     let main_thread = core::cell::RefCell::new(main_thread);
     let json = crate::painting::devtools_layout::serialize_flex_layout(&data, container_node_id, |style_node| {
         let main_thread = &mut *main_thread.borrow_mut();
-        let node = crate::dom::hooks::node_for_style_node(main_thread, document, style_node.raw())?;
+        let node = crate::css::style::style_nodes::node_for_style_node(document, style_node.raw())?;
         Some(crate::dom::node_directory::unique_id(main_thread, node))
     });
     // SAFETY: The caller copies the bytes synchronously.

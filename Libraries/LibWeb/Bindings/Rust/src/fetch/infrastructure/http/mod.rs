@@ -8,5 +8,7 @@
 
 pub(crate) mod bodies;
 pub(crate) mod header_list;
+pub(crate) mod mime;
 pub(crate) mod requests;
 pub(crate) mod response_view;
+pub(crate) mod responses;

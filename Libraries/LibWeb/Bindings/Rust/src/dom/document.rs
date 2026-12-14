@@ -8,7 +8,6 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::sync::Arc;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 use libjs_rust::api::{MarkedVec, Trace, Value, Vm};
@@ -16,7 +15,8 @@ use liburl_rust::origin::{Host, Origin};
 use liburl_rust::{FfiOrigin, FfiUrlHost, Url};
 use libweb_rust::dom::bindings::{
     self as dom_bindings, AdoptNodeError, CollectionFilter, CreateCDATASectionError, CreateElementError,
-    CreateProcessingInstructionError, DocumentBodyColor, HookException, ImportNodeError, RangeCell, SetBodyError,
+    CreateProcessingInstructionError, DocumentBodyColor, DocumentParser, HookException, ImportNodeError, RangeCell,
+    SetBodyError,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
@@ -24,6 +24,7 @@ use libweb_rust::html::custom_element_registry::RawCustomElementRegistry;
 use libweb_rust::web_animations::TimelineRecordRef;
 
 use super::document_or_shadow_root::{NodeCollection, node_collection};
+use super::dom_implementation::DOMImplementation;
 use super::fragment_directive::FragmentDirective;
 use super::node::node_of;
 pub(crate) use super::node::{
@@ -49,6 +50,7 @@ use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject,
 use crate::bindings::event_target::{CppEvent, UIEventKind, current_high_resolution_time_of_node_document};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::{Exception, WebIdlResult};
@@ -64,6 +66,7 @@ use crate::html::html_insertion::is_in_xml_document;
 use crate::html::message_event::MessageEvent;
 use crate::html::navigable::CppNavigable;
 use crate::html::navigator::maximum_touch_points;
+use crate::html::policy_container::CppPolicyContainer;
 use crate::html::sanitizer::{ParseHTMLUnsafeOptions, SetHTMLOptions, SetHTMLUnsafeOptions};
 use crate::html::sanitizer_configuration::{
     SanitizerConfiguration, SanitizerOptions, get_a_sanitizer_config_from_options,
@@ -95,8 +98,14 @@ unsafe extern "C" {
     fn web_dom_document_create_for_constructor(window: *mut c_void) -> *mut c_void;
     fn web_dom_document_create_for_parse_html(settings_object: *mut c_void) -> NonNull<NodeCell>;
     fn web_dom_document_set_origin_for_parse_html(document: &NodeCell, settings_object: *mut c_void);
-    /// `configuration` is a reference to a sanitizer configuration that C++ takes, or null.
-    fn web_dom_document_parse_html_from_a_string(document: &NodeCell, html: usize, configuration: *const c_void);
+    #[expect(improper_ctypes, reason = "C++ holds the configuration opaque, by pointer")]
+    fn web_dom_document_parse_html_from_a_string(
+        document: &NodeCell,
+        html: usize,
+        configuration: Option<Box<SanitizerConfiguration>>,
+    );
+    fn web_dom_document_set_content_type(document: *mut c_void, content_type: usize);
+    fn web_dom_document_set_origin(document: *mut c_void, origin: *const FfiOrigin);
     fn web_bindings_is_a_registrable_domain_suffix_of_or_is_equal_to(
         host_suffix_string: usize,
         original_host: *const FfiUrlHost,
@@ -127,6 +136,19 @@ unsafe extern "C" {
         url: *mut c_void,
         on_url: unsafe extern "C" fn(*mut c_void, *const liburl_rust::RustUrl),
     );
+    fn web_bindings_document_fallback_base_url(
+        document: *mut c_void,
+        url: *mut c_void,
+        on_url: unsafe extern "C" fn(*mut c_void, *const liburl_rust::RustUrl),
+    );
+    fn web_bindings_document_encoding_parse_url(
+        document: *mut c_void,
+        url: usize,
+        parsed_url: *mut c_void,
+        on_url: unsafe extern "C" fn(*mut c_void, *const liburl_rust::RustUrl),
+    );
+    fn web_bindings_document_policy_container(document: *mut c_void) -> *mut c_void;
+    fn web_bindings_document_is_decoded_svg(document: *mut c_void) -> bool;
     fn web_bindings_document_load_timing_info(document: *mut c_void, load_timing_info: *mut DocumentLoadTimingInfo);
     fn web_bindings_document_previous_document_unload_timing(
         document: *mut c_void,
@@ -192,6 +214,16 @@ impl CppDocument {
         &self.0
     }
 
+    pub(crate) fn cell(&self) -> &NodeCell {
+        // SAFETY: The cell is a live Document, which is a node.
+        unsafe { &*self.0.as_ptr().cast::<NodeCell>() }
+    }
+
+    pub(crate) fn node(&self) -> DomNode {
+        // SAFETY: The Document is live.
+        unsafe { DomNode::from_ptr(self.0.as_ptr()) }.expect("a CppDocument holds a Document")
+    }
+
     pub(crate) fn downgrade(&self, vm: &Vm) -> WeakCppDocument {
         WeakCppDocument(WeakCppCell::new(vm, &self.0))
     }
@@ -227,6 +259,21 @@ impl CppDocument {
         // SAFETY: The Document is live, and the origin outlives the call.
         unsafe { web_bindings_document_origin(self.0.as_ptr(), (&raw mut origin).cast(), on_origin) };
         origin.expect("LibWeb lends the origin")
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-origin
+    pub(crate) fn set_origin(&self, origin: &Origin) {
+        // SAFETY: The Document is live, and the origin is lent for the call.
+        FfiOrigin::with_origin(origin, |origin| unsafe {
+            web_dom_document_set_origin(self.0.as_ptr(), origin);
+        });
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-content-type
+    pub(crate) fn set_content_type(&self, content_type: &str) {
+        let content_type = Utf16String::from_utf8(content_type);
+        // SAFETY: The Document is live, and the string is lent for the call.
+        unsafe { web_dom_document_set_content_type(self.0.as_ptr(), content_type.raw_identity()) };
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -298,6 +345,50 @@ impl CppDocument {
         // SAFETY: The Document is live, and the URL outlives the call.
         unsafe { web_bindings_document_base_url(self.0.as_ptr(), (&raw mut url).cast(), on_url) };
         url.expect("LibWeb lends the base URL")
+    }
+
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+    pub(crate) fn fallback_base_url(&self) -> Url {
+        let mut url = None;
+        // SAFETY: The Document is live, and the URL outlives the call.
+        unsafe { web_bindings_document_fallback_base_url(self.0.as_ptr(), (&raw mut url).cast(), on_url) };
+        url.expect("LibWeb lends the fallback base URL")
+    }
+
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
+    pub(crate) fn encoding_parse_url(&self, url: &Utf16String) -> Option<Url> {
+        let mut parsed_url = None;
+        // SAFETY: The Document is live, the URL is lent for the call, and the parsed URL outlives it.
+        unsafe {
+            web_bindings_document_encoding_parse_url(
+                self.0.as_ptr(),
+                url.raw_identity(),
+                (&raw mut parsed_url).cast(),
+                on_url,
+            );
+        }
+        parsed_url
+    }
+
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#relevant-settings-object
+    pub(crate) fn relevant_settings_object(&self) -> CppEnvironmentSettingsObject {
+        // SAFETY: The Document is live, and LibWeb returns its live relevant settings object.
+        unsafe {
+            CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(
+                self.0.as_ptr(),
+            ))
+        }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container
+    pub(crate) fn policy_container(&self) -> CppPolicyContainer {
+        // SAFETY: The Document is live, and LibWeb hands over a reference to its policy container.
+        unsafe { CppPolicyContainer::adopt(web_bindings_document_policy_container(self.0.as_ptr())) }
+    }
+
+    pub(crate) fn is_decoded_svg(&self) -> bool {
+        // SAFETY: The Document is live.
+        unsafe { web_bindings_document_is_decoded_svg(self.0.as_ptr()) }
     }
 
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
@@ -883,17 +974,12 @@ unsafe extern "C" {
         value: usize,
     ) -> bool;
     fn web_dom_document_boolean(document: *mut c_void, which: DocumentBoolean) -> bool;
-    fn web_dom_document_ready_state(document: *mut c_void) -> u8;
     pub(crate) fn web_dom_document_element(document: *mut c_void, which: DocumentElement) -> *mut NodeCell;
     fn web_dom_document_object(document: *mut c_void, which: DocumentObject) -> *mut c_void;
     fn web_dom_document_default_view(document: *mut c_void) -> *mut c_void;
-    fn web_dom_document_throw_on_dynamic_markup_insertion_counter(document: *mut c_void) -> u32;
-    fn web_dom_document_active_parser_was_aborted(document: *mut c_void) -> bool;
     fn web_dom_document_unload_counter(document: *mut c_void) -> u32;
     fn web_dom_document_document_write_depth(document: *mut c_void, depth: *mut usize, limit_reached: *mut bool);
     fn web_dom_document_set_document_write_depth(document: *mut c_void, depth: usize, limit_reached: bool);
-    fn web_dom_document_parser(document: *mut c_void) -> *mut c_void;
-    fn web_dom_document_active_parser(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_entry_document() -> *mut c_void;
     fn web_dom_document_is_same_origin(document: *mut c_void, other: *mut c_void) -> bool;
     fn web_dom_document_node_navigable(document: *mut c_void) -> *mut c_void;
@@ -910,33 +996,16 @@ unsafe extern "C" {
         document: *mut c_void,
         entry_document: *mut c_void,
     );
-    fn web_dom_document_is_initial_about_blank(document: *mut c_void) -> bool;
-    fn web_dom_document_set_is_initial_about_blank(document: *mut c_void, value: bool);
     fn web_dom_document_set_was_initial_about_blank_opened(document: *mut c_void);
     fn web_dom_document_iframe_load_in_progress(document: *mut c_void) -> bool;
     fn web_dom_document_set_mute_iframe_load(document: *mut c_void, value: bool);
     fn web_dom_document_set_no_quirks_mode(document: *mut c_void);
     fn web_dom_document_reset_load_completion_for_open(document: *mut c_void);
     fn web_dom_document_set_page_showing(document: *mut c_void, value: bool);
-    fn web_dom_document_cancel_parser_completion_for_open(document: *mut c_void);
-    fn web_dom_document_create_script_created_parser(document: *mut c_void);
-    fn web_dom_document_update_readiness_to_loading(document: *mut c_void);
     fn web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(document: *mut c_void);
     fn web_html_navigable_inform_the_navigation_api_about_aborting_navigation(navigable: *mut c_void);
     fn web_html_navigable_ongoing_navigation_is_navigation_id(navigable: *mut c_void) -> bool;
     fn web_html_navigable_stop_loading(navigable: *mut c_void);
-    fn web_html_parser_is_insertion_point_defined(parser: *mut c_void) -> bool;
-    fn web_html_parser_update_insertion_point(parser: *mut c_void);
-    fn web_html_parser_insert_input_at_insertion_point(parser: *mut c_void, string: usize);
-    fn web_html_parser_run(parser: *mut c_void, stop_at_insertion_point: bool);
-    fn web_html_parser_script_nesting_level(parser: *mut c_void) -> usize;
-    fn web_html_parser_is_script_created(parser: *mut c_void) -> bool;
-    fn web_html_parser_is_input_stream_closed(parser: *mut c_void) -> bool;
-    fn web_html_parser_is_paused(parser: *mut c_void) -> bool;
-    fn web_html_parser_insert_eof(parser: *mut c_void);
-    fn web_html_parser_abort(parser: *mut c_void);
-    fn web_html_parser_run_the_end_when_parsing_stops(parser: *mut c_void);
-    fn web_html_parser_the_end(parser: *mut c_void);
     fn web_dom_document_open_window(
         exception: *mut HookException,
         document: *mut c_void,
@@ -1034,12 +1103,7 @@ pub(crate) fn scrolling_element(this: &DomNode, _: &BrandedCallContext<'_>) -> W
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
-#[derive(Clone, Copy)]
-pub(crate) enum DocumentReadyState {
-    Loading,
-    Interactive,
-    Complete,
-}
+pub(crate) use libweb_rust::dom::node_core::DocumentReadyState;
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#documentvisibilitystate
 pub(crate) use crate::html::visibility_state::VisibilityState as DocumentVisibilityState;
@@ -1142,8 +1206,11 @@ fn set_document_string(this: &DomNode, which: DocumentSetString, value: &Utf16St
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-implementation
-pub(crate) fn implementation(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-    Ok(document_object(this, cx, DocumentObject::Implementation).expect("a document has a DOMImplementation"))
+pub(crate) fn implementation(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMImplementation>> {
+    // SAFETY: The node is a live document, which keeps its DOMImplementation.
+    let implementation = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::Implementation) };
+    // SAFETY: LibWeb returns the cell of a live DOMImplementation.
+    Ok(unsafe { cell_from_abi(implementation) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-compatmode
@@ -1194,14 +1261,8 @@ pub(crate) fn set_cookie(this: &DomNode, _: &BrandedCallContext<'_>, value: UsvS
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-readystate
-pub(crate) fn ready_state(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<DocumentReadyState> {
-    // SAFETY: The node is a live document.
-    Ok(match unsafe { web_dom_document_ready_state(document_ptr(this)) } {
-        0 => DocumentReadyState::Loading,
-        1 => DocumentReadyState::Interactive,
-        2 => DocumentReadyState::Complete,
-        _ => unreachable!("LibWeb returns a DocumentReadyState"),
-    })
+pub(crate) fn ready_state(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<DocumentReadyState> {
+    Ok(dom_bindings::document_ready_state(cx, this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
@@ -1514,8 +1575,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
     // 2. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an
     //    "InvalidStateError" DOMException.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_throw_on_dynamic_markup_insertion_counter(document_pointer) } > 0 {
+    if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, document.cell()) > 0 {
         return Err(dom_exception(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
@@ -1541,10 +1601,9 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     //       parsing, while still letting it have an effect when called from a non-parser task such as a timer
     //       callback or event handler.
     // NB: LibWeb checks the parser associated with document.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    let parser = unsafe { web_dom_document_parser(document_pointer) };
-    // SAFETY: The parser is live, and the bindings run on the main thread.
-    if !parser.is_null() && unsafe { web_html_parser_script_nesting_level(parser) } > 0 {
+    // SAFETY: The stack keeps the parser.
+    let parser = unsafe { dom_bindings::document_parser(cx, document.cell()) };
+    if parser.is_some_and(|parser| parser.script_nesting_level() > 0) {
         return Ok(*document);
     }
 
@@ -1559,8 +1618,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     // 7. If document's active parser was aborted is true, then return document.
     // NOTE: This notably causes document.open() to be ignored if it is called after a navigation has started, but
     //       only during the initial parse. See issue #4723 for more background.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_active_parser_was_aborted(document_pointer) } {
+    if dom_bindings::document_active_parser_was_aborted(cx, document.cell()) {
         return Ok(*document);
     }
 
@@ -1600,11 +1658,9 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     }
 
     // 11. If document has an active parser, then abort that parser.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    let active_parser = unsafe { web_dom_document_active_parser(document_pointer) };
-    if !active_parser.is_null() {
-        // SAFETY: The parser is live, and the bindings run on the main thread.
-        unsafe { web_html_parser_abort(active_parser) };
+    // SAFETY: The stack keeps the parser.
+    if let Some(active_parser) = unsafe { dom_bindings::document_active_parser(cx, document.cell()) } {
+        active_parser.abort();
     } else {
         // AD-HOC: The parser of a document that a navigation loads is created once there's input for it, rather than
         //         along with the document, so it may not exist yet. Abort it before it exists: Drop its pending start,
@@ -1636,15 +1692,13 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
     // AD-HOC: Record that this document was an initial about:blank before document.open() cleared the flag, so the
     //         Navigation API can keep entries and events disabled.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_is_initial_about_blank(document_pointer) } {
+    if dom_bindings::document_is_initial_about_blank(cx, document.cell()) {
         // SAFETY: The node is a live document, and the bindings run on the main thread.
         unsafe { web_dom_document_set_was_initial_about_blank_opened(document_pointer) };
     }
 
     // 14. Set document's is initial about:blank to false.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_set_is_initial_about_blank(document_pointer, false) };
+    dom_bindings::document_set_is_initial_about_blank(cx, document.cell(), false);
 
     // 15. If document's iframe load in progress flag is set, then set document's mute iframe load flag.
     // AD-HOC: Other engines only skip the load of a document opened during its iframe load, so opening it again
@@ -1679,8 +1733,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     unsafe { web_dom_document_set_page_showing(document_pointer, false) };
 
     // INTEROP: Cancel completion of the parser that document.open() is about to replace.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_cancel_parser_completion_for_open(document_pointer) };
+    dom_bindings::document_cancel_parser_completion_for_open(cx, document.cell());
 
     // INTEROP: The HTML Standard leaves discarding pending scripts unspecified. Blink and WebKit discard their
     //          parser script runner's pending parsing-blocking and deferred scripts when replacing the parser, and
@@ -1692,19 +1745,17 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     //     associate it with document. This is a script-created parser (meaning that it can be closed by the
     //     document.open() and document.close() methods, and that the tokenizer will wait for an explicit call to
     //     document.close() before emitting an end-of-file token). The encoding confidence is irrelevant.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_create_script_created_parser(document_pointer) };
+    // SAFETY: The stack keeps the parser.
+    let parser = unsafe { dom_bindings::document_create_script_created_parser(cx, document.cell()) };
 
     // 18. Set the insertion point to point at just before the end of the input stream (which at this point will be
     //     empty).
-    // SAFETY: The document is live and has a parser, and the bindings run on the main thread.
-    unsafe { web_html_parser_update_insertion_point(web_dom_document_parser(document_pointer)) };
+    parser.update_insertion_point();
 
     // 19. Update the current document readiness of document to "loading".
     // NOTE: This causes a readystatechange event to fire, but the event is actually unobservable to author code,
     //       because of the previous step which erased all event listeners and handlers that could observe it.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    unsafe { web_dom_document_update_readiness_to_loading(document_pointer) };
+    dom_bindings::document_update_the_current_document_readiness(cx, document.cell(), DocumentReadyState::Loading);
 
     // INTEROP: The HTML Standard leaves the during-loading navigation ID for WebDriver BiDi null for the contents that
     //          document.open() loads. Other engines report the load of the contents as a navigation of its own.
@@ -1741,8 +1792,6 @@ pub(crate) fn open_window(
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-close
 pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
-    let document_pointer = document_ptr(this);
-
     // 1. If this is an XML document, then throw an "InvalidStateError" DOMException.
     if is_in_xml_document(this) {
         return Err(dom_exception("InvalidStateError", "close() called on XML document."));
@@ -1750,8 +1799,7 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
 
     // 2. If this's throw-on-dynamic-markup-insertion counter is greater than zero, then throw an "InvalidStateError"
     //    DOMException.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_throw_on_dynamic_markup_insertion_counter(document_pointer) } > 0 {
+    if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, this.cell()) > 0 {
         return Err(dom_exception(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
@@ -1760,55 +1808,45 @@ pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult
 
     // 3. If there is no script-created parser associated with this, then return.
     // NB: LibWeb also returns where the input stream of the parser is closed.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    let parser = unsafe { web_dom_document_parser(document_pointer) };
-    // SAFETY: The parser is live, and the bindings run on the main thread.
-    if parser.is_null()
-        || !unsafe { web_html_parser_is_script_created(parser) }
-        || unsafe { web_html_parser_is_input_stream_closed(parser) }
-    {
+    // SAFETY: The stack keeps the parser.
+    let Some(parser) = (unsafe { dom_bindings::document_parser(cx, this.cell()) }) else {
+        return Ok(());
+    };
+    if !parser.is_script_created() || parser.is_input_stream_closed() {
         return Ok(());
     }
 
     // 4. Insert an explicit "EOF" character at the end of the parser's input stream.
-    // SAFETY: The parser is live, as the stack keeps it, and the bindings run on the main thread.
-    unsafe { web_html_parser_insert_eof(parser) };
+    parser.insert_eof();
 
     // 5. If this's pending parsing-blocking script is not null, then return.
     // NB: LibWeb runs the end once parsing stops.
     if dom_bindings::document_has_pending_parsing_blocking_script(cx, this.cell()) {
-        // SAFETY: The parser is live, as the stack keeps it, and the bindings run on the main thread.
-        unsafe { web_html_parser_run_the_end_when_parsing_stops(parser) };
+        parser.run_the_end_when_parsing_stops();
         return Ok(());
     }
 
     // 6. Run the tokenizer, processing resulting tokens as they are emitted, and stopping when the tokenizer reaches
     //    the explicit "EOF" character or spins the event loop.
-    // SAFETY: The parser is live, as the stack keeps it, and the bindings run on the main thread.
-    unsafe { web_html_parser_run(parser, false) };
+    parser.run(false);
 
     // INTEROP: Running the tokenizer can invoke author code which calls document.open(), replacing the parser.
     //          Blink, WebKit, and Gecko detach or terminate the old parser in this case, so do not attach its
     //          completion callback to the replacement parser.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_parser(document_pointer) } != parser {
+    // SAFETY: The stack keeps the parser.
+    if unsafe { dom_bindings::document_parser(cx, this.cell()) } != Some(parser) {
         return Ok(());
     }
 
     // NB: Running the tokenizer may have paused on a blocking script, from document.write() in an inline script for
     //     example. An SVG script that the parser is executing keeps the parser paused, so it tokenized nothing; the
     //     outermost invocation of the parser reaches the explicit "EOF" character once that script is done.
-    // SAFETY: The document and the parser are live, and the bindings run on the main thread.
-    if unsafe {
-        dom_bindings::document_has_pending_parsing_blocking_script(cx, this.cell()) || web_html_parser_is_paused(parser)
-    } {
-        // SAFETY: The parser is live, as the stack keeps it, and the bindings run on the main thread.
-        unsafe { web_html_parser_run_the_end_when_parsing_stops(parser) };
+    if dom_bindings::document_has_pending_parsing_blocking_script(cx, this.cell()) || parser.is_paused() {
+        parser.run_the_end_when_parsing_stops();
         return Ok(());
     }
 
-    // SAFETY: The parser is live, as the stack keeps it, and the bindings run on the main thread.
-    unsafe { web_html_parser_the_end(parser) };
+    parser.run_the_end();
     Ok(())
 }
 
@@ -1868,8 +1906,7 @@ fn run_the_document_write_steps(
 
     // 7. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an "InvalidStateError"
     //    DOMException.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_throw_on_dynamic_markup_insertion_counter(document_pointer) } > 0 {
+    if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, document.cell()) > 0 {
         return Err(dom_exception(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
@@ -1877,8 +1914,7 @@ fn run_the_document_write_steps(
     }
 
     // 8. If document's active parser was aborted is true, then return.
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    if unsafe { web_dom_document_active_parser_was_aborted(document_pointer) } {
+    if dom_bindings::document_active_parser_was_aborted(cx, document.cell()) {
         return Ok(());
     }
 
@@ -1914,10 +1950,9 @@ fn run_the_document_write_steps_from_step_9(
     let document_pointer = document_ptr(document);
 
     // 9. If the insertion point is undefined, then:
-    // SAFETY: The node is a live document, and the bindings run on the main thread.
-    let parser = unsafe { web_dom_document_parser(document_pointer) };
-    // SAFETY: The parser is live, and the bindings run on the main thread.
-    if parser.is_null() || !unsafe { web_html_parser_is_insertion_point_defined(parser) } {
+    // SAFETY: The stack keeps the parser.
+    let parser = unsafe { dom_bindings::document_parser(cx, document.cell()) };
+    if !parser.is_some_and(DocumentParser::is_insertion_point_defined) {
         // 1. If document's unload counter is greater than 0 or document's ignore-destructive-writes counter is greater
         //    than 0, then return.
         // SAFETY: The node is a live document, and the bindings run on the main thread.
@@ -1933,21 +1968,17 @@ fn run_the_document_write_steps_from_step_9(
     }
 
     // 10. Insert string into the input stream just before the insertion point.
-    // SAFETY: The document is live and has a parser, and the bindings run on the main thread.
-    unsafe {
-        web_html_parser_insert_input_at_insertion_point(
-            web_dom_document_parser(document_pointer),
-            string.raw_identity(),
-        );
-    }
+    // SAFETY: The stack keeps the parser.
+    let parser = unsafe { dom_bindings::document_parser(cx, document.cell()) }
+        .expect("a document with an insertion point has a parser");
+    parser.insert_input_at_insertion_point(string);
 
     // 11. If document's pending parsing-blocking script is null, then have the HTML parser process string, one code
     //     point at a time, processing resulting tokens as they are emitted, and stopping when the tokenizer reaches
     //     the insertion point or when the processing of the tokenizer is aborted by the tree construction stage (this
     //     can happen if a script end tag token is emitted by the tokenizer).
     if !dom_bindings::document_has_pending_parsing_blocking_script(cx, document.cell()) {
-        // SAFETY: The document is live and has a parser, and the bindings run on the main thread.
-        unsafe { web_html_parser_run(web_dom_document_parser(document_pointer), true) };
+        parser.run(true);
     }
     Ok(())
 }
@@ -2146,11 +2177,8 @@ fn set_origin_for_parse_html(document: &DomNode, settings_object: &CppEnvironmen
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parse-html-from-a-string
 fn parse_html_from_a_string(document: &DomNode, html: &Utf16String, sanitizer_config: Option<SanitizerConfiguration>) {
-    let configuration = sanitizer_config.map_or(core::ptr::null(), |configuration| {
-        Arc::into_raw(Arc::new(configuration)).cast()
-    });
-    // SAFETY: The document is live, C++ takes the reference to the configuration, and the bindings run on the main
-    //         thread.
+    let configuration = sanitizer_config.map(Box::new);
+    // SAFETY: The document is live, and the bindings run on the main thread.
     unsafe { web_dom_document_parse_html_from_a_string(document.cell(), html.raw_identity(), configuration) }
 }
 

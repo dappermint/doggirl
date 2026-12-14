@@ -19,6 +19,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <LibAudio/Forward.h>
+#include <LibAudio/PlaybackGroupId.h>
 #include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
@@ -37,9 +38,6 @@
 #include <LibHTTP/Header.h>
 #include <LibIPC/Forward.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibMedia/Forward.h>
-#include <LibMedia/PlaybackMode.h>
-#include <LibMediaClient/Forward.h>
 #include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
@@ -64,6 +62,7 @@
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/HTML/WebViewHints.h>
 #include <LibWeb/Loader/FileRequest.h>
+#include <LibWeb/MediaClient/Forward.h>
 #include <LibWeb/Page/PageCursor.h>
 #include <LibWeb/Page/PageHoverLink.h>
 #include <LibWeb/Page/ScreenWakeLockHandle.h>
@@ -407,7 +406,7 @@ public:
     void did_request_file_picker(GC::Weak<HTML::HTMLInputElement> target, HTML::FileFilter const& accepted_file_types, HTML::AllowMultipleFiles);
     void file_picker_closed(Span<HTML::SelectedFile> selected_files);
 
-    bool did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Vector<Web::HTML::SelectItem> items);
+    bool did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items);
     void select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id);
     u64 select_dropdown_request_id() const { return m_select_dropdown_request_id; }
     void close_select_dropdown_of(HTML::HTMLSelectElement const&);
@@ -596,7 +595,7 @@ public:
     void copy_context_menu_image();
 
     using MediaContextMenu = Web::MediaContextMenu;
-    void did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, CSSPixelPoint, ByteString const& target, unsigned modifiers, MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>);
+    void did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint, ByteString const& target, unsigned modifiers, MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>);
     void toggle_media_play_state();
     void toggle_media_mute_state();
     void toggle_media_loop_state();
@@ -1007,6 +1006,7 @@ public:
     virtual Queue<QueuedInputEvent>& input_event_queue() = 0;
     virtual void did_handle_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] InputEvent const&) { }
     virtual void report_finished_handling_input_event(Web::PageId page_id, u64 event_id, EventResult event_was_handled) = 0;
+    virtual void forward_hover_to_remote_navigable(HTML::CrossProcessId, Optional<CSSPixelPoint>, CSSPixelPoint, u32, u32) { }
     // The event lands on content another process hosts, which handles it and finishes it.
     virtual void forward_mouse_event_to_remote_navigable([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Web::MouseEvent) { }
     virtual void forward_pinch_event_to_remote_navigable([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] Web::PinchEvent) { }
@@ -1054,10 +1054,10 @@ public:
     // The node an assistive technology should treat as focused: the focused element, or the document element once
     // nothing in the document is focused.
     virtual void page_did_change_accessibility_focus(Web::UniqueNodeID) { }
-    virtual void page_did_request_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, ContextMenuForInputEventsTarget, [[maybe_unused]] Optional<Utf16String> misspelled_word, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
-    virtual void page_did_request_link_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
-    virtual void page_did_request_image_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] bool image_can_be_copied, [[maybe_unused]] Optional<HTML::PreparedNavigationDescriptor> link_navigation, [[maybe_unused]] Optional<String> image_mime_type) { }
-    virtual void page_did_request_media_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, CSSPixelPoint, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, Page::MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>) { }
+    virtual void page_did_request_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, CSSPixelPoint, ContextMenuForInputEventsTarget, [[maybe_unused]] Optional<Utf16String> misspelled_word, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
+    virtual void page_did_request_link_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] GC::Ptr<DOM::Range> selected_text_range) { }
+    virtual void page_did_request_image_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, CSSPixelPoint, HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, [[maybe_unused]] bool image_can_be_copied, [[maybe_unused]] Optional<HTML::PreparedNavigationDescriptor> link_navigation, [[maybe_unused]] Optional<String> image_mime_type) { }
+    virtual void page_did_request_media_context_menu([[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] HTML::CrossProcessId navigable_id, CSSPixelPoint, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers, Page::MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>) { }
     virtual void page_did_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
     virtual void page_did_middle_click_link(HTML::PreparedNavigationDescriptor, [[maybe_unused]] ByteString const& target, [[maybe_unused]] unsigned modifiers) { }
     virtual void page_did_enter_tooltip_area(ByteString const&) { }
@@ -1159,7 +1159,7 @@ public:
     using ExtensionResourceCallback = Function<void(Optional<ByteBuffer>, Vector<HTTP::Header>)>;
     // NB: The navigable of the Window that asks lets the browser decide which files of an extension it may load.
     // NB: The URL that redirected the request, if one did, keeps the request to what that URL's origin may load too.
-    virtual void request_extension_resource(URL::URL const&, Optional<HTML::CrossProcessId> /* client_document_id */, Optional<URL::URL> const& /* url_that_redirected */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
+    virtual void request_extension_resource(URL::URL const&, StringView /* method */, Optional<HTML::CrossProcessId> /* client_document_id */, Optional<URL::URL> const& /* document_url */, Optional<URL::URL> const& /* url_that_redirected */, StringView /* web_request_type */, ExtensionResourceCallback on_complete) { on_complete({}, {}); }
     // Sends a request that a page of the WebExtension whose pages this process hosts, or the content scripts of the
     // extension with the UUID in a document, made through its API to the Hub, which answers it with
     // WebExtensions::deliver_response().
@@ -1173,7 +1173,7 @@ public:
     virtual void page_did_request_file_picker([[maybe_unused]] HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles) { }
     virtual void page_did_show_validation_message(HTML::CrossProcessId, CSSPixelPoint, Utf16String) { }
     virtual void page_did_close_select_dropdown() { }
-    virtual void page_did_request_select_dropdown([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::CSSPixelPoint content_position, [[maybe_unused]] Web::CSSPixels minimum_width, [[maybe_unused]] Vector<Web::HTML::SelectItem> items) { }
+    virtual void page_did_request_select_dropdown([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId local_root_id, [[maybe_unused]] Web::CSSPixelPoint content_position, [[maybe_unused]] Web::CSSPixels minimum_width, [[maybe_unused]] Web::CSSPixels item_font_size, [[maybe_unused]] Vector<Web::HTML::SelectItem> items) { }
     virtual void page_did_request_geolocation_position([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_cancel_geolocation_position_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
@@ -1246,11 +1246,12 @@ public:
     virtual void page_did_change_input_method_context() { }
     virtual void page_did_update_primary_selection(Utf16String const&) { }
 
-    // Every audio context and media element gets its own, which plays its sound for this page.
-    virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory();
-    virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode = Media::PlaybackMode::Default);
+    // The group that every audio context plays its sound for this page in.
+    virtual Audio::PlaybackGroupId audio_context_playback_group();
+    // Every media element gets a separate playback manager, which plays the element's sound for this page.
+    virtual MediaClient::OwnedRemotePlaybackManager create_media_playback_manager(MediaClient::PlaybackMode = MediaClient::PlaybackMode::Default);
     // A media element adopted from another page's document plays its sound for this page from then on.
-    virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager&);
+    virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager const&);
     // Every microphone track captures through its own, for this page.
     // Every camera track captures through a stream of its source's, for this page.
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>);

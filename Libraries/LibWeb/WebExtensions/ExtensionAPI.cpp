@@ -28,6 +28,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/CallbackType.h>
+#include <LibWeb/XHR/XMLHttpRequest.h>
 #include <LibWebCommon/WebExtensions/MatchPatternSet.h>
 
 namespace Web::WebExtensions {
@@ -45,6 +46,20 @@ enum class PendingRequests : u8 {
     Reject,
     // Nothing, as no script of the context runs any more.
     Drop,
+};
+
+// An answer to a request, or an event, that a context holds until it may run.
+struct HeldDelivery {
+    enum class Kind : u8 {
+        Response,
+        Event,
+    };
+    Kind kind;
+    u64 id { 0 };
+    // The error of a response, or the name of an event.
+    Optional<String> error_or_event_name;
+    // The result of a response, or the arguments of an event.
+    Optional<String> json;
 };
 
 // The API of one document, or of the content scripts of one extension in a document: the handler that the surface
@@ -90,6 +105,45 @@ public:
     bool did_receive_response(u64 request_id) { return m_pending_requests.remove(request_id); }
 
     void did_receive_event(u64 token) { m_unanswered_events.set(token); }
+
+    // NB: The page that the Hub generates from background.scripts runs them one after another, with tasks between
+    //     them, where other browsers run them back to back, so what the Hub sends it meanwhile waits for them all.
+    void hold_deliveries() { m_holds_deliveries = true; }
+
+    void deliver(HeldDelivery delivery)
+    {
+        if (m_holds_deliveries) {
+            m_held_deliveries.append(move(delivery));
+            return;
+        }
+        deliver_now(delivery);
+    }
+
+    void deliver_now(HeldDelivery const& delivery)
+    {
+        if (!m_handler)
+            return;
+        auto raw = [](Optional<String> const& string) -> FlatPtr { return string.has_value() ? Utf16String::from_utf8(*string).into_raw() : 0; };
+        auto kind = delivery.kind == HeldDelivery::Kind::Response ? "response"_utf16 : "event"_utf16;
+        web_extensions_call_handler(*m_handler, move(kind).into_raw(), static_cast<double>(delivery.id), raw(delivery.error_or_event_name), raw(delivery.json));
+    }
+
+    // NB: The deliveries run in a task, as the parser is still at work. The hold stays until the list is empty, so what
+    //     arrives while a handler spins a nested event loop runs after what was held before it.
+    void release_held_deliveries()
+    {
+        if (!m_holds_deliveries || m_is_releasing)
+            return;
+        m_is_releasing = true;
+        HTML::queue_global_task(HTML::Task::Source::Unspecified, HTML::relevant_settings_object(*m_document), GC::create_function(m_document->heap(), GC::captures(GC::Ref { *this }), [](auto& self) {
+            while (!self->m_held_deliveries.is_empty()) {
+                if (self->m_is_torn_down)
+                    return;
+                self->deliver_now(self->m_held_deliveries.take_first());
+            }
+            self->m_holds_deliveries = false;
+        }));
+    }
     void did_retire_event(u64 token) { m_unanswered_events.remove(token); }
 
     void reply(u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
@@ -111,6 +165,11 @@ public:
         Vector<u64> request_ids;
         for (auto request_id : m_pending_requests)
             request_ids.append(request_id);
+        // NB: A held response answers a request that the scripts still wait for.
+        for (auto const& delivery : exchange(m_held_deliveries, {})) {
+            if (delivery.kind == HeldDelivery::Kind::Response)
+                request_ids.append(delivery.id);
+        }
         m_pending_requests.clear();
         if (pending_requests == PendingRequests::Reject && handler && !request_ids.is_empty()) {
             // NB: No response reaches the context any more, so what its scripts wait for would never resume. They learn
@@ -135,6 +194,9 @@ private:
     u64 m_extension_load_serial { 0 };
     GC::Ptr<WebIDL::CallbackType> m_handler;
     bool m_is_torn_down { false };
+    bool m_holds_deliveries { false };
+    bool m_is_releasing { false };
+    Vector<HeldDelivery> m_held_deliveries;
     HashTable<u64> m_pending_requests;
     HashTable<u64> m_unanswered_events;
 };
@@ -427,6 +489,12 @@ void document_was_created(DOM::Document& document)
     if (!window || &window->associated_document() != &document)
         return;
 
+    // NB: The page that the Hub generates from background.scripts runs them in order, and a script that one of them
+    //     inserts runs after them all, as in other browsers.
+    auto is_generated_background_page = document.url().serialize_path() == "/_generated_background_page.html"sv;
+    if (is_generated_background_page)
+        DOM::RustFFI::rust_html_document_make_script_inserted_scripts_wait_for_parsing(&document);
+
     // NB: A document that takes over the Window of the initial about:blank document replaces that document's context,
     //     as the surface script replaces its API objects.
     for (auto& [document_id, document_contexts] : contexts()) {
@@ -442,6 +510,8 @@ void document_was_created(DOM::Document& document)
     contexts().remove_all_matching([](auto const&, auto const& document_contexts) { return document_contexts.is_empty(); });
 
     auto context = document.heap().allocate<ExtensionContext>(document, OptionalNone {});
+    if (is_generated_background_page)
+        context->hold_deliveries();
     document.web_extension_contexts().append(context);
     contexts().ensure(document.id()).append(context);
 
@@ -509,22 +579,52 @@ void deliver_response(HTML::CrossProcessId document_id, Optional<String> const& 
     auto context = find_context(document_id, content_script_extension_uuid);
     if (!context || !context->did_receive_response(request_id))
         return;
-    auto handler = context->handler();
-    if (!handler)
-        return;
-    auto raw = [](Optional<String> const& string) -> FlatPtr { return string.has_value() ? Utf16String::from_utf8(*string).into_raw() : 0; };
-    web_extensions_call_handler(*handler, "response"_utf16.into_raw(), static_cast<double>(request_id), raw(error), raw(result_json));
+    context->deliver({ HeldDelivery::Kind::Response, request_id, move(error), move(result_json) });
 }
 
-bool deliver_event(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 token, String event_name, String arguments_json)
+// Whether the details of the webRequest event, its second argument after the IDs of the listeners, tell of a request that
+// a synchronous send() of this process waits for. The documents of an extension share one event loop, so the pause stops
+// the listeners of each of them.
+static bool is_synchronous_request_of_this_process(String const& arguments_json)
+{
+    auto arguments = JsonValue::from_string(arguments_json);
+    if (arguments.is_error() || !arguments.value().is_array() || arguments.value().as_array().size() < 2)
+        return false;
+    auto const& details = arguments.value().as_array().at(1);
+    if (!details.is_object())
+        return false;
+    auto url = details.as_object().get_string("url"sv);
+    auto method = details.as_object().get_string("method"sv);
+    if (!url.has_value() || !method.has_value())
+        return false;
+    auto parsed_url = URL::Parser::basic_parse(*url);
+    return parsed_url.has_value() && XHR::is_synchronous_request_in_progress(*parsed_url, *method);
+}
+
+bool deliver_event(HTML::CrossProcessId document_id, Optional<String> const& content_script_extension_uuid, u64 token, String event_name, String arguments_json, RequestOfThisProcess request_of_this_process)
 {
     auto context = find_context(document_id, content_script_extension_uuid);
     if (!context || !context->handler())
         return false;
     if (token != 0)
         context->did_receive_event(token);
-    auto raw = [](String const& string) { return Utf16String::from_utf8(string).into_raw(); };
-    web_extensions_call_handler(*context->handler(), "event"_utf16.into_raw(), static_cast<double>(token), raw(event_name), raw(arguments_json));
+    // NB: A synchronous request pauses the event loop of the process, so no blocking listener in it can answer for the
+    //     request until it ends, which it never would. That request goes on without them. Every other event waits for
+    //     the pause to end, as the answers of the listeners do. Only the Hub can tell that the request is of this process,
+    //     so that a request of a page elsewhere with the same URL and method never goes without them.
+    // FIXME: An asynchronous request of this process with the same URL and method, made during the pause, also goes on
+    //        without them.
+    if (token != 0 && request_of_this_process == RequestOfThisProcess::Yes && event_name.starts_with_bytes("webRequest."sv) && HTML::main_thread_event_loop().execution_paused() && is_synchronous_request_of_this_process(arguments_json)) {
+        context->reply(token, false, false, {}, {});
+        return true;
+    }
+    HeldDelivery delivery { HeldDelivery::Kind::Event, token, move(event_name), move(arguments_json) };
+    // NB: A blocking webRequest event holds a request until it is answered, and that request may be one that the
+    //     background scripts wait for, so it is never held.
+    if (token != 0 && delivery.error_or_event_name->starts_with_bytes("webRequest."sv))
+        context->deliver_now(delivery);
+    else
+        context->deliver(move(delivery));
     return true;
 }
 
@@ -532,6 +632,22 @@ void retire_event(HTML::CrossProcessId document_id, Optional<String> const& cont
 {
     if (auto context = find_context(document_id, content_script_extension_uuid))
         context->did_retire_event(token);
+}
+
+}
+
+namespace Web::DOM {
+
+// NB: The parser of the page that the Hub generates from background.scripts is done with them, or will not finish.
+void RustFFI::web_html_document_parser_scripts_are_done(Node* node)
+{
+    auto document_contexts = WebExtensions::contexts().get(as<Document>(*node).id());
+    if (!document_contexts.has_value())
+        return;
+    for (auto const& context : *document_contexts) {
+        if (context)
+            context->release_held_deliveries();
+    }
 }
 
 }

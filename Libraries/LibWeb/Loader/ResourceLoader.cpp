@@ -6,6 +6,7 @@
  */
 
 #include <AK/AllOf.h>
+#include <AK/Atomic.h>
 #include <AK/Debug.h>
 #include <AK/NeverDestroyed.h>
 #include <LibCore/Directory.h>
@@ -17,6 +18,7 @@
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
@@ -35,6 +37,12 @@
 #include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web {
+
+extern "C" {
+// Called by Bindings/Rust/src/html/html_link_element.rs.
+void web_loader_prefetch_dns(DOM::Document&, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
+void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
+}
 
 // The callbacks of a load that RequestServer does not serve, shared by each way the load can end.
 struct LocalLoadCallbacks : public RefCounted<LocalLoadCallbacks> {
@@ -186,6 +194,21 @@ static Optional<HTTP::NetworkIsolationKey> speculative_network_isolation_key(GC:
     return Fetch::Fetching::determine_the_network_partition_key(document->relevant_settings_object());
 }
 
+static Atomic<u64> s_speculative_requests_for_testing = 0;
+
+bool ResourceLoader::may_make_speculative_request()
+{
+    if (!current_loader_config()->config.network_prediction_enabled)
+        return false;
+    ++s_speculative_requests_for_testing;
+    return true;
+}
+
+u64 ResourceLoader::speculative_requests_for_testing()
+{
+    return s_speculative_requests_for_testing.load();
+}
+
 void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url)
 {
     if (url.scheme().is_one_of("file"sv, "data"sv) || URL::is_extension_scheme(url.scheme()))
@@ -199,12 +222,34 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
     }
 
     // Speculation would resolve and connect without the proxy that the PAC file would have picked.
-    if (proxy_autoconfig_url().has_value())
+    if (proxy_autoconfig_url().has_value() || !may_make_speculative_request())
         return;
 
     // FIXME: We could put this request in a queue until the client connection is re-established.
     if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
+}
+
+void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
+{
+    if (!ResourceLoader::is_initialized())
+        return;
+    URL::URL url;
+    url.set_from_rust(*rust_url);
+    URL::URL source_url;
+    source_url.set_from_rust(*rust_source_url);
+    ResourceLoader::the().prefetch_dns(document, url, source_url);
+}
+
+void web_loader_preconnect(DOM::Document* document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
+{
+    if (!ResourceLoader::is_initialized())
+        return;
+    URL::URL url;
+    url.set_from_rust(*rust_url);
+    URL::URL source_url;
+    source_url.set_from_rust(*rust_source_url);
+    ResourceLoader::the().preconnect(document, url, source_url);
 }
 
 void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const& url, URL::URL const& source_url)
@@ -220,7 +265,7 @@ void ResourceLoader::preconnect(GC::Ptr<DOM::Document> document, URL::URL const&
     }
 
     // Speculation would resolve and connect without the proxy that the PAC file would have picked.
-    if (proxy_autoconfig_url().has_value())
+    if (proxy_autoconfig_url().has_value() || !may_make_speculative_request())
         return;
 
     // FIXME: We could put this request in a queue until the client connection is re-established.
@@ -526,7 +571,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
             return nullptr;
         }
         auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
-        page->client().request_extension_resource(url, request.client_document_id(), request.url_that_redirected(), [callbacks, request](Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) {
+        page->client().request_extension_resource(url, request.method(), request.client_document_id(), request.web_request_document_url(), request.url_that_redirected(), request.web_request_type(), [callbacks, request](Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) {
             if (!data.has_value()) {
                 auto error = "The extension has no such file"sv;
                 log_failure(request, error);

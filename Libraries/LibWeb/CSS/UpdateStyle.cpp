@@ -195,7 +195,7 @@ void StyleEngineFFI::web_css_run_style_update(StyleReactionApplication* applicat
 bool StyleEngineFFI::web_css_has_pending_style_update(StyleReactionApplication* application)
 {
     auto& style_engine = application->document->style_computer().style_engine();
-    style_engine.note_waiting_arrivals_if_keys_moved(application->read);
+    StyleEngineFFI::style_engine_note_waiting_arrivals_if_keys_moved(style_engine.host(), application->document.ptr(), &application->read);
     return style_engine.has_pending_transaction(application->read);
 }
 
@@ -434,10 +434,8 @@ void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* applicatio
     swap_in_styles_until(all_swaps.size());
 
     auto invalidation = decode_style_invalidation(document_damage);
-    // The render side noted the boxes whose visual contexts the moves change, which the document updates ahead of
-    // its next paint.
     if (invalidation.accumulated_visual_contexts() != AccumulatedVisualContextInvalidation::None || invalidation.needs_stacking_context_tree_rebuild())
-        document.set_needs_accumulated_visual_contexts_update();
+        Painting::request_document_repaint(document, InvalidateDisplayList::No);
     if (invalidation.needs_repaint())
         Painting::request_document_repaint(document, invalidation.invalidates_hit_test_display_list() ? InvalidateDisplayList::PaintCommandsAndHitTestList : InvalidateDisplayList::PaintCommands);
     application->invalidation |= invalidation;
@@ -553,7 +551,7 @@ static void update_style(Layout::BegunRead const& read, DOM::Document& document,
     // since the last update under the identities they take here.
     // NB: What connected beside the transaction that flew is the next transaction's.
     if constexpr (!drains_flown_transaction) {
-        take_in_and_publish_pending_style_arrivals(document, HiddenChildArrivals::MayWait, read);
+        StyleEngineFFI::style_engine_take_in_and_publish_pending_style_arrivals(document.style_computer().style_engine().host(), &document, StyleEngineFFI::HiddenChildArrivals::MayWait, &read);
         document.update_highlight_style_observability();
     }
     StyleUpdateScope style_update_scope { document.style_computer() };
@@ -695,17 +693,6 @@ static bool answer_style_read(DOM::AbstractElement const& abstract_element, Styl
     VERIFY_NOT_REACHED();
 }
 
-// Whether take_in_pending_style_arrivals() may find a subtree to take in: one connected since, or children waiting in a
-// display:none subtree that the keys they were looked at against moved for.
-static bool subtree_arrivals_may_be_due(Layout::BegunRead const& read, DOM::Document const& document)
-{
-    if (!document.descendant_style_arrival_pending())
-        return false;
-    auto& style_engine = const_cast<DOM::Document&>(document).style_computer().style_engine();
-    return style_engine.has_pending_arrivals()
-        || style_engine.waiting_children_checked_against_keys_version() != style_engine.relational_arrival_keys(read).version;
-}
-
 // Whether anything is unsettled that a read of a style that an element holds has to wait for. That is all the sources
 // of style work in document_has_style_work() but two:
 // - What the host does not know the engine would answer, as this asks the engine instead.
@@ -721,7 +708,7 @@ static bool document_has_style_work_a_read_waits_for(Layout::BegunRead const& re
     return !document.has_completed_style_update()
         || style_engine.has_recorded_input()
         || style_engine.has_flown_style_update()
-        || subtree_arrivals_may_be_due(read, document)
+        || StyleEngineFFI::style_engine_subtree_arrivals_may_be_due(style_engine.host(), &document, &read)
         || document.has_assigned_slot_change_notes()
         || document.has_dirty_style_attributes()
         || document.has_unreported_style_attributes_to_report()
@@ -861,7 +848,7 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
             }
             if (chain_settled
                 && !StyleEngineFFI::style_engine_unpublished_writes_may_affect_chain(style_engine.host(), &read, chain_style_ids.data(), chain_style_ids.size())
-                && (!document.descendant_style_arrival_pending() || style_engine.pending_arrivals_cannot_affect_chain(read, chain_style_ids))) {
+                && (!document.descendant_style_arrival_pending() || StyleEngineFFI::style_engine_pending_arrivals_cannot_affect_chain(style_engine.host(), &read, chain_style_ids.data(), chain_style_ids.size()))) {
                 if (mode == StyleUpdateMode::StopAtDisplayNone && target_is_display_none)
                     return false;
                 return true;
@@ -873,7 +860,7 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
     auto const& read_element = abstract_element.element();
     auto read_may_need_waiting_children = document.descendant_style_arrival_pending()
         && read_element.has_inclusive_ancestor_with_display_none_ignoring_animations();
-    take_in_and_publish_pending_style_arrivals(document, read_may_need_waiting_children ? HiddenChildArrivals::TakeIn : HiddenChildArrivals::MayWait, read);
+    StyleEngineFFI::style_engine_take_in_and_publish_pending_style_arrivals(document.style_computer().style_engine().host(), &document, read_may_need_waiting_children ? StyleEngineFFI::HiddenChildArrivals::TakeIn : StyleEngineFFI::HiddenChildArrivals::MayWait, &read);
     document.update_highlight_style_observability();
     StyleUpdateScope style_update_scope { document.style_computer() };
     // Refresh computed properties for an abstract element. An ordinary read first consumes the complete exact

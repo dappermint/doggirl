@@ -1602,7 +1602,7 @@ impl RowTransitions {
             {
                 return Err("a transition of transform");
             }
-            crate::css::style_compute::transition_entries(after_longhands)
+            crate::css::style_compute::transition_entries(after_longhands, || None)
         };
         // A transform interpolates against the box it transforms.
         if reference_box.is_none() && entries.iter().any(|entry| entry.property_id == prop::TRANSFORM) {

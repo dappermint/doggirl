@@ -90,6 +90,13 @@ Vector<String> ExtensionRegistry::take_installed_warnings()
     return warnings;
 }
 
+Vector<String> ExtensionRegistry::take_forgotten_origins()
+{
+    Vector<String> origins;
+    FFI::web_extensions_registry_take_forgotten_origins(m_registry, &origins, append_string);
+    return origins;
+}
+
 Vector<String> ExtensionRegistry::prepare_installed_for_start(ProfileOwnership ownership, Vector<String>& warnings)
 {
     struct Lists {
@@ -326,6 +333,17 @@ void ExtensionRegistry::did_deliver_install_event(Extension const& extension)
         warnln("Could not note that the extension {} was told that it was installed", extension.id());
 }
 
+void ExtensionRegistry::prime_web_request_listeners(Extension& extension)
+{
+    FFI::web_extensions_registry_prime_web_request_listeners(m_registry, extension.ffi_extension({}));
+}
+
+void ExtensionRegistry::record_blocking_web_request_listeners(Extension const& extension, Web::HTML::CrossProcessId background_document)
+{
+    if (!FFI::web_extensions_registry_record_blocking_listeners(m_registry, extension.ffi_extension({}), background_document.namespace_id, background_document.local_id))
+        warnln("Could not keep the webRequest listeners of the extension {} for its next start", extension.id());
+}
+
 RefPtr<Extension> ExtensionRegistry::find_by_id(StringView id) const
 {
     for (auto const& extension : m_extensions) {
@@ -354,6 +372,20 @@ RefPtr<Extension> ExtensionRegistry::extension_for_url(URL::URL const& url) cons
     if (!extension || extension->base_url().scheme() != url.scheme())
         return nullptr;
     return extension;
+}
+
+Vector<String> ExtensionRegistry::take_changed_settings()
+{
+    Vector<String> settings;
+    FFI::web_extensions_take_changed_settings(&settings, [](void* context, FFI::FfiBytes setting) {
+        static_cast<Vector<String>*>(context)->append(String::from_utf8_with_replacement_character({ reinterpret_cast<char const*>(setting.data), setting.length }));
+    });
+    return settings;
+}
+
+bool ExtensionRegistry::network_prediction_enabled()
+{
+    return FFI::web_extensions_network_prediction_enabled();
 }
 
 }

@@ -272,8 +272,8 @@ public:
         Yes,
     };
     BrowserWindow& detach_tab_to_new_window(int index, QPoint global_position, DetachedWindowFollowsPointer = DetachedWindowFollowsPointer::No);
-    void move_tab_to_window(int index, BrowserWindow& target_window, int target_index);
-    void adopt_tab(Tab&, int index);
+    void move_tab_to_window(int index, BrowserWindow& target_window, int target_index, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes);
+    void adopt_tab(Tab&, int index, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes);
 
     // A download that failed marks the downloads button until the downloads are looked at.
     void set_failed_download_count(size_t);
@@ -297,7 +297,7 @@ public slots:
     void tab_favicon_changed(int index, QIcon const& icon);
     void tab_audio_state_changed(int index);
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab, TabLocation);
-    void open_new_tab();
+    void open_new_tab(TabLocation = TabLocation::end());
     void activate_tab(int index);
     bool definitely_close_tab(int index);
     void move_tab(int old_index, int new_index);
@@ -310,6 +310,20 @@ public slots:
     void show_find_in_page();
     void enter_fullscreen();
     void exit_fullscreen();
+
+public:
+    // Holds the reports of the window back while one action makes several changes to its tabs, such as an insertion and
+    // a selection, and sends one report of all of them as the guard goes, so that the Hub never sees the steps between.
+    [[nodiscard]] auto batch_reports_to_hub()
+    {
+        ++m_hub_report_batch_depth;
+        return ScopeGuard([this] {
+            if (--m_hub_report_batch_depth == 0 && m_hub_report_is_held_back) {
+                m_hub_report_is_held_back = false;
+                report_window_to_hub(exchange(m_held_back_moved_view_id, {}));
+            }
+        });
+    }
 
 private:
     void update_pointer_lock_toast();
@@ -338,18 +352,6 @@ private:
     // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
     // view of the tab that the user moved, if a move made the report.
     void report_window_to_hub(Optional<u64> moved_view_id = {});
-    // Holds the reports of the window back while one action makes several changes to its tabs, such as an insertion and
-    // a selection, and sends one report of all of them as the guard goes, so that the Hub never sees the steps between.
-    [[nodiscard]] auto batch_reports_to_hub()
-    {
-        ++m_hub_report_batch_depth;
-        return ScopeGuard([this] {
-            if (--m_hub_report_batch_depth == 0 && m_hub_report_is_held_back) {
-                m_hub_report_is_held_back = false;
-                report_window_to_hub(exchange(m_held_back_moved_view_id, {}));
-            }
-        });
-    }
     void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
 
     void set_current_tab(Tab* tab);

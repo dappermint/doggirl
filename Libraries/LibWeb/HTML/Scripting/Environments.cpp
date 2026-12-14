@@ -54,6 +54,9 @@ void* web_html_entry_settings_object();
 void* web_html_current_settings_object();
 Bindings::HostDefined* web_html_host_defined_of_realm_execution_context(GC::Cell*);
 
+// Called by the Rust bindings, in Libraries/LibWeb/Bindings/Rust/src/html/environments.rs.
+bool web_html_is_scripting_disabled(EnvironmentSettingsObject&);
+
 // NB: What the Rust bindings read of an environment settings object.
 extern size_t const web_html_environment_settings_object_realm_execution_context_offset;
 size_t const web_html_environment_settings_object_realm_execution_context_offset = EnvironmentSettingsObject::realm_execution_context_offset();
@@ -89,8 +92,6 @@ EnvironmentSettingsObject::EnvironmentSettingsObject(GC::Ref<GC::Cell> realm_exe
     , m_address(allocate_an_address())
     , m_keepalive_quota_accountant(Fetch::Infrastructure::KeepaliveQuotaAccountant::create())
 {
-    m_module_map = GC::Heap::the().allocate<ModuleMap>();
-
     // Register with the responsible event loop so we can perform step 4 of "perform a microtask checkpoint".
     responsible_event_loop().register_environment_settings_object({}, *this);
 }
@@ -105,7 +106,6 @@ void EnvironmentSettingsObject::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_responsible_event_loop);
-    visitor.visit(m_module_map);
     visitor.visit(m_realm_execution_context);
     visitor.visit(m_storage_manager);
     visitor.visit(m_lock_manager);
@@ -150,11 +150,6 @@ void EnvironmentSettingsObject::release_owned_worker_agents()
     GC::RootVector owned_worker_agents { move(m_owned_worker_agents) };
     for (auto& worker_agent : owned_worker_agents)
         worker_agent->terminate();
-}
-
-ModuleMap& EnvironmentSettingsObject::module_map()
-{
-    return *m_module_map;
 }
 
 Bindings::PrincipalHostDefined& EnvironmentSettingsObject::principal_host_defined()
@@ -299,44 +294,9 @@ bool is_scripting_disabled(EnvironmentSettingsObject const& settings)
     return !is_scripting_enabled(settings);
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#module-type-allowed
-bool module_type_allowed(EnvironmentSettingsObject& settings, Utf16View module_type)
+bool web_html_is_scripting_disabled(EnvironmentSettingsObject& settings)
 {
-    // 1. If moduleType is not "javascript-or-wasm", "css", "json", or "text", then return false.
-    if (module_type != "javascript-or-wasm"sv && module_type != "css"sv && module_type != "json"sv && module_type != "text"sv)
-        return false;
-
-    // 2. If moduleType is "css" and the CSSStyleSheet interface is not exposed in settings's realm, then return false.
-    if (module_type == "css"sv && !Bindings::is_exposed(Bindings::InterfaceName::CSSStyleSheet, settings))
-        return false;
-
-    // 3. Return true.
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#add-module-to-resolved-module-set
-void add_module_to_resolved_module_set(EnvironmentSettingsObject& settings_object, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url)
-{
-    // 1. Let global be settingsObject's global object.
-    auto& global = settings_object.global_object_impl();
-
-    // 2. If global does not implement Window, then return.
-    auto* window = as_if<Window>(global);
-    if (!window)
-        return;
-
-    // 3. Let record be a new specifier resolution record, with serialized base URL set to serializedBaseURL,
-    //    specifier set to normalizedSpecifier, and specifier as a URL set to asURL.
-    //
-    // NOTE: We set 'specifier as a URL set to asURL' as a bool to simplify logic when merging import maps.
-    SpecifierResolution resolution {
-        .serialized_base_url = Utf16String::from_utf16(serialized_base_url),
-        .specifier = Utf16String::from_utf16(normalized_specifier),
-        .specifier_is_null_or_url_like_that_is_special = !as_url.has_value() || as_url->is_special(),
-    };
-
-    // 4. Append record to global's resolved module set.
-    window->append_resolved_module(move(resolution));
+    return is_scripting_disabled(settings);
 }
 
 GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress address)

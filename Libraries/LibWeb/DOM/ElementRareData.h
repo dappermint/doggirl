@@ -31,7 +31,6 @@ struct Element::RareData
     mutable OwnPtr<PseudoElementData> pseudo_element_data;
     CustomHighlightStyles custom_highlight_styles;
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;
-    Vector<Utf16FlyString> parts;
 
     // The presentational hints the element last published to its style engine, which only elements whose attributes
     // map to hints have.
@@ -70,7 +69,6 @@ struct Element::RareData
     u64 animation_style_generation { 0 };
 
     Optional<Utf16FlyString> name;
-    Optional<Dir> dir;
     CSSPixelPoint scroll_offset;
     // https://drafts.csswg.org/css-conditional-5/#scrolled
     // The edges the most recent relative scroll of this element's scrolling box went toward, as scroll-state(scrolled)

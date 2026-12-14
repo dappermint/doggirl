@@ -154,6 +154,9 @@ class WEBVIEW_API ViewImplementation
     friend class CanonicalTraversable;
 
 public:
+    // Tells the processes of the pages of the view whether speculative connections and lookups are made.
+    void network_prediction_changed();
+
     virtual ~ViewImplementation();
 
     static void for_each_view(Function<IterationDecision(ViewImplementation&)>);
@@ -508,8 +511,8 @@ public:
     NonnullRefPtr<Core::Promise<Optional<String>>> selected_text_with_whitespace_collapsed();
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> selected_text_for_dictionary_lookup();
     bool look_up_selected_text_at(Gfx::IntPoint widget_position);
-    void did_receive_selected_text(Badge<WebContentPage>, u64 request_id, ByteString selection);
-    void did_receive_selected_text_for_lookup(Badge<WebContentPage>, u64 request_id, Optional<DictionaryLookup> lookup);
+    void did_receive_selected_text(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, ByteString selection);
+    void did_receive_selected_text_for_lookup(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, Optional<DictionaryLookup> lookup);
     void did_select_word_for_dictionary_lookup(Badge<WebContentPage>, u64 request_id, bool selected);
     void select_all();
     void undo();
@@ -850,7 +853,7 @@ public:
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;
-    Function<void(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
+    Function<void(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)> on_request_select_dropdown;
     Function<void()> on_close_select_dropdown;
     Function<void(Web::KeyEvent const&)> on_finish_handling_key_event;
     Function<void(Web::MouseEvent const&, Web::EventResult)> on_finish_handling_mouse_event;
@@ -880,7 +883,7 @@ public:
     void did_request_writing_suggestion(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text, u32 caret_offset);
     void did_request_text_replacement(Badge<WebContentPage>, WebContentPage& requesting_page, u64 request_id, Utf16String text);
     void reset_spell_checking();
-    void did_request_link_context_menu(Badge<WebContentPage>, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, Optional<u64> text_fragment_generation_id);
+    void did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, Optional<u64> text_fragment_generation_id);
     void did_generate_text_fragment_url(u64 request_id, Optional<URL::URL>);
     void did_request_image_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type);
     void did_request_media_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::MediaContextMenu, Optional<Web::HTML::PreparedNavigationDescriptor>);
@@ -889,7 +892,7 @@ public:
     void did_request_date_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum);
     void did_request_file_picker(Badge<WebContentPage>, WebContentPage& requesting_page, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles);
     void did_close_select_dropdown(Badge<WebContentPage>, WebContentPage&);
-    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items);
+    void did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items);
 
     // Something the UI shows about this view may have changed, like whether it can undo or show its source.
     virtual void did_change_state() { }
@@ -1083,7 +1086,7 @@ protected:
     virtual void global_privacy_control_changed() override;
     virtual void config_variable_changed(ConfigVariableID) override;
 
-    void send_context_menu_request(ContextMenuRequest, Gfx::IntPoint content_position);
+    void send_context_menu_request(ContextMenuRequest, Gfx::IntPoint content_position, Optional<String> const& selected_text = {}, Optional<Web::PageId> selection_page = {});
     void handle_external_url(URL::URL, URL::Origin, bool has_transient_activation);
     void handle_external_url_from_user_input(URL::URL const&);
     void complete_external_url_request();
@@ -1159,6 +1162,8 @@ protected:
     u64 m_next_selection_request_id { 1 };
     HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text_requests;
     HashMap<u64, NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>>> m_pending_selected_text_for_lookup_requests;
+    // The page that each request for the selected text went to, the only one that may answer it.
+    HashMap<u64, Web::PageId> m_selection_request_pages;
     HashMap<u64, NonnullRefPtr<Core::Promise<bool>>> m_pending_select_word_for_dictionary_lookup_requests;
 
     void prepare_inspect_element(Gfx::IntPoint content_position);

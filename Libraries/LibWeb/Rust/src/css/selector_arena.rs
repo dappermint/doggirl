@@ -411,6 +411,29 @@ impl<'a> SheetNamespaces<'a> {
             .find(|declared| declared[0] == prefix)
             .map(|declared| declared[1])
     }
+
+    /// The name an element matching an attribute selector carries, after any folding of the local
+    /// name. `[*|x]` uses the any-namespace name every attribute called `x` publishes. A named
+    /// prefix bound to the empty namespace tests the same unqualified name as `[x]`.
+    pub(crate) fn attribute_name(
+        self,
+        namespace_type: NamespaceType,
+        prefix: StyleAtomID,
+        local: StyleAtomID,
+    ) -> Option<StyleAtomID> {
+        let namespace = match namespace_type {
+            NamespaceType::Default | NamespaceType::None => return Some(local),
+            NamespaceType::Any => StyleAtomID::NONE,
+            NamespaceType::Named => {
+                let namespace = self.namespace_of(prefix)?;
+                if namespace.is_none() {
+                    return Some(local);
+                }
+                namespace
+            }
+        };
+        crate::css::style::process_atoms().lookup_qualified(namespace, local)
+    }
 }
 
 /// The `@namespace` declarations of a sheet, with the leases keeping the names they intern live
@@ -1071,10 +1094,7 @@ impl<'a> Selector<'a> {
     /// The `@namespace` declarations of the sheet the selector is of.
     #[must_use]
     pub(crate) fn namespaces(self) -> SheetNamespaces<'a> {
-        SheetNamespaces::new(
-            self.arena.default_namespace,
-            PoolRange::of(&self.arena.atoms, self.arena.namespace_prefixes),
-        )
+        self.arena.namespaces()
     }
 
     /// Where the first compound ends, past its last component, with that component's relation.
@@ -2367,6 +2387,13 @@ impl Builder {
 }
 
 impl SelectorArena {
+    fn namespaces(&self) -> SheetNamespaces<'_> {
+        SheetNamespaces::new(
+            self.default_namespace,
+            PoolRange::of(&self.atoms, self.namespace_prefixes),
+        )
+    }
+
     /// Write what matching asks of each selector as a whole on its first component, once, as the arena freezes.
     fn mark_selector_facts(&mut self) {
         fn names_the_scope(selector: Selector<'_>) -> bool {
@@ -2508,6 +2535,14 @@ impl SelectorArena {
             ends.push(index_u32(end));
             start = end;
         }
+        let mut ranks = Vec::with_capacity(words);
+        let mut before = 0;
+        for &word in &starts {
+            ranks.push(before);
+            before += word.count_ones();
+        }
+        self.compound_starts = starts.into_boxed_slice();
+        self.compound_ranks = ranks.into_boxed_slice();
         let mut shapes: crate::css::style::fast_hash::FastMap<CompoundShapeKey, u32> = Default::default();
         let mut blooms = Vec::with_capacity(ends.len());
         let mut compound_shapes = Vec::with_capacity(ends.len());
@@ -2515,25 +2550,17 @@ impl SelectorArena {
         for end in ends {
             let end = end as usize;
             compound_shapes.push(self.compound_shape(start..end, &mut shapes));
-            blooms.push(self.compound_bloom(start..end));
+            blooms.push(self.compound_bloom(start..end, &blooms));
             start = end;
-        }
-        let mut ranks = Vec::with_capacity(words);
-        let mut before = 0;
-        for &word in &starts {
-            ranks.push(before);
-            before += word.count_ones();
         }
         self.compound_blooms = blooms.into_boxed_slice();
         self.compound_shapes = compound_shapes.into_boxed_slice();
-        self.compound_starts = starts.into_boxed_slice();
-        self.compound_ranks = ranks.into_boxed_slice();
     }
 
     /// The dispatch bloom bits of the ids, classes, types and attributes written in ASCII lowercase and states the
     /// compound of `components` tests: what an element has to carry to match it, which a walk up across a descendant
     /// combinator rejects ancestors on and a bucket's candidates are rejected on.
-    fn compound_bloom(&self, components: std::ops::Range<usize>) -> u64 {
+    fn compound_bloom(&self, components: std::ops::Range<usize>, earlier: &[u64]) -> u64 {
         use crate::css::style::index::{DispatchKey, dispatch_bloom_bit};
         self.components[components]
             .iter()
@@ -2547,14 +2574,45 @@ impl SelectorArena {
                 {
                     bloom | dispatch_bloom_bit(DispatchKey::TagName(StyleAtomID(component.data)))
                 }
-                // NB: An attribute written in ASCII lowercase in no namespace is carried under that name by every
-                //     element matching it, as one of the name forms of the attribute it holds.
-                ComponentKind::Attribute
-                    if component.bits.has(ASCII_LOWERCASE)
-                        && matches!(component.bits.namespace(), NamespaceType::Default | NamespaceType::None) =>
-                {
-                    let name = self.attributes[component.data as usize].name.local;
-                    bloom | dispatch_bloom_bit(DispatchKey::AttributeName(name))
+                // NB: The arena leases the qualified forms of attribute names as well as their
+                //     local names. Use the same name as the matcher.
+                ComponentKind::Attribute if component.bits.has(ASCII_LOWERCASE) => {
+                    let attribute = &self.attributes[component.data as usize];
+                    let namespace = component.bits.namespace();
+                    let Some(name) =
+                        self.namespaces()
+                            .attribute_name(namespace, attribute.name.prefix, attribute.name.local)
+                    else {
+                        return bloom;
+                    };
+                    let bloom = bloom | dispatch_bloom_bit(DispatchKey::AttributeName(name));
+                    // A value bit is recorded only under the actual name of the attribute.
+                    if namespace != NamespaceType::Any
+                        && attribute_operator(component.bits.pseudo() & 0b111) == AttributeMatchType::ExactValue
+                    {
+                        let value = crate::css::css_tokenizer::TokenizerInput::Utf16(self.text(attribute.text));
+                        return bloom | crate::css::style::index::attribute_value_bloom(name, Some(value));
+                    }
+                    bloom
+                }
+                ComponentKind::Nesting if component.bits.pseudo() == NESTING_RULE => {
+                    // A nested rule's `&` requires all the keys of its parent if that rule has a single
+                    // compound and no alternatives. Its Bloom is already available in sheet order.
+                    let start = self.rule_lists[component.data as usize].0;
+                    let last = self.components[self.compound_end(start as usize) - 1].bits;
+                    if last.relation() != Relation::Leftmost || !last.has(LAST_IN_LIST) {
+                        return bloom;
+                    }
+                    let parent = Selector {
+                        arena: self,
+                        at: ComponentOffset(start),
+                    };
+                    bloom
+                        | parent
+                            .compound_index()
+                            .and_then(|i| earlier.get(i))
+                            .copied()
+                            .unwrap_or(0)
                 }
                 ComponentKind::PseudoClass => {
                     match crate::css::style::component_matching::state_tested_by(pseudo_class_from_ffi(

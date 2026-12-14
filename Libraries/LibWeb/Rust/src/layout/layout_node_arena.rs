@@ -2501,6 +2501,12 @@ impl LayoutNodeArena {
         self.style_node_tables.implicit_anchor_elements.get(&element).copied()
     }
 
+    pub(super) fn may_have_anchor_candidates(&self) -> bool {
+        !self.style_node_tables.anchor_name_elements.is_empty()
+            || !self.style_node_tables.implicit_anchor_candidates.is_empty()
+            || !self.rows_positioned_against_implicit_anchor.is_empty()
+    }
+
     pub(crate) fn node_is_anchor_candidate(&self, node: NodeSlotId) -> bool {
         if super::node_facts::has_flag(self.data(node), NodeFlag::HasAnchorNames) {
             return true;
@@ -2768,15 +2774,9 @@ impl LayoutNodeArena {
             pseudo_element_scroll_offsets,
             writing_suggestion,
         } = &mut self.style_node_tables;
-        if !identities_in_focused_text_control.is_empty() {
-            identities_in_focused_text_control.remove(&style_node);
-        }
-        if writing_suggestion
-            .as_ref()
-            .is_some_and(|suggestion| suggestion.text == style_node)
-        {
-            *writing_suggestion = None;
-        }
+        // A text node can belong to the focused control and carry a writing suggestion,
+        // but only elements and their pseudo-elements have entries in the other tables.
+        identities_in_focused_text_control.remove(&style_node);
         let mut removed_svg_attribute_facts = None;
         let mut removed_implicit_anchor = false;
         if let Some(element_index) = style_node.element_index() {
@@ -2817,6 +2817,11 @@ impl LayoutNodeArena {
             if !anchor_name_elements.is_empty() {
                 anchor_name_elements.retain(|name, _| name.scope_host != Some(style_node));
             }
+        } else if writing_suggestion
+            .as_ref()
+            .is_some_and(|suggestion| suggestion.text == style_node)
+        {
+            *writing_suggestion = None;
         }
         if removed_implicit_anchor {
             self.record_partial_relayout_escape();
@@ -7387,11 +7392,6 @@ pub unsafe extern "C" fn document_host_set_style_record_host_callbacks(
     host.host_tables().style_record_host.set(Some(callbacks));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_layout_root(host: &DocumentHost, read: &crate::render_state::BegunRead) -> NodeSlotId {
-    read_arena(host, read, (), |arena, ()| arena.layout_root())
-}
-
 /// Whether the layout of `host`'s document is up to date, where the host knows it without asking and no frame brings
 /// layout the host waits for.
 fn known_layout_is_up_to_date(host: &DocumentHost, _: &crate::render_state::NoFrameInFlight) -> Option<bool> {
@@ -7858,7 +7858,7 @@ mod tests {
         )));
 
         let owed = LayoutChange::StyleNodeChanged {
-            old: Some(element),
+            old: element,
             new: None,
             generated_for: Default::default(),
         }
@@ -7968,6 +7968,34 @@ mod tests {
         arena
             .free_subtree(content)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
+    fn retiring_a_text_node_clears_its_editing_state() {
+        use crate::css::style::tree::StyleNodeID;
+        let mut arena = LayoutNodeArena::new();
+        let text = StyleNodeID::text(2);
+        let element = StyleNodeID::element(2);
+        arena.set_identity_in_focused_text_control(text, true);
+        arena.set_writing_suggestion(Some(super::PublishedWritingSuggestion {
+            text,
+            offset: 1,
+            remainder: vec![u16::from(b'a')],
+        }));
+
+        let in_control = |arena: &LayoutNodeArena| {
+            arena
+                .style_node_tables
+                .identities_in_focused_text_control
+                .contains(&text)
+        };
+        arena.forget_style_node(element);
+        assert!(arena.writing_suggestion().is_some());
+        assert!(in_control(&arena));
+
+        arena.forget_style_node(text);
+        assert!(arena.writing_suggestion().is_none());
+        assert!(!in_control(&arena));
     }
 
     #[test]

@@ -4,8 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The tree of a parse as plain data: its columns and what scope analysis found out about it, all in slices. The
-//! resolver reads the tree through [`TreeView`], and the `SyntaxTree` of LibJS wraps it with what is kept of the
+//! The tree of a parse as plain data, all in slices. The `SyntaxTree` of LibJS wraps it with what is kept of the
 //! source.
 
 use super::columns::AstColumns;
@@ -30,18 +29,6 @@ pub enum LocalType {
     Variable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum LocalVarKind {
-    Var = 0,
-    LetOrConst = 1,
-    Function = 2,
-    ArgumentsObject = 3,
-    CatchClauseParameter = 4,
-    /// A parameter that a binding pattern binds.
-    PatternParameter = 5,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PatternMode {
     /// The pattern of a declaration, a parameter or a catch clause.
@@ -58,43 +45,31 @@ pub enum PatternMode {
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct Name(pub u32);
 
+/// A name that the top level of a program declares and that a function captures.
+#[derive(Clone, Copy, Debug)]
+pub struct CapturedName {
+    pub name: Name,
+    pub kind: Option<DeclarationKind>,
+    pub used_in_with: bool,
+}
+
 // =============================================================================
 // Resolution
 // =============================================================================
 
-/// What scope analysis found out about one identifier, packed into a `u32` of the tree's resolution column. An
-/// identifier that it did not look at has the value zero.
+/// What a name means where it is used, packed into a `u32`.
 #[derive(Clone, Copy, Default)]
 pub struct Resolution(pub u32);
 
 impl Resolution {
-    const LOCAL_TYPE_MASK: u32 = 0b11;
-    const LOCAL_ARGUMENT: u32 = 1;
-    const LOCAL_VARIABLE: u32 = 2;
-    const DECLARATION_KIND_SHIFT: u32 = 2;
-    const DECLARATION_KIND_MASK: u32 = 0b11 << Self::DECLARATION_KIND_SHIFT;
-    const IS_GLOBAL: u32 = 1 << 4;
-    const IS_INSIDE_SCOPE_WITH_EVAL: u32 = 1 << 5;
-    const IS_DECLARED_FUNCTION: u32 = 1 << 7;
-    const IS_INSIDE_TREE_SCOPE_WITH_EVAL: u32 = 1 << 8;
-    const LOCAL_INDEX_SHIFT: u32 = 9;
-    /// A binding with a higher index stays in its environment.
-    pub const MAX_LOCAL_INDEX: u32 = u32::MAX >> Self::LOCAL_INDEX_SHIFT;
-
-    #[inline]
-    pub fn set_local(&mut self, binding: LocalBinding) {
-        let local_type = match binding.local_type {
-            LocalType::Argument => Self::LOCAL_ARGUMENT,
-            LocalType::Variable => Self::LOCAL_VARIABLE,
-        };
-        self.0 = (self.0 & !Self::LOCAL_TYPE_MASK & ((1 << Self::LOCAL_INDEX_SHIFT) - 1))
-            | local_type
-            | (binding.index << Self::LOCAL_INDEX_SHIFT);
-    }
+    const DECLARATION_KIND_MASK: u32 = 0b11;
+    const IS_GLOBAL: u32 = 1 << 2;
+    const IS_INSIDE_SCOPE_WITH_EVAL: u32 = 1 << 3;
+    const IS_INSIDE_TREE_SCOPE_WITH_EVAL: u32 = 1 << 4;
 
     #[inline]
     pub fn set_declaration_kind(&mut self, kind: DeclarationKind) {
-        self.0 = (self.0 & !Self::DECLARATION_KIND_MASK) | ((kind as u32) << Self::DECLARATION_KIND_SHIFT);
+        self.0 = (self.0 & !Self::DECLARATION_KIND_MASK) | kind as u32;
     }
 
     #[inline]
@@ -124,38 +99,8 @@ impl Resolution {
     }
 
     #[inline]
-    pub fn clear_is_global(&mut self) {
-        self.0 &= !Self::IS_GLOBAL;
-    }
-
-    /// Marks the resolution of a function node as being that of the name of its declaration.
-    #[inline]
-    pub fn set_is_declared_function(&mut self) {
-        self.0 |= Self::IS_DECLARED_FUNCTION;
-    }
-
-    #[inline]
-    pub fn is_declared_function(self) -> bool {
-        self.0 & Self::IS_DECLARED_FUNCTION != 0
-    }
-
-    #[inline]
-    pub fn local_type(self) -> Option<LocalType> {
-        match self.0 & Self::LOCAL_TYPE_MASK {
-            Self::LOCAL_ARGUMENT => Some(LocalType::Argument),
-            Self::LOCAL_VARIABLE => Some(LocalType::Variable),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn local_index(self) -> u32 {
-        self.0 >> Self::LOCAL_INDEX_SHIFT
-    }
-
-    #[inline]
     pub fn declaration_kind(self) -> Option<DeclarationKind> {
-        match (self.0 & Self::DECLARATION_KIND_MASK) >> Self::DECLARATION_KIND_SHIFT {
+        match self.0 & Self::DECLARATION_KIND_MASK {
             1 => Some(DeclarationKind::Var),
             2 => Some(DeclarationKind::Let),
             3 => Some(DeclarationKind::Const),
@@ -169,63 +114,11 @@ impl Resolution {
     }
 }
 
-/// A local that scope analysis gave a function, a static block or a program.
-#[derive(Clone, Copy)]
-pub struct LocalVariable {
-    pub name: Name,
-    pub kind: LocalVarKind,
-    pub is_mutable: bool,
-    /// Where the block that declares it starts and ends, if a block does.
-    pub scope_offsets: Option<(u32, u32)>,
-    /// How many loops of its function the scope that declares it is in the body of, which is how often that scope can
-    /// start again.
-    pub enclosing_loops: u32,
-}
-
-/// A resolved local binding: the operand type and index assigned by scope analysis.
-#[derive(Clone, Copy, Debug)]
-pub struct LocalBinding {
-    pub local_type: LocalType,
-    pub index: u32,
-}
-
-/// A range of one of the columns of scope analysis results.
-#[derive(Clone, Copy, Default)]
-pub struct ColumnRange {
-    pub start: u32,
-    pub end: u32,
-}
-
-impl ColumnRange {
-    pub fn of<T>(self, column: &[T]) -> &[T] {
-        &column[self.start as usize..self.end as usize]
-    }
-}
-
-/// What scope analysis found out about a function, a static block or a program.
-#[derive(Clone, Copy, Default)]
-pub struct ScopeRow {
-    pub local_variables: ColumnRange,
-    pub annexb_function_names: ColumnRange,
-    /// Whether the code of the scope, which is everything but what its declaration instantiation does, can change the
-    /// running environment. The code of nested functions has its own.
-    pub creates_environment: bool,
-}
-
-/// The results of scope analysis, which are the same for the whole life of a tree.
-#[derive(Clone, Copy, Default)]
-pub struct ScopeTable<'t> {
-    /// One per function of the function index, then one per static block, then the program's.
-    pub rows: &'t [ScopeRow],
-    pub local_variables: &'t [LocalVariable],
-    pub annexb_function_names: &'t [Name],
-}
-
 // =============================================================================
 // The tree
 // =============================================================================
 
-/// The tree of the code of a compile job and the results of scope analysis on that code, as slices of plain data.
+/// The tree of the code of a compile job, as slices of plain data.
 #[derive(Clone, Copy)]
 pub struct TreeView<'t> {
     pub ast: AstColumns<'t>,
@@ -234,13 +127,8 @@ pub struct TreeView<'t> {
     pub is_strict_mode: bool,
     pub has_top_level_await: bool,
     pub eval_referenced_private_names: &'t [Name],
-    /// The resolution of the identifier at each node, if there is one.
-    pub resolutions: &'t [Resolution],
-    pub scopes: ScopeTable<'t>,
-    /// The row of the program in `scopes`.
-    pub program_scope_row: u32,
-    /// The row in `scopes` of each function node of the tree whose code the tree holds, sorted by node.
-    pub function_scope_rows: &'t [(u32, u32)],
+    /// The names of the functions in blocks that the program has a `var` binding for as well.
+    pub annexb_function_names: &'t [Name],
 }
 
 impl TreeView<'_> {
@@ -286,30 +174,6 @@ impl TreeView<'_> {
     #[inline]
     pub fn block_end(&self, list: u32) -> u32 {
         self.extra(list + 1 + self.extra(list))
-    }
-
-    #[inline]
-    pub fn resolution(&self, node: u32) -> Resolution {
-        self.resolutions[node as usize]
-    }
-
-    #[inline]
-    pub fn scope_row(&self, row: u32) -> &ScopeRow {
-        &self.scopes.rows[row as usize]
-    }
-
-    pub fn function_scope(&self, function: u32) -> &ScopeRow {
-        let index = self
-            .function_scope_rows
-            .binary_search_by_key(&function, |&(node, _)| node)
-            .expect("the tree holds the code of the function");
-        self.scope_row(self.function_scope_rows[index].1)
-    }
-
-    /// What scope analysis found out about the program.
-    #[inline]
-    pub fn program_scope(&self) -> &ScopeRow {
-        self.scope_row(self.program_scope_row)
     }
 
     /// Whether the pattern at `node` has a computed key or an initializer, nested patterns included.

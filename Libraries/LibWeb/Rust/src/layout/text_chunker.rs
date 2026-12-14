@@ -1586,6 +1586,14 @@ impl<'text> TextChunker<'text> {
         if let Some(font) = self.font_for_every_space {
             return Cow::Borrowed(font);
         }
+        // Even when other characters need fallback, the first non-emoji face can
+        // already be known to cover the ordinary spaces between words.
+        if space_code_point == 0x20
+            && let Some((font, code_points)) = self.first_font_and_ascii_code_points_it_resolves
+            && code_points & (1 << b' ') != 0
+        {
+            return Cow::Borrowed(font);
+        }
 
         // https://drafts.csswg.org/css-fonts-4/#font-matching-algorithm
         // NB: A space is matched like any other character: It takes the first font in the list whose unicode-range
@@ -1679,9 +1687,7 @@ impl<'text> TextChunker<'text> {
                 return None;
             }
 
-            let mut code_point = self.current_code_point();
-            let mut can_break_at_current_position = self.is_at_line_break_opportunity();
-            let expected_font = self.expected_font_for(code_point);
+            let expected_font = self.expected_font_for(self.current_code_point());
             let mut pending = PendingChunk {
                 start: self.current_index,
                 font_index: self.index_of_font(expected_font),
@@ -1692,7 +1698,7 @@ impl<'text> TextChunker<'text> {
             };
 
             while self.current_index < self.text.len() {
-                code_point = self.current_code_point();
+                let code_point = self.current_code_point();
 
                 if code_point == '\t' as u32 {
                     if let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, false) {
@@ -1701,13 +1707,11 @@ impl<'text> TextChunker<'text> {
 
                     pending.broken_on_tab = true;
                     self.current_index = tab_chunk_end(self.text, self.current_index, self.break_after_preserved_tabs);
-                    can_break_at_current_position = self.is_at_line_break_opportunity();
                 }
 
-                let font_changes = !self.is_font_at_index(&self.expected_font_for(code_point), pending.font_index);
-
-                if font_changes
-                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, can_break_at_current_position)
+                if self.current_index != pending.start
+                    && !self.is_font_at_index(&self.expected_font_for(code_point), pending.font_index)
+                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, self.is_at_line_break_opportunity())
                 {
                     return Some(chunk);
                 }
@@ -1761,7 +1765,7 @@ impl<'text> TextChunker<'text> {
                 // of line wrapping, while keeping the direction lookup inside the text.
                 if self.current_index < self.text.len()
                     && pending.bidi_level != self.current_bidi_level()
-                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, can_break_at_current_position)
+                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, self.is_at_line_break_opportunity())
                 {
                     return Some(chunk);
                 }
@@ -1769,7 +1773,7 @@ impl<'text> TextChunker<'text> {
                 // NB: Each chunk is typeset either upright or sideways as a whole, so split it where that changes.
                 if self.current_index < self.text.len()
                     && pending.is_upright != self.current_code_point_is_upright()
-                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, can_break_at_current_position)
+                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, self.is_at_line_break_opportunity())
                 {
                     return Some(chunk);
                 }
@@ -1786,7 +1790,6 @@ impl<'text> TextChunker<'text> {
 
                         // Otherwise, commit the whitespace!
                         self.advance_to_next_chunk_boundary();
-                        can_break_at_current_position = self.is_at_line_break_opportunity();
                         let space_font = self.font_for_space(code_point);
                         let space_font_index = self.index_of_font(space_font);
                         if let Some(chunk) = self.try_commit_chunk(
@@ -1804,7 +1807,10 @@ impl<'text> TextChunker<'text> {
                         continue;
                     }
 
-                    if can_break_at_current_position
+                    // A soft break can only end a non-empty chunk. Whitespace above ends its
+                    // own chunk regardless of what the line breaker says.
+                    if self.current_index != pending.start
+                        && self.is_at_line_break_opportunity()
                         && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, true)
                     {
                         return Some(chunk);
@@ -1812,7 +1818,6 @@ impl<'text> TextChunker<'text> {
                 }
 
                 self.advance_to_next_chunk_boundary();
-                can_break_at_current_position = self.is_at_line_break_opportunity();
             }
 
             if pending.start != self.text.len() {

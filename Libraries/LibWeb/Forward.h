@@ -128,7 +128,6 @@ enum class CanvasLineJoin : u8;
 enum class CanvasTextAlign : u8;
 enum class CanvasTextBaseline : u8;
 enum class ColorGamut : u8;
-enum class DOMParserSupportedType : u8;
 enum class EndingType : u8;
 enum class HdrMetadataType : u8;
 enum class ImageSmoothingQuality : u8;
@@ -553,12 +552,6 @@ class DOMRectReadOnly;
 
 }
 
-namespace Web::HTML::Parser {
-
-struct EndState;
-
-}
-
 namespace Web::HTML {
 
 enum class CheckIfUnloadingIsCanceledResult;
@@ -582,7 +575,6 @@ class DataTransfer;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
-class DOMParser;
 class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
@@ -679,7 +671,6 @@ class MediaError;
 class MediaStreamPlayback;
 class MessagePort;
 class MimeTypeArray;
-class ModuleMap;
 class Navigable;
 class NavigableContainer;
 class Navigation;
@@ -688,13 +679,10 @@ class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
 class PluginArray;
-class PreloadEntry;
-struct PreloadKey;
 class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
-class SanitizerConfiguration;
 class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;

@@ -19,6 +19,7 @@ pub(crate) enum ItemType {
     AbsolutelyPositionedElement,
     FloatingElement,
     InlineEdge,
+    Ruby,
 }
 
 impl ItemType {
@@ -38,7 +39,7 @@ pub(crate) struct Item {
     pub(crate) node: Node,
     /// Which item of the prepared inline content this one was resolved from. A text item's font, text type and, unless
     /// it owns a glyph run, glyphs are that item's.
-    prepared_item_index: u32,
+    pub(super) prepared_item_index: u32,
     /// The glyphs of a text item that differ from the shape of its prepared item: moved past tab stops, or split off.
     owned_glyph_run: Option<Box<OwnedGlyphRun>>,
     pub(crate) offset_in_node: usize,
@@ -59,7 +60,7 @@ pub(crate) struct Item {
     pub(crate) can_break_before: bool,
     pub(crate) preceded_by_unattached_inline_start_edges: bool,
     pub(crate) trailing_whitespace: line_box_fragment::TrailingWhitespace,
-    atomic: Option<Box<AtomicItemMetrics>>,
+    details: Option<Box<ItemDetails>>,
 }
 
 const _: () = assert!(size_of::<Item>() == 112);
@@ -77,6 +78,12 @@ struct AtomicItemMetrics {
     content_baselines: DerivedBaselines,
     /// For an element item laid out on a line, the sizes and box sides of its box, as its layout left them.
     box_cells: Option<used_values::RootInputCells>,
+}
+
+#[derive(Clone, Debug)]
+enum ItemDetails {
+    Atomic(AtomicItemMetrics),
+    Ruby(ruby::Column),
 }
 
 /// The glyphs of `shape` with their pen positions starting at `baseline_start_x`.
@@ -396,7 +403,7 @@ impl Item {
             can_break_before: false,
             preceded_by_unattached_inline_start_edges: false,
             trailing_whitespace: line_box_fragment::TrailingWhitespace::default(),
-            atomic: None,
+            details: None,
         }
     }
 
@@ -502,28 +509,116 @@ impl Item {
         }
     }
 
+    pub(super) fn empty_inline(node: Node) -> Self {
+        Self::new(ItemType::InlineEdge, node, Self::NOT_RESOLVED_FROM_A_PREPARED_ITEM)
+    }
+
+    pub(super) fn ruby(column: ruby::Column) -> Self {
+        let first = column.items().next().unwrap();
+        let mut item = Self::new(ItemType::Ruby, column.container, first.prepared_item_index as usize);
+        item.can_break_before = first.can_break_before;
+        // https://drafts.csswg.org/css-ruby-1/#ruby-overhang
+        // AD-HOC: Reserve the full annotation width until line fitting can check adjacent content for collisions.
+        item.inline_size = column.width(|items| inline_extent(items));
+        item.details = Some(Box::new(ItemDetails::Ruby(column)));
+        item
+    }
+
+    pub(super) fn ruby_column(&self) -> Option<&ruby::Column> {
+        match self.details.as_deref() {
+            Some(ItemDetails::Ruby(column)) => Some(column),
+            _ => None,
+        }
+    }
+
+    pub(super) fn for_each_atomic_inline(&self, visit: &mut impl FnMut(Node)) {
+        if self.type_ == ItemType::Element {
+            visit(self.node);
+        } else if let Some(column) = self.ruby_column() {
+            for child in column.items() {
+                child.for_each_atomic_inline(visit);
+            }
+        }
+    }
+
+    pub(super) fn take_ruby_column(&mut self) -> ruby::Column {
+        let ItemDetails::Ruby(column) = *self.details.take().unwrap() else {
+            unreachable!()
+        };
+        column
+    }
+
+    fn atomic(&self) -> Option<&AtomicItemMetrics> {
+        match self.details.as_deref() {
+            Some(ItemDetails::Atomic(metrics)) => Some(metrics),
+            _ => None,
+        }
+    }
+
+    fn atomic_mut(&mut self) -> &mut AtomicItemMetrics {
+        let details = self
+            .details
+            .get_or_insert_with(|| Box::new(ItemDetails::Atomic(AtomicItemMetrics::default())));
+        let ItemDetails::Atomic(metrics) = details.as_mut() else {
+            unreachable!()
+        };
+        metrics
+    }
+
     pub(crate) fn min_content_inline_size(&self) -> Option<CssPixels> {
-        self.atomic.as_ref().and_then(|atomic| atomic.min_content_inline_size)
+        match self.details.as_deref()? {
+            ItemDetails::Atomic(metrics) => metrics.min_content_inline_size,
+            ItemDetails::Ruby(column) => {
+                let minimum = |items: &[Item]| {
+                    inline_extent_without_removed_whitespace(items.iter().map(|item| {
+                        let width = item.min_content_inline_size().unwrap_or(item.inline_size);
+                        (item, item.inline_size - width)
+                    }))
+                };
+                Some(column.width(minimum))
+            }
+        }
     }
 
     pub(crate) fn content_baselines(&self) -> DerivedBaselines {
-        self.atomic
-            .as_ref()
-            .map(|atomic| atomic.content_baselines)
-            .unwrap_or_default()
+        self.atomic().map(|atomic| atomic.content_baselines).unwrap_or_default()
     }
 
     /// The sizes and box sides of the box of an element item laid out on a line.
     #[track_caller]
     pub(crate) fn box_cells(&self) -> used_values::RootInputCells {
-        self.atomic
-            .as_ref()
+        self.atomic()
             .and_then(|atomic| atomic.box_cells)
             .expect("an element item laid out on a line carries the cells of its box")
     }
 
     pub(crate) fn set_box_cells(&mut self, box_cells: used_values::RootInputCells) {
-        self.atomic.get_or_insert_default().box_cells = Some(box_cells);
+        self.atomic_mut().box_cells = Some(box_cells);
+    }
+
+    fn from_text(item_index: usize, prepared_item: &PreparedItem, inline_size: CssPixels) -> Self {
+        debug_assert_eq!(prepared_item.type_(), ItemType::Text);
+        let mut item = Self::new(ItemType::Text, prepared_item.node(), item_index);
+        item.offset_in_node = prepared_item.offset_in_node();
+        item.length_in_node = prepared_item.length_in_node();
+        item.inline_size = inline_size;
+        item.trailing_whitespace = if prepared_item.has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM) {
+            line_box_fragment::TrailingWhitespace {
+                length_in_code_units: item.length_in_node,
+                inline_size,
+                ascii_inline_size: inline_size,
+            }
+        } else {
+            let shape = prepared_item.shape();
+            line_box_fragment::TrailingWhitespace {
+                length_in_code_units: shape.trailing_whitespace_length_in_code_units(),
+                inline_size: CssPixels::nearest_value_for_f32(shape.trailing_whitespace_advance()),
+                ascii_inline_size: CssPixels::nearest_value_for_f32(shape.trailing_ascii_whitespace_advance()),
+            }
+        };
+        item.is_collapsible_whitespace = prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE);
+        item.can_break_before = prepared_item.has(PreparedItem::CAN_BREAK_BEFORE);
+        item
     }
 
     pub(crate) fn border_box_inline_size(&self) -> CssPixels {
@@ -531,7 +626,7 @@ impl Item {
     }
 
     /// Whether the item carries the edges of any inline box it starts or ends.
-    fn carries_inline_box_edges(&self) -> bool {
+    pub(super) fn carries_inline_box_edges(&self) -> bool {
         let none = CssPixels::default();
         self.margin_start != none
             || self.border_start != none
@@ -1270,7 +1365,7 @@ impl PendingInlineEdge {
 pub(crate) struct EmptyInlineBox {
     /// Where the box is among the items: the index of the item it comes before or, once the items are resolved, the
     /// number of items from that one to the last one.
-    position: usize,
+    pub(super) position: usize,
     pub(crate) node: Node,
     /// The start edges between the content before the box and the content of the box, which the item after them
     /// takes: those of the box, of the boxes around it that begin with it, and the end edges of empty boxes before it.
@@ -1368,7 +1463,7 @@ impl PreparedInlineContent {
             }
             ItemType::Text => item.has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM),
             ItemType::ForcedBreak | ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement => true,
-            ItemType::BlockLevelBox | ItemType::InlineEdge => false,
+            ItemType::BlockLevelBox | ItemType::InlineEdge | ItemType::Ruby => false,
         }) && has_atomic_box
     }
 
@@ -1411,6 +1506,7 @@ impl PreparedInlineContent {
             next_box_event: 0,
             next_tab_stop: 0,
             forced_break_owner: NodeSlotId::INVALID,
+            has_ruby: false,
         }
         .resolve();
         let item_count = items.len();
@@ -1554,7 +1650,11 @@ impl<'pass> InlineContentPreparer<'pass> {
                 }
             }
             ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement => {}
-            ItemType::Element | ItemType::BlockLevelBox | ItemType::ForcedBreak | ItemType::InlineEdge => {
+            ItemType::Element
+            | ItemType::BlockLevelBox
+            | ItemType::ForcedBreak
+            | ItemType::InlineEdge
+            | ItemType::Ruby => {
                 *follows_collapsible_space = false;
             }
         }
@@ -2044,7 +2144,16 @@ impl<'pass> InlineContentPreparer<'pass> {
         {
             if previous_node.is_some_and(|node| {
                 let facts = self.facts(node);
-                !facts.is_text_node() && !facts.is_word_break_opportunity_node()
+                if facts.is_text_node() {
+                    return false;
+                }
+                if facts.is_word_break_opportunity_node() {
+                    if !ruby::inside_annotation(&self.pass, self.block_container, node) {
+                        flags |= PreparedItem::BREAK_AFTER_WBR;
+                    }
+                    return false;
+                }
+                true
             }) {
                 can_break_before = text_chunker::soft_wrap_opportunity_after_atomic_inline(&full_text[chunk.start()..]);
             } else {
@@ -2228,6 +2337,7 @@ struct RunItemResolver<'resolver, 'context> {
     next_box_event: usize,
     next_tab_stop: usize,
     forced_break_owner: Node,
+    has_ruby: bool,
 }
 
 impl<'context> RunItemResolver<'_, 'context> {
@@ -2244,6 +2354,19 @@ impl<'context> RunItemResolver<'_, 'context> {
         for (index, prepared_item) in prepared.items.iter().enumerate() {
             self.item_count = items.len();
             self.apply_inline_box_events_at(index, false);
+            // Between inline box edges, text already has its final metrics. Once past the last tab
+            // stop there's no need to accumulate an advance for later items either.
+            if prepared_item.type_() == ItemType::Text
+                && self.pending_inline_edges.is_empty()
+                && self.closed_bidi_empty_boxes.is_empty()
+                && self.next_tab_stop == prepared.tab_stops.len()
+            {
+                self.in_flow_item_count += 1;
+                self.inline_boxes_ending_with_item.clear();
+                let width = CssPixels::nearest_value_for_f32(prepared_item.shape().width());
+                items.push(Item::from_text(index, prepared_item, width));
+                continue;
+            }
             if !self.pending_inline_edges.is_empty()
                 && prepared_item.type_() == ItemType::Text
                 && prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE)
@@ -2323,6 +2446,9 @@ impl<'context> RunItemResolver<'_, 'context> {
         self.keep_inline_boxes_ending_with_item_as_empty();
         self.append_unattached_edges(&mut items, InlineEdgeBoundary::End);
         debug_assert_eq!(self.next_box_event, prepared.box_events.len());
+        if self.has_ruby {
+            items = ruby::group_items(self.context, prepared, items, &mut self.empty_inline_boxes);
+        }
         (self.entered_box_model_nodes, self.empty_inline_boxes, items)
     }
 
@@ -2543,7 +2669,8 @@ impl<'context> RunItemResolver<'_, 'context> {
 
     fn enter_node_with_box_model_metrics(&mut self, node: Node) {
         self.entered_box_model_nodes.push(node);
-        let sides = lay_out_entered_inline_box(self.context, node);
+        let (sides, display) = lay_out_entered_inline_box(self.context, node);
+        self.has_ruby |= display.is_ruby_inside();
         self.keep_inline_edge(node, &sides, true, true);
         self.box_model_node_stack.push((node, self.in_flow_item_count));
     }
@@ -2642,7 +2769,7 @@ impl<'context> RunItemResolver<'_, 'context> {
     fn resolve_item(&mut self, item_index: usize, prepared_item: &PreparedItem) -> Item {
         let node = prepared_item.node();
         match prepared_item.type_() {
-            ItemType::InlineEdge => unreachable!("unattached inline edges are emitted while resolving items"),
+            ItemType::InlineEdge | ItemType::Ruby => unreachable!("only emitted while resolving items"),
             ItemType::Text => self.resolve_text_item(item_index, prepared_item),
             ItemType::ForcedBreak => {
                 self.apply_inline_box_events_at(item_index, true);
@@ -2733,29 +2860,12 @@ impl<'context> RunItemResolver<'_, 'context> {
                 is_upright: prepared_item.has(PreparedItem::UPRIGHT),
             }));
         }
-        let shaped_trailing_whitespace = line_box_fragment::TrailingWhitespace {
-            length_in_code_units: shape.trailing_whitespace_length_in_code_units(),
-            inline_size: CssPixels::nearest_value_for_f32(shape.trailing_whitespace_advance()),
-            ascii_inline_size: CssPixels::nearest_value_for_f32(shape.trailing_ascii_whitespace_advance()),
-        };
-        let chunk_inline_size = CssPixels::nearest_value_for_f32(width + inline_offset);
-        let length_in_node = prepared_item.length_in_node();
-        let mut item = Item::new(ItemType::Text, prepared_item.node(), item_index);
+        let mut item = Item::from_text(
+            item_index,
+            prepared_item,
+            CssPixels::nearest_value_for_f32(width + inline_offset),
+        );
         item.owned_glyph_run = owned_glyph_run;
-        item.offset_in_node = prepared_item.offset_in_node();
-        item.length_in_node = length_in_node;
-        item.inline_size = chunk_inline_size;
-        item.trailing_whitespace = if prepared_item.has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM) {
-            line_box_fragment::TrailingWhitespace {
-                length_in_code_units: length_in_node,
-                inline_size: chunk_inline_size,
-                ascii_inline_size: chunk_inline_size,
-            }
-        } else {
-            shaped_trailing_whitespace
-        };
-        item.is_collapsible_whitespace = prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE);
-        item.can_break_before = prepared_item.has(PreparedItem::CAN_BREAK_BEFORE);
         self.add_extra_box_model_metrics_to_item(
             &mut item,
             prepared_item.has(PreparedItem::TAKES_LEADING_EDGES),
@@ -2772,7 +2882,7 @@ impl<'context> RunItemResolver<'_, 'context> {
             context.input.containing_block_constraints,
         );
         item.inline_size = contributions.max_content_inline_size;
-        item.atomic.get_or_insert_default().min_content_inline_size = Some(contributions.min_content_inline_size);
+        item.atomic_mut().min_content_inline_size = Some(contributions.min_content_inline_size);
         item.padding_start = contributions.padding_start;
         item.padding_end = contributions.padding_end;
         item.border_start = contributions.border_start;
@@ -2807,11 +2917,11 @@ impl<'context> RunItemResolver<'_, 'context> {
             item.margin_end = box_cells.margin_right;
             item.entered_right_to_left_end_margin = self.negative_right_to_left_end_margin(node, item.margin_start);
             item.exited_right_to_left_end_margin = item.entered_right_to_left_end_margin;
-            item.atomic = Some(Box::new(AtomicItemMetrics {
+            *item.atomic_mut() = AtomicItemMetrics {
                 min_content_inline_size: None,
                 content_baselines,
                 box_cells: Some(box_cells),
-            }));
+            };
         }
         let position = self.prepared.bidi_position(item_index);
         let is_rtl = position
@@ -2822,6 +2932,16 @@ impl<'context> RunItemResolver<'_, 'context> {
                     .map(|paragraph| bidi::direction_of_level(paragraph.level_at(position.offset)) == direction::RTL)
             })
             .unwrap_or(false);
+        if self.context().facts(node).list_marker_is_inside()
+            && generated_content::marker_shows_list_style_image(*self.context().style(node))
+        {
+            let spacing = CssPixels::from_integer(generated_content::IMAGE_MARKER_END_SPACING);
+            if self.context().facts(node).inline_axis_is_reverse() {
+                item.margin_start += spacing;
+            } else {
+                item.margin_end += spacing;
+            }
+        }
         let physical_left = item.margin_start + item.border_start + item.padding_start;
         if is_rtl {
             item.bidi_end_edges_on_left = physical_left;
@@ -2849,7 +2969,7 @@ impl<'context> RunItemResolver<'_, 'context> {
 fn lay_out_entered_inline_box(
     context: &inline_formatting_context::InlineFormattingContext<'_>,
     node: Node,
-) -> used_values::RootInputCells {
+) -> (used_values::RootInputCells, FfiDisplay) {
     let constraints = context.input.containing_block_constraints;
     let mut sides = used_values::cells_before_sizing(&context.pass, node, constraints);
     let style = context.style(node);
@@ -2871,7 +2991,7 @@ fn lay_out_entered_inline_box(
             None,
         );
     }
-    sides
+    (sides, style.display())
 }
 
 struct SharedInlineItems {
@@ -3160,7 +3280,7 @@ impl InlineLevelIterator {
             None,
         );
         let content = match items.get(start) {
-            Some(item) if item.type_ == ItemType::Element => inline_extent([item]),
+            Some(item) if matches!(item.type_, ItemType::Element | ItemType::Ruby) => inline_extent([item]),
             Some(item) if item.type_ == ItemType::Text => {
                 sequence_inline_size(context, &self.prepared, &items[start..], true).unwrap_or_default()
             }
@@ -3186,7 +3306,7 @@ impl InlineLevelIterator {
             .iter()
             .find(|item| !sits_between_line_content(item))
             .is_some_and(|next| match next.type_ {
-                ItemType::Element => !next.can_break_before,
+                ItemType::Element | ItemType::Ruby => !next.can_break_before,
                 // NB: White space ends the run only where it wraps.
                 ItemType::Text => {
                     !next.can_break_before
@@ -3374,7 +3494,8 @@ pub(crate) fn whitespace_and_sequence_inline_size(
         .iter()
         .find(|item| !sits_between_line_content(item))
         .is_none_or(|item| {
-            item.type_ == ItemType::ForcedBreak || (item.type_ == ItemType::Element && item.can_break_before)
+            item.type_ == ItemType::ForcedBreak
+                || (matches!(item.type_, ItemType::Element | ItemType::Ruby) && item.can_break_before)
         })
     {
         return None;
@@ -3453,7 +3574,7 @@ fn starts_line_content<'item>(mut items: impl Iterator<Item = &'item Item>) -> b
     items
         .find(|item| !sits_between_line_content(item))
         .is_some_and(|item| match item.type_ {
-            ItemType::Text | ItemType::Element => item.can_break_before,
+            ItemType::Text | ItemType::Element | ItemType::Ruby => item.can_break_before,
             _ => false,
         })
 }
@@ -3526,7 +3647,7 @@ fn sequence_length<'item>(
                 }
             }
             // NB: Whether a line can break before an atomic inline is what its item records, as checked above.
-            ItemType::Element => {}
+            ItemType::Element | ItemType::Ruby => {}
             _ => {
                 if context.style(context.style_source(item.node)).text_wrap_mode() == text_wrap_mode::WRAP {
                     break;

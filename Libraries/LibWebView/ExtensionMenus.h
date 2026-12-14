@@ -9,6 +9,7 @@
 #include <AK/String.h>
 #include <AK/StringView.h>
 #include <AK/Vector.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
@@ -18,19 +19,31 @@
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus
 namespace WebView::ExtensionMenus {
 
-// The page is about to ask the view for a context menu, see menus_for().
-void page_will_request_context_menu(ViewImplementation&, WebContentPage const&);
+// The page is about to ask the view for a context menu for the document of the navigable, see menus_for().
+void page_will_request_context_menu(ViewImplementation&, WebContentPage const&, Web::HTML::CrossProcessId navigable_id);
+
+// Whether the context menus of the view may show items of extensions.
+bool shows_extension_items(ViewImplementation const&);
+
+// Whether the context menus of the view may show items of extensions for selected text.
+bool shows_selection_items(ViewImplementation const&);
 
 // The items of extensions that the context menu of the view shows, which the view keeps, with what the menu is for,
-// until the next menu opens. The page that last asked for a menu is the one that the menu is for.
-Vector<ExtensionMenu> menus_for(ViewImplementation&, ContextMenuRequest const&);
+// until the next menu opens. The page that last asked for a menu is the one that the menu is for. The selected text is
+// from the page that the request for it went to, and without that page extensions do not see it.
+Vector<ExtensionMenu> menus_for(ViewImplementation&, ContextMenuRequest const&, Optional<String> const& selected_text, Optional<Web::PageId> selection_page);
+
+// The items of the extension that the menu of its toolbar button in the window of the tab of the view shows, after the
+// items of the browser, which the view keeps as those of its last context menu.
+WEBVIEW_API Vector<ExtensionMenu> button_menu_for(ViewImplementation&, StringView extension_id);
 
 // The user clicked the item with the ID in the last context menu of the view, which fires menus.onClicked in the pages
 // of its extension.
 WEBVIEW_API void click(ViewImplementation&, u64 item_id);
 
-// What the test of the tab asked for: the items for a context menu for the context as JSON, or of the last menu for the
-// empty string, and a click on one of them.
+// What the test of the tab asked for: the items for a context menu for the context as JSON, of the menu of the toolbar
+// button of the extension that a context {"buttonOf": ID} names, or of the last menu for the empty string, and a click
+// on one of them.
 String items_for_testing(ViewImplementation&, StringView context_json);
 String click_for_testing(ViewImplementation&, StringView item_id);
 

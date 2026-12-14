@@ -40,6 +40,7 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FetchController.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/Utilities.h>
@@ -112,13 +113,13 @@ NetworkLoader::NetworkLoader(ClientProvider client_provider, ContentBlocking con
 {
 }
 
-NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner)
+NetworkLoader::ClientProvider NetworkLoader::client_provider_for(BrowsingSession& session, Optional<u64> performance_owner, Optional<NavigationFrame> frame)
 {
-    return [weak_session = session.make_weak_ptr(), performance_owner](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
+    return [weak_session = session.make_weak_ptr(), performance_owner, frame](Optional<NavigationRequestSites> const& sites) -> ErrorOr<NonnullRefPtr<PartitionedRequestServerClient>> {
         auto session = weak_session.strong_ref();
         if (!session)
             return Error::from_string_literal("The browsing session has ended");
-        return PartitionedRequestServerClient::connect(*session, sites, performance_owner);
+        return PartitionedRequestServerClient::connect(*session, sites, performance_owner, frame);
     };
 }
 
@@ -283,16 +284,32 @@ void NetworkLoader::load_extension_resource(Web::Fetch::Engine::NetworkLoadReque
         return;
     }
 
-    extension->read_resource_in_background(url.serialize_path(), *access, requester, [on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](Optional<ExtensionResource> resource) {
-        if (!resource.has_value()) {
+    auto load = [extension = extension.release_nonnull(), path = url.serialize_path(), access = *access, requester, on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](bool may_load) mutable {
+        if (!may_load) {
             on_complete(false, {}, "The extension has no such file"sv, {});
             return;
         }
-        auto headers = HTTP::HeaderList::create(move(resource->response_headers));
-        on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
-        on_data_received(nullptr, Requests::ResponseData::from_bytes(resource->data));
-        on_complete(true, {}, {}, {});
-    });
+        extension->read_resource_in_background(path, access, requester, [on_headers_received = move(on_headers_received), on_data_received = move(on_data_received), on_complete = move(on_complete)](Optional<ExtensionResource> resource) {
+            if (!resource.has_value()) {
+                on_complete(false, {}, "The extension has no such file"sv, {});
+                return;
+            }
+            auto headers = HTTP::HeaderList::create(move(resource->response_headers));
+            on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
+            on_data_received(nullptr, Requests::ResponseData::from_bytes(resource->data));
+            on_complete(true, {}, {}, {});
+        });
+    };
+    // NB: The extension's blocking listeners may cancel a navigation to its web-accessible files, as they may cancel a
+    //     page's request for one. A navigation that may load every file comes from the extension or the browser's UI:
+    //     the extension's own pages must load while its background page starts, so they wait for no listener.
+    if (access == ExtensionResourceAccess::All) {
+        load(true);
+        return;
+    }
+    auto const& frame = m_extension_access.frame;
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = request.method(), .resource_type = request.web_request_type(), .document_url = request.web_request_document_url(), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = m_extension_access.tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = false };
+    ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, move(load));
 }
 
 void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& request, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnComplete on_complete)
@@ -401,6 +418,7 @@ NonnullRefPtr<FetchController> fetch(BrowsingSession& session, NonnullRefPtr<Web
     fetch_params->set_has_response_body_transfer_lease(response_body == FetchController::ResponseBody::LeftInRequestServer);
     fetch_params->set_caller_processes_manual_redirects(manual_redirects == FetchController::ManualRedirects::Processed);
     auto controller = adopt_ref(*new FetchController(session, fetch_params, move(algorithms)));
+    controller->m_resource_requester_id = network_loader->resource_requester_id();
 
     // 9. If request's body is a byte sequence, then set request's body to request's body as a body.
     if (auto* buffer = request->body().get_pointer<ByteBuffer>())
@@ -478,7 +496,11 @@ FetchController::FetchController(BrowsingSession& session, NonnullRefPtr<Web::Fe
 {
 }
 
-FetchController::~FetchController() = default;
+FetchController::~FetchController()
+{
+    if (m_resource_requester_id.has_value())
+        ExtensionWebRequests::requester_did_close(*m_resource_requester_id);
+}
 
 JsonValue FetchController::webdriver_bidi_network_response(Web::Fetch::Infrastructure::Response const& response)
 {
@@ -675,6 +697,9 @@ void FetchController::cancel()
         return;
     m_cancelled = true;
     m_pending_redirect.clear();
+    // NB: The wait of a navigation for the blocking listeners of extensions ends with it.
+    if (m_resource_requester_id.has_value())
+        ExtensionWebRequests::requester_did_close(*m_resource_requester_id);
     m_fetch_params->control_block().set_state(Web::Fetch::Infrastructure::FetchControlBlock::State::Stopped);
     if (auto session = m_session.strong_ref())
         fetch_executor(*session).post(Web::Fetch::Engine::Command::Stop { m_fetch_id });

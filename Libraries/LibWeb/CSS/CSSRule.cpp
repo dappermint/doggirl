@@ -20,6 +20,7 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 
 namespace Web::CSS {
 
@@ -54,18 +55,13 @@ void web_css_rule_descriptors_changed(void* cell, bool src_changed, bool affects
     }
     if (rule.type() != CSSRule::Type::FunctionDeclarations)
         return;
-    if (auto* sheet = rule.parent_style_sheet()) {
-        record_style_rule_declarations_changed(rule);
-        sheet->invalidate_owners();
-    }
+    if (auto* sheet = rule.parent_style_sheet())
+        StyleEngineFFI::rust_sheet_rule_declarations_changed(sheet->native_sheet().handle(), rule.native_rule().handle());
 }
 
-NativeRuleList const* web_css_style_sheet_native_rules(void* sheet);
 FlatPtr web_css_selector_list_text(void const* selectors, void* sheet);
 void* web_css_style_sheet_import_rule(void* sheet, u64 identity);
 void web_css_style_sheet_disconnect_font_faces(void* sheet, NativeRule const* rule);
-void web_css_style_sheet_rules_changed(void* sheet);
-void web_css_counter_style_rule_changed(void* rule);
 void web_css_font_feature_values_rule_clear_caches(void* rule);
 }
 
@@ -125,11 +121,6 @@ void* web_css_rule_create_declarations(void* cell)
     return static_cast<GC::Cell*>(declarations.ptr());
 }
 
-NativeRuleList const* web_css_style_sheet_native_rules(void* sheet)
-{
-    return state_of_sheet(sheet).native_rules().handle();
-}
-
 FlatPtr web_css_selector_list_text(void const* selectors, void* sheet)
 {
     auto list = selector_list_from_rust(static_cast<SelectorFFI::RustParsedSelectorList const*>(selectors));
@@ -145,25 +136,6 @@ void* web_css_style_sheet_import_rule(void* sheet, u64 identity)
 void web_css_style_sheet_disconnect_font_faces(void* sheet, NativeRule const* rule)
 {
     state_of_sheet(sheet).disconnect_font_faces_in_rule(RustRule { rule });
-}
-
-void web_css_style_sheet_rules_changed(void* sheet)
-{
-    state_of_sheet(sheet).recalculate_rule_caches();
-}
-
-void web_css_counter_style_rule_changed(void* cell)
-{
-    auto& rule = *static_cast<CSSRule*>(cell);
-    auto* parent_style_sheet = rule.parent_style_sheet();
-
-    if (!parent_style_sheet)
-        return;
-
-    parent_style_sheet->for_each_owning_style_scope([&](StyleScope& style_scope) {
-        style_scope.invalidate_counter_style_cache();
-    });
-    record_style_rule_declarations_changed(rule);
 }
 
 void web_css_font_feature_values_rule_clear_caches(void* rule)

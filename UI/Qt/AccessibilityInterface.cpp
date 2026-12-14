@@ -80,6 +80,27 @@ QAccessible::Role WebContentViewAccessible::role() const
     return QAccessible::Grouping;
 }
 
+#if defined(Q_OS_WIN)
+QAccessibleInterface* WebContentViewAccessible::childAt(int x, int y) const
+{
+    auto* view = static_cast<WebContentView*>(widget());
+    if (!view || !view->m_accessibility_manager || view->m_accessibility_manager->is_empty())
+        return nullptr;
+
+    auto const& manager = *view->m_accessibility_manager;
+    auto position = view->mapFromGlobal(QPoint(x, y));
+    auto zoom = view->zoom_level();
+    auto const* node = manager.hit_test({ qRound(position.x() / zoom), qRound(position.y() / zoom) });
+    while (node && node->parent_id != -1 && !AccessibilityInterface::is_exposed(node) && !AccessibilityInterface::is_exposed_text_leaf(manager, *node))
+        node = manager.node(node->parent_id);
+    if (!node)
+        node = manager.root();
+    if (!node)
+        return nullptr;
+    return view->accessibility_interface_for_node(node->id);
+}
+#endif
+
 static bool is_ignored_role(Utf16View role, String const& name)
 {
     // Generic containers without a name (div, span, etc.) add no meaning — and cluttering Orca's tree with them hurts
@@ -205,8 +226,13 @@ void AccessibilityInterface::collect_exposed_children(i64 node_id, QList<i64>& o
         auto const* child_data = m_manager->node(child_id);
         if (!child_data)
             continue;
-        if (child_data->role.view() == "text leaf"sv)
+        if (child_data->role.view() == "text leaf"sv) {
+#if defined(Q_OS_WIN)
+            if (is_exposed_text_leaf(*m_manager, *child_data))
+                out.append(child_id);
+#endif
             continue;
+        }
         out.append(child_id);
     }
 }
@@ -249,6 +275,20 @@ bool AccessibilityInterface::is_unnamed_container(WebView::AccessibilityNodeData
 {
     return is_ignored_role(data.role.view(), data.name);
 }
+
+#if defined(Q_OS_WIN)
+bool AccessibilityInterface::is_exposed_text_leaf(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const& data)
+{
+    if (data.role.view() != "text leaf"sv || data.name.bytes_as_string_view().is_whitespace())
+        return false;
+    auto const* container = manager.node(data.parent_id);
+    while (container && is_unnamed_container(*container))
+        container = manager.node(container->parent_id);
+    if (!container || is_text_control(*container))
+        return false;
+    return !is_leaf_like_container_role(container->role.view()) || container->name.is_empty();
+}
+#endif
 
 // QAccessibleInterface
 
@@ -596,7 +636,12 @@ QAccessible::Role AccessibilityInterface::map_role() const
 
 QAccessible::Role AccessibilityInterface::role() const
 {
-    return map_role();
+    auto role = map_role();
+#if defined(Q_OS_WIN)
+    if (role == QAccessible::Section || role == QAccessible::Footer || role == QAccessible::Form || role == QAccessible::Row)
+        return QAccessible::Grouping;
+#endif
+    return role;
 }
 
 QAccessible::State AccessibilityInterface::state() const
@@ -630,8 +675,13 @@ QAccessible::State AccessibilityInterface::state() const
         || role == "switch"sv;
     if (role_is_focusable || data->is_editable || data->is_focused)
         accessible_state.focusable = true;
+#if defined(Q_OS_WIN)
+    if (data->is_focused && m_view && m_view->hasFocus())
+        accessible_state.focused = true;
+#else
     if (data->is_focused)
         accessible_state.focused = true;
+#endif
     if (data->is_disabled)
         accessible_state.disabled = true;
     if (data->is_password)
@@ -781,10 +831,16 @@ QStringList AccessibilityInterface::actionNames() const
 
 void AccessibilityInterface::doAction(QString const& actionName)
 {
-    if (actionName == QAccessibleActionInterface::pressAction())
+    if (actionName == QAccessibleActionInterface::pressAction()
+        || actionName == QAccessibleActionInterface::toggleAction()
+        || actionName == QAccessibleActionInterface::showMenuAction()) {
         m_view->perform_accessibility_action(m_node_id, "press"_string);
-    else if (actionName == QAccessibleActionInterface::setFocusAction())
+    } else if (actionName == QAccessibleActionInterface::setFocusAction()) {
+#if defined(Q_OS_WIN)
+        m_view->setFocus(Qt::OtherFocusReason);
+#endif
         m_view->perform_accessibility_action(m_node_id, "focus"_string);
+    }
 }
 
 QStringList AccessibilityInterface::keyBindingsForAction(QString const&) const

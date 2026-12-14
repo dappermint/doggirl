@@ -13,7 +13,7 @@ use ak::Utf16StringUnits;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 
-super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, StringField);
+super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, OptionalStringField, StringField);
 
 /// A field that holds an interned string, laid out as C++'s AK::Utf16FlyString, which is what C++ sees it as. Two
 /// interned strings are equal exactly when their raw identities are.
@@ -178,7 +178,7 @@ impl StringField {
 impl StringField {
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
-    pub(super) fn from_owned(value: ak::Utf16String) -> Self {
+    pub(crate) fn from_owned(value: ak::Utf16String) -> Self {
         Self(UnsafeCell::new(value.into_raw()))
     }
 
@@ -189,7 +189,7 @@ impl StringField {
     ///
     /// The field must hold a live AK::Utf16String, which nothing reads after this.
     #[inline(always)]
-    pub(super) unsafe fn take(&self) -> ak::Utf16String {
+    pub(crate) unsafe fn take(&self) -> ak::Utf16String {
         // SAFETY: Guaranteed by the caller.
         unsafe { ak::Utf16String::from_raw_owned(*self.0.get()) }
     }
@@ -211,6 +211,41 @@ impl StringField {
         // SAFETY: Guaranteed by the caller: the field holds a reference to a live string, which passes to the caller,
         //         and takes over the reference of `value`.
         unsafe { ak::Utf16String::from_raw_owned(core::ptr::replace(self.0.get(), value.into_raw())) }
+    }
+}
+
+/// A field that holds a string or none, laid out as C++'s AK::Optional<AK::Utf16String>, which is what C++ sees it as:
+/// the string's raw word, or 0 for none.
+#[repr(transparent)]
+pub struct OptionalStringField(UnsafeCell<usize>);
+
+impl OptionalStringField {
+    #[inline(always)]
+    pub(super) const fn none() -> Self {
+        Self(UnsafeCell::new(0))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<&StringField> {
+        // SAFETY: C++ does not write the field while Rust borrows it.
+        let raw = unsafe { *self.0.get() };
+        // SAFETY: A field that holds a string has the layout of a StringField.
+        (raw != 0).then(|| unsafe { &*(self as *const Self).cast::<StringField>() })
+    }
+
+    /// Puts the string `value`, or none, in the field, and answers what it held.
+    ///
+    /// # Safety
+    ///
+    /// The field must be one that holds a live AK::Optional<AK::Utf16String>, and nothing may borrow its code units.
+    #[inline(always)]
+    pub(super) unsafe fn replace(&self, value: Option<ak::Utf16String>) -> Option<ak::Utf16String> {
+        let raw = value.map_or(0, ak::Utf16String::into_raw);
+        // SAFETY: Guaranteed by the caller: the field holds a reference to a live string or none, which passes to the
+        //         caller, and takes over the reference of `value`.
+        let old_raw = unsafe { core::ptr::replace(self.0.get(), raw) };
+        // SAFETY: As above.
+        (old_raw != 0).then(|| unsafe { ak::Utf16String::from_raw_owned(old_raw) })
     }
 }
 

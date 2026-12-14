@@ -150,6 +150,9 @@
 #    include <AK/TemporaryChange.h>
 #    include <AK/Windows.h>
 #    include <QAbstractNativeEventFilter>
+#    include <QAccessible>
+#    include <objbase.h>
+#    include <uiautomation.h>
 #endif
 
 template<>
@@ -308,6 +311,21 @@ private:
     bool m_is_delivering { false };
 };
 
+class NativeWindowsAccessibilityRequestEventFilter : public QAbstractNativeEventFilter {
+public:
+    bool nativeEventFilter(QByteArray const& event_type, void* message, qintptr* result) override
+    {
+        if (event_type != QByteArrayLiteral("windows_generic_MSG") || QAccessible::isActive())
+            return false;
+        auto const* msg = static_cast<MSG const*>(message);
+        if (msg->message != WM_GETOBJECT || static_cast<LONG>(msg->lParam) == UiaRootObjectId)
+            return false;
+        if (result)
+            *result = 0;
+        return true;
+    }
+};
+
 #endif
 
 static constexpr int new_window_cascade_offset = 32;
@@ -343,6 +361,7 @@ public:
         installEventFilter(&m_plain_text_event_filter);
 #if defined(AK_OS_WINDOWS)
         installNativeEventFilter(&m_dispatcher_event_filter);
+        installNativeEventFilter(&m_accessibility_request_event_filter);
 #endif
 
         // Suppress some warnings that end up flooding the console when Orca is in use. QSpiAccessibleBridge logs both
@@ -456,6 +475,7 @@ public:
     PlainTextEventFilter m_plain_text_event_filter;
 #if defined(AK_OS_WINDOWS)
     NativeWindowsDispatcherEventFilter m_dispatcher_event_filter;
+    NativeWindowsAccessibilityRequestEventFilter m_accessibility_request_event_filter;
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -504,7 +524,7 @@ static void refresh_default_browser_when_activated(Qt::ApplicationState state)
 }
 #endif
 
-ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments)
+ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, [[maybe_unused]] Optional<ByteString> ladybird_binary_path)
 {
     auto application = adopt_own(*new Application);
     application->m_command_line = MUST(String::join(' ', arguments.strings));
@@ -516,7 +536,7 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     }
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    WebView::platform_init();
+    WebView::platform_init(move(ladybird_binary_path));
     application->m_arguments_for_qt = arguments;
     application->will_create_event_loop(application->m_arguments_for_qt);
     application->m_event_loop = &Core::EventLoop::initialize_for_current_thread();
@@ -1376,9 +1396,11 @@ Optional<String> Application::system_font_family() const
 #endif
 }
 
-BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation)
+BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
 {
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
+    // NB: The Hub hears of the window once, as it shows, with its tabs and its frame as arrange() left them.
+    auto batch = window->batch_reports_to_hub();
 
     auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
     if (should_focus_location_editor) {
@@ -1397,6 +1419,8 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
         else
             tab.navigate(initial_urls[initial_url_index - 1]);
     });
+    if (arrange)
+        arrange(*window);
 
     if (should_focus_location_editor && show_window == ShowWindow::Yes) {
         QTimer::singleShot(0, window, [window] {
@@ -2193,13 +2217,27 @@ static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& 
         if (!tab || !target)
             continue;
         auto index = static_cast<int>(min(tab_move.index, static_cast<u32>(NumericLimits<int>::max())));
-        // NB: The index is where the tab ends up, as other browsers place it.
+        // NB: The index is where the tab ends up, as other browsers place it. A tab that moves to another window does
+        //     not become its active tab, as in other browsers.
         if (target == window)
             window->move_tab(window->tab_index(tab), index);
         else
-            window->move_tab_to_window(window->tab_index(tab), *target, index);
+            window->move_tab_to_window(window->tab_index(tab), *target, index, Web::HTML::ActivateTab::No);
     }
     return {};
+}
+
+// NB: The bounds are those of the frame, as the window reports them, and the geometry is that of the inside. A bound that
+//     the request does not give stays as it is.
+static void set_window_frame(BrowserWindow& window, WebView::WindowRequest const& request)
+{
+    auto frame = window.frameGeometry();
+    auto inside = window.geometry();
+    auto left = request.left.value_or(frame.x()) + (inside.x() - frame.x());
+    auto top = request.top.value_or(frame.y()) + (inside.y() - frame.y());
+    auto width = request.width.value_or(frame.width()) - (frame.width() - inside.width());
+    auto height = request.height.value_or(frame.height()) - (frame.height() - inside.height());
+    window.setGeometry(left, top, max(width, 1), max(height, 1));
 }
 
 static void set_window_state(BrowserWindow& window, WebView::WindowState state)
@@ -2266,11 +2304,14 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         auto urls = request.urls;
         if (!tab && urls.is_empty())
             urls.append(Application::settings().new_tab_page_url());
-        auto& new_window = this->new_window(tab ? Vector<URL::URL> {} : urls, configuration, is_popup, WebView::IsPrivate::No);
-        if (tab)
-            window->move_tab_to_window(window->tab_index(tab), new_window, 0);
-        if (request.state.has_value())
-            set_window_state(new_window, *request.state);
+        auto& new_window = this->new_window(tab ? Vector<URL::URL> {} : urls, configuration, is_popup, WebView::IsPrivate::No, {}, ShowWindow::Yes, {}, [&](BrowserWindow& new_window) {
+            if (tab)
+                window->move_tab_to_window(window->tab_index(tab), new_window, 0);
+            if (has_bounds)
+                set_window_frame(new_window, request);
+            if (request.state.has_value())
+                set_window_state(new_window, *request.state);
+        });
         on_done({}, new_window.hub_window_key());
         return;
     }
@@ -2286,14 +2327,7 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         if (request.left.has_value() || request.top.has_value() || request.width.has_value() || request.height.has_value()) {
             if (!request.state.has_value() && (target->isMaximized() || target->isFullScreen() || target->isMinimized()))
                 target->showNormal();
-            // NB: The bounds are those of the frame, as the window reports them, and the geometry is that of the inside.
-            auto frame = target->frameGeometry();
-            auto inside = target->geometry();
-            auto left = request.left.value_or(frame.x()) + (inside.x() - frame.x());
-            auto top = request.top.value_or(frame.y()) + (inside.y() - frame.y());
-            auto width = request.width.value_or(frame.width()) - (frame.width() - inside.width());
-            auto height = request.height.value_or(frame.height()) - (frame.height() - inside.height());
-            target->setGeometry(left, top, max(width, 1), max(height, 1));
+            set_window_frame(*target, request);
         }
         if (request.focused == true)
             target->bring_to_front();

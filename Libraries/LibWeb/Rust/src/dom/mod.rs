@@ -19,6 +19,8 @@ pub mod collection;
 pub mod cssom_view;
 pub mod dispatch;
 pub mod document;
+#[cfg(not(test))]
+pub mod document_loading;
 pub mod editability;
 pub mod element;
 pub mod element_core;
@@ -38,6 +40,7 @@ pub mod hooks;
 pub mod html_serialization;
 pub mod id_map;
 pub mod insert;
+pub mod language;
 pub mod links;
 pub mod move_node;
 pub mod mutation_observers;

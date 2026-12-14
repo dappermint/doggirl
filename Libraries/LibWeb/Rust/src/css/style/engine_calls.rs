@@ -14,7 +14,7 @@ use super::StyleEngine;
 use super::atoms::{AtomKey, AtomLease};
 use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
-    FfiRecordDemand, FfiRecordDemandAnswer, FfiStateDelta, FfiTreeDelta, borrow,
+    FfiRecordDemand, FfiRecordDemandAnswer, borrow,
 };
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
 use super::inputs::RetainedCustomPropertyData;
@@ -321,19 +321,6 @@ impl EngineWrite {
     }
 }
 
-/// The parts the element `node` exposes, each with the shadow host it is exposed to, or none for no element.
-fn element_parts(node: u32, names: &[u32], hosts: &[u32]) -> Option<(StyleNodeID, Vec<(StyleAtomID, StyleNodeID)>)> {
-    let node = StyleNodeID::from_raw(node)?;
-    let pairs = names
-        .iter()
-        .zip(hosts)
-        .filter_map(|(name, part_host)| {
-            StyleNodeID::from_raw(*part_host).map(|part_host| (StyleAtomID(*name), part_host))
-        })
-        .collect();
-    Some((node, pairs))
-}
-
 /// Queues `write` for the render state of `host`'s document.
 pub(super) fn queue(host: &DocumentHost, write: EngineWrite) {
     host.queue_change(ArenaChange::Engine(write));
@@ -441,7 +428,10 @@ pub unsafe extern "C" fn style_engine_set_pseudo_element_custom_property_data(
 /// live in the engine.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_mint_style_nodes(host: &DocumentHost, text: bool, nodes: ak::SpanMut<'_, u32>) {
-    let nodes = nodes.into_slice();
+    mint_style_nodes(host, text, nodes.into_slice());
+}
+
+pub(crate) fn mint_style_nodes(host: &DocumentHost, text: bool, nodes: &mut [u32]) {
     host.engine_memo().identities.borrow_mut().mint(text, nodes);
     host.engine_memo()
         .projection
@@ -457,16 +447,6 @@ pub(crate) struct TextArrival {
     pub(super) data: ak::Utf16String,
     pub(super) is_in_user_agent_shadow_tree: bool,
     pub(super) is_password_input: bool,
-}
-
-/// Writes the tree delta `delta` into the host's projection rows.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_stage_tree_delta(host: &DocumentHost, delta: &FfiTreeDelta) {
-    host.engine_memo()
-        .projection
-        .borrow_mut()
-        .writes()
-        .record_ffi_tree_delta(delta);
 }
 
 /// Whether the host's projection row of `node` holds the attribute `name`.
@@ -492,16 +472,6 @@ pub extern "C" fn style_engine_stage_local_feature_delta(host: &DocumentHost, de
         .record_ffi_local_feature(delta);
 }
 
-/// Writes the state delta `delta` into the host's projection rows.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_stage_state_delta(host: &DocumentHost, delta: &FfiStateDelta) {
-    host.engine_memo()
-        .projection
-        .borrow_mut()
-        .writes()
-        .record_ffi_state(delta);
-}
-
 /// Keeps the element declaration delta `delta` for the host's next barrier.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_stage_element_declaration_delta(
@@ -520,10 +490,11 @@ pub extern "C" fn style_engine_stage_element_declaration_delta(
     unpublished.declarations.push(*delta);
 }
 
-/// Whether the host wrote anything of its elements it has not published yet.
+/// Whether the host noted arrivals or wrote anything of its elements it has not published yet.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_staged_input(host: &DocumentHost) -> bool {
-    host.engine_memo().has_unpublished_writes()
+pub extern "C" fn style_engine_has_recorded_input(host: &DocumentHost) -> bool {
+    let memo = host.engine_memo();
+    memo.arrivals.has_pending() || memo.has_unpublished_writes()
 }
 
 /// Publishes what the host wrote of its elements since its last barrier, which the engine takes in order with the
@@ -531,29 +502,6 @@ pub extern "C" fn style_engine_has_staged_input(host: &DocumentHost) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_submit_staged_input(host: &DocumentHost) {
     host.publish_element_writes();
-}
-
-/// Records the parts the element exposes, each with the shadow host at `hosts` it is exposed to.
-///
-/// # Safety
-/// `host` must be a live document host, and `names` and `hosts` must each point at `count` readable values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_parts(
-    host: &DocumentHost,
-    node: u32,
-    names: *const u32,
-    hosts: *const u32,
-    count: usize,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (names, hosts) = unsafe { (borrow(names, count), borrow(hosts, count)) };
-    if let Some((node, pairs)) = element_parts(node, names, hosts) {
-        host.engine_memo()
-            .projection
-            .borrow_mut()
-            .writes()
-            .set_element_parts(node, &pairs);
-    }
 }
 
 /// The document host `host` names.
@@ -783,6 +731,11 @@ pub(crate) struct EngineMemo {
     pub(crate) atoms: std::cell::RefCell<super::host_atoms::HostAtoms>,
     /// The identity space of the document's style nodes, which the host mints from.
     identities: std::cell::RefCell<super::identities::StyleNodeIdAllocator>,
+    /// The nodes of the document by their identities, and the tree scopes numbered for its shadow roots.
+    pub(crate) style_nodes: super::style_nodes::StyleNodes,
+    /// The nodes that wait to arrive in the document's style engine.
+    pub(crate) arrivals: super::arrivals::Arrivals,
+    pub(crate) initial_features: super::arrival_walk::InitialFeatures,
     /// The host's writer of the projection rows of its document's elements, which nothing else writes.
     pub(in crate::css::style) projection: std::cell::RefCell<super::pipeline::projection::ProjectionWriter>,
     /// What the host wrote beside the rows since its last barrier.
@@ -901,6 +854,9 @@ impl Default for EngineMemo {
             baselines: Default::default(),
             atoms: Default::default(),
             identities: Default::default(),
+            style_nodes: Default::default(),
+            arrivals: Default::default(),
+            initial_features: Default::default(),
             projection: Default::default(),
             unpublished: Default::default(),
             style_self_check: super::pipeline::SelfCheckSettings::from_environment(),
@@ -1047,7 +1003,7 @@ impl DeferredInputs {
             StyleChange::RecordContainerQueryInput { node } => {
                 (node, STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE, 0)
             }
-            StyleChange::ConsumeElementStyleInput { node: Some(node) } => {
+            StyleChange::ConsumeElementStyleInput { node } => {
                 if let Ok(index) = self.search(node) {
                     self.inputs.remove(index);
                 }
@@ -1239,72 +1195,6 @@ pub unsafe extern "C" fn style_engine_unpublished_writes_may_affect_chain(
         return true;
     }
     memo.projection.borrow().unpublished_writes_may_affect_chain(chain)
-}
-
-/// Whether a selector read whether any of `nodes` is `:empty`, which an element arriving among its children can
-/// change. An element the engine does not know yet is taken to have been read.
-///
-/// # Safety
-/// `host` must be a live document host, and `nodes` must point at `count` readable `u32` style node IDs.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_any_element_read_emptiness(
-    host: &DocumentHost,
-    read: &BegunRead,
-    nodes: *const u32,
-    count: usize,
-) -> bool {
-    use super::pipeline::projection::StructuralFlags;
-    // SAFETY: Guaranteed by the caller.
-    let nodes = unsafe { borrow(nodes, count) };
-    with_engine(read, host, |engine| {
-        nodes.iter().any(|&node| {
-            StyleNodeID::from_raw(node).is_none_or(|node| {
-                engine
-                    .retained
-                    .projection
-                    .structural_flags(node)
-                    .contains(StructuralFlags::READ_EMPTINESS)
-            })
-        })
-    })
-}
-
-/// What an element's arrival has to carry to reach the anchor of a `:has()` argument, and where that is: the raw
-/// identities of the tags, IDs, classes and attribute names, and the states, any of which reaches one. The spans hold
-/// until the host next asks.
-#[repr(C)]
-pub struct FfiRelationalArrivalKeys {
-    pub version: u64,
-    pub reached_by_any_arrival: bool,
-    pub names: *const usize,
-    pub name_count: usize,
-    pub states: *const u8,
-    pub state_count: usize,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_relational_arrival_keys(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> FfiRelationalArrivalKeys {
-    let (version, keys) = host.known_relational_arrival_keys().unwrap_or_else(|| {
-        with_engine_shallow(read, host, |engine| {
-            engine.resolve_relational_arrival_keys();
-            (
-                engine.relational_arrival_keys_version(),
-                Arc::clone(engine.relational_arrival_keys()),
-            )
-        })
-    });
-    let keys = host.lend_relational_arrival_keys(keys);
-    FfiRelationalArrivalKeys {
-        version,
-        reached_by_any_arrival: keys.reached_by_any_arrival,
-        names: keys.names.as_ptr(),
-        name_count: keys.names.len(),
-        states: keys.states.as_ptr(),
-        state_count: keys.states.len(),
-    }
 }
 
 /// Whether the engine defers any element style input, which the host knows without asking where it wrote nothing since
@@ -1668,7 +1558,7 @@ pub(crate) unsafe fn decide_transitions(
 #[cfg(test)]
 mod hover_replay_tests {
     use super::*;
-    use crate::css::style::bridge::{FfiTreeRelations, element_adjustment_fact};
+    use crate::css::style::bridge::{FfiTreeDelta, FfiTreeRelations, element_adjustment_fact};
     use crate::css::style::input_types::TreeRelations;
     use crate::css::style::tests::{
         assert_staged_hover_facts, discard_transaction, staged_hover_pending_shadow_fixture,

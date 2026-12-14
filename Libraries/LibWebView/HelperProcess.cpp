@@ -507,11 +507,11 @@ static ErrorOr<NonnullRefPtr<CameraServerControlClient>> launch_camera_server_pr
     return launch_server_process_for<CameraServerControlClient>(owner_child_id, is_private, "ladybird-camera"sv, arguments, CameraServer::sandbox_policy());
 }
 
-ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
+ErrorOr<NonnullRefPtr<MediaClient::MediaServerControllerClient>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
 {
     Vector<ByteString> arguments;
     arguments.append(ByteString::formatted("--platform-features={}", WebView::Application::the().platform_features_for(PlatformFeatures::FeatureProcess::MediaServer).to_byte_string()));
-    return launch_server_process_for<MediaClient::Client>(owner_child_id, is_private, "ladybird-media"sv, arguments, MediaServer::sandbox_policy());
+    return launch_server_process_for<MediaClient::MediaServerControllerClient>(owner_child_id, is_private, "ladybird-media"sv, arguments, MediaServer::sandbox_policy());
 }
 
 static NeverDestroyed<Vector<WeakPtr<VideoDecoderServerControlClient>>> s_video_decoder_servers;
@@ -850,7 +850,7 @@ struct AudioServerConnectorHolder : public RefCounted<AudioServerConnectorHolder
 
 }
 
-ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<MediaClient::Client>& controller, u64 owner_child_id, IsPrivate is_private, Function<ErrorOr<IPC::TransportHandle>()> connect_audio_server)
+ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<MediaClient::MediaServerControllerClient>& controller, u64 owner_child_id, IsPrivate is_private, Function<ErrorOr<IPC::TransportHandle>()> connect_audio_server)
 {
     auto audio_server_connector = make_ref_counted<AudioServerConnectorHolder>(move(connect_audio_server));
     auto launch = [&]() -> ErrorOr<void> {
@@ -876,12 +876,12 @@ ErrorOr<MediaServerClientConnection> connect_new_media_server_client(RefPtr<Medi
     if (!controller || !controller->is_open())
         TRY(launch());
 
-    auto response = send_sync_to_helper<Messages::MediaServer::ConnectNewClient>(*controller);
+    auto response = send_sync_to_helper<Messages::MediaServerControl::ConnectNewClient>(*controller);
     // A server exits once its last renderer has gone, which this process only notices later, so a server that is
     // already exiting can get the request. One that does not answer is replaced by a new one, which is asked instead.
     if (!response) {
         TRY(launch());
-        response = send_sync_to_helper<Messages::MediaServer::ConnectNewClient>(*controller);
+        response = send_sync_to_helper<Messages::MediaServerControl::ConnectNewClient>(*controller);
     }
     if (!response || !response->handle().has_value())
         return Error::from_string_literal("Failed to connect to MediaServer");

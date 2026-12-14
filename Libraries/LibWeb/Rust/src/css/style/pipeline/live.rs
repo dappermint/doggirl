@@ -1644,28 +1644,25 @@ impl Live {
         let (mut visits, mut tests) = (follower.visits, follower.tests);
         drop(serial_memo);
 
-        // The next sibling an element that left had, which may have left as well.
-        let departed_next: std::sync::OnceLock<HashMap<StyleNodeID, Option<StyleNodeID>>> = std::sync::OnceLock::new();
-        let departed_next_map = || {
-            departed_next.get_or_init(|| {
-                let mut departed: HashMap<StyleNodeID, Option<StyleNodeID>> = moves
-                    .iter()
-                    .filter(|&&(node, left, _)| left && !tree.is_live(node))
-                    .map(|&(node, _, next)| (node, next))
-                    .collect();
-                let keys: Vec<StyleNodeID> = departed.keys().copied().collect();
-                for node in keys {
-                    live_after_departed(node, |id| tree.is_live(id), &mut departed);
-                }
-                departed
-            })
-        };
+        // Find the first live sibling after a run of departed ones once for the whole run.
+        // NB: An element moved to another parent is still live and ends a run too.
+        let past_departed = std::sync::OnceLock::new();
         let live_from = |node: Option<StyleNodeID>| {
-            let first = node?;
-            if tree.is_live(first) {
-                return Some(first);
+            let node = node?;
+            if tree.is_live(node) {
+                return Some(node);
             }
-            departed_next_map().get(&first).copied().flatten()
+            let known = past_departed.get_or_init(|| {
+                let mut known = HashMap::default();
+                let next_before = |node| relations_moved.get(&node)?.0?.next_element_sibling;
+                for &(sibling, left, _) in moves.iter() {
+                    if left {
+                        first_past_run(sibling, |node| !tree.is_live(node), next_before, &mut known);
+                    }
+                }
+                known
+            });
+            known.get(&node).copied().flatten()
         };
         // What an element arriving or leaving changes for its later siblings, as all its facts
         // appearing or disappearing.
@@ -1737,9 +1734,10 @@ impl Live {
                 if !left && restyled_whole(projection.parent(node)) {
                     continue;
                 }
-                let Some(first_later_sibling) = live_from(first_later_sibling)
-                    .and_then(|sibling| first_not_arrived(sibling, arrived_set(), next_sibling, &mut past_arrived))
-                else {
+                let Some(first_later_sibling) = live_from(first_later_sibling).and_then(|sibling| {
+                    let arrived = arrived_set();
+                    first_past_run(sibling, |node| arrived.contains(&node), next_sibling, &mut past_arrived)
+                }) else {
                     continue;
                 };
                 let (triggers, node_bloom) = match left {
@@ -3176,55 +3174,27 @@ impl Hints {
     }
 }
 
-/// The first live sibling reached from `first` along `departed_next`, path-compressing every departed sibling visited
-/// so a long run of removed siblings is walked once across a transaction.
-fn live_after_departed(
+/// The first of `first` and its later siblings outside the run, remembering the answer
+/// for each sibling we pass so the run is walked once.
+fn first_past_run(
     first: StyleNodeID,
-    is_live: impl Fn(StyleNodeID) -> bool,
-    departed_next: &mut HashMap<StyleNodeID, Option<StyleNodeID>>,
-) -> Option<StyleNodeID> {
-    let mut walked: SmallVec<[StyleNodeID; 16]> = SmallVec::new();
-    let mut current = Some(first);
-    let found = loop {
-        let Some(sibling) = current else {
-            break None;
-        };
-        if is_live(sibling) {
-            break Some(sibling);
-        }
-        let Some(&next) = departed_next.get(&sibling) else {
-            break None;
-        };
-        walked.push(sibling);
-        current = next;
-    };
-    for sibling in walked {
-        departed_next.insert(sibling, found);
-    }
-    found
-}
-
-/// The first of `first` and its later siblings not in `arrived`, as `next` tells them, remembering in `past_arrived`
-/// what it finds for each one it walks over: a run of arrived siblings is walked once.
-fn first_not_arrived(
-    first: StyleNodeID,
-    arrived: &HashSet<StyleNodeID>,
+    in_run: impl Fn(StyleNodeID) -> bool,
     next: impl Fn(StyleNodeID) -> Option<StyleNodeID>,
-    past_arrived: &mut HashMap<StyleNodeID, Option<StyleNodeID>>,
+    past_run: &mut HashMap<StyleNodeID, Option<StyleNodeID>>,
 ) -> Option<StyleNodeID> {
     let mut walked: SmallVec<[StyleNodeID; 16]> = SmallVec::new();
     let mut current = Some(first);
     let found = loop {
-        let Some(sibling) = current.filter(|sibling| arrived.contains(sibling)) else {
+        let Some(sibling) = current.filter(|&sibling| in_run(sibling)) else {
             break current;
         };
-        if let Some(&known) = past_arrived.get(&sibling) {
+        if let Some(&known) = past_run.get(&sibling) {
             break known;
         }
         walked.push(sibling);
         current = next(sibling);
     };
-    past_arrived.extend(walked.into_iter().map(|sibling| (sibling, found)));
+    past_run.extend(walked.into_iter().map(|sibling| (sibling, found)));
     found
 }
 
@@ -5117,9 +5087,9 @@ mod tests {
         let steps = Cell::new(0);
         let mut past_arrived = HashMap::default();
         for first in 1..SIBLINGS {
-            let found = first_not_arrived(
+            let found = first_past_run(
                 StyleNodeID::element(first),
-                &arrived,
+                |node| arrived.contains(&node),
                 next_of(&steps),
                 &mut past_arrived,
             );
@@ -5128,13 +5098,18 @@ mod tests {
         assert!(steps.get() <= SIBLINGS);
 
         let all: HashSet<StyleNodeID> = (1..=SIBLINGS).map(StyleNodeID::element).collect();
-        let found = first_not_arrived(StyleNodeID::element(1), &all, next_of(&steps), &mut HashMap::default());
+        let found = first_past_run(
+            StyleNodeID::element(1),
+            |node| all.contains(&node),
+            next_of(&steps),
+            &mut HashMap::default(),
+        );
         assert_eq!(found, None);
     }
 
     #[test]
     fn a_run_of_departed_siblings_is_walked_once() {
-        let mut departed: HashMap<StyleNodeID, Option<StyleNodeID>> = (1..SIBLINGS)
+        let departed: HashMap<StyleNodeID, Option<StyleNodeID>> = (1..SIBLINGS)
             .map(|index| (StyleNodeID::element(index), Some(StyleNodeID::element(index + 1))))
             .collect();
         let checks = Cell::new(0u32);
@@ -5142,14 +5117,20 @@ mod tests {
             checks.set(checks.get() + 1);
             node == StyleNodeID::element(SIBLINGS)
         };
+        let mut past_departed = HashMap::default();
         for first in 1..SIBLINGS {
-            let found = live_after_departed(StyleNodeID::element(first), is_live, &mut departed);
+            let found = first_past_run(
+                StyleNodeID::element(first),
+                |node| !is_live(node),
+                |node| departed[&node],
+                &mut past_departed,
+            );
             assert_eq!(found, Some(StyleNodeID::element(SIBLINGS)));
         }
         // First walk visits every node; path compression keeps later lookups O(1).
         assert!(checks.get() <= SIBLINGS * 3);
 
-        let mut all_departed: HashMap<StyleNodeID, Option<StyleNodeID>> = (1..=SIBLINGS)
+        let all_departed: HashMap<StyleNodeID, Option<StyleNodeID>> = (1..=SIBLINGS)
             .map(|index| {
                 (
                     StyleNodeID::element(index),
@@ -5158,14 +5139,16 @@ mod tests {
             })
             .collect();
         let dead_checks = Cell::new(0u32);
+        past_departed.clear();
         for first in 1..=SIBLINGS {
-            let found = live_after_departed(
+            let found = first_past_run(
                 StyleNodeID::element(first),
                 |_| {
                     dead_checks.set(dead_checks.get() + 1);
-                    false
+                    true
                 },
-                &mut all_departed,
+                |node| all_departed[&node],
+                &mut past_departed,
             );
             assert_eq!(found, None);
         }

@@ -535,7 +535,7 @@ Optional<HTTP::Cookie::Cookie> CookieJar::set_cookie_and_return_it(URL::URL cons
 
     // 24. Insert the newly-created cookie into the cookie store.
     auto stored_cookie = cookie;
-    m_transient_storage.set_cookie(move(key), move(cookie));
+    m_transient_storage.set_cookie(move(key), move(cookie), CookieChange::Cause::ExpiredOverwrite);
 
     m_transient_storage.purge_expired_cookies();
     return stored_cookie;
@@ -620,6 +620,9 @@ void CookieJar::dump_cookies()
 
 Vector<HTTP::Cookie::Cookie> CookieJar::get_all_cookies()
 {
+    // NB: Purging first tells of the cookies that expired since the last purge, as a jar in memory has no purge timer.
+    m_transient_storage.purge_expired_cookies();
+
     Vector<HTTP::Cookie::Cookie> cookies;
     cookies.ensure_capacity(m_transient_storage.size());
 
@@ -747,7 +750,7 @@ void CookieJar::TransientStorage::set_cookies(Cookies cookies)
     purge_expired_cookies();
 }
 
-void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie::Cookie cookie)
+void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie::Cookie cookie, CookieChange::Cause cause_of_removal_by_expired_cookie)
 {
     auto now = UnixDateTime::now();
 
@@ -761,7 +764,7 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
     //     the cookie is purged, which purge_expired_cookies() tells apart by this expiry time.
     if (cookie.expiry_time < now) {
         if (auto const& old_cookie = *m_cookies.get(key); m_on_cookie_change && old_cookie.expiry_time != UnixDateTime::earliest())
-            m_on_cookie_change(old_cookie, { .removed = true, .cause = CookieChange::Cause::Explicit });
+            m_on_cookie_change(old_cookie, { .removed = true, .cause = old_cookie.expiry_time < now ? CookieChange::Cause::Expired : cause_of_removal_by_expired_cookie });
         cookie.expiry_time = UnixDateTime::earliest();
     }
 
@@ -791,8 +794,9 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
     // expired immediately after instead.
     if (cookie_for_notification.expiry_time >= now && cookie_changed) {
         if (m_on_cookie_change) {
+            // NB: A cookie that expired before the purge that would have removed it counts as expired.
             if (replaced_cookie.has_value())
-                m_on_cookie_change(*replaced_cookie, { .removed = true, .cause = CookieChange::Cause::Overwrite });
+                m_on_cookie_change(*replaced_cookie, { .removed = true, .cause = replaced_cookie->expiry_time < now ? CookieChange::Cause::Expired : CookieChange::Cause::Overwrite });
             m_on_cookie_change(cookie_for_notification, { .removed = false, .cause = CookieChange::Cause::Explicit });
         }
         send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie_for_notification) } } }, cookie_value_changed);

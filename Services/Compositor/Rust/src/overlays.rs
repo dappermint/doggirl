@@ -7,6 +7,7 @@
 //! What the compositor draws over the page of a context: the overlays the browser asks for. They are recorded as display
 //! list records and played through the same painter as the page.
 
+use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::builder::{DisplayListBuilder, HEADER_SIZE, PendingInlineClip};
 use libcompositing_rust::display_list::commands::{
     ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DisplayListPaintStyle, DrawGlyphRun,
@@ -28,7 +29,6 @@ use libcompositing_rust::overlays::{
     scaled_overlay_length,
 };
 use libcompositing_rust::scrolling::overlay_fade::OverlayFade;
-use libcompositing_rust::time::MonotonicTime;
 use libcompositing_rust::visual_context::{TransformData, TransformDataRole, VisualContextTree};
 use libgfx_rust::path::Path;
 use libgfx_rust::{
@@ -346,6 +346,8 @@ impl OverlayPicture {
                 backdrop_blur_edge: OptionalFloatRect::none(),
                 filter_cache_key: 0,
                 content_bounds: OptionalFloatRect::from(Some(controls.bounds.to_float())),
+                color_filter: Default::default(),
+                is_masked: false,
             });
             replay_overlay_records(&controls.records, canvas);
             canvas.pop();

@@ -15,21 +15,14 @@ use libjs_abi::value as nan_box;
 
 use crate::ast::BinaryOp;
 use crate::ast::UnaryOp;
+use crate::parser::literals::parse_bigint;
 use crate::utf16::Utf16StringBuilder;
 use crate::utf16::Utf16View;
 use ak::Utf16String;
 
+use super::codegen::ConstantTable;
 use super::executable_data::ConstantValue;
 use super::operand::Operand;
-
-/// The constants of a generator, as folding sees them.
-pub(super) trait ConstantPool {
-    fn get_constant(&self, operand: Operand) -> Option<&ConstantValue>;
-    fn add_constant_number(&mut self, value: f64) -> Operand;
-    fn add_constant_boolean(&mut self, value: bool) -> Operand;
-    fn add_constant_string(&mut self, value: Utf16String) -> Operand;
-    fn add_constant_bigint(&mut self, value: String) -> Operand;
-}
 
 /// Convert a constant value to a boolean, matching JS `ToBoolean`.
 /// Returns `None` for VM-specific constants whose truthiness cannot be
@@ -43,22 +36,6 @@ pub fn constant_to_boolean(value: &ConstantValue) -> Option<bool> {
         ConstantValue::BigInt(s) => parse_bigint(s).map(|bi| bi != num_bigint::BigInt::ZERO),
         ConstantValue::WellKnownSymbol(_) | ConstantValue::AbstractOperation(_) => None,
     }
-}
-
-/// Parse a BigInt string to an arbitrary-precision BigInt.
-/// Handles decimal, 0b binary, 0o octal, and 0x hex prefixes.
-pub fn parse_bigint(s: &str) -> Option<num_bigint::BigInt> {
-    use num_bigint::BigInt;
-    if s.len() > 2 {
-        let (prefix, rest) = s.split_at(2);
-        match prefix {
-            "0b" | "0B" => return BigInt::parse_bytes(rest.as_bytes(), 2),
-            "0o" | "0O" => return BigInt::parse_bytes(rest.as_bytes(), 8),
-            "0x" | "0X" => return BigInt::parse_bytes(rest.as_bytes(), 16),
-            _ => {}
-        }
-    }
-    s.parse::<BigInt>().ok()
 }
 
 /// JS ToInt32 conversion (ECMA-262 7.1.6).
@@ -99,32 +76,28 @@ pub(super) fn to_u32(n: f64) -> u32 {
 // =============================================================================
 
 /// Try to constant-fold a unary operation when the operand is a constant.
-pub(super) fn try_constant_fold_unary<G: ConstantPool>(
-    generator: &mut G,
-    op: UnaryOp,
-    operand: Operand,
-) -> Option<Operand> {
-    let constant = generator.get_constant(operand)?;
+pub(super) fn try_constant_fold_unary(constants: &mut ConstantTable, op: UnaryOp, operand: Operand) -> Option<Operand> {
+    let constant = constants.get(operand)?;
     match op {
         UnaryOp::Minus => {
             let n = constant_to_number(constant)?;
-            Some(generator.add_constant_number(-n))
+            Some(constants.add_number(-n))
         }
         UnaryOp::Plus => {
             let n = constant_to_number(constant)?;
-            Some(generator.add_constant_number(n))
+            Some(constants.add_number(n))
         }
         UnaryOp::BitwiseNot => {
             if let ConstantValue::BigInt(s) = constant {
-                let n = parse_bigint(&s.clone())?;
-                return Some(generator.add_constant_bigint((-(n + BigInt::one())).to_string()));
+                let n = parse_bigint(s)?;
+                return Some(constants.add_bigint((-(n + BigInt::one())).to_string()));
             }
             let n = constant_to_number(constant)?;
-            Some(generator.add_constant_number((!to_int32(n)) as f64))
+            Some(constants.add_number((!to_int32(n)) as f64))
         }
         UnaryOp::Not => {
             let as_bool = constant_to_boolean(constant)?;
-            Some(generator.add_constant_boolean(!as_bool))
+            Some(constants.add_boolean(!as_bool))
         }
         _ => None,
     }
@@ -202,33 +175,31 @@ pub(crate) fn ascii_code_units_to_string(text: Utf16View<'_>) -> Option<String> 
 }
 
 /// Constant-fold a binary operation on two BigInt operands.
-fn try_constant_fold_bigint_binary<G: ConstantPool>(
-    generator: &mut G,
+fn try_constant_fold_bigint_binary(
+    constants: &mut ConstantTable,
     op: BinaryOp,
-    a_str: &str,
-    b_str: &str,
+    a: BigInt,
+    b: BigInt,
 ) -> Option<Operand> {
-    let a = parse_bigint(a_str)?;
-    let b = parse_bigint(b_str)?;
     match op {
         // Arithmetic operations: produce a BigInt result.
-        BinaryOp::Addition => Some(generator.add_constant_bigint((&a + &b).to_string())),
-        BinaryOp::Subtraction => Some(generator.add_constant_bigint((&a - &b).to_string())),
-        BinaryOp::Multiplication => Some(generator.add_constant_bigint((&a * &b).to_string())),
+        BinaryOp::Addition => Some(constants.add_bigint((&a + &b).to_string())),
+        BinaryOp::Subtraction => Some(constants.add_bigint((&a - &b).to_string())),
+        BinaryOp::Multiplication => Some(constants.add_bigint((&a * &b).to_string())),
         BinaryOp::Division => {
             if b.is_zero() {
                 return None; // Division by zero throws at runtime.
             }
             use num_integer::Integer;
             let (quotient, _) = a.div_rem(&b);
-            Some(generator.add_constant_bigint(quotient.to_string()))
+            Some(constants.add_bigint(quotient.to_string()))
         }
         BinaryOp::Modulo => {
             if b.is_zero() {
                 return None; // Modulo by zero throws at runtime.
             }
             // JS BigInt remainder has the sign of the dividend (truncated division).
-            Some(generator.add_constant_bigint((&a % &b).to_string()))
+            Some(constants.add_bigint((&a % &b).to_string()))
         }
         BinaryOp::Exponentiation => {
             // Only fold small exponents to avoid huge results.
@@ -236,33 +207,33 @@ fn try_constant_fold_bigint_binary<G: ConstantPool>(
                 return None;
             }
             let result = crate::host::bigint_exponentiate(&a, &b)?;
-            Some(generator.add_constant_bigint(result.to_string()))
+            Some(constants.add_bigint(result.to_string()))
         }
         // Comparison operations: produce a Boolean result.
-        BinaryOp::StrictlyEquals | BinaryOp::LooselyEquals => Some(generator.add_constant_boolean(a == b)),
-        BinaryOp::StrictlyInequals | BinaryOp::LooselyInequals => Some(generator.add_constant_boolean(a != b)),
-        BinaryOp::LessThan => Some(generator.add_constant_boolean(a < b)),
-        BinaryOp::LessThanEquals => Some(generator.add_constant_boolean(a <= b)),
-        BinaryOp::GreaterThan => Some(generator.add_constant_boolean(a > b)),
-        BinaryOp::GreaterThanEquals => Some(generator.add_constant_boolean(a >= b)),
+        BinaryOp::StrictlyEquals | BinaryOp::LooselyEquals => Some(constants.add_boolean(a == b)),
+        BinaryOp::StrictlyInequals | BinaryOp::LooselyInequals => Some(constants.add_boolean(a != b)),
+        BinaryOp::LessThan => Some(constants.add_boolean(a < b)),
+        BinaryOp::LessThanEquals => Some(constants.add_boolean(a <= b)),
+        BinaryOp::GreaterThan => Some(constants.add_boolean(a > b)),
+        BinaryOp::GreaterThanEquals => Some(constants.add_boolean(a >= b)),
         // Bitwise operations on BigInt.
-        BinaryOp::BitwiseAnd => Some(generator.add_constant_bigint((&a & &b).to_string())),
-        BinaryOp::BitwiseOr => Some(generator.add_constant_bigint((&a | &b).to_string())),
-        BinaryOp::BitwiseXor => Some(generator.add_constant_bigint((&a ^ &b).to_string())),
+        BinaryOp::BitwiseAnd => Some(constants.add_bigint((&a & &b).to_string())),
+        BinaryOp::BitwiseOr => Some(constants.add_bigint((&a | &b).to_string())),
+        BinaryOp::BitwiseXor => Some(constants.add_bigint((&a ^ &b).to_string())),
         // Only fold shifts that grow the value a little, to avoid huge results.
         BinaryOp::LeftShift => {
             if b > BigInt::from(512) {
                 return None;
             }
             let result = crate::host::bigint_left_shift(&a, &b)?;
-            Some(generator.add_constant_bigint(result.to_string()))
+            Some(constants.add_bigint(result.to_string()))
         }
         BinaryOp::RightShift => {
             if b < BigInt::from(-512) {
                 return None;
             }
             let result = crate::host::bigint_signed_right_shift(&a, &b)?;
-            Some(generator.add_constant_bigint(result.to_string()))
+            Some(constants.add_bigint(result.to_string()))
         }
         // UnsignedRightShift throws TypeError for BigInt.
         _ => None,
@@ -336,21 +307,20 @@ fn compare_bigint_and_number(bigint_str: &str, number: f64) -> Option<Option<std
 }
 
 /// Try to constant-fold a binary operation when both operands are constants.
-pub(super) fn try_constant_fold_binary<G: ConstantPool>(
-    generator: &mut G,
+pub(super) fn try_constant_fold_binary(
+    constants: &mut ConstantTable,
     op: BinaryOp,
     lhs: Operand,
     rhs: Operand,
 ) -> Option<Operand> {
-    let lhs_const = generator.get_constant(lhs)?;
-    let rhs_const = generator.get_constant(rhs)?;
+    let lhs_const = constants.get(lhs)?;
+    let rhs_const = constants.get(rhs)?;
 
     // BigInt constant folding: if both operands are BigInt, handle separately.
-    // Clone strings to release the immutable borrow on gen before the mutable call.
     if let (ConstantValue::BigInt(a), ConstantValue::BigInt(b)) = (lhs_const, rhs_const) {
-        let a = a.clone();
-        let b = b.clone();
-        return try_constant_fold_bigint_binary(generator, op, &a, &b);
+        let a = parse_bigint(a)?;
+        let b = parse_bigint(b)?;
+        return try_constant_fold_bigint_binary(constants, op, a, b);
     }
 
     match op {
@@ -362,37 +332,37 @@ pub(super) fn try_constant_fold_binary<G: ConstantPool>(
                 let mut result = Utf16StringBuilder::new();
                 result.append(Utf16View::of_string(&a));
                 result.append(Utf16View::of_string(&b));
-                return Some(generator.add_constant_string(result.to_utf16_string()));
+                return Some(constants.add_string(result.to_utf16_string()));
             }
             // Numeric addition: both operands coerced to number
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(a + b))
+            Some(constants.add_number(a + b))
         }
         BinaryOp::Subtraction => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(a - b))
+            Some(constants.add_number(a - b))
         }
         BinaryOp::Multiplication => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(a * b))
+            Some(constants.add_number(a * b))
         }
         BinaryOp::Division => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(a / b))
+            Some(constants.add_number(a / b))
         }
         BinaryOp::Modulo => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(a % b))
+            Some(constants.add_number(a % b))
         }
         BinaryOp::Exponentiation => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number(crate::host::exponentiate(a, b)))
+            Some(constants.add_number(crate::host::exponentiate(a, b)))
         }
         BinaryOp::StrictlyEquals | BinaryOp::StrictlyInequals => {
             let equal = match (lhs_const, rhs_const) {
@@ -410,7 +380,7 @@ pub(super) fn try_constant_fold_binary<G: ConstantPool>(
             } else {
                 equal
             };
-            Some(generator.add_constant_boolean(result))
+            Some(constants.add_boolean(result))
         }
         BinaryOp::GreaterThan | BinaryOp::GreaterThanEquals | BinaryOp::LessThan | BinaryOp::LessThanEquals => {
             // String-string comparison is lexicographic (by UTF-16 code units).
@@ -422,7 +392,7 @@ pub(super) fn try_constant_fold_binary<G: ConstantPool>(
                     BinaryOp::LessThanEquals => a.to_utf16() <= b.to_utf16(),
                     _ => unreachable!("outer match arm only matches comparison operators"),
                 };
-                return Some(generator.add_constant_boolean(result));
+                return Some(constants.add_boolean(result));
             }
             // BigInt-Number/Boolean cross-type comparison.
             // Per spec, Booleans are converted to Number first.
@@ -476,7 +446,7 @@ pub(super) fn try_constant_fold_binary<G: ConstantPool>(
                     }
                     _ => unreachable!("outer match arm only matches comparison operators"),
                 };
-                return Some(generator.add_constant_boolean(result));
+                return Some(constants.add_boolean(result));
             }
             let a = constant_to_number(lhs_for_cmp)?;
             let b = constant_to_number(rhs_for_cmp)?;
@@ -487,45 +457,45 @@ pub(super) fn try_constant_fold_binary<G: ConstantPool>(
                 BinaryOp::LessThanEquals => a <= b,
                 _ => unreachable!("outer match arm only matches comparison operators"),
             };
-            Some(generator.add_constant_boolean(result))
+            Some(constants.add_boolean(result))
         }
         BinaryOp::LooselyEquals => {
             let result = try_constant_loosely_equals(lhs_const, rhs_const)?;
-            Some(generator.add_constant_boolean(result))
+            Some(constants.add_boolean(result))
         }
         BinaryOp::LooselyInequals => {
             let result = try_constant_loosely_equals(lhs_const, rhs_const)?;
-            Some(generator.add_constant_boolean(!result))
+            Some(constants.add_boolean(!result))
         }
         BinaryOp::BitwiseAnd => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_int32(a) & to_int32(b)) as f64))
+            Some(constants.add_number((to_int32(a) & to_int32(b)) as f64))
         }
         BinaryOp::BitwiseOr => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_int32(a) | to_int32(b)) as f64))
+            Some(constants.add_number((to_int32(a) | to_int32(b)) as f64))
         }
         BinaryOp::BitwiseXor => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_int32(a) ^ to_int32(b)) as f64))
+            Some(constants.add_number((to_int32(a) ^ to_int32(b)) as f64))
         }
         BinaryOp::LeftShift => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_int32(a) << (to_u32(b) & 0x1f)) as f64))
+            Some(constants.add_number((to_int32(a) << (to_u32(b) & 0x1f)) as f64))
         }
         BinaryOp::RightShift => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_int32(a) >> (to_u32(b) & 0x1f)) as f64))
+            Some(constants.add_number((to_int32(a) >> (to_u32(b) & 0x1f)) as f64))
         }
         BinaryOp::UnsignedRightShift => {
             let a = constant_to_number(lhs_const)?;
             let b = constant_to_number(rhs_const)?;
-            Some(generator.add_constant_number((to_u32(a) >> (to_u32(b) & 0x1f)) as f64))
+            Some(constants.add_number((to_u32(a) >> (to_u32(b) & 0x1f)) as f64))
         }
         _ => None,
     }

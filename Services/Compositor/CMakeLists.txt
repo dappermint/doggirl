@@ -7,7 +7,6 @@ set(SOURCES
     ColorSpaceSkia.cpp
     CompositorState.cpp
     ContextRasterTargets.cpp
-    DisplayListPlayerSkia.cpp
     DisplayListRasterCache.cpp
     DrawnResources.cpp
     FontSkia.cpp
@@ -20,9 +19,12 @@ set(SOURCES
     PresentableSurface.cpp
     RenderClockConnection.cpp
     SkiaBackendContext.cpp
+    SkiaPainter.cpp
     SkiaUtils.cpp
     VideoFrameHolds.cpp
     VideoFrameSkia.cpp
+    VideoFrameView.cpp
+    VideoPresentationClient.cpp
     VSyncScheduler.cpp
 )
 
@@ -38,7 +40,7 @@ set(GENERATED_SOURCES
 )
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core FEATURES allocator FFI_HEADER CompositorCoreRustFFI.h)
-target_link_libraries(compositor_core INTERFACE LibGfx)
+target_link_libraries(compositor_core INTERFACE LibCore LibGfx LibMediaCodecs)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(compositor_core INTERFACE $<LINK_ONLY:harfbuzz>)
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME compositor_core)
@@ -60,7 +62,7 @@ target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Serv
 target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMedia LibCompositing compositor_core ${ANGLE_TARGETS} skia)
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
 
 if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
     target_link_options(compositorservice INTERFACE LINKER:--allow-multiple-definition)

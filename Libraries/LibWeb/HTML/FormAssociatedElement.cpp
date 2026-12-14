@@ -10,7 +10,6 @@
 #include <AK/Utf16StringBuilder.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
-#include <LibWeb/CSS/Invalidation/LanguageInvalidator.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/Event.h>
@@ -98,11 +97,6 @@ void FormAssociatedElement::submit_button_state_changed()
     DOM::RustFFI::rust_html_submit_button_state_changed(&form_associated_element_to_html_element());
 }
 
-bool FormAssociatedElement::is_submit_button() const
-{
-    return DOM::RustFFI::rust_html_is_submit_button(&form_associated_element_to_html_element());
-}
-
 HTMLElement& FormAssociatedElement::form_associated_element_to_html_element()
 {
     return static_cast<HTMLElement&>(*this);
@@ -126,16 +120,6 @@ void FormAssociatedElement::clear_algorithm()
 bool FormAssociatedElement::is_mutable() const
 {
     return form_associated_element_to_html_element().is_mutable();
-}
-
-bool FormAssociatedElement::is_candidate_for_constraint_validation() const
-{
-    return DOM::RustFFI::rust_html_is_candidate_for_constraint_validation(&form_associated_element_to_html_element());
-}
-
-bool FormAssociatedElement::satisfies_its_constraints() const
-{
-    return DOM::RustFFI::rust_html_satisfies_its_constraints(&form_associated_element_to_html_element());
 }
 
 // NB: Reports the problems with the constraints of this element to the user, as the report validity steps and the
@@ -281,9 +265,6 @@ void FormAssociatedTextControlElement::run_text_control_step(DOM::RustFFI::TextC
             DOM::RustFFI::rust_editing_history_selection_changed(&html_element.document());
 
         selection_was_changed(source);
-        return;
-    case DOM::RustFFI::TextControlStep::InvalidateStyleAfterDirectionalityChange:
-        CSS::Invalidation::invalidate_style_after_directionality_change(html_element);
         return;
     case DOM::RustFFI::TextControlStep::FocusWithoutScrolling:
         html_element.focus({ .prevent_scroll = true });

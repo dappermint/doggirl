@@ -22,7 +22,6 @@
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
-#include <LibWeb/HTML/Scripting/ImportMapParseResult.h>
 #include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
@@ -35,6 +34,15 @@
 //     Rust/src/html/script.rs.
 
 namespace Web::DOM {
+
+extern "C" {
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs.
+HTML::ClassicScript* web_html_create_cached_inline_script(HTML::EnvironmentSettingsObject&, FlatPtr filename, FlatPtr source, URL::FFI::RustUrl const& base_url, size_t source_line_number, FlatPtr partition, FlatPtr url, u64 inline_source_hash);
+
+// Defined in Libraries/LibWeb/Bindings/Rust/src/html/import_map.rs.
+void* web_html_create_an_import_map_parse_result(HTML::EnvironmentSettingsObject&, FlatPtr input, URL::FFI::RustUrl const& base_url);
+void web_html_register_an_import_map(HTML::EnvironmentSettingsObject&, void* result);
+}
 
 bool RustFFI::web_html_script_element_get_trusted_type_compliant_text(Node* element, size_t script_text, bool sink_is_html, size_t* compliant_string)
 {
@@ -179,11 +187,7 @@ void* RustFFI::web_html_script_element_create_a_classic_script(Node* element, si
     auto& settings = document.relevant_settings_object();
     GC::Ptr<HTML::ClassicScript> script;
     if (auto key = inline_script_cache_key(document, source); key.has_value()) {
-        auto compilation = HTML::ScriptCompilation::start(Utf16String::from_utf8(filename), move(source), HTML::ScriptCompilation::Type::ClassicScript, source_line_number, move(key));
-        if (compilation.needs_compiling())
-            compilation.compile();
-        compilation.finish();
-        script = HTML::ClassicScript::create_from_compilation(move(filename), move(compilation), settings, document.base_url(), HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::Yes);
+        script = web_html_create_cached_inline_script(settings, Utf16String::from_utf8(filename).into_raw(), move(source).into_raw(), document.base_url().to_rust(), source_line_number, move(key->partition).into_raw(), move(key->url_without_fragment).into_raw(), key->inline_source_hash);
     } else {
         script = HTML::ClassicScript::create(move(filename), move(source), settings, document.base_url(), source_line_number, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::Yes);
     }
@@ -193,7 +197,7 @@ void* RustFFI::web_html_script_element_create_a_classic_script(Node* element, si
 
 void* RustFFI::web_html_script_element_create_an_import_map_parse_result(Node* element, size_t source_text)
 {
-    return HTML::ImportMapParseResult::parse(HTML::relevant_settings_object(*element), Utf16String::from_raw(source_text), element->document().base_url()).ptr();
+    return web_html_create_an_import_map_parse_result(HTML::relevant_settings_object(*element), source_text, element->document().base_url().to_rust());
 }
 
 void RustFFI::web_html_script_element_run_the_classic_script(void* script)
@@ -208,8 +212,7 @@ void RustFFI::web_html_script_element_run_the_module_script(void* script)
 
 void RustFFI::web_html_script_element_register_an_import_map(Node* element, void* result)
 {
-    HTML::TemporaryExecutionContext execution_context { element->document().relevant_settings_object() };
-    static_cast<HTML::ImportMapParseResult*>(result)->register_import_map(HTML::relevant_window(*element));
+    web_html_register_an_import_map(HTML::relevant_settings_object(*element), result);
 }
 
 }

@@ -2810,6 +2810,8 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             LIST_STYLE_TYPE => RequireInitialValue,
             LIST_STYLE_IMAGE => RequireKeyword(k::NONE),
             QUOTES => RequireKeyword(k::AUTO),
+            RUBY_ALIGN @ ruby_align => EnumKeyword(enums::keyword_to_ruby_align),
+            RUBY_POSITION @ ruby_position => EnumKeyword(enums::keyword_to_ruby_position),
             BORDER_SPACING => RequireInitialValue,
         },
         group_index::CONTENT => fields! { ContentValues:
@@ -3914,35 +3916,73 @@ pub(crate) struct GroupValueLayout {
 
 const GROUP_VALUE_LAYOUT: GroupValueLayout = GroupValueLayout::compute();
 
-/// Per group, the longhands whose values it holds, one bit per longhand from the first: all but those
-/// in the inherited bits and the logical aliases, which map elsewhere.
-const GROUP_LONGHANDS: [[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT] = {
-    let mut groups = [[0; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT];
+pub(crate) type LonghandMask = [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT];
+
+/// The longhands named by `properties`, ignoring entries for custom properties.
+pub(crate) fn longhand_mask(properties: impl Iterator<Item = u16>) -> LonghandMask {
+    use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, NUMBER_OF_LONGHAND_PROPERTIES};
+
+    let mut mask = LonghandMask::default();
+    for property in properties {
+        if let Some(index) = property.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
+            && usize::from(index) < NUMBER_OF_LONGHAND_PROPERTIES
+        {
+            mask[usize::from(index) / 64] |= 1 << (index % 64);
+        }
+    }
+    mask
+}
+
+/// The longhands whose values may change with each group. A logical alias depends on
+/// every group it can read from, whatever the writing mode and direction.
+struct GroupLonghands {
+    groups: [LonghandMask; group_index::COUNT],
+    bits: LonghandMask,
+    aliases: LonghandMask,
+}
+
+const GROUP_LONGHANDS: GroupLonghands = {
+    use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LONGHAND_WORD_COUNT};
+    use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
+    let mut masks = GroupLonghands {
+        groups: [[0; LONGHAND_WORD_COUNT]; group_index::COUNT],
+        bits: [0; LONGHAND_WORD_COUNT],
+        aliases: [0; LONGHAND_WORD_COUNT],
+    };
     let mut longhand = 0;
     while longhand < LONGHAND_COUNT {
-        let property = crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-        let group = GROUP_VALUE_LAYOUT.places[longhand].group;
-        if !is_logical_alias(property) && group != LonghandPlace::NONE.group && group != LonghandPlace::BITS_GROUP {
-            groups[group as usize][longhand / 64] |= 1 << (longhand % 64);
+        let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
+        let bit = 1 << (longhand % 64);
+        if is_logical_alias(property) {
+            masks.aliases[longhand / 64] |= bit;
+        }
+        let mut flow = 0;
+        while flow < WRITING_MODE_COUNT * DIRECTION_COUNT {
+            let physical = physical_longhand(property, flow / DIRECTION_COUNT, flow % DIRECTION_COUNT);
+            let group = GROUP_VALUE_LAYOUT.places[longhand_index_of(physical)].group;
+            if group == LonghandPlace::BITS_GROUP {
+                masks.bits[longhand / 64] |= bit;
+            } else {
+                masks.groups[group as usize][longhand / 64] |= bit;
+            }
+            flow += 1;
         }
         longhand += 1;
     }
-    groups
+    masks
 };
 
 /// Per group, the longhands whose values it holds in horizontal-tb, left-to-right flow, including
 /// logical aliases whose physical longhand in that flow lives in the group.
 const GROUP_LONGHANDS_HORIZONTAL_LTR: [[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT] = {
-    let mut groups = GROUP_LONGHANDS;
+    let mut groups = [[0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT];
     let mut longhand = 0;
     while longhand < LONGHAND_COUNT {
         let property = crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-        if is_logical_alias(property) {
-            let physical = physical_longhand(property, 0, 0);
-            let group = GROUP_VALUE_LAYOUT.places[longhand_index_of(physical)].group;
-            if group != LonghandPlace::NONE.group && group != LonghandPlace::BITS_GROUP {
-                groups[group as usize][longhand / 64] |= 1 << (longhand % 64);
-            }
+        let physical = physical_longhand(property, 0, 0);
+        let group = GROUP_VALUE_LAYOUT.places[longhand_index_of(physical)].group;
+        if group != LonghandPlace::NONE.group && group != LonghandPlace::BITS_GROUP {
+            groups[group as usize][longhand / 64] |= 1 << (longhand % 64);
         }
         longhand += 1;
     }
@@ -3970,10 +4010,28 @@ impl GroupValueLayout {
         &GROUP_VALUE_LAYOUT
     }
 
-    /// The longhands whose values each group holds, one bit per longhand from the first.
-    pub(crate) fn group_longhands()
-    -> &'static [[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]; group_index::COUNT] {
-        &GROUP_LONGHANDS
+    /// The longhands that may read a value the records don't share. An animation can
+    /// override a physical value even when its group is shared, so keep its aliases.
+    pub(crate) fn longhands_to_compare(shared_groups: u32, shared_bits: bool, animated: LonghandMask) -> LonghandMask {
+        let masks = &GROUP_LONGHANDS;
+        let mut longhands = animated;
+        let mut include = |mask: &LonghandMask| {
+            for (word, bits) in longhands.iter_mut().zip(mask) {
+                *word |= bits;
+            }
+        };
+        if !shared_bits {
+            include(&masks.bits);
+        }
+        if animated.iter().any(|&word| word != 0) {
+            include(&masks.aliases);
+        }
+        let mut groups = ((1_u32 << group_index::COUNT) - 1) & !shared_groups;
+        while groups != 0 {
+            include(&masks.groups[groups.trailing_zeros() as usize]);
+            groups &= groups - 1;
+        }
+        longhands
     }
 
     /// The longhands whose values each group holds in horizontal-tb, left-to-right flow, including
@@ -4726,6 +4784,42 @@ impl GroupValues<'_> {
         let start = usize::from(self.group_offsets[group]);
         let end = usize::from(self.group_offsets[group + 1]);
         &self.writes[start..end]
+    }
+
+    /// Reuse the initial SVG paint and baseline fields when the only changes are geometry
+    /// handles. These fields hold the computed values themselves, without further conversion.
+    pub(crate) fn svg_reset_with_geometry(&self, initial: GroupSeed<'_>) -> Option<SVGResetValues> {
+        use crate::css::property_metadata::property_id as prop;
+        const GROUP: usize = group_index::SVG_RESET;
+        let seed = initial.group(GROUP);
+        if self.seeds.pointers[GROUP] != seed.as_ptr()
+            || GROUP_VALUE_LAYOUT.read_groups_of(GROUP) != 1 << GROUP
+            || self
+                .facts
+                .values_read_in_place(GROUP_VALUE_LAYOUT.reads_of(GROUP), 1 << GROUP)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        let writes = self.writes_of(GROUP);
+        if writes.is_empty() || writes.iter().any(|write| write.place.handle_offset().is_none()) {
+            return None;
+        }
+        let mut built = seed.values::<SVGResetValues>().clone();
+        for write in writes {
+            let field = match write.place {
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::CX) => &mut built.cx,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::CY) => &mut built.cy,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::D) => &mut built.d,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::R) => &mut built.r,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::X) => &mut built.x,
+                place if place == GROUP_VALUE_LAYOUT.place_of(prop::Y) => &mut built.y,
+                _ => return None,
+            };
+            *field = ComputedStyleValueHandle::from_retained(&write.value);
+        }
+        Some(built)
     }
 
     /// Whether the groups these hold colors resolved against `currentcolor` in are those of `seed`:
@@ -7021,6 +7115,8 @@ impl InheritedListTableValues {
             list_style_type: initial(property_id::LIST_STYLE_TYPE),
             list_style_image: initial(property_id::LIST_STYLE_IMAGE),
             quotes: initial(property_id::QUOTES),
+            ruby_align: crate::css::css_enums::ruby_align::SPACE_AROUND,
+            ruby_position: crate::css::css_enums::ruby_position::ALTERNATE,
             border_spacing_horizontal: 0,
             border_spacing_vertical: 0,
         }

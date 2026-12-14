@@ -26,9 +26,13 @@ libcompress_rust = { path = "../../../LibCompress/Rust" }
 libcrypto_rust = { path = "../../../LibCrypto/Rust" }
 libgc_api = { path = "../../../LibGC/RustAPI" }
 libgfx_rust = { path = "../../../LibGfx/Rust", default-features = false }
-libhttp_rust = { path = "../../../LibHTTP/Rust" }
+libhttp_rust = { path = "../../../LibHTTP/Rust", features = ["link-header"] }
+libcore_rust = { path = "../../../LibCore/Rust" }
 libipc_rust = { path = "../../../LibIPC/Rust" }
 libjs_rust = { path = "../../../LibJS/Rust", default-features = false }
+libaudio_rust = { path = "../../../LibAudio/Rust" }
+libmedia_rust = { path = "../../../LibMedia/Rust" }
+libmediaclient_rust = { path = "../../../LibMediaClient/Rust" }
 libtextcodec_rust = { path = "../../../LibTextCodec/Rust" }
 libunicode_rust = { path = "../../../LibUnicode/Rust", default-features = false }
 liburl_rust = { path = "../../../LibURL/Rust", default-features = false }

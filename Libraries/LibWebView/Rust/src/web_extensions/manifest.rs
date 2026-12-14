@@ -377,6 +377,8 @@ pub struct Manifest {
     pub content_scripts: Vec<ContentScriptEntry>,
     pub options_ui: Option<OptionsUi>,
     pub permissions: Permissions,
+    /// The host permissions that only content scripts give, which keep_approved_hosts() may take away again.
+    content_script_hosts: Vec<String>,
     pub optional_permissions: Permissions,
     pub web_accessible_resources: Vec<WebAccessibleResourcesEntry>,
     pub browser_specific_settings: BrowserSpecificSettings,
@@ -696,6 +698,7 @@ impl Manifest {
             content_scripts: read_content_scripts(&reader, &mut warnings)?,
             options_ui: read_options_ui(&reader)?,
             permissions,
+            content_script_hosts: Vec::new(),
             optional_permissions,
             web_accessible_resources: read_web_accessible_resources(&reader, manifest_version)?,
             browser_specific_settings: read_browser_specific_settings(&reader)?,
@@ -748,6 +751,7 @@ impl Manifest {
 
         manifest.drop_invalid_host_permissions();
         manifest.check_match_patterns()?;
+        manifest.grant_hosts_of_content_scripts();
 
         if let Some(sidebar_action) = reader.value("sidebar_action") {
             if !sidebar_action.is_object() {
@@ -815,6 +819,32 @@ impl Manifest {
                 .map_err(|error| ManifestError::new(format!("content_scripts[{index}]"), error.to_string()))?;
         }
         Ok(())
+    }
+
+    // INTEROP: In Manifest V3, the patterns that the content scripts match are host permissions too, as in other
+    //          browsers, which grant them with the host permissions at install. Manifest V2 grants only its permissions.
+    fn grant_hosts_of_content_scripts(&mut self) {
+        if self.manifest_version < 3 {
+            return;
+        }
+        for pattern in self.content_scripts.iter().flat_map(|entry| entry.matches.iter()) {
+            if !self.permissions.hosts.contains(pattern) {
+                self.permissions.hosts.push(pattern.clone());
+                self.content_script_hosts.push(pattern.clone());
+            }
+        }
+    }
+
+    /// Keeps of the hosts that only content scripts give those that the user approved as the extension was installed,
+    /// if the install recorded them. An install that recorded none was made before such hosts were granted, and the
+    /// user never approved them, so it keeps none.
+    pub fn keep_approved_hosts(&mut self, approved_hosts: Option<&[String]>) {
+        let content_script_hosts = std::mem::take(&mut self.content_script_hosts);
+        let is_approved = |host: &String| approved_hosts.is_some_and(|approved| approved.contains(host));
+        self.permissions
+            .hosts
+            .retain(|host| !content_script_hosts.contains(host) || is_approved(host));
+        self.content_script_hosts = content_script_hosts.into_iter().filter(is_approved).collect();
     }
 
     // INTEROP: A host permission that is not a valid match pattern is left out with a warning, as in other browsers,
@@ -1588,6 +1618,43 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.permissions.hosts, ["https://example.com/*"]);
         assert_eq!(manifest.warnings, ["host_permissions: Is not used in Manifest V2"]);
+    }
+
+    #[test]
+    fn the_hosts_of_content_scripts_are_granted() {
+        let entries = r#"[{ "matches": ["https://cs.example/*", "https://example.com/*"], "js": ["a.js"] },
+                          { "matches": ["https://cs.example/*"], "js": ["b.js"] }]"#;
+        let manifest = manifest_v3(&format!(
+            r#""host_permissions": ["https://example.com/*"], "content_scripts": {entries}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            manifest.permissions.hosts,
+            ["https://example.com/*", "https://cs.example/*"]
+        );
+        let manifest = parse(&format!(
+            r#"{{ "manifest_version": 2, "name": "T", "version": "1", "content_scripts": {entries} }}"#
+        ))
+        .unwrap();
+        assert!(manifest.permissions.hosts.is_empty());
+    }
+
+    #[test]
+    fn only_approved_hosts_of_content_scripts_are_kept() {
+        let entries = r#"[{ "matches": ["https://cs.example/*", "https://other.example/*"], "js": ["a.js"] }]"#;
+        let manifest = manifest_v3(&format!(
+            r#""host_permissions": ["https://example.com/*"], "content_scripts": {entries}"#
+        ))
+        .unwrap();
+        let mut approved = manifest.clone();
+        approved.keep_approved_hosts(Some(&["https://cs.example/*".to_owned()]));
+        assert_eq!(
+            approved.permissions.hosts,
+            ["https://example.com/*", "https://cs.example/*"]
+        );
+        let mut unrecorded = manifest;
+        unrecorded.keep_approved_hosts(None);
+        assert_eq!(unrecorded.permissions.hosts, ["https://example.com/*"]);
     }
 
     #[test]

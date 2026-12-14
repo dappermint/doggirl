@@ -10,7 +10,6 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
@@ -20,7 +19,7 @@ use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::world::BrandedCallContext;
-use crate::html::media_track::MediaTrackBase;
+use crate::html::media_track::{MediaTrackBase, TrackInPlaybackManager};
 use crate::html::video_track_list::VideoTrackList;
 
 unsafe extern "C" {
@@ -207,12 +206,12 @@ impl VideoTrack {
     }
 }
 
-/// A new VideoTrack of the media element, which owns the Media::Track, with the id, the Media::Track::Kind, the label
-/// and the language.
+/// A new VideoTrack of the media element, which stands for the track of the playback manager, with the id, the
+/// Media::Track::Kind, the label and the language.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_video_track_create(
     media_element: &LentCppCell<cpp_class::Cell>,
-    track_in_playback_manager: NonNull<c_void>,
+    track_in_playback_manager: TrackInPlaybackManager,
     id: LentUtf16String<'_>,
     kind: u8,
     label: LentUtf16String<'_>,

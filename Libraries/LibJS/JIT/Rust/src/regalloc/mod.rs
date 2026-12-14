@@ -336,37 +336,30 @@ struct NodeRow {
 
 /// How large a graph is, in what the tables of the allocator have rows and elements for.
 struct Size {
+    edges: usize,
     nodes: usize,
     blocks: usize,
     frame_states: usize,
     /// The inputs of all the nodes.
     inputs: usize,
-    /// The edges from the blocks to the blocks they continue at.
-    edges: usize,
 }
 
 impl Size {
     /// The size of `graph`. A compile whose graph is larger than the allocator takes fails.
     fn of(graph: &Graph) -> Result<Self, CompileFailure> {
-        let mut edges = 0;
-        for index in 0..graph.blocks.len() {
-            graph
-                .control(BlockId::from_index(index))
-                .op
-                .for_each_successor(|_| edges += 1);
-        }
+        let edges: usize = graph.blocks.iter().map(|block| block.predecessors.len()).sum();
         let size = Self {
+            edges,
             nodes: graph.nodes.len(),
             blocks: graph.blocks.len(),
             frame_states: graph.frame_states.len(),
             inputs: graph.nodes.iter().map(|node| node.inputs.len()).sum(),
-            edges,
         };
         if size.nodes > Allocation::MAX_NODES
             || size.blocks > Allocation::MAX_BLOCKS
             || size.frame_states > Allocation::MAX_NODES
             || size.inputs > Allocation::MAX_ITEMS
-            || size.edges > Allocation::MAX_ITEMS
+            || edges > Allocation::MAX_ITEMS
         {
             return Err(CompileFailure::TooLarge);
         }
@@ -432,9 +425,41 @@ impl<'w> Allocation<'w> {
         }
     }
 
+    /// The registers used by the allocation, including moves at the ends of blocks.
+    pub(crate) fn used_registers(&self) -> RegisterMask {
+        // Visit the input and move tables directly. Each input and each move is in
+        // exactly one run, and it doesn't matter which node or block the run is for.
+        let mut registers = RegisterMask::default();
+        let mut add = |location: &Location| {
+            if let Location::Register(register) = location {
+                registers = registers.with(*register);
+            }
+        };
+        self.locations.iter().for_each(&mut add);
+        for m in &self.moves {
+            add(&m.from);
+            add(&m.to);
+        }
+        for node in &self.nodes {
+            node.output.iter().for_each(&mut add);
+            for &temp in &node.temps[..usize::from(node.temp_count)] {
+                add(&Location::Register(temp));
+            }
+        }
+        registers
+    }
+
     /// How many nodes have an allocation.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub(crate) fn inputs(&self, node: NodeId) -> &[Location] {
+        &self.locations[self.nodes[node.index()].inputs.range()]
+    }
+
+    pub(crate) fn output(&self, node: NodeId) -> Option<Location> {
+        self.nodes[node.index()].output
     }
 
     pub fn node(&self, node: NodeId) -> NodeAllocation<'_> {
@@ -623,7 +648,7 @@ impl<'w> Allocator<'_, 'w> {
         for (index, block) in self.graph.blocks.iter().enumerate() {
             // NB: The phis of merges with a state predecessor get their
             //     locations when it ends (see `place_merge_phis()`).
-            if state_predecessor(self.graph, BlockId::from_index(index)).is_some() {
+            if block.phis.is_empty() || state_predecessor(self.graph, BlockId::from_index(index)).is_some() {
                 continue;
             }
             let is_loop_header = block
@@ -1384,22 +1409,27 @@ impl<'w> Allocator<'_, 'w> {
     /// The moves at the end of `block` that put the inputs of the phis of its
     /// successor in place, as a part of the moves of the allocation.
     fn phi_moves(&mut self, block: BlockId, cycle_temp: &mut Option<u32>) -> Run {
-        let liveness = self.liveness;
-        let successors = liveness.successors.get(block.index());
-        let [successor] = successors else {
-            for successor in successors {
-                debug_assert!(self.graph.block(*successor).phis.is_empty(), "critical edge into a phi");
-            }
+        let successors = self.graph.successors(block);
+        let [successor] = *successors else {
+            debug_assert!(
+                successors
+                    .iter()
+                    .all(|successor| self.graph.block(*successor).phis.is_empty()),
+                "critical edge into a phi"
+            );
             return Run::default();
         };
         self.parallel_moves.clear();
-        match state_predecessor(self.graph, *successor) {
-            Some(predecessor) if predecessor != block => self.add_merge_moves(block, *successor),
+        match state_predecessor(self.graph, successor) {
+            Some(predecessor) if predecessor != block => self.add_merge_moves(block, successor),
             merge => {
-                if merge.is_some() {
-                    self.place_merge_phis(block, *successor);
+                if self.graph.block(successor).phis.is_empty() {
+                    return Run::default();
                 }
-                self.add_phi_moves(block, *successor);
+                if merge.is_some() {
+                    self.place_merge_phis(block, successor);
+                }
+                self.add_phi_moves(block, successor);
             }
         }
         if self.parallel_moves.is_empty() {

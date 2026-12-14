@@ -506,7 +506,6 @@ public:
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
     void replace_all(GC::Ptr<Node>);
-    void replace_all(GC::RootVector<GC::Ref<Node>>);
 
     void string_replace_all(Utf16View);
     void string_replace_all(Utf16String);
@@ -662,7 +661,7 @@ private:
     RustFFI::NodeCore const& tree_node_links() const { return m_core; }
 
     bool schedule_list_item_renumber_for_removal();
-    void report_removal_to_style_engine(Node& parent);
+    void report_removal_to_style_engine();
     void update_layout_tree_for_removal(Node& parent);
 
     void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);

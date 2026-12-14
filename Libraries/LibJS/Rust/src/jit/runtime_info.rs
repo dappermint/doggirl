@@ -65,6 +65,7 @@ use crate::layout::shape::{Shape, WatchpointSet};
 use crate::layout::value::Value;
 use crate::layout::vm::VmHead;
 use crate::runtime::array_iterator::ArrayIterator;
+use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::function_environment::{
     FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET, FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET,
 };
@@ -674,6 +675,10 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
             registers_and_locals_and_constants_count
         )),
         shape_realm: offset(offset_of!(Shape, realm)),
+        bound_function_class: core::ptr::from_ref(BoundFunction::CLASS) as u64,
+        bound_function_target: offset(BoundFunction::TARGET_OFFSET),
+        bound_function_this: offset(BoundFunction::THIS_OFFSET),
+        bound_function_argument_count: offset(BoundFunction::ARGUMENT_COUNT_OFFSET),
         object_flag_is_raw_native_function: object_flag::IS_RAW_NATIVE_FUNCTION,
         raw_native_function_index: offset(offset_of!(NativeFunction, raw_native_function_index)),
         vm_native_function_table: offset(offset_of!(VmHead, native_function_table_data)),
@@ -707,11 +712,6 @@ fn dynamic_call_layout(vm: &Vm) -> DynamicCallLayout {
         realm_global_environment: offset(offset_of!(Realm, global_environment)),
         global_environment_global_this: offset(offset_of!(GlobalEnvironment, global_this_value)),
         bound_function_no_args_class_bits: BOUND_FUNCTION_NO_ARGS_CLASS_BITS,
-        bound_function_target: offset(offset_of!(
-            crate::runtime::bound_function::BoundFunction,
-            bound_target_function
-        )),
-        bound_function_this: offset(offset_of!(crate::runtime::bound_function::BoundFunction, bound_this)),
         realm_unmapped_arguments_object_shape: offset(offset_of!(Realm, unmapped_arguments_object_shape)),
         call_stub: 0,
         call_forwarding_stub: 0,

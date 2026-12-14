@@ -38,11 +38,6 @@ pub struct NativeRuleView<'a> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_change_needs_style_environment_bump(rule: &NativeRule) -> bool {
-    RuleRef::Materialized(rule).change_needs_style_environment_bump()
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rust_rule_view_identity(view: &NativeRuleView<'_>) -> u64 {
     view.rule.identity()
 }
@@ -52,8 +47,7 @@ pub extern "C" fn rust_rule_view_type(view: &NativeRuleView<'_>) -> NativeRuleTy
     view.rule.rule_type()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_implicit_scope(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         if rule.scope().is_some_and(|scope| scope.start.is_none()) {
             ControlFlow::Break(())
@@ -76,8 +70,7 @@ pub extern "C" fn rust_rule_list_has_counter_style_rules(list: &NativeRuleList) 
     .is_break()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
+pub(crate) fn rule_list_has_anonymous_layer(list: &NativeRuleList) -> bool {
     list.visit_descendant_rules(&mut |rule| {
         let anonymous = match rule {
             RuleRef::Materialized(rule) => match &rule.payload {
@@ -95,20 +88,6 @@ pub extern "C" fn rust_rule_list_has_anonymous_layer(list: &NativeRuleList) -> b
         }
     })
     .is_break()
-}
-
-// The caller must retain the source list or a snapshot for as long as it uses this identity.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_shared_contents_identity(list: &NativeRuleList) -> usize {
-    list.shared_contents()
-        .map_or(0, |contents| std::sync::Arc::as_ptr(&contents) as usize)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_rule_list_clone_shared_contents(list: &NativeRuleList) -> *const NativeRuleList {
-    list.shared_contents().map_or(std::ptr::null(), |contents| {
-        std::rc::Rc::into_raw(NativeRuleList::from_parsed(contents))
-    })
 }
 
 #[unsafe(no_mangle)]

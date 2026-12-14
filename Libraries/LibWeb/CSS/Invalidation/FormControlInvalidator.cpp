@@ -6,7 +6,6 @@
 
 #include <LibWeb/CSS/Invalidation/FormControlInvalidator.h>
 #include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -14,15 +13,8 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 
 namespace Web::CSS::Invalidation {
-
-void invalidate_style_after_checked_state_change(DOM::Element& element)
-{
-    record_element_state_changed(element, PseudoClass::Checked, element.matches_checked_pseudo_class());
-    record_element_state_changed(element, PseudoClass::Unchecked, element.matches_unchecked_pseudo_class());
-}
 
 // A control's value decides whether its placeholder shows, and a value can move without an
 // attribute moving with it: a textarea with no dirty value flag takes its value from its children,
@@ -32,7 +24,7 @@ void invalidate_style_after_placeholder_shown_change(DOM::Element& element)
 {
     if (!can_record_element_state_change(element))
         return;
-    record_element_state_changed(element, PseudoClass::PlaceholderShown, element.matches_placeholder_shown_pseudo_class());
+    StyleEngineFFI::style_engine_record_element_state(&element, StyleEngineFFI::FfiStateFact::PlaceholderShown);
 }
 
 // A control's validity is also its form's and its ancestor fieldsets': `:invalid` on a form is a
@@ -48,19 +40,7 @@ void record_validity_states(DOM::Element& element)
     if (element_validity_is_withheld(element))
         return;
 
-    auto validity = SelectorMatching::element_validity_state(element);
-    record_element_state_changed(element, PseudoClass::Valid, validity == SelectorMatching::ValidityState::Valid);
-    record_element_state_changed(element, PseudoClass::Invalid, validity == SelectorMatching::ValidityState::Invalid);
-
-    auto user_validity = SelectorMatching::element_user_validity_state(element);
-    record_element_state_changed(element, PseudoClass::UserValid, user_validity == SelectorMatching::ValidityState::Valid);
-    record_element_state_changed(element, PseudoClass::UserInvalid, user_validity == SelectorMatching::ValidityState::Invalid);
-
-    if (is<HTML::HTMLInputElement>(element)) {
-        auto range = SelectorMatching::element_range_state(element);
-        record_element_state_changed(element, PseudoClass::InRange, range == SelectorMatching::RangeState::InRange);
-        record_element_state_changed(element, PseudoClass::OutOfRange, range == SelectorMatching::RangeState::OutOfRange);
-    }
+    StyleEngineFFI::style_engine_record_validity_state_facts(&element);
 }
 
 void invalidate_style_after_form_control_left(DOM::Node& old_ancestor)

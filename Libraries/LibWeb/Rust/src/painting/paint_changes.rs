@@ -778,6 +778,7 @@ pub extern "C" fn render_state_visual_context_request_full_rebuild(
     scope: crate::painting::visual_context::dirty::VisualContextUpdateScope,
 ) {
     queue(host, PaintChange::RequestFullVisualContextRebuild(scope));
+    host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
 pub(crate) fn set_recording_trace_enabled(host: &DocumentHost, enabled: bool) {

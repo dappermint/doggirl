@@ -61,7 +61,7 @@ pub(crate) enum LayoutChange {
     /// take the new identity along with their bindings, and the old one leaves every row carrying it. The host clears the
     /// layout tree update marks the new one's previous holder left as it queues the change.
     StyleNodeChanged {
-        old: Option<StyleNodeID>,
+        old: StyleNodeID,
         new: Option<StyleNodeID>,
         generated_for: SmallVec<[u8; 4]>,
     },
@@ -291,15 +291,13 @@ impl LayoutChange {
                 new,
                 generated_for,
             } => {
-                if let (Some(old), Some(new)) = (old, new) {
+                if let Some(new) = new {
                     arena.move_bound_rows_to_style_node(old, new);
                     for generated_for in generated_for {
                         arena.move_bound_pseudo_element_rows_to_style_node(old, generated_for, new);
                     }
                 }
-                if let Some(old) = old {
-                    arena.forget_style_node(old);
-                }
+                arena.forget_style_node(old);
             }
             Self::SetAnchorNameElements {
                 scope_host,
@@ -583,11 +581,15 @@ pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHos
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+    relayout_position_options_after_scroll(host);
+}
+
 /// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
 /// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
 /// scroll offsets after the layout they read.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
+pub(super) fn relayout_position_options_after_scroll(host: &DocumentHost) {
     if !host.take_scrolled_since_layout_update()
         || host
             .known_arena_facts()
@@ -618,14 +620,32 @@ pub extern "C" fn render_state_style_node_changed(
     new: u32,
     generated_for: ak::Span<'_, u8>,
 ) {
-    let generated_for = SmallVec::from_slice(generated_for.as_slice());
-    let new = StyleNodeID::from_raw(new);
-    let change = LayoutChange::StyleNodeChanged {
-        old: StyleNodeID::from_raw(old),
-        new,
-        generated_for,
-    };
-    queue(host, change);
+    style_node_changed(
+        host,
+        StyleNodeID::from_raw(old),
+        StyleNodeID::from_raw(new),
+        generated_for.as_slice(),
+    );
+}
+
+pub(crate) fn style_node_changed(
+    host: &DocumentHost,
+    old: Option<StyleNodeID>,
+    new: Option<StyleNodeID>,
+    generated_for: &[u8],
+) {
+    // A node getting its first identity has no bound rows to move or old identity to forget.
+    // The new identity can still have marks left by a previous holder.
+    if let Some(old) = old {
+        queue(
+            host,
+            LayoutChange::StyleNodeChanged {
+                old,
+                new,
+                generated_for: SmallVec::from_slice(generated_for),
+            },
+        );
+    }
     if let Some(new) = new {
         host.write_marks(super::tree_update_marks::LayoutTreeUpdateMarkWrite::Clear(new));
     }
@@ -796,11 +816,6 @@ pub(crate) fn set_owned_image_natural_size(host: &DocumentHost, node: NodeSlotId
         natural_size: natural_size.into(),
     };
     queue(host, change);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_invalidate_searchable_text(host: &DocumentHost) {
-    queue(host, LayoutChange::InvalidateSearchableText);
 }
 
 #[unsafe(no_mangle)]

@@ -10,7 +10,6 @@
 #include <AK/Error.h>
 #include <AK/Format.h>
 #include <AK/SourceLocation.h>
-#include <LibIPC/Forward.h>
 #include <LibMediaCodecs/Export.h>
 #include <LibMediaCodecs/Forward.h>
 #include <errno.h>
@@ -52,6 +51,8 @@ inline bool is_stream_control_flow(DecoderErrorCategory category)
 
 class DecoderError {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     template<OneOf<StringView, ByteString> T>
     static DecoderError with_description(DecoderErrorCategory category, T description)
     {
@@ -167,15 +168,5 @@ struct Formatter<Media::DecoderError> : Formatter<FormatString> {
         return Formatter<FormatString>::format(builder, "[DecoderError] ({}): {}"sv, decoder_error.category(), decoder_error.description());
     }
 };
-
-}
-
-namespace IPC {
-
-template<>
-MEDIACODECS_API ErrorOr<void> encode(Encoder&, Media::DecoderError const&);
-
-template<>
-MEDIACODECS_API ErrorOr<Media::DecoderError> decode(Decoder&);
 
 }

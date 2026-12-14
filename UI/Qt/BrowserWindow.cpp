@@ -706,7 +706,9 @@ void BrowserWindow::initialize_window_context_menu()
     m_window_context_menu = new QMenu(this);
 
     auto* new_tab_action = m_window_context_menu->addAction("New &Tab");
-    QObject::connect(new_tab_action, &QAction::triggered, this, &BrowserWindow::open_new_tab);
+    QObject::connect(new_tab_action, &QAction::triggered, this, [this] {
+        open_new_tab();
+    });
 
     m_reopen_closed_tab_action = m_window_context_menu->addAction("&Reopen Closed Tab");
     QObject::connect(m_reopen_closed_tab_action, &QAction::triggered, this, [this] {
@@ -778,6 +780,7 @@ void BrowserWindow::update_tabs_display()
     m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
     m_tabs_container->set_vertical_tabs_position(position);
     m_tabs_container->set_everything_in_sidebar(settings.everything_in_sidebar);
+    m_tabs_container->tab_bar()->set_horizontal_tab_min_width_preset(settings.horizontal_tab_min_width_preset);
 }
 
 void BrowserWindow::toggle_sidebar()
@@ -814,12 +817,12 @@ Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab
     return tab;
 }
 
-void BrowserWindow::open_new_tab()
+void BrowserWindow::open_new_tab(TabLocation location)
 {
     // NB: With the focus already in the selected tab's address field, its focus ring moves to the new tab's field as it
     //     is, rather than fading in again.
     auto focus_ring_transition = focus_is_in_location_edit_of(*this) ? Tab::FocusRingTransition::Immediate : Tab::FocusRingTransition::FadeIn;
-    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, TabLocation::end());
+    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, location);
     tab.set_url_is_hidden(true);
     tab.focus_location_editor(focus_ring_transition);
 }
@@ -1159,8 +1162,9 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
                 .x = hints.screen_x.has_value() ? hints.screen_x : cascaded_configuration.x,
                 .y = hints.screen_y.has_value() ? hints.screen_y : cascaded_configuration.y,
             };
-            auto& window = Application::the().new_window({}, configuration, IsPopupWindow::Yes, m_is_private, hub_view_id);
-            window.place_popup_window(hints, *screen());
+            Application::the().new_window({}, configuration, IsPopupWindow::Yes, m_is_private, hub_view_id, ShowWindow::Yes, {}, [&](BrowserWindow& window) {
+                window.place_popup_window(hints, *screen());
+            });
             return;
         }
         create_new_tab(activate_tab, hub_view_id);
@@ -1174,7 +1178,7 @@ void BrowserWindow::uninitialize_tab(Tab* tab)
         QObject::disconnect(&tab->view(), nullptr, this, nullptr);
 }
 
-void BrowserWindow::adopt_tab(Tab& tab, int index)
+void BrowserWindow::adopt_tab(Tab& tab, int index, Web::HTML::ActivateTab activate_tab)
 {
     auto batch = batch_reports_to_hub();
     cancel_window_close_preflight();
@@ -1214,10 +1218,11 @@ void BrowserWindow::adopt_tab(Tab& tab, int index)
         tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
     }
 
-    m_tabs_container->set_current_tab(&tab);
+    if (activate_tab == Web::HTML::ActivateTab::Yes || !m_current_tab)
+        m_tabs_container->set_current_tab(&tab);
 }
 
-void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index)
+void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, int target_index, Web::HTML::ActivateTab activate_tab)
 {
     if (index < 0 || index >= m_tabs_container->count())
         return;
@@ -1246,7 +1251,7 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
             set_current_tab(m_tabs_container->count() > 0 ? m_tabs_container->tab(m_tabs_container->current_index()) : nullptr);
     }
 
-    target_window.adopt_tab(*tab, target_index);
+    target_window.adopt_tab(*tab, target_index, activate_tab);
     sync_session_tab_order();
 
     if (m_tabs_container->count() == 0)
@@ -1671,6 +1676,9 @@ void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
 {
     // NB: Nothing of a private window reaches extensions, and a window that closes says nothing after that.
     if (m_is_private == WebView::IsPrivate::Yes || m_reported_closing_to_hub || !m_tabs_container)
+        return;
+    // NB: A window that is not shown yet has no bounds of its own yet, so it is reported first as it shows.
+    if (!isVisible() && !m_closing_for_hub)
         return;
     if (m_hub_report_batch_depth > 0 && !m_closing_for_hub) {
         m_hub_report_is_held_back = true;
@@ -2223,6 +2231,8 @@ void BrowserWindow::exit_fullscreen()
 
 bool BrowserWindow::event(QEvent* event)
 {
+    if (event->type() == QEvent::Show)
+        report_window_to_hub();
 #if defined(AK_OS_WINDOWS)
     if (event->type() == QEvent::WinIdChange)
         give_frameless_window_native_frame_styles();

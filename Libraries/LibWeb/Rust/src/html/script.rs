@@ -63,6 +63,9 @@ use crate::stage::MainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
+    /// Tells that the scripts of the parser of `document`, whose script-inserted scripts wait for them, are done or will
+    /// not finish.
+    fn web_html_document_parser_scripts_are_done(document: NonNull<NodeCell>);
     /// Whether the steps of getting the Trusted Type compliant string for `script_text`, which is to run as the script
     /// of `element`, gave a string rather than an exception, with that string in `*compliant_string`, whose reference
     /// passes to the caller. The sink is "HTMLScriptElement text" where `sink_is_html` says so, and otherwise
@@ -144,12 +147,11 @@ unsafe extern "C" {
     /// https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
     fn web_dom_element_unblock_rendering(element: NonNull<NodeCell>);
 
-    /// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
-    fn web_dom_document_has_a_style_sheet_that_is_blocking_scripts(document: NonNull<NodeCell>) -> bool;
     /// The name of the encoding of `document`, whose reference passes to the caller.
     /// https://dom.spec.whatwg.org/#concept-document-encoding
     fn web_dom_document_encoding_or_default(document: NonNull<NodeCell>) -> usize;
-    /// Has `document` see whether "the end" of its parser can go on, now that a script is ready.
+    /// Has `document` see whether its parser or "the end" of its parser can go on, now that a script is ready or a style
+    /// sheet no longer blocks scripts.
     fn web_dom_document_schedule_html_parser_end_check(document: NonNull<NodeCell>);
     /// Delays the load event of `document` until web_dom_document_stop_delaying_the_load_event() takes over what this
     /// returns.
@@ -203,10 +205,10 @@ enum StepsToRunWhenTheResultIsReady {
 
 /// What delays the load event of a document for as long as it lives.
 /// https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
-struct DocumentLoadEventDelayer(NonNull<c_void>);
+pub(crate) struct DocumentLoadEventDelayer(NonNull<c_void>);
 
 impl DocumentLoadEventDelayer {
-    fn new(document: NodeRef) -> Self {
+    pub(crate) fn new(document: NodeRef) -> Self {
         // SAFETY: The document is live.
         Self(unsafe { web_dom_document_delay_the_load_event(document.cell().into()) })
     }
@@ -229,7 +231,7 @@ pub(crate) struct ScriptCore {
     steps_to_run_when_the_result_is_ready: Cell<StepsToRunWhenTheResultIsReady>,
     /// https://html.spec.whatwg.org/multipage/scripting.html#concept-script-result
     result_kind: Cell<ScriptResultKind>,
-    /// The C++ HTML::Script or HTML::ImportMapParseResult that is the result, or null.
+    /// The cell of the HTML::Script or the import map parse result that is the result, or null.
     result_cell: WrappableMember,
     /// https://html.spec.whatwg.org/multipage/scripting.html#parser-document
     parser_document: NodeMember,
@@ -393,7 +395,8 @@ impl ScriptCore {
     }
 }
 
-/// The scripts that a document is going to execute, and its ignore-destructive-writes counter.
+/// The scripts that a document is going to execute, the elements whose style sheets block them, and its
+/// ignore-destructive-writes counter.
 struct DocumentScripts {
     /// https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
     pending_parsing_blocking_script: NodeMember,
@@ -403,8 +406,18 @@ struct DocumentScripts {
     scripts_to_execute_in_order_as_soon_as_possible: NodeListField,
     /// https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
     scripts_to_execute_as_soon_as_possible: NodeListField,
+    /// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+    script_blocking_style_sheet_set: NodeListField,
     /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
     ignore_destructive_writes_counter: Cell<u32>,
+    /// Whether a script-inserted script whose result is ready waits until the parser has finished and the scripts that
+    /// execute when parsing has finished have run.
+    script_inserted_scripts_wait_for_parsing: Cell<bool>,
+    /// Whether the parser's scripts are done, so that script-inserted scripts no longer wait.
+    parser_scripts_are_done: Cell<bool>,
+    /// The script-inserted scripts whose result is ready, but which wait for the parser's scripts, in the order their
+    /// results became ready.
+    scripts_waiting_for_parsing: NodeListField,
 }
 
 impl Default for DocumentScripts {
@@ -414,7 +427,11 @@ impl Default for DocumentScripts {
             scripts_to_execute_when_parsing_has_finished: NodeListField::new(),
             scripts_to_execute_in_order_as_soon_as_possible: NodeListField::new(),
             scripts_to_execute_as_soon_as_possible: NodeListField::new(),
+            script_blocking_style_sheet_set: NodeListField::new(),
             ignore_destructive_writes_counter: Cell::new(0),
+            script_inserted_scripts_wait_for_parsing: Cell::new(false),
+            parser_scripts_are_done: Cell::new(false),
+            scripts_waiting_for_parsing: NodeListField::new(),
         }
     }
 }
@@ -424,6 +441,8 @@ impl Drop for DocumentScripts {
         self.scripts_to_execute_when_parsing_has_finished.free();
         self.scripts_to_execute_in_order_as_soon_as_possible.free();
         self.scripts_to_execute_as_soon_as_possible.free();
+        self.script_blocking_style_sheet_set.free();
+        self.scripts_waiting_for_parsing.free();
     }
 }
 
@@ -443,6 +462,8 @@ unsafe impl Trace for DocumentScriptsField {
         scripts.scripts_to_execute_when_parsing_has_finished.trace(visitor);
         scripts.scripts_to_execute_in_order_as_soon_as_possible.trace(visitor);
         scripts.scripts_to_execute_as_soon_as_possible.trace(visitor);
+        scripts.script_blocking_style_sheet_set.trace(visitor);
+        scripts.scripts_waiting_for_parsing.trace(visitor);
     }
 }
 
@@ -481,6 +502,96 @@ pub(crate) fn set_pending_parsing_blocking_script(
     ensure_document_scripts(main_thread, document)
         .pending_parsing_blocking_script
         .set(script.map(|script| script.pointer()));
+}
+
+// INTEROP: For a document that asks for it, a script-inserted script that is ready waits until the parser has finished
+//          and the scripts that execute when parsing has finished have run, as other browsers do, so that it cannot
+//          run between the parser's scripts.
+/// Makes the script-inserted scripts of `document` wait for the scripts of its parser.
+///
+/// # Safety
+///
+/// The document must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_document_make_script_inserted_scripts_wait_for_parsing(document: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    ensure_document_scripts(&mut main_thread, document)
+        .script_inserted_scripts_wait_for_parsing
+        .set(true);
+}
+
+fn script_waits_for_parsing(scripts: &DocumentScripts) -> bool {
+    scripts.script_inserted_scripts_wait_for_parsing.get() && !scripts.parser_scripts_are_done.get()
+}
+
+/// Executes the scripts of the list of scripts that will execute in order as soon as possible whose result is ready,
+/// from the start of the list.
+fn execute_ready_scripts_in_order(main_thread: &mut MainThread<'_>, scripts: &NodeListField) {
+    // 2. While scripts is not empty, and scripts[0]'s result is not "uninitialized":
+    while !scripts.is_empty() && script_core(main_thread, scripts.get(0)).result() != ScriptResult::Uninitialized {
+        // 1. Execute the script element scripts[0].
+        let element = scripts.get(0);
+        execute_script(main_thread, element);
+
+        // 2. Remove scripts[0].
+        // NB: The script or its load event can call document.open(), which can drop scripts from the list.
+        if let Some(index) = scripts.position(element) {
+            scripts.remove(index);
+        }
+    }
+}
+
+fn tell_parser_scripts_are_done(document: NodeRef, scripts: &DocumentScripts) {
+    if scripts.parser_scripts_are_done.replace(true) || !scripts.script_inserted_scripts_wait_for_parsing.get() {
+        return;
+    }
+    // SAFETY: The document is live.
+    unsafe { web_html_document_parser_scripts_are_done(document.cell().into()) };
+}
+
+/// Marks the scripts of the parser of `document` as done, and executes the script-inserted scripts that waited for
+/// them, in the order their results became ready.
+pub(crate) fn execute_scripts_waiting_for_parsing(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    let Some(scripts) = document_scripts(document) else {
+        return;
+    };
+    tell_parser_scripts_are_done(document, scripts);
+    let waiting = &scripts.scripts_waiting_for_parsing;
+    while !waiting.is_empty() {
+        let element = waiting.get(0);
+        waiting.remove(0);
+        let as_soon_as_possible = &scripts.scripts_to_execute_as_soon_as_possible;
+        if let Some(index) = as_soon_as_possible.position(element) {
+            // NB: The script is removed before it runs, as a script that it inserts can change the set.
+            as_soon_as_possible.remove(index);
+            execute_script(main_thread, element);
+        } else {
+            execute_ready_scripts_in_order(main_thread, &scripts.scripts_to_execute_in_order_as_soon_as_possible);
+        }
+    }
+}
+
+/// Drops the script-inserted scripts of `document` that wait for the scripts of its parser, which will not finish, so
+/// that the document can complete.
+pub(crate) fn discard_scripts_waiting_for_parsing(document: NodeRef) {
+    let Some(scripts) = document_scripts(document) else {
+        return;
+    };
+    tell_parser_scripts_are_done(document, scripts);
+    let waiting = &scripts.scripts_waiting_for_parsing;
+    while !waiting.is_empty() {
+        let element = waiting.get(0);
+        waiting.remove(0);
+        for list in [
+            &scripts.scripts_to_execute_as_soon_as_possible,
+            &scripts.scripts_to_execute_in_order_as_soon_as_possible,
+        ] {
+            if let Some(index) = list.position(element) {
+                list.remove(index);
+            }
+        }
+    }
 }
 
 /// The first script in the list of scripts that will execute when `document` has finished parsing.
@@ -525,13 +636,94 @@ pub(crate) fn discard_pending_scripts_for_open(main_thread: &mut MainThread<'_>,
     }
     scripts.pending_parsing_blocking_script.set(None);
     when_parsing_has_finished.free();
+    discard_scripts_waiting_for_parsing(document);
 }
 
 /// Whether `document` has a style sheet that is blocking scripts.
 /// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
 pub(crate) fn has_a_style_sheet_that_is_blocking_scripts(document: NodeRef) -> bool {
+    // 1. If document's script-blocking style sheet set is not empty, then return true.
+    // INTEROP: The spec goes on to also return true when the container document's script-blocking style sheet set is
+    //          non-empty (steps 2-4). No engine implements that fully: Blink and WebKit only ever consult the
+    //          document's own set, and Gecko only consults ancestor documents for parser-blocking scripts, not for
+    //          deferred or module scripts. Blocking child document scripts on the container document's style sheets
+    //          makes iframes needlessly wait for the embedding page's CSS, so match Blink and WebKit by only
+    //          considering our own set.
+    !script_blocking_style_sheet_set_is_empty(document)
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+pub(crate) fn script_blocking_style_sheet_set_is_empty(document: NodeRef) -> bool {
+    document_scripts(document).is_none_or(|scripts| scripts.script_blocking_style_sheet_set.is_empty())
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#has-a-style-sheet-that-is-blocking-scripts
+///
+/// # Safety
+///
+/// The document must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_has_a_style_sheet_that_is_blocking_scripts(document: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    has_a_style_sheet_that_is_blocking_scripts(document)
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+///
+/// # Safety
+///
+/// The document and the element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_contains(
+    document: &NodeCell,
+    element: &NodeCell,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+    // SAFETY: As above.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    document_scripts(document).is_some_and(|scripts| scripts.script_blocking_style_sheet_set.contains(element))
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+///
+/// # Safety
+///
+/// The document and the element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_append(document: &NodeCell, element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    // SAFETY: As above.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let set = &ensure_document_scripts(&mut main_thread, document).script_blocking_style_sheet_set;
+    if !set.contains(element) {
+        set.push(element);
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+///
+/// # Safety
+///
+/// The document and the element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_remove(document: &NodeCell, element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+    // SAFETY: As above.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    if let Some(scripts) = document_scripts(document)
+        && let Some(index) = scripts.script_blocking_style_sheet_set.position(element)
+    {
+        scripts.script_blocking_style_sheet_set.remove(index);
+    }
+
+    // NB: Removing from the set can unblock this document's parser or parser end state, both of which wait for the set
+    //     to become empty. Always schedule the wake-up here so no removal site can forget it.
     // SAFETY: The document is live.
-    unsafe { web_dom_document_has_a_style_sheet_that_is_blocking_scripts(document.cell().into()) }
+    unsafe { web_dom_document_schedule_html_parser_end_check(document.cell().into()) };
 }
 
 /// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
@@ -978,6 +1170,12 @@ fn mark_as_ready(main_thread: &mut MainThread<'_>, element: NodeRef, result: Scr
         .replace(StepsToRunWhenTheResultIsReady::Null)
     {
         StepsToRunWhenTheResultIsReady::Null => {}
+        StepsToRunWhenTheResultIsReady::ExecuteAsSoonAsPossible
+        | StepsToRunWhenTheResultIsReady::ExecuteInOrderAsSoonAsPossible
+            if script_waits_for_parsing(scripts()) =>
+        {
+            scripts().scripts_waiting_for_parsing.push(element);
+        }
         StepsToRunWhenTheResultIsReady::ExecuteAsSoonAsPossible => {
             // 1. Execute the script element el.
             execute_script(main_thread, element);
@@ -993,16 +1191,7 @@ fn mark_as_ready(main_thread: &mut MainThread<'_>, element: NodeRef, result: Scr
 
             // 1. If scripts[0] is not el, then abort these steps.
             if scripts.get(0) == element {
-                // 2. While scripts is not empty, and scripts[0]'s result is not "uninitialized":
-                while !scripts.is_empty()
-                    && script_core(main_thread, scripts.get(0)).result() != ScriptResult::Uninitialized
-                {
-                    // 1. Execute the script element scripts[0].
-                    execute_script(main_thread, scripts.get(0));
-
-                    // 2. Remove scripts[0].
-                    scripts.remove(0);
-                }
+                execute_ready_scripts_in_order(main_thread, scripts);
             }
         }
         StepsToRunWhenTheResultIsReady::SetReadyToBeParserExecuted => {

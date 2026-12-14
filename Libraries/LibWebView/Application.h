@@ -132,12 +132,22 @@ public:
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
     ErrorOr<void, String> unload_extension(StringView id);
+    ErrorOr<NonnullRefPtr<Extension>, String> forget_extension_and_load_again_for_testing(StringView id);
     // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
     ErrorOr<void, String> reload_extension(StringView id);
     // The directory of the extension with the name that tests load, if this browser runs tests.
     virtual Optional<ByteString> test_extension_directory(StringView) const { return {}; }
     // Loads the extension in the directory as a new one, see ExtensionRegistry::load_with_new_id_for_testing().
     ErrorOr<NonnullRefPtr<Extension>, String> load_extension_with_new_id_for_testing(StringView directory);
+    // Loads the extension with the ID again as it loads when the browser starts, but starts its background page only
+    // with start_extension_background_page_for_testing().
+    ErrorOr<void, String> restart_extension_as_at_browser_start_for_testing(StringView id);
+
+    // Applies the settings that extensions control, and tells the extensions that may read them, if they changed.
+    void extension_settings_may_have_changed();
+    // Whether speculative connections and lookups are made, which an extension may turn off.
+    bool network_prediction_enabled() const { return m_network_prediction_enabled; }
+    ErrorOr<void, String> start_extension_background_page_for_testing(StringView id);
 
     // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
     // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
@@ -618,6 +628,7 @@ private:
     void initialize_extensions(ProfileOwnership);
     void did_load_extension(NonnullRefPtr<Extension> const&);
     void load_installed_extension(StringView id, String const& error_title);
+    void clear_site_data_of_forgotten_extensions();
 
     void update_ui_process_loader_config();
 
@@ -767,6 +778,9 @@ private:
     OwnPtr<ExtensionRegistry> m_extension_registry;
     // Whether the extensions that load now do so as the browser starts.
     bool m_loads_extensions_at_start { false };
+    bool m_network_prediction_enabled { true };
+    // The extensions whose background pages wait for start_extension_background_page_for_testing().
+    HashTable<String> m_extensions_held_from_start_for_testing;
     // The popup that each tab has open, by the ID of the tab's view.
     HashMap<u64, NonnullOwnPtr<ExtensionPopup>> m_extension_popups;
     struct ExtensionPopupStateWaiter {

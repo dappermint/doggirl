@@ -13,7 +13,7 @@ use std::rc::Rc;
 use ak::Utf16String;
 use libcompositing_rust::css_pixels::{CssPixelRect, FfiCssPixelPoint, FfiCssPixelRect};
 use libjs_rust::api::Vm;
-use libweb_rust::{NativeMediaList, NativeRule, NativeRuleList};
+use libweb_rust::{NativeMediaList, NativeRule, NativeRuleList, NativeStyleSheet};
 
 use super::css_container_rule::CSSContainerRule;
 use super::css_counter_style_rule::CSSCounterStyleRule;
@@ -477,12 +477,28 @@ pub extern "C" fn web_css_style_rule_set_selector_text(rule: &InterfaceCell, tex
     rule.replace_selectors(&text);
 }
 
-/// A new CSSStyleSheet for the cell that holds the state of the sheet.
+/// A new CSSStyleSheet for the cell that holds the state of the sheet, and its native sheet.
+///
+/// # Safety
+///
+/// `native` must point to the live native sheet of the state.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_sheet_create(state: &LentCppCell<cpp_class::StyleSheetStateCell>) -> *mut c_void {
+#[cfg_attr(
+    ladybird_gc_lints,
+    expect(
+        gc_container_on_stack,
+        reason = "the CSS::StyleSheetState of the sheet traces the nodes it holds"
+    )
+)]
+pub unsafe extern "C" fn web_css_style_sheet_create(
+    state: &LentCppCell<cpp_class::StyleSheetStateCell>,
+    native: *const NativeStyleSheet,
+) -> *mut c_void {
     let vm = state.vm();
     let state = CppCell::from_lent(state);
-    cell_into_abi(CSSStyleSheet::create(vm, state))
+    // SAFETY: Guaranteed by the caller.
+    let native = unsafe { NativeStyleSheet::retained_from_raw(native) };
+    cell_into_abi(CSSStyleSheet::create(vm, state, native))
 }
 
 /// The cell that holds the state of the sheet.
@@ -492,20 +508,12 @@ pub extern "C" fn web_css_style_sheet_state(sheet: &InterfaceCell) -> *mut c_voi
     sheet.state_cell().as_ptr()
 }
 
-/// A new StyleSheetList of the sheets of `scope`, which belongs to `node`.
-///
-/// # Safety
-///
-/// `scope` must be the live StyleScope owned by the Document or ShadowRoot `node`, which keeps it alive for as long
-/// as the StyleSheetList holds `node`.
+/// A new StyleSheetList of the sheets of `node`, a Document or ShadowRoot.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_css_style_sheet_list_create(
-    scope: *mut c_void,
-    node: &LentCppCell<cpp_class::Node>,
-) -> *mut c_void {
+pub extern "C" fn web_css_style_sheet_list_create(node: &LentCppCell<cpp_class::Node>) -> *mut c_void {
     let vm = node.vm();
     let node = CppCell::from_lent(node);
-    cell_into_abi(allocate(vm, |_| StyleSheetList::new(scope, node)))
+    cell_into_abi(allocate(vm, |_| StyleSheetList::new(node)))
 }
 
 /// A new VisualViewport of the document.

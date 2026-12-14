@@ -216,13 +216,21 @@ pub(crate) fn may_stand_for_result(graph: &Graph, value: NodeId) -> bool {
 /// elimination could rely on what they established.
 fn dissolvable_checks<'w>(graph: &Graph, work: &'w Zone) -> ZoneBitSet<'w> {
     let mut checks = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut blocked = ZoneBitSet::new_in(graph.nodes.len(), work);
     for block in &graph.blocks {
-        for node in block.nodes() {
-            let data = graph.node(node);
+        for &node in &block.body {
             if checked_double(graph, node).is_some() {
                 checks.insert(node.index());
             }
+        }
+    }
+    // Only look at the uses if there's a check we could dissolve.
+    if checks.is_empty() {
+        return checks;
+    }
+
+    for block in &graph.blocks {
+        for node in block.nodes() {
+            let data = graph.node(node);
             let takes_double = match data.op {
                 Op::Int32Compare { comparison } => !matches!(
                     comparison,
@@ -233,28 +241,13 @@ fn dissolvable_checks<'w>(graph: &Graph, work: &'w Zone) -> ZoneBitSet<'w> {
             };
             if !takes_double {
                 for input in &data.inputs {
-                    blocked.insert(input.index());
+                    checks.remove(input.index());
                 }
             }
         }
     }
-    checks.subtract(&blocked);
-    checks
-}
 
-fn fold_int32_compare(comparison: Comparison, lhs: i32, rhs: i32) -> bool {
-    match comparison {
-        Comparison::LessThan => lhs < rhs,
-        Comparison::LessThanEquals => lhs <= rhs,
-        Comparison::GreaterThan => lhs > rhs,
-        Comparison::GreaterThanEquals => lhs >= rhs,
-        Comparison::StrictlyEquals | Comparison::LooselyEquals => lhs == rhs,
-        Comparison::StrictlyInequals | Comparison::LooselyInequals => lhs != rhs,
-        Comparison::Below => lhs.cast_unsigned() < rhs.cast_unsigned(),
-        Comparison::BelowOrEqual => lhs.cast_unsigned() <= rhs.cast_unsigned(),
-        Comparison::Above => lhs.cast_unsigned() > rhs.cast_unsigned(),
-        Comparison::AboveOrEqual => lhs.cast_unsigned() >= rhs.cast_unsigned(),
-    }
+    checks
 }
 
 /// Whether `condition` holds of the tagged constants `input` (and `other`,
@@ -365,7 +358,6 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
     let mut constants = Constants::new(graph, work);
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut inputs = ZoneVec::new_in(work);
     let mut control_inputs = ZoneVec::new_in(work);
     let mut changed_control_flow = false;
     let mut mutated_in_place = false;
@@ -399,8 +391,12 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
             ) {
                 continue;
             }
-            inputs.clear();
-            inputs.extend(graph.node(node).inputs.iter().map(|input| replacements.resolve(*input)));
+            // The operations above take one or two inputs.
+            let inputs: &mut [NodeId] = match graph.node(node).inputs.as_slice() {
+                [value] => &mut [replacements.resolve(*value)],
+                [lhs, rhs] => &mut [replacements.resolve(*lhs), replacements.resolve(*rhs)],
+                _ => unreachable!("a simplifiable operation is unary or binary"),
+            };
             // NB: A number check of a boxed int32 value converts the value.
             let converted = (graph.node(node).op == Op::CheckNumber)
                 .then(|| graph.node(graph.unrefined(inputs[0])))
@@ -527,11 +523,9 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
                     }
                 }
                 Op::Int32Compare { comparison } => match (int32_of(graph, inputs[0]), int32_of(graph, inputs[1])) {
-                    (Some(lhs), Some(rhs)) => Some(constants.get_typed(
-                        graph,
-                        u64::from(fold_int32_compare(comparison, lhs, rhs)),
-                        Repr::Bool,
-                    )),
+                    (Some(lhs), Some(rhs)) => {
+                        Some(constants.get_typed(graph, u64::from(comparison.compare_int32(lhs, rhs)), Repr::Bool))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -590,8 +584,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
                 data.op = Op::CheckFloat64Int32;
                 data.inputs.assign(&[double]);
                 mutated_in_place = true;
-                inputs.clear();
-                inputs.push(double);
+                inputs[0] = double;
             }
             // OPTIMIZATION: The double of a uint32 is an int32 exactly when the sign bit of the uint32 is clear, which
             //               is checked without the double.

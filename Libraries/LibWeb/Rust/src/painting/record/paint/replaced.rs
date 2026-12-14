@@ -5,13 +5,13 @@
  */
 
 use crate::painting::display_list::recorder::ImageBlend;
-use crate::painting::paint_read::PaintRead;
+use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::trace::Observer;
 
 use crate::css::css_enums::{image_rendering, object_fit};
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_pixels::{CssPixelRect, CssPixelSize};
-use crate::layout::node_data::NodeSlotId;
+use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::replaced_sizing::{Fraction, run_default_sizing_algorithm};
 use crate::painting::border_radii::border_radii;
 use crate::painting::display_list::builder::PendingInlineClip;
@@ -203,6 +203,7 @@ pub(crate) fn paint_replaced_image_content<O: Observer>(
     paintable: NodeSlotId,
     content: &crate::painting::image_content::ImageContent,
     dest_rect: FloatRect,
+    object_size: Option<CssPixelSize>,
     image_rendering: u8,
 ) {
     paint_image_content(
@@ -210,6 +211,7 @@ pub(crate) fn paint_replaced_image_content<O: Observer>(
         crate::painting::record::vector_images::VectorImageSource::ReplacedContent { owner: paintable },
         content,
         dest_rect,
+        object_size,
         image_rendering,
         ImageBlend::NORMAL,
         ForceDarkRole::Foreground,
@@ -236,7 +238,17 @@ pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'
     let image_rect_device_pixels = replaced_content_device_rect(recorder, paintable);
     if facts.content != crate::painting::image_content::ImageContent::None {
         // https://drafts.csswg.org/css-images/#the-object-fit
-        let concrete_object_size = run_default_sizing_algorithm(None, None, &facts.natural, image_rect.size());
+        let concrete_object_size = if object_fit == object_fit::FILL
+            && matches!(
+                facts.content,
+                crate::painting::image_content::ImageContent::Vector { .. }
+            ) {
+            // NB: An SVG image fills the content box with its viewport, even where its natural size is zero in an
+            //     axis, which leaves no concrete object size to scale.
+            image_rect.size()
+        } else {
+            run_default_sizing_algorithm(None, None, &facts.natural, image_rect.size())
+        };
 
         let draw_rect = get_replaced_box_painting_area(recorder, paintable, object_fit, concrete_object_size);
         if !draw_rect.is_empty() {
@@ -250,9 +262,32 @@ pub(crate) fn paint_image_foreground<O: Observer>(recorder: &mut PaintRecorder<'
             }
             let dest_rect = draw_rect.to_float();
             recorder.record_with_inline_clips(&inline_clips, |recorder| {
-                paint_replaced_image_content(recorder, paintable, &facts.content, dest_rect, image_rendering);
+                paint_replaced_image_content(
+                    recorder,
+                    paintable,
+                    &facts.content,
+                    dest_rect,
+                    (object_fit == object_fit::FILL).then_some(image_rect.size()),
+                    image_rendering,
+                );
             });
         }
+    } else if !image_rect_device_pixels.is_empty()
+        && let Some(parent) = recorder.source.node_parent_if_live(paintable)
+        && recorder.source.node_kind_if_live(parent) == Some(NodeKind::ListItemMarkerBox)
+        && let Some(marker) = recorder.source.node_style_if_live(parent)
+        && let Some(gradient) = crate::layout::generated_content::marker_gradient(marker)
+    {
+        use super::gradient_resolution::{record_resolved_gradient_fill, resolve_gradient_paint};
+        let paint = resolve_gradient_paint(marker, gradient, image_rect.size());
+        record_resolved_gradient_fill(
+            &mut recorder.recorder,
+            recorder.converter,
+            &paint,
+            image_rect_device_pixels.to_float(),
+            ImageBlend::NORMAL,
+            ForceDarkRole::Foreground,
+        );
     }
 
     paint_custom_highlight_washes(recorder, paintable, image_rect_device_pixels);
@@ -378,6 +413,7 @@ pub(crate) fn paint_canvas_foreground<O: Observer>(recorder: &mut PaintRecorder<
                 paintable,
                 &image.content,
                 draw_rect.to_float(),
+                None,
                 image_rendering,
             );
         }

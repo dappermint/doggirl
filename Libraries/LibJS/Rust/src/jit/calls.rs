@@ -28,12 +28,12 @@ use crate::bytecode::property_access::{
 use crate::gc::class::cast_ref;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
-use crate::interpreter::slow_paths;
 use crate::interpreter::slow_paths::calls::{
-    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_asm_call, record_callback, throw_error,
+    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_asm_call, record_callback,
     throw_if_needed_for_asm_call,
 };
 use crate::interpreter::slow_paths::feedback::record_forwarded_call;
+use crate::interpreter::slow_paths::{self, throw_error};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;

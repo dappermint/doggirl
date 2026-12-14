@@ -477,6 +477,8 @@ pub mod keyed_feedback_bits {
     pub const OTHER_ELEMENTS: u32 = 1 << 7;
     pub const OUT_OF_BOUNDS: u32 = 1 << 8;
     pub const TYPED_ARRAY_SHIFT: u32 = 9;
+    /// Runtime kind IDs can have gaps between the kinds supported by the JIT.
+    pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
 }
@@ -1001,6 +1003,12 @@ pub enum Intrinsic {
     ArrayConstructor,
     /// `Object`, the constructor, called as a function.
     ObjectConstructor,
+    /// `Number`, the constructor, called as a function.
+    NumberConstructor,
+    /// `isNaN`.
+    GlobalIsNaN,
+    /// `Number.isNaN`.
+    NumberIsNaN,
     /// `Boolean`, the constructor, called as a function.
     BooleanConstructor,
     /// The getter of `%TypedArray%.prototype.length`.
@@ -1213,6 +1221,13 @@ impl Intrinsic {
                     HelperResult::Value
                 },
                 reads: Locations::SHAPES.union(Locations::ELEMENTS_AND_COUNTS),
+                writes: Locations::NONE,
+            }),
+            Intrinsic::NumberConstructor => Some(HelperCall {
+                receiver: HelperOperand::Value,
+                arguments: &[HelperOperand::Value],
+                result: HelperResult::Value,
+                reads: Locations::NONE,
                 writes: Locations::NONE,
             }),
             Intrinsic::ObjectIs => Some(HelperCall {
@@ -1661,6 +1676,9 @@ pub struct DynamicCallLayout {
     pub executable_registers_and_locals_and_constants_count: u32,
     /// `Shape::realm` (pointer).
     pub shape_realm: u32,
+    /// The exact class and fields of bound functions, or 0 without bound call support.
+    pub bound_function_class: u64,
+    pub bound_function_argument_count: u32,
     /// `Object::Flag::IsRawNativeFunction`, or 0 if JIT code makes no
     /// dynamic calls of raw native functions.
     pub object_flag_is_raw_native_function: u16,

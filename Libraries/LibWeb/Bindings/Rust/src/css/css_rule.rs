@@ -52,7 +52,6 @@ use crate::bindings::world::BrandedCallContext;
 unsafe extern "C" {
     fn web_css_rule_create_declarations(rule: *mut c_void) -> *mut c_void;
     fn web_css_declaration_owner(declaration: *mut c_void) -> *mut c_void;
-    fn web_css_style_sheet_native_rules(sheet: *mut c_void) -> *const c_void;
     fn web_css_selector_list_text(selectors: *const c_void, sheet: *mut c_void) -> usize;
 }
 
@@ -74,10 +73,18 @@ pub(crate) fn selector_list_text(selectors: *const c_void, sheet: Option<&CppCel
 
 /// The native rules of the sheet, whose cell is that of a CSSStyleSheet.
 pub(crate) fn native_rules_of_sheet(sheet: &CppCell) -> Rc<NativeRuleList> {
+    css_style_sheet(sheet).native_rules()
+}
+
+pub(crate) fn css_style_sheet(sheet: &CppCell) -> Ref<CSSStyleSheet> {
     // SAFETY: The cell is that of a live CSSStyleSheet.
-    let rules = unsafe { web_css_style_sheet_native_rules(sheet.as_ptr()) };
-    // SAFETY: LibWeb returns the live list of the sheet.
-    unsafe { NativeRuleList::retained_from_raw(rules.cast()) }
+    unsafe { cell_from_abi(sheet.as_ptr()) }
+}
+
+/// Proof that the bindings run on the main thread, for the paths that hold no context of a call.
+pub(crate) fn on_main_thread() -> libweb_rust::dom::bindings::OnMainThreadByContract {
+    // SAFETY: The bindings run on the main thread.
+    unsafe { libweb_rust::dom::bindings::OnMainThreadByContract::new() }
 }
 
 /// What an interface that inherits from CSSRule says about the memory of its objects outside the heap, which is that

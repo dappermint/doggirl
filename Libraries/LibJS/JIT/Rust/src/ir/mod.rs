@@ -408,6 +408,22 @@ pub enum Comparison {
 }
 
 impl Comparison {
+    /// The result of comparing two int32 constants.
+    pub fn compare_int32(self, lhs: i32, rhs: i32) -> bool {
+        match self {
+            Comparison::LessThan => lhs < rhs,
+            Comparison::LessThanEquals => lhs <= rhs,
+            Comparison::GreaterThan => lhs > rhs,
+            Comparison::GreaterThanEquals => lhs >= rhs,
+            Comparison::StrictlyEquals | Comparison::LooselyEquals => lhs == rhs,
+            Comparison::StrictlyInequals | Comparison::LooselyInequals => lhs != rhs,
+            Comparison::Below => lhs.cast_unsigned() < rhs.cast_unsigned(),
+            Comparison::BelowOrEqual => lhs.cast_unsigned() <= rhs.cast_unsigned(),
+            Comparison::Above => lhs.cast_unsigned() > rhs.cast_unsigned(),
+            Comparison::AboveOrEqual => lhs.cast_unsigned() >= rhs.cast_unsigned(),
+        }
+    }
+
     /// The comparison of the bits of two int32 values, read as unsigned
     /// integers, that compares them like this one compares the integers.
     pub fn unsigned(self) -> Self {
@@ -1702,7 +1718,7 @@ impl<'z> Block<'z> {
     }
 
     /// The block's nodes, in order: its phis, its body and its control node.
-    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+    pub fn nodes(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         self.phis.iter().chain(&self.body).chain(&self.control).copied()
     }
 }
@@ -1751,6 +1767,8 @@ pub struct Graph<'z> {
     /// Only escape analysis adds virtual objects. Until then frame state walks need no second
     /// pass to find their properties.
     pub has_virtual_objects: bool,
+    /// Whether a constant standing in for an arguments object has been added to the graph.
+    pub has_virtual_arguments: bool,
     /// Blocks in linear order. Block 0 is the entry, and every block comes
     /// after all its predecessors except those reaching it over a loop back
     /// edge, and cold ones once the passes moved cold blocks last.
@@ -1827,6 +1845,7 @@ impl<'z> Graph<'z> {
             zone,
             nodes: ZoneVec::new_in(zone),
             has_virtual_objects: false,
+            has_virtual_arguments: false,
             blocks: ZoneVec::new_in(zone),
             frame_states: ZoneVec::new_in(zone),
             embedded_cells: ZoneVec::new_in(zone),
@@ -1859,6 +1878,7 @@ impl<'z> Graph<'z> {
             zone: _,
             nodes,
             has_virtual_objects,
+            has_virtual_arguments,
             blocks,
             frame_states,
             embedded_cells,
@@ -1886,6 +1906,7 @@ impl<'z> Graph<'z> {
         Graph {
             zone,
             has_virtual_objects: *has_virtual_objects,
+            has_virtual_arguments: *has_virtual_arguments,
             nodes: ZoneVec::from_iter_in(
                 nodes.iter().map(|node| Node {
                     op: node.op.clone(),
@@ -2074,16 +2095,13 @@ impl<'z> Graph<'z> {
         id: FrameStateId,
         work: &'a Zone,
     ) -> impl Iterator<Item = (u32, NodeId)> + 'a {
-        self.chain_values(id).chain(
-            core::iter::once_with(move || self.virtual_objects(id, work))
-                .flatten()
-                .flat_map(|object| {
-                    self.node(object)
-                        .inputs
-                        .iter()
-                        .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
-                }),
-        )
+        self.chain_values(id)
+            .chain(self.virtual_objects(id, work).into_iter().flat_map(|object| {
+                self.node(object)
+                    .inputs
+                    .iter()
+                    .map(|property| (VIRTUAL_OBJECT_PROPERTY, *property))
+            }))
     }
 
     /// The virtual objects the values of a frame state chain refer to,
@@ -2130,14 +2148,17 @@ impl<'z> Graph<'z> {
         self.node(self.control_id(block))
     }
 
+    #[inline]
     pub fn successors(&self, block: BlockId) -> Successors<'z> {
         self.control(block).op.successors()
     }
 
     pub fn add_node(&mut self, node: Node<'z>) -> NodeId {
         let id = NodeId::from_index(self.nodes.len());
-        if matches!(node.op, Op::VirtualObject { .. }) {
-            self.has_virtual_objects = true;
+        match node.op {
+            Op::VirtualObject { .. } => self.has_virtual_objects = true,
+            Op::Constant(bits) if value::virtual_arguments_kind(bits).is_some() => self.has_virtual_arguments = true,
+            _ => {}
         }
         self.nodes.push(node);
         id
@@ -2169,6 +2190,41 @@ impl<'z> Graph<'z> {
         self.nodes[control.index()]
             .op
             .map_successors(zone, |successor| if successor == from { to } else { successor });
+    }
+
+    /// Update the edges of the retained blocks and the OSR entries to refer to the new block numbers.
+    fn remap_block_references(&mut self, retained: impl Iterator<Item = usize>, new_index: &[Option<BlockId>]) {
+        let new_id = |block: BlockId| new_index[block.index()].expect("reordering keeps every referenced block");
+        let zone = self.zone;
+        for index in retained {
+            let block = &mut self.blocks[index];
+            for predecessor in &mut block.predecessors {
+                *predecessor = new_id(*predecessor);
+            }
+            if let Some(control) = block.control {
+                self.nodes[control.index()].op.map_successors(zone, new_id);
+            }
+        }
+        for (_, block) in &mut self.osr_entries {
+            *block = new_id(*block);
+        }
+    }
+
+    /// Drops the blocks `keep` rejects without changing the order of the rest.
+    /// No retained block may refer to a dropped block.
+    pub fn retain_blocks(&mut self, keep: impl Fn(BlockId) -> bool, work: &Zone) {
+        let mut new_index = ZoneVec::with_capacity_in(self.blocks.len(), work);
+        let mut next = 0;
+        self.blocks.retain(|_| {
+            let retained = keep(BlockId::from_index(new_index.len()));
+            new_index.push(retained.then(|| {
+                let id = BlockId::from_index(next);
+                next += 1;
+                id
+            }));
+            retained
+        });
+        self.remap_block_references(0..self.blocks.len(), &new_index);
     }
 
     /// Reorders the blocks so that `order[i]` becomes block `i`. Blocks not
@@ -2322,6 +2378,34 @@ mod tests {
     }
 
     #[test]
+    fn retaining_blocks_renumbers_edges_and_osr_entries_in_place() {
+        let mut graph = Graph::default();
+        for index in 0..6 {
+            graph.add_block(Block {
+                bytecode_start: Some(index),
+                ..Block::default()
+            });
+        }
+        let control = graph.add(Op::Jump { target: BlockId(4) }, &[], None, 2);
+        graph.blocks[2].control = Some(control);
+        graph.blocks[4].predecessors.push(BlockId(2));
+        graph.osr_entries.push((2, BlockId(2)));
+
+        let storage = graph.blocks.as_ptr();
+        graph.retain_blocks(|id| id.0.is_multiple_of(2), crate::test_zone());
+
+        assert_eq!(graph.blocks.as_ptr(), storage);
+        assert_eq!(graph.blocks.len(), 3);
+        for (index, block) in graph.blocks.iter().enumerate() {
+            assert_eq!(block.bytecode_start, Some(index as u32 * 2));
+        }
+        assert_eq!(graph.blocks[1].control, Some(control));
+        assert_eq!(graph.blocks[2].predecessors, [BlockId(1)]);
+        assert!(matches!(graph.node(control).op, Op::Jump { target: BlockId(2) }));
+        assert_eq!(graph.osr_entries, [(2, BlockId(1))]);
+    }
+
+    #[test]
     fn reordering_moves_blocks_and_remaps_edges_and_entries() {
         for order in [[2, 0, 3], [3, 2, 0], [0, 3, 2]] {
             let mut graph = Graph::default();
@@ -2347,6 +2431,18 @@ mod tests {
             assert_eq!(graph.blocks[new_id(2).index()].predecessors, [new_id(0)]);
             assert!(matches!(graph.node(control).op, Op::Jump { target } if target == new_id(2)));
             assert_eq!(graph.osr_entries, [(10, new_id(3))]);
+        }
+    }
+
+    #[test]
+    fn graphs_remember_virtual_arguments_constants() {
+        for bits in [value::VIRTUAL_MAPPED_ARGUMENTS, value::VIRTUAL_UNMAPPED_ARGUMENTS] {
+            let mut graph = Graph::default();
+            graph.add(Op::Constant(value::EMPTY), &[], Some(Repr::Tagged), 0);
+            assert!(!graph.has_virtual_arguments);
+            graph.add(Op::Constant(bits), &[], Some(Repr::Tagged), 0);
+            assert!(graph.has_virtual_arguments);
+            assert!(graph.clone_in(crate::test_zone()).has_virtual_arguments);
         }
     }
 

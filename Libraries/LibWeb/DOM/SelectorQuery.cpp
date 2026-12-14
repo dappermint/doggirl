@@ -9,7 +9,6 @@
 #include <AK/QuickSort.h>
 #include <LibGC/RootVector.h>
 #include <LibGC/WeakInlines.h>
-#include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ParentNode.h>
@@ -17,7 +16,6 @@
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/StaticNodeList.h>
-#include <LibWeb/HTML/CustomElements/CustomStateSet.h>
 #include <LibWeb/HTML/HTMLHeadingElement.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/SelectorRustFFI.h>
@@ -110,8 +108,6 @@ CSS::SelectorFFI::DomSelectorProgram const& SelectorQuery::program(Document cons
 
 namespace {
 
-#include <LibWeb/SelectorStateFactsGenerated.inc>
-
 // Every node crosses to the DOM matcher as a Node pointer, and an element is downcast from one where the matcher asks
 // about an element.
 Element const& element_from_ffi(Node const* element)
@@ -119,27 +115,11 @@ Element const& element_from_ffi(Node const* element)
     return static_cast<Element const&>(*element);
 }
 
-CSS::SelectorFFI::FfiUtf16View utf16_view_to_ffi(Utf16View view)
-{
-    return {
-        .latin1 = view.has_latin1_storage() ? view.latin1_span().data() : nullptr,
-        .utf16 = view.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(view.utf16_span().data()),
-        .length = view.length_in_code_units(),
-    };
-}
-
 static_assert(sizeof(Utf16FlyString) == sizeof(uintptr_t));
 
 constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
     .synchronize_style_attribute = [](Node const* element) { element_from_ffi(element).synchronize_all_attributes(); },
     .name_filter_bit = [](uintptr_t local_name) { return Element::name_filter_bit(Utf16FlyString::from_raw(local_name)); },
-    .matches_state = [](Node const* element, u8 state) { return SelectorMatching::element_matches_state(element_from_ffi(element), pseudo_classes_by_state_fact[state]); },
-    .language = [](Node const* element) -> CSS::SelectorFFI::FfiUtf16View {
-        auto language = element_from_ffi(element).lang_view();
-        if (!language.has_value())
-            return {};
-        return utf16_view_to_ffi(*language);
-    },
     .directionality = [](Node const* element) -> size_t {
         auto const& directionality = element_from_ffi(element).directionality() == Element::Directionality::Rtl ? "rtl"_utf16_fly_string : "ltr"_utf16_fly_string;
         return directionality.raw_identity(); },
@@ -147,9 +127,6 @@ constexpr CSS::SelectorFFI::FfiDomSelectorCallbacks dom_selector_callbacks {
         auto const* heading = as_if<HTML::HTMLHeadingElement>(element_from_ffi(element));
         return heading ? heading->computed_heading_level() : 0;
     },
-    .has_custom_state = [](Node const* element, size_t state) {
-        auto states = element_from_ffi(element).custom_state_set();
-        return states && states->has_state(Utf16FlyString::from_raw(state)); },
 };
 
 // A selector query as the DOM matcher takes it, made in the context of the tree `node` is in and scoped to `scope`.

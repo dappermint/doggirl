@@ -16,7 +16,6 @@ use super::ReplacedContentInput;
 use super::StyleEngine;
 use super::bridge::{ElementBoxKind, borrow};
 use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
-use super::engine_calls::EngineWrite;
 use super::engine_calls::with_engine;
 use super::index::StyleAtomID;
 use super::pipeline::rule_store::{CascadeLayerID, SheetID};
@@ -243,8 +242,6 @@ macro_rules! style_boundary {
         rust_writes {
             $($RustChange:ident { $($rust_field:ident: $rust_type:ty),+ } => $rust_apply:expr;)*
         }
-        |$host:ident|
-        host_writes { $($host_write:ident { $($host_field:ident: $host_type:ty),+ } => $host_apply:expr;)+ }
         reads { $($read:ident($($argument:ident: $argument_type:ty),*) -> $answer:ty $(=> $ask:expr)?;)+ }
     ) => {
         /// A write of the host or of Rust to the document's style engine, which the render state applies to it.
@@ -279,19 +276,6 @@ macro_rules! style_boundary {
         )+
 
         $(
-            #[unsafe(export_name = concat!("style_engine_", stringify!($host_write)))]
-            pub unsafe extern "C" fn $host_write($host: &DocumentHost $(, $host_field: <$host_type as Carried>::Ffi)+) {
-                abort_on_panic(|| {
-                    // SAFETY: Guaranteed by the caller.
-                    $(let Some($host_field) = <$host_type>::applied(unsafe { <$host_type>::carry($host_field) }) else {
-                        return;
-                    };)+
-                    $host_apply
-                });
-            }
-        )+
-
-        $(
             #[unsafe(export_name = concat!("style_engine_", stringify!($read)))]
             pub unsafe extern "C" fn $read(
                 host: &DocumentHost,
@@ -310,19 +294,13 @@ macro_rules! style_boundary {
         #[cfg(test)]
         fn cpp_declarations() -> impl Iterator<Item = String> {
             let writes = [$(("void", stringify!($write), "", vec![$($((<$type>::CPP, stringify!($field))),+)?])),+];
-            let host_writes = [$((
-                "void",
-                stringify!($host_write),
-                "",
-                vec![$((<$host_type>::CPP, stringify!($host_field))),+],
-            )),+];
             let reads = [$((
                 <$answer>::CPP,
                 stringify!($read),
                 ", BegunRead const*",
                 vec![$((<$argument_type>::CPP, stringify!($argument))),*],
             )),+];
-            writes.into_iter().chain(host_writes).chain(reads).map(|(answer, entry, read, parameters)| {
+            writes.into_iter().chain(reads).map(|(answer, entry, read, parameters)| {
                 let parameters: String = parameters.iter().map(|(cpp, name)| format!(", {cpp} {name}")).collect();
                 format!("{answer} style_engine_{entry}(DocumentHost const*{read}{parameters});")
             })
@@ -340,32 +318,12 @@ style_boundary! {
             nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]>
         } => engine.set_custom_highlight_observing_elements(&nodes, &names);
         set_fold_id_and_class_name_case => SetFoldIdAndClassNameCase { fold: bool };
-        set_html_element_namespace => SetHtmlElementNamespace { namespace_atom: StyleAtomID };
         mark_relation_only_style_node => MarkRelationOnlyStyleNode { node: StyleNodeID };
-        unlink_style_node_from_dom_order => UnlinkStyleNodeFromDomOrder {
-            node: StyleNodeID, parent: Option<StyleNodeID>
-        };
-        unlink_style_nodes_from_dom_order => UnlinkStyleNodesFromDomOrder {
-            nodes: Box<[StyleNodeID]>, parent: Option<StyleNodeID>
-        } => engine.unlink_style_nodes_from_dom_order(&nodes, parent);
-        set_top_layer_elements => SetTopLayerElements { members: Box<[StyleNodeID]> } =>
-            engine.set_top_layer_elements(&members);
         set_node_dom_paint_facts => SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 };
         set_element_unique_node_id => SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 };
         record_environment_change => RecordEnvironmentChange { changes: u8 };
         record_custom_property_registration_change => RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
         flush => Flush => engine.flush_without_document_root();
-        finish_sheet_rules_replacement => FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 };
-        attach_sheet => AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
-            engine.attach_sheet_before_sheet(sheet, before_sheet, tree_scope);
-        detach_sheet => DetachSheet { sheet: SheetID, tree_scope: TreeScopeID };
-        attach_sheet_occurrence => AttachSheetOccurrence {
-            sheet: SheetID, tree_scope: TreeScopeID, identity: u64, before: u64, conditions_hold: bool
-        };
-        detach_sheet_occurrence => DetachSheetOccurrence { tree_scope: TreeScopeID, identity: u64 };
-        set_sheet_occurrence_conditions => SetSheetOccurrenceConditions {
-            tree_scope: TreeScopeID, identity: u64, conditions_hold: bool
-        };
         end_deferred_geometry_transaction_flush => EndDeferredGeometryTransactionFlush;
         record_container_query_input => RecordContainerQueryInput { node: StyleNodeID };
         record_derived_element_style_input => RecordDerivedElementStyleInput {
@@ -375,9 +333,6 @@ style_boundary! {
             family_name_lengths: Box<[u32]>, family_name_units: Box<[u16]>, font_lists: Box<[u64]>
         } => engine.record_font_input_changes(&family_name_lengths, &family_name_units, &font_lists);
         fill_loaded_font_faces => FillLoadedFontFaces { fills: LoadedFontFaceFills };
-        consume_element_style_input => ConsumeElementStyleInput { node: StyleNodeID };
-        consume_element_style_inputs => ConsumeElementStyleInputs { nodes: Box<[StyleNodeID]> } =>
-            engine.consume_element_style_inputs(&nodes);
         set_element_replaced_content_input => SetElementReplacedContentInput {
             node: StyleNodeID, kind: u8, present: u8, values: [u32; 4]
         } => engine.set_element_replaced_content_input(node, ReplacedContentInput::from_raw(kind, present, values));
@@ -388,7 +343,6 @@ style_boundary! {
         release_starting_style => ReleaseStartingStyle { node: StyleNodeID };
         begin_style_record_view_epoch => BeginStyleRecordViewEpoch;
         end_style_record_view_epoch => EndStyleRecordViewEpoch;
-        set_tree_scope_uses_document_sheets => SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID };
         set_element_scroll_state => SetElementScrollState {
             node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8
         };
@@ -416,12 +370,31 @@ style_boundary! {
             engine.set_held_pseudo_style_record(node, target, style_record);
             drop(released);
         };
-        set_sheet_conditions_hold => SetSheetConditionsHold { sheet: SheetID, conditions_hold: bool };
     }
 
     // NB: The writes that only Rust makes, which the host has no entry for.
     rust_writes {
+        SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
+        FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 } =>
+            engine.finish_sheet_rules_replacement(sheet, declaration_block);
+        AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
+            engine.attach_sheet_before_sheet(sheet, before_sheet, tree_scope);
+        AttachSheetOccurrence { sheet: SheetID, tree_scope: TreeScopeID, identity: u64, before: u64, conditions_hold: bool } =>
+            engine.attach_sheet_occurrence(sheet, tree_scope, identity, before, conditions_hold);
+        SetSheetOccurrenceConditions { tree_scope: TreeScopeID, identity: u64, conditions_hold: bool } =>
+            engine.set_sheet_occurrence_conditions(tree_scope, identity, conditions_hold);
+        DetachSheet { sheet: SheetID, tree_scope: TreeScopeID } => engine.detach_sheet(sheet, tree_scope);
+        DetachSheetOccurrence { tree_scope: TreeScopeID, identity: u64 } =>
+            engine.detach_sheet_occurrence(tree_scope, identity);
+        SetSheetConditionsHold { sheet: SheetID, conditions_hold: bool } =>
+            engine.set_sheet_conditions_hold(sheet, conditions_hold);
+        ConsumeElementStyleInput { node: StyleNodeID } => engine.consume_element_style_input(node);
         SetElementTableSpans { node: StyleNodeID, spans: TableSpans } => engine.set_element_table_spans(node, spans);
+        SetTopLayerElements { members: Box<[StyleNodeID]> } => engine.set_top_layer_elements(&members);
+        UnlinkStyleNodeFromDomOrder { node: StyleNodeID, parent: Option<StyleNodeID> } =>
+            engine.unlink_style_node_from_dom_order(node, parent);
+        SetTreeScopeUsesDocumentSheets { tree_scope: TreeScopeID } =>
+            engine.set_tree_scope_uses_document_sheets(tree_scope);
         SetElementFrameSetLayout {
             node: StyleNodeID,
             columns: Box<[FfiFrameSetDimension]>,
@@ -432,68 +405,6 @@ style_boundary! {
             let (column_borders, row_borders) = borders.split_at(columns.len());
             let (column_borders, row_borders) = (column_borders.into(), row_borders.into());
             engine.set_element_frameset_layout(node, FrameSetLayout { columns, rows, column_borders, row_borders, border_thickness });
-        };
-    }
-
-    // The writes of the host's projection rows, which the host makes on its own thread as its DOM changes, and the
-    // render owner takes at the host's next barrier (see `pipeline::projection::ProjectionWriter`).
-    |host|
-    host_writes {
-        set_shadow_root { shadow_host: StyleNodeID, shadow_root: StyleNodeID } => {
-            let attached = host.engine_memo().projection.borrow_mut().writes().set_shadow_root(shadow_host, shadow_root);
-            host.queue_change(ArenaChange::Engine(EngineWrite::ShadowRoot { host: shadow_host, attached }));
-        };
-        retire_text_style_nodes { nodes: Box<[StyleNodeID]> } => {
-            host.engine_memo().projection.borrow_mut().retire_texts(nodes.iter().copied());
-            host.queue_change(ArenaChange::Engine(EngineWrite::RetireTexts(nodes)));
-        };
-        set_slot_assigned_nodes { slot: StyleNodeID, assigned: Box<[StyleNodeID]> } => {
-            host.engine_memo().projection.borrow_mut().writes().set_slot_assigned_nodes(slot, &assigned);
-            // NB: The hover's chain reads the slot's assigned nodes as the host wrote them.
-            host.publish_element_writes();
-            host.queue_change(ArenaChange::Engine(EngineWrite::SlotAssignedNodes));
-        };
-        set_tree_scope_root { tree_scope: TreeScopeID, root: StyleNodeID } => {
-            // NB: A shadow root is a node selectors reach and nothing publishes features for, so this is where it gets
-            //     a row of its own.
-            if tree_scope != TreeScopeID::DOCUMENT {
-                host.engine_memo().projection.borrow_mut().ensure_facts(root);
-            }
-            host.queue_change(ArenaChange::Engine(EngineWrite::TreeScopeRoot { tree_scope, root }));
-        };
-        set_element_part_exposure { node: StyleNodeID, exposure: StyleAtomID } =>
-            host.engine_memo().projection.borrow_mut().writes().set_element_part_exposure(node, exposure);
-        set_element_directionality { node: StyleNodeID, directionality: StyleAtomID } =>
-            host.engine_memo().projection.borrow_mut().writes().set_element_directionality(node, directionality);
-        set_element_custom_states { node: StyleNodeID, states: Box<[StyleAtomID]> } =>
-            host.engine_memo().projection.borrow_mut().writes().set_element_custom_states(node, &states);
-        set_element_heading_level { node: StyleNodeID, level: u8 } =>
-            host.engine_memo().projection.borrow_mut().writes().set_element_heading_level(node, level);
-        set_element_backing_pseudo_kind { node: StyleNodeID, pseudo_kind_plus_one: u8 } => {
-            let memo = host.engine_memo();
-            memo.projection.borrow_mut().writes().set_element_backing_pseudo_kind(node, pseudo_kind_plus_one);
-            if pseudo_kind_plus_one != 0 {
-                memo.note_backing_element(node);
-            }
-        };
-        set_element_adjustment_facts { node: StyleNodeID, facts: u32 } => {
-            let moved = host.engine_memo().projection.borrow_mut().writes().set_element_adjustment_facts(node, facts);
-            // NB: The adjustments read whether the element is rendered in the top layer, where alone its ::backdrop
-            //     exists, so a move of it is a style input of the element like a container query answer. The type
-            //     facts are fixed from the element's arrival on, and whether it has animations is no input of its
-            //     style.
-            if moved & super::bridge::element_adjustment_fact::RENDERED_IN_TOP_LAYER != 0 {
-                host.publish_element_writes();
-                host.queue_change(ArenaChange::Engine(EngineWrite::TopLayerMove { node }));
-            }
-        };
-        set_element_construction_facts { node: StyleNodeID, facts: u32 } =>
-            host.engine_memo().projection.borrow_mut().writes().set_element_construction_facts(node, facts);
-        set_element_box_kind { node: StyleNodeID, box_kind: ElementBoxKind } => {
-            if host.engine_memo().projection.borrow_mut().writes().set_element_box_kind(node, box_kind) {
-                host.publish_element_writes();
-                host.queue_change(ArenaChange::Engine(EngineWrite::BoxKindChange { node }));
-            }
         };
     }
 

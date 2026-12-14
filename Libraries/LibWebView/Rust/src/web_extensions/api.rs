@@ -20,7 +20,7 @@ use super::registered_content_scripts::{ExtensionFileSource, RegisteredContentSc
 use super::registry::Extension;
 use super::storage::{self, AccessLevel, AreaName, ExtensionStorage, Outcome};
 use super::web_navigation::WebNavigationListeners;
-use super::web_request::{self, DocumentKey, WebRequestListeners};
+use super::web_request::{DocumentKey, WebRequestListeners};
 
 /// The longest JSON of the arguments of a request that the Hub reads, for the functions that take the most.
 pub const MAX_ARGUMENTS_LENGTH: usize = 64 * 1024 * 1024;
@@ -90,11 +90,6 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo) -
     } else {
         Value::Null
     };
-    let web_request = if permissions.has("webRequest") {
-        json!({ "resourceTypes": web_request::RESOURCE_TYPES })
-    } else {
-        Value::Null
-    };
     json!({
         "id": extension.id,
         "baseURL": base_url,
@@ -105,7 +100,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo) -
         "messages": extension.messages.bootstrap_catalog(),
         "uiLanguage": extension.messages.ui_locale(),
         "storage": storage,
-        "webRequest": web_request,
+        "webRequest": permissions.has("webRequest"),
         "alarms": permissions.has("alarms"),
         "webNavigation": permissions.has("webNavigation"),
         "publicSuffix": permissions.has("publicSuffix"),
@@ -197,7 +192,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
         let Some(menus) = context.menus.filter(|_| !context.is_content_script) else {
             return Answer::Error("The extension does not have the menus permission".to_owned());
         };
-        return match menus.handle(function, &arguments) {
+        return match menus.handle(context.document, function, &arguments) {
             Ok(result) => Answer::Result(result.to_string()),
             Err(error) => Answer::Error(error),
         };
@@ -248,6 +243,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             return Answer::Error(format!("{namespace} is not available to content scripts"));
         }
         return match browser_settings::handle(
+            context.extension_id,
             namespace,
             function,
             &arguments,

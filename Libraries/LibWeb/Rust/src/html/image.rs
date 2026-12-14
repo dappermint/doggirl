@@ -91,6 +91,7 @@ pub struct ImageCore {
 pub const IMAGE_HAS_RESUMED_LAZY_LOADING: u8 = 1 << 0;
 /// Whether the img element retires its lazy load continuation, which then must not fetch.
 pub const IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION: u8 = 1 << 1;
+const IMAGE_UPDATE_QUEUED: u8 = 1 << 2;
 
 /// The state of the crossorigin attribute that requests no CORS, as C++'s HTML::CORSSettingAttribute::NoCORS has it.
 const CORS_SETTING_NO_CORS: u8 = 0;
@@ -641,6 +642,7 @@ fn select_an_image_source(main_thread: &mut MainThread<'_>, img: NodeRef) -> Opt
 fn update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<'_>, flags: u8) {
     let update_the_image_data_count = image.core.update_the_image_data_count.get() + 1;
     image.core.update_the_image_data_count.set(update_the_image_data_count);
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // 1. If element's node document is not fully active, then:
     if !image.is_fully_active(main_thread) {
@@ -750,6 +752,7 @@ fn update_the_image_data_once_fully_active(
     //    continue.
     let mut state = continuation_state(update_the_image_data_count, flags);
     state.previous_url = raw(&previous_url);
+    image.core.set(IMAGE_UPDATE_QUEUED, true);
     image.queue(main_thread, ImageContinuation::RestOfUpdateTheImageData, &state);
 }
 
@@ -799,6 +802,8 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     if state.update_the_image_data_count != image.core.update_the_image_data_count.get() {
         return;
     }
+
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // AD-HOC: Bail out if the document became inactive (e.g. iframe removed or navigated) between when this microtask
     //         was queued and when it runs.
@@ -1519,6 +1524,11 @@ fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
         return true;
     }
 
+    // AD-HOC: HTML only checks the requests, but a script can read complete before the microtask starts the next load.
+    if image.core.has(IMAGE_UPDATE_QUEUED) {
+        return false;
+    }
+
     // - The img element's current request's state is completely available and its pending request is null.
     // - The img element's current request's state is broken and its pending request is null.
     let state = image.current_request().state();
@@ -1647,7 +1657,7 @@ pub(crate) fn current_image_data(img: NodeRef) -> (Option<NonNull<c_void>>, f32)
 /// The state of the crossorigin attribute whose value is `value`, or none for an absent attribute, as C++'s
 /// HTML::CORSSettingAttribute has it.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attribute
-pub(crate) fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
+pub fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
     const CORS_SETTING_ANONYMOUS: u8 = 1;
     const CORS_SETTING_USE_CREDENTIALS: u8 = 2;
     match value {
@@ -1662,7 +1672,7 @@ pub(crate) fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits
 /// The state of the referrerpolicy attribute whose value is `value`, or none for an absent attribute, as the index of
 /// its keyword, where the empty string and invalid values are the empty string state.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
+pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
     // https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
     const REFERRER_POLICIES: [&str; 8] = [
         "no-referrer",
@@ -1835,7 +1845,14 @@ pub unsafe fn continue_image(
     let main_thread = &mut main_thread;
     match continuation {
         ImageContinuation::UpdateTheImageDataWhenFullyActive => {
-            update_the_image_data_once_fully_active(main_thread, image, state.flags, state.update_the_image_data_count);
+            if state.update_the_image_data_count == image.core.update_the_image_data_count.get() {
+                update_the_image_data_once_fully_active(
+                    main_thread,
+                    image,
+                    state.flags,
+                    state.update_the_image_data_count,
+                );
+            }
         }
         ImageContinuation::RestOfUpdateTheImageData => rest_of_update_the_image_data(main_thread, image, state),
         ImageContinuation::AvailableImageTask => available_image_task(main_thread, image, state),

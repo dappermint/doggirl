@@ -1102,6 +1102,10 @@ inline fn arith_feedback_bits(value: Value) -> i32 {
         bits = ARITH_FEEDBACK_BIGINT;
     } else if tag == BOOLEAN_TAG {
         bits = ARITH_FEEDBACK_BOOLEAN;
+    } else if tag == NAN_BASE_TAG {
+        # Value<f64> excludes the NaN-boxing range. The base tag itself is
+        # the canonical NaN, which the JIT accepts as a double.
+        bits = ARITH_FEEDBACK_DOUBLE;
     }
     bits
 }
@@ -1326,14 +1330,16 @@ inline fn enter_frame() {
         values[slot_index] = empty_tag;
     }
     let constant_count: u32 = executable.registers_and_locals_and_constants_count - registers_and_locals_count;
-    let constant_data = executable.constants_data;
-    let mut write_index: u64 = alias(registers_and_locals_count);
-    let mut constant_index: u64 = 0;
-    while constant_index < alias(constant_count) {
+    if constant_count != 0 {
+        let constant_data = executable.constants_data;
         assert(constant_data != 0);
-        values[write_index] = constant_data[constant_index];
-        constant_index = constant_index + 1;
-        write_index = write_index + 1;
+        let mut write_index: u64 = alias(registers_and_locals_count);
+        let mut constant_index: u64 = 0;
+        do {
+            values[write_index] = constant_data[constant_index];
+            constant_index = constant_index + 1;
+            write_index = write_index + 1;
+        } while constant_index < alias(constant_count);
     }
     exec_ctx.frame_initialized = true;
 }
@@ -2530,7 +2536,6 @@ handler CreateVariable(
     identifier: IdentifierTableIndex,
     mode: EnvironmentMode,
     is_immutable: bool,
-    is_global: bool,
     is_strict: bool
 ) @cold = call_slow_path(create_variable);
 
@@ -4079,10 +4084,12 @@ inline fn copy_call_arguments(
     argument_operand_indices: Sequence<u8>,
     actual_argument_count: u32
 ) {
-    let mut argument_index: u32 = 0;
-    while argument_index < actual_argument_count {
-        argument_slots[argument_index] = values[u32(argument_operand_indices[argument_index])];
-        argument_index = argument_index + 1;
+    if actual_argument_count != 0 {
+        let mut argument_index: u32 = 0;
+        do {
+            argument_slots[argument_index] = values[u32(argument_operand_indices[argument_index])];
+            argument_index = argument_index + 1;
+        } while argument_index < actual_argument_count;
     }
 }
 
@@ -4483,7 +4490,6 @@ handler ObjectPropertyIteratorNext(
 handler IteratorClose(
     iterator_object: Operand,
     iterator_next: Operand,
-    iterator_done: Operand,
     completion_type: Completion::Type,
     completion_value: Operand,
     cache: PropertyLookupCacheIndex

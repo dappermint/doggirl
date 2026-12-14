@@ -56,7 +56,6 @@ use crate::html::key_input::{
     InputEventsTargetKind, InputEventsTargetMovement, InputType, KeyInputState, KeyScroll, KeyboardActivationStep,
     SelectedContentsCopy, TargetRange,
 };
-use crate::html::media_data::MediaBufferedAhead;
 use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
 
@@ -282,8 +281,6 @@ pub struct SlotHooks {
 /// Append the slot to its relevant agent's signal slots, and queue a mutation observer microtask.
 /// https://dom.spec.whatwg.org/#signal-a-slot-change
 pub const SLOT_CHANGE_SIGNAL: u8 = 1 << 0;
-/// Publish the slot's assigned nodes to the style engine.
-pub const SLOT_CHANGE_RECORD_ASSIGNED_NODES: u8 = 1 << 1;
 /// Invalidate the layout tree and the style that the slot's assignment changes.
 pub const SLOT_CHANGE_INVALIDATE: u8 = 1 << 2;
 
@@ -688,8 +685,6 @@ pub struct ElementStepHooks {
     pub set_referrer_policy_from_meta_content: unsafe extern "C" fn(document: RawNodeRef, content: usize),
     /// See [`run_shared_declarative_refresh_steps`].
     pub run_shared_declarative_refresh_steps: unsafe extern "C" fn(meta_element: RawNodeRef, input: usize),
-    /// See [`set_pragma_set_default_language`].
-    pub set_pragma_set_default_language: unsafe extern "C" fn(document: RawNodeRef, candidate: usize),
     /// See [`enforce_meta_content_security_policy`].
     pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
     /// See [`first_base_elements_changed`].
@@ -742,8 +737,6 @@ pub struct ElementStepHooks {
     pub create_slider_shadow_tree: unsafe extern "C" fn(host: RawNodeRef) -> RawNodeRef,
     /// See [`set_slider_fill_width`].
     pub set_slider_fill_width: unsafe extern "C" fn(fill: RawNodeRef, has_width: bool, percentage: f64),
-    /// See [`meter_value_state_changed`].
-    pub meter_value_state_changed: unsafe extern "C" fn(meter: RawNodeRef),
     /// See [`invalidate_style_after_validity_change`].
     pub invalidate_style_after_validity_change: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`is_fully_active`].
@@ -832,8 +825,6 @@ pub struct ElementStepHooks {
     pub fire_cancel_event: unsafe extern "C" fn(dialog: RawNodeRef, cancelable: bool) -> bool,
     /// See [`update_layout_for_caret_navigation`].
     pub update_layout_for_caret_navigation: unsafe extern "C" fn(node: RawNodeRef),
-    /// See [`node_for_style_node`].
-    pub node_for_style_node: unsafe extern "C" fn(document: RawNodeRef, style_node: u32) -> RawNullableNodeRef,
     /// See [`resolved_value`].
     pub resolved_value: unsafe extern "C" fn(element: RawNodeRef, property: u16) -> *const c_void,
     /// See [`inline_style_declarations`].
@@ -843,15 +834,13 @@ pub struct ElementStepHooks {
     /// See [`focus_step`].
     pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
     /// See [`focus_action`].
-    pub focus_action: unsafe extern "C" fn(node: RawNodeRef, action: FocusAction, other: RawNullableNodeRef, value: u8),
-    /// See [`record_focus_within_state`].
-    pub record_focus_within_state: unsafe extern "C" fn(elements: *const RawNodeRef, count: usize, matches: bool),
+    pub focus_action: unsafe extern "C" fn(node: RawNodeRef, action: FocusAction, value: u8),
     /// See [`fullscreen_step`].
     pub fullscreen_step: unsafe extern "C" fn(node: RawNodeRef, step: FullscreenStep, flag: bool) -> bool,
     /// See [`fullscreen_node`].
     pub fullscreen_node: unsafe extern "C" fn(node: RawNodeRef, which: FullscreenNode) -> RawNullableNodeRef,
     /// See [`dialog_step`].
-    pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep, flag: bool),
+    pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep),
     /// See [`top_layer_step`].
     pub top_layer_step: unsafe extern "C" fn(node: RawNodeRef, step: TopLayerStep) -> bool,
     /// See [`details_step`].
@@ -868,11 +857,10 @@ pub struct ElementStepHooks {
     ) -> u64,
     /// See [`remove_task`].
     pub remove_task: unsafe extern "C" fn(task_id: u64),
-    /// See [`option_step`].
-    pub option_step: unsafe extern "C" fn(option: RawNodeRef, step: OptionStep),
+    /// See [`option_selectedness_changed`].
+    pub option_selectedness_changed: unsafe extern "C" fn(option: RawNodeRef),
     /// See [`select_step`].
-    pub select_step:
-        unsafe extern "C" fn(select: RawNodeRef, step: SelectStep, other: RawNullableNodeRef, flag: bool) -> bool,
+    pub select_step: unsafe extern "C" fn(select: RawNodeRef, step: SelectStep, other: RawNullableNodeRef) -> bool,
     /// See [`request_select_dropdown`].
     pub request_select_dropdown:
         unsafe extern "C" fn(select: RawNodeRef, items: ak::Span<'_, SelectPickerItem>) -> bool,
@@ -891,12 +879,11 @@ pub struct ElementStepHooks {
     pub source_step: unsafe extern "C" fn(element: RawNodeRef, step: SourceStep, source: RawNodeRef) -> bool,
     /// See [`media_step`].
     pub media_step: unsafe extern "C" fn(element: RawNodeRef, step: MediaStep, argument: f64) -> bool,
-    /// See [`media_position`].
-    pub media_position: unsafe extern "C" fn(element: RawNodeRef, position: MediaPosition) -> f64,
     /// See [`queue_media_element_task`].
     pub queue_media_element_task: unsafe extern "C" fn(element: RawNodeRef, task: MediaTask, argument: u64),
-    /// See [`media_buffered_ahead`].
-    pub media_buffered_ahead: unsafe extern "C" fn(element: RawNodeRef) -> MediaBufferedAhead,
+    // See media_playback_manager_error().
+    pub media_playback_manager_error:
+        unsafe extern "C" fn(element: RawNodeRef, message: usize, has_generation: bool, generation: u64),
     /// See [`set_media_error`].
     pub set_media_error: unsafe extern "C" fn(element: RawNodeRef, code: u8, message: usize),
     /// See [`image_step`].
@@ -936,6 +923,8 @@ pub struct ElementStepHooks {
     pub drop_image_client_set: unsafe extern "C" fn(resources: NonNull<c_void>, id: u64),
     /// See [`link_step`].
     pub link_step: unsafe extern "C" fn(link: RawNodeRef, step: LinkStep, argument: usize) -> bool,
+    /// See [`issue_speculative_fetch`].
+    pub issue_speculative_fetch: unsafe extern "C" fn(document: RawNodeRef, fetch: &SpeculativeFetch<'_>),
     /// See [`rendered_text_box`].
     pub rendered_text_box:
         unsafe extern "C" fn(read: *const c_void, node: RawNodeRef, rendered_box: &mut RenderedTextBox),
@@ -1471,8 +1460,6 @@ pub enum TextControlStep {
     /// select event at the target where the flag says so, ends typing coalescence in the editing history, schedules a
     /// selectionchange event, and repaints the target.
     SelectionWasChanged,
-    /// Restyles the target, whose directionality may have changed with its relevant value.
-    InvalidateStyleAfterDirectionalityChange,
     /// Focuses the target without scrolling it into view.
     FocusWithoutScrolling,
     /// Tells the page that the user interacted with the target, a field with the "webauthn" autofill token, which
@@ -1552,8 +1539,6 @@ pub enum FormStep {
     IsSandboxedForms,
     /// Answers whether the target, a default button, has activation behavior.
     HasActivationBehavior,
-    /// Restyles the target, whose :default state was the flag, as it may have changed.
-    InvalidateStyleAfterDefaultStateChange,
     /// Answers the checkedness of the target, an input element.
     Checkedness,
     /// Answers whether the directionality of the target, an element, is 'ltr'.
@@ -1838,10 +1823,6 @@ pub(crate) fn fire_command_event(
 pub enum PopoverStep {
     /// Sets the implicit anchor element of the element to the node, or to null.
     SetImplicitAnchorElement,
-    /// Tells the style engine that the popover visibility state of the element is now showing.
-    VisibilityStateChangedToShowing,
-    /// Tells the style engine that the popover visibility state of the element is now hidden.
-    VisibilityStateChangedToHidden,
 }
 
 /// Runs `step` for `element`, with `node`, and answers what the step answers, or none.
@@ -1940,20 +1921,6 @@ pub(crate) fn fire_cancel_event(main_thread: &mut MainThread<'_>, dialog: NodeRe
 pub(crate) fn update_layout_for_caret_navigation(main_thread: &mut MainThread<'_>, node: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live node.
     unsafe { (hooks(main_thread).element_steps.update_layout_for_caret_navigation)(node) }
-}
-
-/// The node of `document` that the style engine identifies as `style_node`, if any: the node a row of the document's
-/// layout stands for.
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn node_for_style_node(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    style_node: u32,
-) -> Option<NodeRef> {
-    // SAFETY: The callback is called on the main thread with a live document.
-    unsafe { (hooks(main_thread).element_steps.node_for_style_node)(document, style_node) }.into()
 }
 
 /// The resolved value of the property numbered `property` of `element`, which C++ resolves as getComputedStyle() would,
@@ -2132,11 +2099,6 @@ pub enum FocusAction {
     /// Asks the process that holds the container of the node navigable of the node, a document, to carry on sequential
     /// focus navigation from that container. The value is 1 to move forward, and 0 to move backward.
     RequestSequentialFocusNavigationInRemoteParent,
-    /// Has the style engine hear that the node, an element, matches :focus where the value has bit 0 set, and not
-    /// otherwise, along with the elements whose :focus its focus holds on, and :focus-visible where bit 1 is set too.
-    PublishFocusState,
-    /// Has the style engine hear that :focus and :focus-visible moved from the node, an element, to the other node.
-    InvalidateFocusPseudoClasses,
 }
 
 /// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
@@ -2150,39 +2112,21 @@ pub(crate) fn focus_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: 
     (answer, result.into())
 }
 
-/// Takes `action` for `node`, given `other` and `value`, as the action describes them.
+/// Takes `action` for `node`, given `value`, as the action describes them.
 ///
 /// Can run script, allocate and change the tree where the action fires an event, commits changes or scrolls.
 #[inline]
-pub(crate) fn focus_action(
-    main_thread: &mut MainThread<'_>,
-    node: NodeRef,
-    action: FocusAction,
-    other: Option<NodeRef>,
-    value: u8,
-) {
-    // SAFETY: The callback is called on the main thread with live nodes.
-    unsafe { (hooks(main_thread).element_steps.focus_action)(node, action, other.into(), value) };
-}
-
-/// Has the style engine hear that each of `elements` matches :focus-within where `matches` is true, and not otherwise.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn record_focus_within_state(main_thread: &mut MainThread<'_>, elements: &[NodeRef], matches: bool) {
-    if elements.is_empty() {
-        return;
-    }
-    // SAFETY: The callback is called on the main thread with live elements, which it only reads.
-    unsafe { (hooks(main_thread).element_steps.record_focus_within_state)(elements.as_ptr(), elements.len(), matches) };
+pub(crate) fn focus_action(main_thread: &mut MainThread<'_>, node: NodeRef, action: FocusAction, value: u8) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.focus_action)(node, action, value) };
 }
 
 /// A step that C++ takes for the fullscreen algorithms in Rust, see [`fullscreen_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullscreenStep {
-    /// Has the style engine respond to the fullscreen flag of the element, which changed to the flag, and, where it
-    /// was set and the element is the Picture-in-Picture element, exits Picture-in-Picture.
+    /// Responds to the fullscreen flag of the element, which changed to the flag: where it was set and the element is
+    /// the Picture-in-Picture element, exits Picture-in-Picture.
     /// https://w3c.github.io/picture-in-picture/#fullscreen
     FullscreenFlagChanged,
     /// Unsets the iframe fullscreen flag of the element, if it is an iframe element.
@@ -2255,9 +2199,6 @@ pub enum DetailsStep {
     /// Has the slot of the internal shadow tree that takes the other children show them where the flag is true, the
     /// element being open, and hide them otherwise.
     UpdateShadowTreeStyle,
-    /// Has the style engine restyle the element, whose open state changed to the flag, and the elements whose style
-    /// depends on it.
-    OpenStateChanged,
 }
 
 /// Runs `step` for `details`, a details element, with `flag`, and answers what the step answers, or none.
@@ -2320,15 +2261,12 @@ pub enum TopLayerStep {
     RenderedInTopLayerChanged,
     /// Notes that the element joined or left the top layer, for the layout tree update to plan its box again.
     MembershipChanged,
-    /// Tells the style engine that the top layer of the document changed.
-    TopLayerChanged,
     /// Answers whether the element is rendered.
     /// https://html.spec.whatwg.org/multipage/rendering.html#being-rendered
     IsRendered,
 }
 
-/// Runs `step` for `node`, an element or, for TopLayerStep::TopLayerChanged, a document, and answers what the step
-/// answers, or false.
+/// Runs `step` for `node`, an element, and answers what the step answers, or false.
 ///
 /// Runs no script, and leaves the tree as it is.
 #[inline]
@@ -2353,10 +2291,6 @@ pub enum SourceStep {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaStep {
-    /// Whether the element has a playback manager.
-    HasPlaybackManager,
-    /// Whether the playback manager of the element, which it must have, has reached the end of the media resource.
-    PlaybackManagerHasEnded,
     /// https://html.spec.whatwg.org/multipage/media.html#allowed-to-play
     IsAllowedToPlay,
     /// Whether the node document of the element lets it autoplay: its active sandboxing flag set does not have the
@@ -2366,10 +2300,6 @@ pub enum MediaStep {
     MarkMediaSessionDirty,
     /// Asks for a rendering update where the element runs video frame callbacks.
     RequestRenderingUpdateForVideoFrameCallbacks,
-    /// Pauses the playback manager of the element, where it has one.
-    PausePlaybackManager,
-    /// Starts the playback manager of the element playing, where it has one.
-    PlayPlaybackManager,
     /// Updates whether the element counts as playing audio.
     UpdateAudioPlayState,
     /// Takes or releases the screen wake lock of the element as it now needs.
@@ -2380,14 +2310,11 @@ pub enum MediaStep {
     UpdateDownloadSuspension,
     /// Updates whether the element keeps itself alive.
     UpdatePendingActivity,
-    /// Tells the playback manager of the element, where it has one, its effective media volume.
-    UpdateVolume,
-    /// Tells the playback manager of the element, where it has one, that the playback rate is the argument.
-    SetPlaybackManagerRate,
-    /// Seeks the playback manager of the element, where it has one, to the argument, and answers whether it has one.
-    SeekPlaybackManager,
-    /// As SeekPlaybackManager, with the approximate-for-speed flag set.
-    SeekPlaybackManagerApproximatelyForSpeed,
+    // Starts the timer that updates the current playback position of the element while its playback manager plays,
+    // and stops it otherwise.
+    StartOrStopPlaybackPositionUpdateTimer,
+    // Tells the media controls of the element, if any, that its seekable ranges changed.
+    SeekableRangesChanged,
     /// Invalidates the style of the element after its paused attribute changed to the argument.
     InvalidateStyleAfterPausedChange,
     /// Invalidates the style of the element after its seeking attribute changed to the argument.
@@ -2451,9 +2378,6 @@ pub enum MediaStep {
     /// Takes the pending play promises of the element, fires an event named pause at it, and rejects the promises with
     /// an "AbortError" DOMException. Runs script.
     FirePauseAndRejectPendingPlayPromisesForEndedPlayback,
-    /// Sets the timeline offset of the element to NaN.
-    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
-    ResetTimelineOffset,
     /// Sets the error attribute of the element to null.
     ClearError,
     /// Fires an event named change at the TextTrackList of the element. Runs script.
@@ -2479,14 +2403,6 @@ pub enum MediaStep {
     RecordProgressEventTime,
     /// Closes the stream of the remote media resource of the element.
     CloseRemoteStream,
-    /// Whether the playback manager of the element, which it must have, is beginning a seek.
-    PlaybackManagerIsBeginningSeek,
-    /// Sets the timeline offset of the element to the time and date that its playback manager reports for the zero
-    /// time on the media timeline.
-    /// https://html.spec.whatwg.org/multipage/media.html#timeline-offset
-    UpdateTimelineOffsetFromMediaData,
-    /// Sets the duration of the element whenever its playback manager reports a new duration.
-    FollowDurationChangesOfPlaybackManager,
     /// For a video element, sets its videoWidth and videoHeight attributes from its selected video track, where it has
     /// one.
     SetVideoDimensionsFromSelectedVideoTrack,
@@ -2494,8 +2410,6 @@ pub enum MediaStep {
     EnableAnAudioTrackIfNoneIsEnabled,
     /// Selects the first video track of the element, where none of its video tracks is selected. Runs script.
     SelectAVideoTrackIfNoneIsSelected,
-    /// Starts the playback manager of the element, which it must have.
-    StartPlaybackManager,
     /// Whether the node document of the element is fully active, and its observers have not yet been told otherwise.
     NodeDocumentIsFullyActiveForItsObservers,
     /// Whether the element delays the load event of its node document.
@@ -2503,9 +2417,6 @@ pub enum MediaStep {
     IsDelayingTheLoadEvent,
     /// Whether a MediaSource is attached to the element.
     HasAttachedMediaSource,
-    /// Whether the element has a playback manager whose playback state may still change from the media data it was
-    /// given.
-    PlaybackStateIsUnsettled,
 }
 
 /// Runs `step` for `element`, a media element, with `argument` where it takes one, and answers what the step asks, or
@@ -2516,29 +2427,6 @@ pub enum MediaStep {
 pub(crate) fn media_step(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep, argument: f64) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.media_step)(element, step, argument) }
-}
-
-/// A position on the media timeline of a media element, see [`media_position`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaPosition {
-    /// https://html.spec.whatwg.org/multipage/media.html#current-playback-position
-    CurrentPlaybackPosition,
-    /// https://html.spec.whatwg.org/multipage/media.html#earliest-possible-position
-    EarliestPossiblePosition,
-    /// The earliest possible position that the playback manager of the element, which it must have, reports.
-    PlaybackManagerEarliestPossiblePosition,
-    /// The duration that the playback manager of the element, which it must have, reports.
-    PlaybackManagerDuration,
-}
-
-/// The position `position` of `element`, a media element, in seconds.
-///
-/// Can allocate. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn media_position(main_thread: &mut MainThread<'_>, element: NodeRef, position: MediaPosition) -> f64 {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.media_position)(element, position) }
 }
 
 /// The steps of a media element task, see [`queue_media_element_task`].
@@ -2608,6 +2496,14 @@ pub enum MediaTask {
     /// implementation-defined event in the fetch that the argument names, which rust_html_media_element_task_ran()
     /// runs.
     StopDelayingTheLoadEventWhileWaitingForAnImplementationDefinedEvent,
+    // Updates the ready state of the element where it is HAVE_METADATA or more, which
+    // rust_html_media_element_task_ran() runs.
+    UpdateReadyStateIfHaveMetadata,
+    // Completes the remote fetch of the element if its media resource is now complete, and updates its ready state.
+    RemoteBufferedRangesChanged,
+    // Runs the media data processing steps list for new data of the element's attached MediaSource, and updates its
+    // ready state, which rust_html_media_element_task_ran() runs.
+    MediaSourceBufferedRangesChanged,
 }
 
 /// Queues a media element task given `element`, a media element, to run the steps of `task`, with `argument` for steps
@@ -2626,14 +2522,25 @@ pub(crate) fn queue_media_element_task(
     unsafe { (hooks(main_thread).element_steps.queue_media_element_task)(element, task, argument) }
 }
 
-/// What the playback manager of `element`, a media element that has one, has buffered at and after the current
-/// playback position.
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
+// Queues the steps for a failure of the playback manager of `element`, a media element, with `message`, a borrowed
+// string, for the MediaError. `generation` is that of the playback manager the element had as it failed, if any.
+// Allocates. Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn media_buffered_ahead(main_thread: &mut MainThread<'_>, element: NodeRef) -> MediaBufferedAhead {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.media_buffered_ahead)(element) }
+pub(crate) fn media_playback_manager_error(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    message: usize,
+    generation: Option<u64>,
+) {
+    // SAFETY: The callback is called on the main thread with a live element, and the caller keeps the string alive.
+    unsafe {
+        (hooks(main_thread).element_steps.media_playback_manager_error)(
+            element,
+            message,
+            generation.is_some(),
+            generation.unwrap_or(0),
+        );
+    }
 }
 
 /// Sets the error attribute of `element`, a media element, to the result of creating a MediaError with `code` and
@@ -2666,48 +2573,30 @@ pub(crate) fn source_step(
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogStep {
-    /// Has the style engine restyle the element, whose is modal flag changed to the flag, and the elements whose style
-    /// depends on it.
-    ModalStateChanged,
-    /// Has the style engine restyle the element, whose open attribute was set where the flag is true, and removed
-    /// otherwise, and the elements whose style depends on it.
-    OpenStateChanged,
     /// Updates the inertness that a modal dialog blocking the element's node document gives, as the element's is modal
-    /// flag changed to the flag, once the top layer of the document is up to date with it.
+    /// flag changed, once the top layer of the document is up to date with it.
     BlockingChanged,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }
 
-/// Runs `step` for `dialog`, a dialog element, with `flag`.
+/// Runs `step` for `dialog`, a dialog element.
 ///
 /// Can allocate. Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, step: DialogStep, flag: bool) {
+pub(crate) fn dialog_step(main_thread: &mut MainThread<'_>, dialog: NodeRef, step: DialogStep) {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.dialog_step)(dialog, step, flag) }
+    unsafe { (hooks(main_thread).element_steps.dialog_step)(dialog, step) }
 }
 
-/// A step that C++ takes for an option element, whose selectedness the style engine and the accessibility tree report,
-/// and whose label the rendering of its select element shows, see [`option_step`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionStep {
-    /// Tells the style engine, the selectedOptions collections, and the accessibility tree that the selectedness of
-    /// the option is now false.
-    SelectednessChangedToFalse,
-    /// Tells the style engine, the selectedOptions collections, and the accessibility tree that the selectedness of
-    /// the option is now true.
-    SelectednessChangedToTrue,
-}
-
-/// Runs `step` for `option`, an option element.
+/// Tells the selectedOptions collections and the accessibility tree that the selectedness of `option`, an option
+/// element, changed.
 ///
 /// Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn option_step(main_thread: &mut MainThread<'_>, option: NodeRef, step: OptionStep) {
+pub(crate) fn option_selectedness_changed(main_thread: &mut MainThread<'_>, option: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.option_step)(option, step) }
+    unsafe { (hooks(main_thread).element_steps.option_selectedness_changed)(option) }
 }
 
 /// A step that C++ takes for a select element, whose rendering Rust keeps, see [`select_step`].
@@ -2727,8 +2616,6 @@ pub enum SelectStep {
     /// Has the other node, the list box of the element, hand each mousedown event at it to
     /// rust_html_select_list_box_mousedown().
     ListenForListBoxMousedown,
-    /// Tells the style engine whether the drop-down box of the element is open now, which the flag says.
-    OpenStateChanged,
     /// Scrolls the other node, an option of the element, into view, to the nearest edges, instantly.
     ScrollOptionIntoView,
     /// Forgets the keys typed into the type-ahead search of the element.
@@ -2751,10 +2638,13 @@ pub enum SelectStep {
     /// Answers whether the element meets the rendering requirements of a focusable area, which treats an element
     /// outside a display: none subtree as being rendered, without forcing layout.
     MeetsFocusableAreaRenderingRequirements,
+    /// Has the box of the element built again, as it switched between rendering as a drop-down box and as a list box,
+    /// which its construction facts record.
+    RebuildBox,
 }
 
-/// Runs `step` for `select`, a select element, or an input element for the steps that say so, with `other` and `flag`
-/// as `step` says.
+/// Runs `step` for `select`, a select element, or an input element for the steps that say so, with `other` as `step`
+/// says.
 ///
 /// Can run script, allocate and change the tree, where `step` fires events.
 #[inline]
@@ -2763,10 +2653,9 @@ pub(crate) fn select_step(
     select: NodeRef,
     step: SelectStep,
     other: Option<NodeRef>,
-    flag: bool,
 ) -> bool {
     // SAFETY: The callback is called on the main thread with live nodes.
-    unsafe { (hooks(main_thread).element_steps.select_step)(select, step, other.into(), flag) }
+    unsafe { (hooks(main_thread).element_steps.select_step)(select, step, other.into()) }
 }
 
 /// What an item of the drop-down box of a select element is, see [`SelectPickerItem`].
@@ -2989,6 +2878,26 @@ pub(crate) fn link_step(main_thread: &mut MainThread<'_>, link: NodeRef, step: L
     // SAFETY: The callback is called on the main thread with a live element, and the caller keeps a string it names
     //         alive.
     unsafe { (hooks(main_thread).element_steps.link_step)(link, step, argument) }
+}
+
+/// The speculative fetch of the element that `entry` describes, whose URL is `url`.
+/// https://html.spec.whatwg.org/multipage/parsing.html#speculative-fetch
+pub struct SpeculativeFetch<'a> {
+    pub url: &'a liburl_rust::Url,
+    pub entry: &'a libweb_html_tokenizer::preload_scanner::PreloadScannerEntry<'a>,
+}
+
+/// Issues `fetch` for `document`, see the bindings crate's html::speculative_html_parser.
+///
+/// Can allocate and start fetches. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn issue_speculative_fetch(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    fetch: &SpeculativeFetch<'_>,
+) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.issue_speculative_fetch)(document, fetch) }
 }
 
 /// A step that C++ takes for "update the image data" of an img element and the algorithms around it, see
@@ -3566,14 +3475,6 @@ pub(crate) fn set_slider_fill_width(main_thread: &mut MainThread<'_>, fill: Node
     }
 }
 
-/// Has the style of `meter`, a meter element, follow the region of its gauge its actual value is in.
-///
-/// Runs no script, and leaves the tree as it is.
-pub(crate) fn meter_value_state_changed(main_thread: &mut MainThread<'_>, meter: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.meter_value_state_changed)(meter) }
-}
-
 /// The serialization of the result of parsing `url` with the fallback base URL of `document` and its character
 /// encoding, or none where parsing returns failure.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
@@ -3731,21 +3632,6 @@ pub(crate) fn run_shared_declarative_refresh_steps(
     unsafe {
         (hooks(main_thread).element_steps.run_shared_declarative_refresh_steps)(meta_element, input.raw_identity());
     }
-}
-
-/// Sets the pragma-set default language of `document` to `candidate`, which changes the language of the elements
-/// that take it.
-/// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn set_pragma_set_default_language(
-    main_thread: &mut MainThread<'_>,
-    document: NodeRef,
-    candidate: &ak::Utf16String,
-) {
-    // SAFETY: The callback is called on the main thread with a live document and a live string.
-    unsafe { (hooks(main_thread).element_steps.set_pragma_set_default_language)(document, candidate.raw_identity()) }
 }
 
 /// Steps 3 to 5 of the Content security policy state of a meta element, whose content attribute's value is `input`,
@@ -4968,13 +4854,6 @@ pub(crate) fn accessible_name_elements(
     }
 }
 
-/// The dir attribute states of an element, which C++ keeps, see [`DirectionalityStep::DirAttributeState`].
-/// https://html.spec.whatwg.org/multipage/dom.html#the-dir-attribute
-pub const DIR_STATE_UNDEFINED: u8 = 0;
-pub const DIR_STATE_LTR: u8 = 1;
-pub const DIR_STATE_RTL: u8 = 2;
-pub const DIR_STATE_AUTO: u8 = 3;
-
 /// A directionality, numbered as C++'s DOM::Element::Directionality numbers them, or null.
 /// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
 pub const DIRECTIONALITY_LTR: u8 = 0;
@@ -4985,8 +4864,6 @@ pub const DIRECTIONALITY_NULL: u8 = 2;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectionalityStep {
-    /// The state of the dir attribute of the element, a DIR_STATE_*.
-    DirAttributeState,
     /// The auto directionality of the element, an auto-directionality form-associated element, which its value gives,
     /// a DIRECTIONALITY_*.
     /// https://html.spec.whatwg.org/multipage/dom.html#auto-directionality

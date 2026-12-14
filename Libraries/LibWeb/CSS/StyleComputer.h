@@ -27,10 +27,9 @@
 #include <LibWeb/CSS/RustDeclarationBlock.h>
 #include <LibWeb/CSS/RustMediaList.h>
 #include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/SelectorMatching.h>
-#include <LibWeb/CSS/SharedCompiledStyleSheet.h>
 #include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
@@ -68,7 +67,6 @@ public:
     // it sits in. Rust owns the rule data and per-document identities; this side resolves only
     // the source's document/loading state.
     // DevTools resolves native identities to CSSOM wrappers only when requested.
-    void register_style_engine_sheet_source(StyleSheetState const&);
     [[nodiscard]] Optional<StyleEngineRuleTarget> style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const;
 
     // Computes, for script reading the keyframes of a CSS animation, what the declarations `properties` of
@@ -226,90 +224,19 @@ public:
     [[nodiscard]] StyleEngine& style_engine() { return m_style_engine; }
     [[nodiscard]] StyleEngine const& style_engine() const { return m_style_engine; }
 
-    // The user-agent and user sheets attached to this document's StyleEngine. User-agent sheets are
-    // shared between documents, so a per-document identity cannot live on the sheet itself.
-    struct NonAuthorStyleSheet {
-        RefPtr<StyleSheetState> sheet;
-        SheetID sheet_id;
-    };
-    [[nodiscard]] Vector<NonAuthorStyleSheet>& non_author_style_sheets() { return m_non_author_style_sheets; }
-    // What decides which user-agent and user sheets a document holds, and the namespace its HTML elements are in.
-    struct NonAuthorStyleSheetsKey {
-        bool in_quirks_mode { false };
-        bool needs_mathml_and_svg_user_agent_style_sheets { false };
-        bool is_html_document { false };
-        StyleSheetState const* user_style_sheet { nullptr };
-        u64 injected_user_style_sheets_version { 0 };
-        bool operator==(NonAuthorStyleSheetsKey const&) const = default;
-    };
-    // The key the recorded sheets were collected under, if any were.
-    [[nodiscard]] Optional<NonAuthorStyleSheetsKey>& non_author_style_sheets_key() { return m_non_author_style_sheets_key; }
-
     [[nodiscard]] StyleEngineRuleID style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const&) const;
-    [[nodiscard]] SheetID style_engine_sheet_id_for(StyleSheetState const&) const;
-    void set_style_engine_sheet_id_for(StyleSheetState&, SheetID);
 
-    [[nodiscard]] HashMap<SharedCompiledStyleSheetKey, RefPtr<SharedCompiledStyleSheet>>& shared_compiled_style_sheets() { return m_shared_compiled_style_sheets; }
-    [[nodiscard]] Vector<SharedCompiledStyleSheetKey>& detached_shared_compiled_style_sheets() { return m_detached_shared_compiled_style_sheets; }
-    // How many shared compiled sheets a document keeps after no tree scope holds them.
-    static constexpr size_t max_detached_shared_compiled_style_sheets = 8;
-
-    // The reverse of a node's style node identity. StyleEngine plans in identities; turning a
-    // plan back into nodes needs this, and it is maintained at exactly the two points the
-    // identity itself is.
-    void register_style_node(StyleNodeID style_node_id, DOM::Node&);
-    void ensure_style_node_slot(StyleNodeID);
-    void unregister_style_node(StyleNodeID style_node_id);
-    void unregister_element_style_nodes(ReadonlySpan<StyleNodeID> style_node_ids);
-    void unregister_text_style_nodes(ReadonlySpan<StyleNodeID> style_node_ids);
-    [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const;
-    // Every element holding a style node, in the order of the nodes.
-    template<typename Callback>
-    void for_each_element_with_style_node(Callback callback) const
-    {
-        for (auto const& node : m_element_style_nodes) {
-            if (auto* element = as_if<DOM::Element>(node.ptr()))
-                callback(*element);
-        }
-    }
-    [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const;
-    // The node a style node id the render clock's lanes report names, or none where the id left its node since the
-    // rendering update the lanes follow took them in last: the id may name another node by now, which the lanes, on a
-    // fork of the render state from before, never saw.
-    [[nodiscard]] GC::Ptr<DOM::Node> node_for_lane_style_node(StyleNodeID style_node_id) const;
-    [[nodiscard]] GC::Ptr<DOM::Element> element_for_lane_style_node(StyleNodeID style_node_id) const;
-    // Forgets the style node ids that left their nodes, once a rendering update took in what the lanes reported.
-    void forget_style_nodes_retired_beside_lanes() { m_style_nodes_retired_beside_lanes.clear(); }
+    // The node a style node identity names, which the document's style engine host keeps.
+    [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_style_node(m_style_engine.host(), style_node_id.value()); }
+    [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const { return as_if<DOM::Element>(node_for_style_node(style_node_id).ptr()); }
+    [[nodiscard]] GC::Ptr<DOM::Node> node_for_lane_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_lane_style_node(m_style_engine.host(), style_node_id.value()); }
     void prepare_elements_for_style_computation();
 
-    // Style scopes are numbered per document, with zero naming the document's own scope. A scope is
-    // never reused, so a sheet detached with an identity that has been retired detaches nothing
-    // rather than something else.
-    [[nodiscard]] TreeScopeID allocate_tree_scope(DOM::ShadowRoot&);
-    // The shadow root a scope numbers, while it lives and still belongs to this document.
-    [[nodiscard]] DOM::ShadowRoot* shadow_root_for_tree_scope(TreeScopeID) const;
-    // Each shadow root a scope numbers, while it lives and still belongs to this document, in the order of the scopes.
-    template<typename Callback>
-    void for_each_shadow_root(Callback&& callback) const
-    {
-        // NB: A scope numbered during the walk is not visited, and the table may be pruned during it, so the walk goes
-        //     by scope and not by index.
-        if (m_numbered_tree_scopes.is_empty())
-            return;
-        auto const last_tree_scope = m_numbered_tree_scopes.last().tree_scope;
-        for (auto index = 0uz; index < m_numbered_tree_scopes.size();) {
-            auto const tree_scope = m_numbered_tree_scopes[index].tree_scope;
-            if (tree_scope.value() > last_tree_scope.value())
-                break;
-            if (auto* shadow_root = shadow_root_for_tree_scope(tree_scope))
-                callback(*shadow_root);
-            index = index_of_first_numbered_tree_scope_after(tree_scope, index);
-        }
-    }
+    // Each shadow root a tree scope numbers, while it lives and still belongs to this document, in the order of the
+    // scopes. A scope numbered during the walk is not visited.
+    void for_each_shadow_root(Function<void(DOM::ShadowRoot&)> const&) const;
 
 private:
-    [[nodiscard]] size_t index_of_first_numbered_tree_scope_after(TreeScopeID, size_t index_of_tree_scope) const;
-
     GC::Ref<DOM::Document> m_document;
 
     // The time of the style change event of a style update outside a rendering update, which all its transitions share.
@@ -347,28 +274,6 @@ private:
     u64 m_subtree_style_generation { 0 };
     u64 m_installation_subtree_style_generation { 0 };
     mutable HashMap<u64, NonnullRefPtr<CustomPropertyData const>> m_custom_property_environments_noted_during_installation;
-    // Indexed by each kind's dense index; see style_node_is_text(). The element-kind table also
-    // holds shadow roots: a root gets no style, but it has a StyleNodeID of its own.
-    Vector<GC::Ptr<DOM::Node>> m_element_style_nodes;
-    Vector<GC::Ptr<DOM::Text>> m_text_style_nodes;
-    HashTable<StyleNodeID> m_style_nodes_retired_beside_lanes;
-    // The root each scope numbers, in the order of the scopes, which only grow. The entries of roots that died or moved
-    // to another document are dropped as more scopes are numbered, so that the table stays about as big as the set of
-    // numbered roots alive in it.
-    struct NumberedTreeScope {
-        TreeScopeID tree_scope;
-        GC::Weak<DOM::ShadowRoot> shadow_root;
-    };
-    Vector<NumberedTreeScope> m_numbered_tree_scopes;
-    TreeScopeID m_last_tree_scope;
-    size_t m_tree_scopes_after_last_prune { 0 };
-    Vector<NonAuthorStyleSheet> m_non_author_style_sheets;
-    Optional<NonAuthorStyleSheetsKey> m_non_author_style_sheets_key;
-    HashMap<RefPtr<StyleSheetState const>, SheetID> m_constructed_sheet_ids;
-    HashMap<SharedCompiledStyleSheetKey, RefPtr<SharedCompiledStyleSheet>> m_shared_compiled_style_sheets;
-    // The shared compiled sheets that no tree scope holds any longer, least recently detached first.
-    Vector<SharedCompiledStyleSheetKey> m_detached_shared_compiled_style_sheets;
-    HashMap<u64, WeakPtr<StyleSheetState const>> m_style_engine_sheet_sources;
 };
 
 }

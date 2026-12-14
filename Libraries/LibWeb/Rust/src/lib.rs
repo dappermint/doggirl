@@ -30,6 +30,7 @@ mod gfx_test_stubs;
 pub(crate) mod heap_size;
 #[cfg(not(test))]
 pub mod incremental_document_parser;
+pub(crate) mod main_thread_cell;
 #[cfg(test)]
 mod url_test_stubs;
 pub(crate) use libcompositing_rust::fast_hash;
@@ -64,7 +65,9 @@ pub use css::parser::value_parser::{
 };
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
-pub use css::style_sheet::NativeStyleSheetFlag;
+pub use css::style::scope_sheets;
+pub use css::style::sheet_input;
+pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 pub use layout::paint_timing;
 
 /// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties, each with
@@ -76,6 +79,7 @@ pub use css::canvas_values;
 pub use css::image_resource_key;
 pub use css::serialize::TextSink;
 pub use css::typed_om;
+pub use html::media::media_element_playback_manager;
 pub use painting::svg_filter::build_canvas_filter;
 pub use svg::animation as svg_animation;
 pub use svg::{

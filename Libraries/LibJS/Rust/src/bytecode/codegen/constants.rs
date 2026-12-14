@@ -105,7 +105,7 @@ impl IndexTable {
 }
 
 #[derive(Default)]
-pub(super) struct ConstantTable {
+pub struct ConstantTable {
     pub(super) values: Vec<ConstantValue>,
     true_constant: Option<u32>,
     false_constant: Option<u32>,
@@ -158,7 +158,7 @@ impl ConstantTable {
 
     /// Deduplicates by bit pattern, which tells -0 from 0, and takes every other number for itself.
     #[inline(always)]
-    pub(super) fn add_number(&mut self, value: f64) -> Operand {
+    pub fn add_number(&mut self, value: f64) -> Operand {
         let key = value.to_bits();
         match self.numbers.find(key, |_| true) {
             Ok(index) => Operand::constant(index),
@@ -171,7 +171,7 @@ impl ConstantTable {
     }
 
     #[inline(always)]
-    pub(super) fn add_boolean(&mut self, value: bool) -> Operand {
+    pub fn add_boolean(&mut self, value: bool) -> Operand {
         let slot = if value {
             &mut self.true_constant
         } else {
@@ -240,7 +240,7 @@ impl ConstantTable {
         }
     }
 
-    pub(super) fn add_string(&mut self, value: Utf16String) -> Operand {
+    pub fn add_string(&mut self, value: Utf16String) -> Operand {
         let text = Utf16View::of_string(&value);
         let key = hash_of_units(text);
         let values = &self.values;
@@ -262,7 +262,7 @@ impl ConstantTable {
         }
     }
 
-    pub(super) fn add_bigint(&mut self, value: String) -> Operand {
+    pub fn add_bigint(&mut self, value: String) -> Operand {
         Operand::constant(self.append(ConstantValue::BigInt(Box::new(value.into_boxed_str()))))
     }
 
@@ -274,12 +274,51 @@ impl ConstantTable {
         Operand::constant(self.append(ConstantValue::AbstractOperation(operation)))
     }
 
+    /// Only specialize a number if storing it as an Int32 preserves its exact value, including the sign of zero.
     #[inline(always)]
-    pub(super) fn get(&self, operand: Operand) -> Option<&ConstantValue> {
+    pub(crate) fn get_int32(&self, operand: Operand) -> Option<i32> {
+        let ConstantValue::Number(number) = *self.get(operand)? else {
+            return None;
+        };
+        let integer = number as i32;
+        (f64::from(integer).to_bits() == number.to_bits()).then_some(integer)
+    }
+
+    pub(super) fn is_positive_zero(&self, operand: Operand) -> bool {
+        matches!(self.get(operand), Some(ConstantValue::Number(n)) if *n == 0.0 && n.is_sign_positive())
+    }
+
+    #[inline(always)]
+    pub fn get(&self, operand: Operand) -> Option<&ConstantValue> {
         if operand.is_constant() {
             self.values.get(operand.index() as usize)
         } else {
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int32_specialization_preserves_the_number() {
+        let mut constants = ConstantTable::default();
+        for integer in [i32::MIN, 0, i32::MAX] {
+            let operand = constants.add_number(f64::from(integer));
+            assert_eq!(constants.get_int32(operand), Some(integer));
+        }
+        for number in [
+            -0.0,
+            0.5,
+            f64::from(i32::MIN) - 1.0,
+            f64::from(i32::MAX) + 1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let operand = constants.add_number(number);
+            assert_eq!(constants.get_int32(operand), None);
         }
     }
 }

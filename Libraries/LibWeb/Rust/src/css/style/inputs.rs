@@ -30,12 +30,14 @@ pub enum ReplacedContentInput {
     TextArea { cols: u32, rows: u32 },
     /// An `<input>`'s preferred character count and whether its type makes it a text entry widget.
     /// Number inputs with a range-derived or explicit count reserve space for their stepper too. A file input with
-    /// at most one selected file elides the text that doesn't fit in the middle of its line.
+    /// at most one selected file elides the text that doesn't fit in the middle of its line. A date and time input is
+    /// as wide as its fields.
     Input {
         size: u32,
         is_text_entry: bool,
         include_number_stepper: bool,
         applies_middle_ellipsis: bool,
+        is_sized_by_its_fields: bool,
     },
     /// An `<input>` in the Range state, a slider.
     RangeInput,
@@ -79,6 +81,7 @@ impl ReplacedContentInput {
                 is_text_entry: kind == Kind::TextEntryInput as u8,
                 include_number_stepper: values[1] != 0,
                 applies_middle_ellipsis: values[2] != 0,
+                is_sized_by_its_fields: values[3] != 0,
             },
             kind if kind == Kind::RangeInput as u8 => Self::RangeInput,
             kind if kind == Kind::Canvas as u8 => Self::Canvas {
@@ -429,7 +432,11 @@ impl RetainedState {
             }
         }
         match self.atoms.raw_identities_of(name_atoms) {
-            Some(raws) => resolved.names.extend(raws),
+            Some(raws) => {
+                resolved.names.extend(raws);
+                resolved.names.sort_unstable();
+                resolved.names.dedup();
+            }
             None => resolved.reached_by_any_arrival = true,
         }
         self.relational_arrival_keys = Arc::new(resolved);
@@ -1116,12 +1123,6 @@ impl RetainedState {
 
     pub fn unlink_style_node_from_dom_order(&mut self, node: StyleNodeID, parent: Option<StyleNodeID>) {
         self.tree.unlink_from_dom_order(node, parent);
-    }
-
-    pub fn unlink_style_nodes_from_dom_order(&mut self, nodes: &[StyleNodeID], parent: Option<StyleNodeID>) {
-        for &node in nodes {
-            self.tree.unlink_from_dom_order(node, parent);
-        }
     }
 
     /// Mark an identity that stands in the tree only to be named by relations. The document is one:
@@ -2144,18 +2145,6 @@ impl StyleEngine {
     pub fn consume_element_style_input(&mut self, node: StyleNodeID) {
         if self.host.deferred_element_style_inputs.remove(&node).is_some() {
             self.host.deferred_element_style_inputs_moved = true;
-        }
-    }
-
-    /// Drop any deferred style inputs owed by a batch of departing elements.
-    pub fn consume_element_style_inputs(&mut self, nodes: &[StyleNodeID]) {
-        if self.host.deferred_element_style_inputs.is_empty() {
-            return;
-        }
-        for &node in nodes {
-            if self.host.deferred_element_style_inputs.remove(&node).is_some() {
-                self.host.deferred_element_style_inputs_moved = true;
-            }
         }
     }
 

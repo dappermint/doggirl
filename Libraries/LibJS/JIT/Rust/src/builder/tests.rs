@@ -1470,7 +1470,17 @@ pub(crate) mod property_access {
             snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot { bits: keyed_bits }]);
         snapshot.executables[0].exit_sites = snapshot.add(&exit_sites);
         snapshot.runtime.layout.typed_array_kind_uint16 = 3;
+        snapshot.runtime.layout.typed_array_kind_float32 = 10;
+        snapshot.runtime.layout.typed_array_kind_float64 = 11;
         dump(&optimized_graph(&snapshot), &test_layout())
+    }
+
+    #[test]
+    fn unprofiled_indexed_loads_cover_sparse_typed_array_kind_ids() {
+        let text = dump_element_loads(0, vec![(0, ExitKind::NoFeedback)]);
+        for element in ["Float32", "Float64"] {
+            assert!(text.contains(&format!("LoadElementAt TypedArray({element})")), "{text}");
+        }
     }
 
     #[test]
@@ -1511,11 +1521,19 @@ pub(crate) mod property_access {
         let text = dump_element_loads(1 | (1 << 5) | (1 << 6), Vec::new());
         assert!(text.contains("LoadElementAt Holey"), "{text}");
         assert!(text.contains("CheckNotHole"), "{text}");
-        // Out of bounds accesses, other keys, several kinds and failed
+        // Sites that have seen missing elements handle them directly and exit for
+        // unexpected receivers until an exit shows the slow path is needed.
+        for kind in [1 << 5, 1 << 6] {
+            let text = dump_element_loads(1 | kind | (1 << 8), Vec::new());
+            assert!(text.contains("BranchPlainArrayPrototypeChain"), "{text}");
+            assert!(text.contains("Exit SlowPath"), "{text}");
+            assert!(!text.contains("CallSlowPath GetByValue"), "{text}");
+        }
+        // Other keys, several kinds and failed
         // speculations branch on the elements kinds the feedback saw, and
         // take the slow path for anything else.
         for (bits, exit_sites) in [
-            (1 | (1 << 5) | (1 << 8), Vec::new()),
+            (1 | (1 << 5) | (1 << 8), vec![(0, ExitKind::SlowPath)]),
             (1 | 2 | (1 << 5), Vec::new()),
             (1 | (1 << 5) | (1 << 9), Vec::new()),
             (
@@ -1646,22 +1664,28 @@ pub(crate) mod property_access {
         layout.typed_array_kind_uint8_clamped = 1;
         layout.typed_array_kind_uint16 = 2;
         layout.typed_array_kind_uint32 = 3;
-        layout.typed_array_kind_int8 = 4;
-        layout.typed_array_kind_int16 = 5;
-        layout.typed_array_kind_int32 = 6;
-        layout.typed_array_kind_float32 = 7;
-        layout.typed_array_kind_float64 = 8;
+        layout.typed_array_kind_int8 = 5;
+        layout.typed_array_kind_int16 = 6;
+        layout.typed_array_kind_int32 = 7;
+        layout.typed_array_kind_float32 = 10;
+        layout.typed_array_kind_float64 = 11;
+        snapshot.executables[0].exit_sites = snapshot.add(&[(0, ExitKind::NoFeedback)]);
+        let unprofiled = dump(&optimized_graph(&snapshot), &test_layout());
         for (kind, element) in [
             (0, TypedArrayElement::Uint8),
             (1, TypedArrayElement::Uint8Clamped),
             (2, TypedArrayElement::Uint16),
             (3, TypedArrayElement::Uint32),
-            (4, TypedArrayElement::Int8),
-            (5, TypedArrayElement::Int16),
-            (6, TypedArrayElement::Int32),
-            (7, TypedArrayElement::Float32),
-            (8, TypedArrayElement::Float64),
+            (5, TypedArrayElement::Int8),
+            (6, TypedArrayElement::Int16),
+            (7, TypedArrayElement::Int32),
+            (10, TypedArrayElement::Float32),
+            (11, TypedArrayElement::Float64),
         ] {
+            assert!(
+                unprofiled.contains(&format!("StoreElementAt TypedArray({element:?})")),
+                "{unprofiled}"
+            );
             snapshot.executables[0].feedback.keyed = snapshot.add(&[crate::snapshot::KeyedFeedbackSnapshot {
                 bits: 1 | (1 << (9 + kind)),
             }]);
@@ -1871,6 +1895,72 @@ pub(crate) mod inlining {
                 Instruction::Return { value: r(5) },
             ]
         })
+    }
+
+    #[test]
+    fn only_a_fresh_closure_can_spend_the_last_partial_inlining_budget() {
+        let fresh = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::NewFunction {
+                    dst: r(6),
+                    shared_function_data_index: 0,
+                    home_object: None,
+                },
+                call(r(5), r(6), c(0), vec![c(1)]),
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let identity = assemble(|_| vec![Instruction::Enter, Instruction::Return { value: a(0) }]);
+        let function = function(true, false);
+        let template = |shared_data, index| {
+            Some(crate::snapshot::ClosureTemplateSnapshot {
+                sample_slot: crate::snapshot::SampleSlot(0x1000 + u64::from(index) * 8),
+                shape: CellId::from_address(0x2000),
+                shared_data,
+                words: List::empty(),
+                slots: List::empty(),
+                inline_executable: Some(index),
+            })
+        };
+        let mut snapshot = snapshot_with_callee(&fresh, &identity, function);
+        snapshot.executables[0].closure_templates = snapshot.add(&[template(function.shared_data, 1)]);
+        snapshot.options.inlining.always_inlined_instructions = 0;
+        snapshot.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(!text.contains("AllocateFunction"), "{text}");
+
+        snapshot.options.inlining.budget_instructions = 0;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(text.contains("AllocateFunction"), "{text}");
+
+        // The outer closure spends the last instruction before its body calls the inner one.
+        let mut nested = snapshot_with_callee(&fresh, &fresh, function);
+        let inner = InlinedFunctionSnapshot {
+            function: CellId::from_address(0x6000),
+            shared_data: CellId::from_address(0x6100),
+            ..function
+        };
+        add_program(&mut nested, &identity, test_layout());
+        nested.executables[2].cell = CellId::from_address(0x300);
+        nested.executables[2].function = Some(inner);
+        nested.executables[2].environment = Some(CellId::from_address(ENVIRONMENT));
+        nested.executables[0].closure_templates = nested.add(&[template(function.shared_data, 1)]);
+        nested.executables[1].closure_templates = nested.add(&[template(inner.shared_data, 2)]);
+        nested.options.inlining.always_inlined_instructions = 0;
+        nested.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&nested), &test_layout());
+        assert!(text.contains("CallSlowPath Call @e1:"), "{text}");
+
+        nested.options.inlining.budget_instructions = 5;
+        let text = dump(&optimized_graph(&nested), &test_layout());
+        assert!(!text.contains("AllocateFunction"), "{text}");
+
+        let mut ordinary = snapshot_with_callee(&caller(), &identity, function);
+        ordinary.options.inlining.always_inlined_instructions = 0;
+        ordinary.options.inlining.budget_instructions = 1;
+        let text = dump(&optimized_graph(&ordinary), &test_layout());
+        assert!(text.contains("Call"), "{text}");
     }
 
     #[test]
@@ -2892,6 +2982,26 @@ fn dump_bitwise_or(feedback: u8) -> String {
     let mut snapshot = snapshot_for(&program, test_layout());
     snapshot.executables[0].feedback.arith = snapshot.add(&[feedback]);
     dump(&optimized_graph(&snapshot), &test_layout())
+}
+
+#[test]
+fn subtract_boolean_operands_as_integers() {
+    let program = assemble(|_| {
+        vec![
+            Instruction::Sub {
+                dst: r(5),
+                lhs: a(0),
+                rhs: r(6),
+                arith_feedback: 0,
+            },
+            Instruction::Return { value: r(5) },
+        ]
+    });
+    let mut snapshot = snapshot_for(&program, test_layout());
+    snapshot.executables[0].feedback.arith = snapshot.add(&[crate::snapshot::arith_feedback::BOOLEAN]);
+    let text = dump(&optimized_graph(&snapshot), &test_layout());
+    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert!(text.contains("Int32Sub") && !text.contains("CallSlowPath"), "{text}");
 }
 
 #[test]

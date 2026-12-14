@@ -391,7 +391,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         OpKind::CheckPropertyAbsenceCacheable => OpMeta::check(ExitKind::BadShape),
         OpKind::CheckNonNegativeInt32 => OpMeta::check(ExitKind::Overflow),
         OpKind::LoadTypedArrayLength | OpKind::LoadTypedArrayDataOffset => {
-            OpMeta::PURE.with_properties(P::reading(Locations::ELEMENT_COUNTS))
+            OpMeta::PURE.with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
         }
         OpKind::TypedArrayDataAddress => OpMeta::PURE,
         OpKind::CheckTypedArrayStorage | OpKind::CheckBounds => OpMeta::check(ExitKind::OutOfBounds),

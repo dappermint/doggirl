@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::manifest::Manifest;
 use super::parse_url;
-use super::tabs::{optional_bool, optional_string};
+use super::tabs::{details, optional_bool, optional_string};
 
 /// The ID of the store of the cookies of the session that is not private, as other browsers name it.
 pub const DEFAULT_STORE_ID: &str = "firefox-default";
@@ -271,14 +271,6 @@ enum Store {
 
 const INVALID_PARTITION_KEY: &str = "Invalid value for 'partitionKey' attribute";
 
-fn details(arguments: &[Value]) -> Result<&Map<String, Value>, String> {
-    match arguments {
-        [Value::Object(details)] => Ok(details),
-        [_] => Err("The details are not an object".to_owned()),
-        _ => Err("Wrong number of arguments".to_owned()),
-    }
-}
-
 /// Checks that the details have only the properties, as other browsers check them against their schema.
 fn expect_properties(details: &Map<String, Value>, properties: &[&str]) -> Result<(), String> {
     match details.keys().find(|key| !properties.contains(&key.as_str())) {
@@ -325,7 +317,9 @@ fn partition(
     let top_level_site = optional_string(key, "topLevelSite")?;
     let has_cross_site_ancestor = optional_bool(key, "hasCrossSiteAncestor")?;
     match top_level_site {
+        // NB: An empty site names the unpartitioned cookies, which have no cross-site ancestor.
         None if has_cross_site_ancestor.is_some() => Err(INVALID_PARTITION_KEY.to_owned()),
+        Some("") if has_cross_site_ancestor == Some(true) => Err(INVALID_PARTITION_KEY.to_owned()),
         None if every_partition == EveryPartition::Allowed => Ok(Partition::Any),
         None | Some("") => Ok(Partition::Unpartitioned),
         Some(top_level_site) => {
@@ -581,10 +575,7 @@ fn cookie_to_set(
     };
     // NB: As a Set-Cookie header does, a leading "." of the domain does not count, and a path that does not start
     //     with "/" is the default path of the URL.
-    let domain = attribute("domain")?.map(|domain| {
-        let domain = domain.strip_prefix('.').unwrap_or(domain);
-        domain.to_ascii_lowercase()
-    });
+    let domain = attribute("domain")?.map(libhttp_rust::cookie::cookie_domain_of_attribute);
     let path = attribute("path")?
         .filter(|path| path.starts_with('/'))
         .map(str::to_owned);
@@ -623,14 +614,16 @@ fn cookie_to_set(
     // NB: The extension sees a Secure cookie of a host that it may reach over http only, where the jar counts http to
     //     that host as secure. So that it is not told that a cookie it set could not be, it may not set one there.
     if secure {
-        let cookie_domain = domain
-            .clone()
+        // NB: As for a Set-Cookie header, the jar takes an empty domain as none, so that the cookie is of the host only.
+        let domain_attribute = domain.clone().filter(|domain| !domain.is_empty());
+        let host_only = domain_attribute.is_none();
+        let cookie_domain = domain_attribute
             .or_else(|| url.serialized_host().map(str::to_ascii_lowercase))
             .unwrap_or_default();
         let http_is_secure = (rules.is_secure)(&format!("http://{cookie_domain}/"));
         if !access
             .hosts
-            .grants_cookie_of(&cookie_domain, domain.is_none(), true, http_is_secure)
+            .grants_cookie_of(&cookie_domain, host_only, true, http_is_secure)
         {
             return Err("Permission denied to set the cookie".to_owned());
         }
@@ -979,6 +972,33 @@ mod tests {
         assert_eq!(cookie.path, None);
         assert_eq!(cookie.same_site, Some("None"));
         assert_eq!(cookie.expiry_ms, Some(NOW + MAX_COOKIE_AGE_MS));
+        // NB: A lone "." stays, so that the jar refuses it as it does in a Set-Cookie header.
+        let cookie = set(
+            &some,
+            json!({ "url": "https://a.example.com/", "name": "n", "domain": "." }),
+        )
+        .unwrap();
+        assert_eq!(cookie.domain.as_deref(), Some("."));
+        let cookie = set(
+            &some,
+            json!({ "url": "https://a.example.com/", "name": "n", "domain": "", "secure": true }),
+        )
+        .unwrap();
+        assert_eq!(cookie.domain.as_deref(), Some(""));
+        assert_eq!(
+            set(
+                &some,
+                json!({ "url": "https://a.example.com/", "name": "n", "partitionKey": { "topLevelSite": "", "hasCrossSiteAncestor": true } })
+            )
+            .map(|_| ()),
+            Err(INVALID_PARTITION_KEY.to_owned())
+        );
+        let cookie = set(
+            &some,
+            json!({ "url": "https://a.example.com/", "name": "n", "partitionKey": { "topLevelSite": "", "hasCrossSiteAncestor": false } }),
+        )
+        .unwrap();
+        assert_eq!(cookie.partition_site, None);
         assert!(set(&some, json!({ "url": "https://b.example.com/", "name": "n" })).is_err());
         assert!(set(&some, json!({ "url": "ftp://a.example.com/", "name": "n" })).is_err());
         assert!(set(&some, json!({ "url": "https://a.example.com/", "name": "a=b" })).is_err());

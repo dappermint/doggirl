@@ -65,7 +65,6 @@ pub struct FfiRecordingInputs {
     pub drag_image_rect: used_values::FfiCssPixelRect,
     // Per-document facts the host resolves once per recording.
     pub caret: FfiCaretPaint,
-    pub focused_area_outline: FfiFocusedAreaOutline,
     pub inspector_highlight_label: FfiInspectorHighlightLabel,
     pub grid_label_fonts: FfiOverlayLabelFonts,
     pub dims_page_for_find_in_page: bool,
@@ -84,27 +83,23 @@ pub struct FfiRecordingInputs {
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct FfiAsyncScrollingMetadata {
-    pub has_document_id: bool,
     pub document_id: i64,
-    pub viewport_rect: IntRect,
-    pub wheel_event_listener_state_generation: u64,
-    pub has_blocking_wheel_event_listeners: bool,
-    pub has_blocking_wheel_event_region_covering_viewport: bool,
     pub viewport_keeps_horizontal_scrolls: bool,
     pub viewport_keeps_vertical_scrolls: bool,
     pub device_pixels_per_css_pixel: f64,
 }
 
 impl FfiAsyncScrollingMetadata {
-    fn to_metadata(self) -> libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata {
+    fn to_metadata(
+        self,
+        inputs: &FfiRecordingInputs,
+    ) -> libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata {
         libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata {
-            document_id: self
-                .has_document_id
-                .then_some(crate::painting::display_list::commands::UniqueNodeId(self.document_id)),
-            viewport_rect: self.viewport_rect,
-            wheel_event_listener_state_generation: self.wheel_event_listener_state_generation,
-            has_blocking_wheel_event_listeners: self.has_blocking_wheel_event_listeners,
-            has_blocking_wheel_event_region_covering_viewport: self.has_blocking_wheel_event_region_covering_viewport,
+            document_id: Some(crate::painting::display_list::commands::UniqueNodeId(self.document_id)),
+            viewport_rect: inputs.device_viewport_rect,
+            wheel_event_listener_state_generation: inputs.wheel_event_listener_state_generation,
+            has_blocking_wheel_event_listeners: inputs.has_blocking_wheel_event_region_covering_viewport,
+            has_blocking_wheel_event_region_covering_viewport: inputs.has_blocking_wheel_event_region_covering_viewport,
             viewport_keeps_horizontal_scrolls: self.viewport_keeps_horizontal_scrolls,
             viewport_keeps_vertical_scrolls: self.viewport_keeps_vertical_scrolls,
             device_pixels_per_css_pixel: self.device_pixels_per_css_pixel,
@@ -134,8 +129,8 @@ impl FfiRecordingInputs {
     ) -> crate::painting::record::inputs::UnframedRecordingInputs {
         use crate::painting::force_dark::ForceDarkSettings;
         use crate::painting::record::inputs::{
-            CaretPaint, CaretTarget, DragImageOverlay, FocusedAreaOutline, GridOverlays, InspectorHighlight,
-            RecordingInputs, UnframedRecordingInputs,
+            CaretPaint, CaretTarget, DragImageOverlay, GridOverlays, InspectorHighlight, RecordingInputs,
+            UnframedRecordingInputs,
         };
 
         // SAFETY: The caller lends these arrays and buffers for this call.
@@ -193,7 +188,7 @@ impl FfiRecordingInputs {
             surface_clear_color: self.surface_clear_color.get(),
             async_scrolling_metadata: self
                 .has_async_scrolling_metadata
-                .then(|| self.async_scrolling_metadata.to_metadata()),
+                .then(|| self.async_scrolling_metadata.to_metadata(self)),
             window_is_focused: self.window_is_focused,
             outline_auto_color: self.outline_auto_color,
             selection_background_from_palette: self.selection_background_from_palette,
@@ -251,10 +246,7 @@ impl FfiRecordingInputs {
                 should_blink: caret.should_blink,
             }),
             focused_text_control: document_facts.focused_text_control,
-            focused_area_outline: (self.focused_area_outline.area != 0).then_some(FocusedAreaOutline {
-                image: self.focused_area_outline.image,
-                area: self.focused_area_outline.area,
-            }),
+            focused_area_outline: document_facts.focused_area_outline,
             text_fragment_indications: document_facts.text_fragment_indications,
             dims_page_for_find_in_page: self.dims_page_for_find_in_page,
             find_in_page_dim_opacity: self.find_in_page_dim_opacity,
@@ -287,16 +279,6 @@ pub struct FfiCaretPaint {
     pub color: Color,
     pub blink_cycle_start_time_ns: i64,
     pub should_blink: bool,
-}
-
-/// The focus ring of a focused image-map area, painted by the image whose rendering makes the
-/// area's shape focusable, along the shape the image's map gives the area its style-tree identity
-/// names. An identity of zero means no focus ring.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiFocusedAreaOutline {
-    pub image: crate::layout::node_data::NodeSlotId,
-    pub area: u32,
 }
 
 /// The platform default font at an overlay label's CSS size and at that size in device pixels.

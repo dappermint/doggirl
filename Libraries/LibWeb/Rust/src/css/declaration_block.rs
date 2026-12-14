@@ -1108,12 +1108,6 @@ impl OwnerData {
             Self::Mutable(mutable) => mutable.heap_bytes(),
         }
     }
-
-    fn prefetch_header(&self) {
-        if let Self::Shared(data) = self {
-            prefetch(data.as_ptr());
-        }
-    }
 }
 
 struct DeclarationBlockOwner {
@@ -1207,14 +1201,6 @@ impl DeclarationBlock {
         match &*self.state.borrow() {
             DeclarationBlockState::Immutable(data) => !data.custom_properties().is_empty(),
             DeclarationBlockState::Mutable(owner) => owner.borrow().data.has_custom_properties(),
-        }
-    }
-
-    /// Asks for the memory [`Self::is_empty`] reads past the block.
-    fn prefetch_header(&self) {
-        match &*self.state.borrow() {
-            DeclarationBlockState::Immutable(data) => prefetch(data.as_ptr()),
-            DeclarationBlockState::Mutable(owner) => owner.borrow().data.prefetch_header(),
         }
     }
 
@@ -1314,11 +1300,6 @@ pub(crate) fn visit_declaration_images(data: &DeclarationBlockHeader, visit: &mu
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_declaration_block_serialize(block: &DeclarationBlock) -> usize {
     crate::css::serialize::sink_into_raw(crate::css::serialize::serialize_a_css_declaration_block(&block.data()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_prefetch_header(block: &DeclarationBlock) {
-    block.prefetch_header();
 }
 
 #[unsafe(no_mangle)]

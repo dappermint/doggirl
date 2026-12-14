@@ -1019,7 +1019,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         // NB: Lanes that tick on beside a task may still name them, and report that later.
         bool const lanes_stopped = update_serial.has_value() && any_of(documents_with_lanes, [&](auto const& taken_in) { return taken_in.ptr() == document.ptr(); });
         if (lanes_stopped || !arena || !Layout::RustFFI::document_host_may_have_lanes(arena->host()))
-            style_computer->forget_style_nodes_retired_beside_lanes();
+            CSS::StyleEngineFFI::style_engine_forget_style_nodes_retired_beside_lanes(style_computer->style_engine().host());
     }
     return documents_with_lanes;
 }
@@ -2085,7 +2085,7 @@ void EventLoop::add_stats(JsonObject& values) const
             ++destroyed_documents;
         available_images += DOM::RustFFI::rust_html_available_images_count(&document->list_of_available_images());
         shared_image_requests += document->shared_resource_requests().size();
-        style_sheets += document->style_scope().style_sheets().size();
+        document->style_scope().for_each_css_style_sheet([&](auto&) { ++style_sheets; });
         font_faces += document->fonts()->set_size();
     }
     values.set("dom.documents"sv, m_documents.size());

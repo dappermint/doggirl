@@ -1048,10 +1048,6 @@ pub(crate) fn create_processing_instruction(
     })
 }
 
-/// Where a DOM::DOMImplementation keeps the pointer to its associated document, in bytes from the start of its cell,
-/// which DOMImplementation.cpp asserts.
-pub const DOM_IMPLEMENTATION_DOCUMENT_OFFSET: usize = 24;
-
 /// A new DocumentType node with the node document `document`, and the name, public ID and system ID given.
 pub(crate) fn create_document_type(
     main_thread: &mut MainThread<'_>,
@@ -1411,5 +1407,5 @@ const _: () =
 const _: () = assert!(size_of::<DocumentTypeObject>() == 120 && align_of::<DocumentTypeObject>() == 8);
 const _: () = assert!(size_of::<AttrObject>() == 120 && align_of::<AttrObject>() == 8);
 const _: () = assert!(size_of::<DocumentFragmentObject>() == 120 && align_of::<DocumentFragmentObject>() == 8);
-const _: () = assert!(size_of::<ShadowRootObject>() == 168 && align_of::<ShadowRootObject>() == 8);
+const _: () = assert!(size_of::<ShadowRootObject>() == 176 && align_of::<ShadowRootObject>() == 8);
 const _: () = assert!(size_of::<DocumentObject>() == size_of::<DocumentPrefix>() && align_of::<DocumentObject>() == 8);

@@ -40,7 +40,7 @@ use crate::ipc_types::{
     HTTP_Cookie_IncludeCredentials, HTTP_Cookie_PartitionContext, HTTP_Header, HTTP_Proxy, HTTP_ProxyType,
     IPC_TransportHandle, RequestServer_IsPrivate, RequestServer_RequestType, RequestServer_SiteBinding,
     Requests_CacheAccessBucket, Requests_CacheSizes, Requests_ExportedRequest, Requests_NetworkError,
-    Requests_RequestTimingInfo, URL_URL, UnixDateTime, request_client, request_server, request_server_control,
+    Requests_RequestTimingInfo, URL_URL, request_client, request_server, request_server_control,
     request_server_control_client,
 };
 use crate::network_usage::NetworkUsageMonitor;
@@ -220,7 +220,7 @@ pub struct Server {
     private_resolver: RefCell<Weak<Resolver>>,
 
     /// The names that the UI process is resolving for the service.
-    system_resolutions: RefCell<HashMap<u64, oneshot::Sender<Option<Vec<IpAddr>>>>>,
+    system_resolutions: RefCell<HashMap<u64, oneshot::Sender<Option<SystemResolution>>>>,
     /// Lookups that were canceled, whose answers will still arrive.
     cancelled_system_resolutions: RefCell<HashSet<u64>>,
     next_system_resolution_id: Cell<u64>,
@@ -382,8 +382,11 @@ impl Server {
         self.web_request_interception.get()
     }
 
+    /// The IDs start at 1, as 0 names no decision.
     pub fn allocate_web_request_id(&self) -> u64 {
-        self.next_web_request_id.replace(self.next_web_request_id.get() + 1)
+        let id = self.next_web_request_id.get() + 1;
+        self.next_web_request_id.set(id);
+        id
     }
 
     pub fn wait_for_web_request_decision(&self, web_request_id: u64, client_id: i32, request_id: u64) {
@@ -756,8 +759,13 @@ impl Server {
                         })
                         .collect()
                 });
+                // NB: A host name is at most 253 characters long.
+                let canonical_name = resolved
+                    .canonical_name
+                    .and_then(|name| String::from_utf8(name.0).ok())
+                    .filter(|name| !name.is_empty() && name.len() <= 253);
                 // NB: The receiver is gone if the resolver was dropped in the meantime.
-                let _ = resolution.send(addresses);
+                let _ = resolution.send(addresses.map(|addresses| (addresses, canonical_name)));
             }
             Message::LookedUpKnownHstsHost(looked_up) => {
                 let Some(client) = self.clients.borrow().get(&looked_up.client_id).cloned() else {
@@ -778,11 +786,11 @@ impl Server {
             }
             Message::RemoveCacheEntriesAccessedSince(message) => {
                 if let Some(disk_cache) = &self.options.disk_cache {
-                    disk_cache.remove_entries_accessed_since(message.since.0);
+                    disk_cache.remove_entries_accessed_since(message.since);
                 }
                 self.alternative_services
                     .borrow_mut()
-                    .remove_entries_received_since(message.since.0);
+                    .remove_entries_received_since(message.since);
                 self.post_to_control(request_server_control_client::messages::RemovedCacheEntries {
                     clear_cache_request_id: message.clear_cache_request_id,
                 });
@@ -808,6 +816,8 @@ impl Server {
                     web_request_id: decided.web_request_id,
                     cancel: decided.cancel,
                     redirect_url: decided.redirect_url,
+                    response_body: decided.response_body,
+                    response_content_type: decided.response_content_type.0,
                     headers: decided.replaces_headers.then_some(decided.headers),
                     extension_request_id: decided.extension_request_id,
                 };
@@ -844,7 +854,7 @@ impl Server {
                     .options
                     .disk_cache
                     .as_ref()
-                    .map(|disk_cache| disk_cache.estimate_cache_size_accessed_since(message.since.0))
+                    .map(|disk_cache| disk_cache.estimate_cache_size_accessed_since(message.since))
                     .unwrap_or_default();
                 self.post_to_control(request_server_control_client::messages::EstimatedCacheSize {
                     cache_size_estimation_id: message.cache_size_estimation_id,
@@ -859,14 +869,14 @@ impl Server {
                     .options
                     .disk_cache
                     .as_ref()
-                    .map(|disk_cache| disk_cache.access_profile(message.granularity.0))
+                    .map(|disk_cache| disk_cache.access_profile(message.granularity))
                     .unwrap_or_default();
                 self.post_to_control(request_server_control_client::messages::RetrievedCacheAccessProfile {
                     access_profile_request_id: message.access_profile_request_id,
                     buckets: buckets
                         .into_iter()
                         .map(|bucket| Requests_CacheAccessBucket {
-                            last_access_time: UnixDateTime(bucket.last_access_time),
+                            last_access_time: bucket.last_access_time,
                             size: bucket.size,
                         })
                         .collect(),
@@ -874,7 +884,7 @@ impl Server {
             }
             Message::RemoveCacheEntriesAccessedBefore(message) => {
                 if let Some(disk_cache) = &self.options.disk_cache {
-                    disk_cache.remove_entries_accessed_before(message.before.0);
+                    disk_cache.remove_entries_accessed_before(message.before);
                 }
             }
             Message::SetPerformanceMonitorEnabled(message) => self.set_performance_monitor_enabled(message.enabled),
@@ -983,10 +993,15 @@ impl Server {
                 self.keep_request(&client, request.request_id, connect_request);
             }
             Message::ResolveHost(request) => {
-                let options = self.lookup_options();
+                let options = LookupOptions {
+                    cache_only: request.cache_only,
+                    bypass_cache: request.bypass_cache,
+                    ..self.lookup_options()
+                };
                 // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
-                // this lookup, so nothing is looked up while one is configured.
-                let is_proxied = !self.proxy_configuration.borrow().is_empty();
+                // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
+                // nothing, so it is answered then too.
+                let is_proxied = !self.proxy_configuration.borrow().is_empty() && !options.cache_only;
                 // NB: The task holds the client weakly, so that a slow lookup does not keep a disconnected client and
                 //     its multi handles alive.
                 let (client, resolver) = (Rc::downgrade(&client), client.resolver.clone());
@@ -994,13 +1009,17 @@ impl Server {
                     let host = String::from_utf8(request.host.0)
                         .ok()
                         .filter(|host| !is_proxied && !host.is_empty() && host.len() <= 253);
-                    let addresses = match host {
-                        Some(host) => resolver
-                            .lookup(&host, options)
-                            .await
-                            .map(|result| result.addresses())
-                            .unwrap_or_default(),
-                        None => Vec::new(),
+                    // NB: The canonical name is the one that the aliases of the host lead to, or the host itself.
+                    let (addresses, canonical_name) = match host {
+                        Some(host) => match resolver.lookup(&host, options).await {
+                            Ok(result) => {
+                                let name = result.canonical_name().to_string();
+                                let name = name.strip_suffix('.').unwrap_or(&name).to_owned();
+                                (result.addresses(), name)
+                            }
+                            Err(_) => (Vec::new(), host),
+                        },
+                        None => (Vec::new(), String::new()),
                     };
                     let Some(client) = client.upgrade() else {
                         return;
@@ -1011,6 +1030,7 @@ impl Server {
                             .into_iter()
                             .map(|address| ByteString(address.to_string().into_bytes()))
                             .collect(),
+                        canonical_name: ByteString(canonical_name.into_bytes()),
                     });
                 });
             }
@@ -1570,12 +1590,12 @@ impl Server {
     }
 
     /// Asks the UI process to look a name up with the system resolver. Returns the ID of the lookup and a receiver for
-    /// its addresses (`None` if the lookup failed), or `None` if the UI process is gone.
+    /// its addresses and canonical name (`None` if the lookup failed), or `None` if the UI process is gone.
     pub fn resolve_with_system_resolver(
         &self,
         host: &str,
         ipv6: bool,
-    ) -> Option<(u64, oneshot::Receiver<Option<Vec<IpAddr>>>)> {
+    ) -> Option<(u64, oneshot::Receiver<Option<SystemResolution>>)> {
         let resolution_id = self
             .next_system_resolution_id
             .replace(self.next_system_resolution_id.get() + 1);
@@ -1600,6 +1620,10 @@ impl Server {
         }
     }
 }
+
+/// The addresses that the system resolver found for a name, and the canonical name that the aliases of the name lead
+/// to, if it told it.
+pub type SystemResolution = (Vec<IpAddr>, Option<String>);
 
 /// Waits until the system asks the process to quit.
 #[cfg(unix)]

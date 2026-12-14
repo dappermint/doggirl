@@ -11,8 +11,6 @@
 //! C++ adds the facts that hang on each element's state or place in the tree as it publishes the element.
 
 use super::element::Element;
-use super::node::Node;
-use super::node::NodeCell;
 use super::node_class::NODE_CLASS_ID_COUNT;
 use super::node_class::NodeClassId;
 use super::strings::units_equal_ascii;
@@ -26,9 +24,9 @@ crate::stage::main_thread_ffi_entries!(without_host);
 /// The facts of an element: its element style adjustment facts (see `element_adjustment_fact`) and its construction
 /// facts (see `element_construction_fact`).
 #[derive(Clone, Copy, Default)]
-struct Facts {
-    adjustment: u32,
-    construction: u32,
+pub(crate) struct Facts {
+    pub(crate) adjustment: u32,
+    pub(crate) construction: u32,
 }
 
 /// The facts of a class of elements.
@@ -395,7 +393,7 @@ fn mathml_element_facts(element: Element<'_>) -> Facts {
     }
 }
 
-fn kind_facts(element: Element<'_>) -> Facts {
+pub(crate) fn kind_facts(element: Element<'_>) -> Facts {
     let class_facts = &ELEMENT_KIND_FACTS[element.node().class_id().index()];
     let Some(by_name) = class_facts.by_name else {
         return class_facts.facts;
@@ -408,7 +406,7 @@ fn kind_facts(element: Element<'_>) -> Facts {
 }
 
 /// The element style adjustment facts that the box type transformation reads.
-const BOX_TYPE_ADJUSTMENT_FACTS: u32 = adjustment::IS_BR
+pub(crate) const BOX_TYPE_ADJUSTMENT_FACTS: u32 = adjustment::IS_BR
     | adjustment::IS_WBR
     | adjustment::DISALLOW_DISPLAY_CONTENTS
     | adjustment::REWRITE_INLINE_FLOW
@@ -421,38 +419,6 @@ const BOX_TYPE_ADJUSTMENT_FACTS: u32 = adjustment::IS_BR
     | adjustment::IS_MATHML_MTR
     | adjustment::IS_MATHML_MTD
     | adjustment::IS_TH;
-
-/// The facts that the class of an element decides of it, as C++ publishes them.
-#[repr(C)]
-pub struct FfiElementKindFacts {
-    /// The element style adjustment facts.
-    pub adjustment_facts: u32,
-    /// Those of the element style adjustment facts that the box type transformation reads.
-    pub box_type_adjustment_facts: u32,
-    /// The construction facts.
-    pub construction_facts: u32,
-}
-
-/// The facts that the class of `element` decides of it.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_kind_facts(element: &NodeCell) -> FfiElementKindFacts {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { Node::from_cell(element, &main_thread) }
-        .as_element()
-        .expect("only an element has kind facts");
-    let facts = kind_facts(element);
-    FfiElementKindFacts {
-        adjustment_facts: facts.adjustment,
-        box_type_adjustment_facts: facts.adjustment & BOX_TYPE_ADJUSTMENT_FACTS,
-        construction_facts: facts.construction,
-    }
-}
 
 // The categories of HTML elements that the class of an element puts it in, a bit each in the class's entry of
 // ladybird_html_element_categories, which C++ reads through HTML::HTMLElement. A form-associated custom element is

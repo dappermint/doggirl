@@ -53,15 +53,7 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
     for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User }) {
         document.style_scope().for_each_stylesheet(origin, [&](CSS::StyleSheetState& style_sheet) {
             auto changed = style_sheet.evaluate_media_queries(document);
-            record_stylesheet_rule_conditions(style_sheet, document);
-
-            for (auto const& entry : document.style_computer().non_author_style_sheets()) {
-                if (entry.sheet.ptr() == &style_sheet) {
-                    StyleEngineFFI::style_engine_set_sheet_conditions_hold(document.style_computer().style_engine().host(),
-                        entry.sheet_id, !style_sheet.disabled() && style_sheet.native_media_list().matches());
-                    break;
-                }
-            }
+            record_non_author_stylesheet_rule_conditions(style_sheet, document);
 
             if (!changed)
                 return;
@@ -75,10 +67,13 @@ void evaluate_media_rules_and_publish_conditions(DOM::Document& document)
         shadow_root.style_scope().for_each_active_css_style_sheet(evaluate_author_sheet);
     });
 
-    for (auto const& entry : document.style_computer().shared_compiled_style_sheets()) {
-        if (entry.value)
-            entry.value->contents().evaluate_media_queries(document);
-    }
+    Parser::ValueParserFFI::rust_style_sheets_evaluate_shared_compiled_media(document.style_computer().style_engine().host(), &document,
+        [](void* document_pointer, void* evaluate, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment)) {
+            auto& document = *static_cast<DOM::Document*>(document_pointer);
+            document.flush_deferred_style_change_event();
+            MediaEnvironmentSnapshot environment { document };
+            call(evaluate, environment.ffi_environment());
+        });
 
     for (auto* style_scope : scopes_with_changed_layer_order)
         style_scope->publish_cascade_layer_order();

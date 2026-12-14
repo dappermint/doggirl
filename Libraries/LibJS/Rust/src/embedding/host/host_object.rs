@@ -19,14 +19,14 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use crate::embedding::abi_types::{
-    JSRealm, JSShape, cell_from_abi, cell_into_abi, completion_from_abi, object_into_abi, optional_cell_from_abi,
+    JSRealm, cell_from_abi, completion_from_abi, object_into_abi, optional_cell_from_abi,
     optional_object_into_abi, vm_from_abi,
 };
 use crate::embedding::error::error_data_from_host_hook;
 use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
     bool_completion_from_hook, completion_without_result_from_hook, copy_host_class_flags_into_object,
-    get_cache_metadata_into_abi, host_class_from_abi, host_class_into_abi, lend_object_to_hook, lookup_phase_into_abi,
+    get_cache_metadata_into_abi, host_class_from_abi, lend_object_to_hook, lookup_phase_into_abi,
     optional_object_completion_from_hook, set_cache_metadata_into_abi,
 };
 use crate::embedding::host::host_array::{HostArray, as_host_array};
@@ -766,87 +766,4 @@ pub unsafe extern "C" fn js_host_object_create(
             NonNull::new(host_data_or_null),
         ))
     }
-}
-
-/// HostObject::initial_shape_for_prototype(): returns the empty-object shape transitioned to `prototype` in `realm`.
-/// Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_initial_shape_for_prototype(
-    vm: *mut JSVM,
-    realm: *mut JSRealm,
-    prototype: *mut JSObject,
-) -> *mut JSShape {
-    // SAFETY: See the module documentation.
-    let (vm, realm, prototype) = unsafe {
-        (
-            vm_from_abi(vm),
-            cell_from_abi::<JSRealm>(realm),
-            cell_from_abi::<JSObject>(prototype),
-        )
-    };
-    let mut shape = realm.empty_object_shape();
-    if shape.prototype() != Some(prototype) {
-        shape = shape.create_prototype_transition(vm, Some(prototype));
-    }
-    cell_into_abi::<JSShape>(shape)
-}
-
-/// HostObject::create_with_shape(): creates a host object directly from a cached `shape` without repeating the
-/// prototype-transition lookup. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_create_with_shape(
-    vm: *mut JSVM,
-    _realm: *mut JSRealm,
-    host_class: *const JSHostClass,
-    shape: *mut JSShape,
-    wrappable_or_null: *mut c_void,
-    host_data_or_null: *mut c_void,
-) -> *mut JSObject {
-    // SAFETY: See the module documentation.
-    unsafe {
-        object_into_abi(HostObject::create_with_shared_shape(
-            vm_from_abi(vm),
-            host_class_from_abi(host_class),
-            cell_from_abi::<JSShape>(shape),
-            NonNull::new(wrappable_or_null),
-            NonNull::new(host_data_or_null),
-        ))
-    }
-}
-
-/// host_class_of(): the host class of an object of any host kind, or null for any other object. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_host_class_of(object: *mut JSObject) -> *const JSHostClass {
-    // SAFETY: See the module documentation.
-    let object = unsafe { cell_from_abi::<JSObject>(object) };
-    host_class_of(&object).map_or(core::ptr::null(), host_class_into_abi)
-}
-
-/// is_host_instance_of(): whether the host class of the object is `host_class` or derives from it through
-/// JSHostClass::parent, false for an object of no host kind. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_is_host_instance_of(
-    object: *mut JSObject,
-    host_class: *const JSHostClass,
-) -> bool {
-    // SAFETY: See the module documentation.
-    let (object, host_class) = unsafe { (cell_from_abi::<JSObject>(object), host_class_from_abi(host_class)) };
-    is_host_instance_of(&object, host_class)
-}
-
-/// host_data_of(): the companion cell of a host object of any kind, or null, also for an object of no host kind.
-/// Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_host_data_of(object: *mut JSObject) -> *mut c_void {
-    // SAFETY: See the module documentation.
-    let object = unsafe { cell_from_abi::<JSObject>(object) };
-    host_data_of(&object).map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
-
-/// set_host_data(): replaces the companion cell of a host object of any kind with `host_data_or_null`, which the object
-/// then keeps alive. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_set_host_data(host_object: *mut JSObject, host_data_or_null: *mut c_void) {
-    // SAFETY: See the module documentation.
-    unsafe { set_host_data(&cell_from_abi::<JSObject>(host_object), NonNull::new(host_data_or_null)) };
 }

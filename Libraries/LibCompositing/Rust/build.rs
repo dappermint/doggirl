@@ -85,7 +85,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("FillRoundedRectRing", "Compositing::FillRoundedRectRing"),
         ("ReplayClip", "Compositing::ReplayClip"),
         ("ReplayLayer", "Compositing::ReplayLayer"),
-        ("ReplayMask", "Compositing::ReplayMask"),
         ("CanvasId", "Compositing::CanvasId"),
         ("VideoSinkHandle", "Media::VideoSinkHandle"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
@@ -486,6 +485,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "DrawCompositedContext",
         "DeclareMaskContent",
         "DrawIsolatedGroup",
+        "DrawRepeatedTile",
         "PaintVectorImage",
     ];
     let belongs_to_list = |macro_name: &str, name: &str| {

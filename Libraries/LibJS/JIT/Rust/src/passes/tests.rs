@@ -502,7 +502,7 @@ fn typed_array_storage_offsets_are_reused_across_stores_but_not_calls() {
 }
 
 #[test]
-fn typed_array_storage_metadata_moves_out_of_loops_that_only_store_elements() {
+fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     use crate::ir::{Comparison, ElementsKind, TypedArrayElement};
     let mut graph = Graph::default();
     for predecessors in [vec![], vec![BlockId(0), BlockId(1)], vec![BlockId(1)]] {
@@ -515,7 +515,8 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_only_store_elements() {
     let address = node(&mut graph, Op::CellAddress, vec![object], Some(Repr::Pointer));
     let zero = node(&mut graph, Op::Constant(0), vec![], Some(Repr::Int32));
     let enter = node(&mut graph, Op::Jump { target: BlockId(1) }, vec![], None);
-    graph.blocks[0].body.extend([object, address]);
+    let array = node(&mut graph, Op::LoadSlot { slot: 1 }, vec![], Some(Repr::Tagged));
+    graph.blocks[0].body.extend([object, address, array]);
     graph.blocks[0].control = Some(enter);
     let length = node(&mut graph, Op::LoadTypedArrayLength, vec![address], Some(Repr::Int32));
     let offset = node(
@@ -533,6 +534,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_only_store_elements() {
         vec![data, zero, zero, address],
         None,
     );
+    let push = node(&mut graph, Op::CallArrayPush, vec![array, array], Some(Repr::Tagged));
     let more = node(
         &mut graph,
         Op::Branch {
@@ -544,7 +546,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_only_store_elements() {
         None,
     );
     graph.blocks[1].is_loop_header = true;
-    graph.blocks[1].body.extend([length, offset, data, store]);
+    graph.blocks[1].body.extend([length, offset, data, store, push]);
     graph.blocks[1].control = Some(more);
     let ret = node(&mut graph, Op::Return, vec![object], None);
     graph.blocks[2].control = Some(ret);
@@ -553,7 +555,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_only_store_elements() {
     for metadata in [length, offset, data] {
         assert!(graph.blocks[0].body.contains(&metadata));
     }
-    assert_eq!(graph.blocks[1].body, vec![store]);
+    assert_eq!(graph.blocks[1].body, vec![store, push]);
     // NB: The data address is all that is left of the typed array in the loop, and the garbage collector knows no
     //     such address: the store itself keeps the typed array alive.
     assert_eq!(graph.node(store).inputs.last(), Some(&address));
@@ -775,20 +777,40 @@ fn branches_on_whether_values_of_known_kinds_are_empty_fold() {
 /// what b4 knows must not stay what b0 checked.
 #[test]
 fn check_elimination_keeps_checks_that_a_later_entry_reaches_blocks_before_it() {
+    check_across_back_edges([Some(4), Some(3), Some(4), Some(2), None]);
+}
+
+/// The first visit of b3 sees only the check from b0. The next one
+/// sees that b4 can reach b3 from the on-stack replacement entry b1
+/// without the check. The edge from b3 to b2 is still there but brings
+/// different facts, so it takes a third round to keep the check in b2.
+#[test]
+fn check_elimination_revisits_a_block_when_a_back_edge_brings_fewer_facts() {
+    check_across_back_edges([Some(3), Some(4), None, Some(2), Some(3)]);
+}
+
+/// Each block jumps to the given target, except the one that returns.
+/// Check an object at the normal entry and again just before returning.
+fn check_across_back_edges(targets: [Option<usize>; 5]) {
     let mut graph = Graph::default();
-    for predecessors in [
-        vec![],
-        vec![],
-        vec![BlockId(3)],
-        vec![BlockId(1)],
-        vec![BlockId(0), BlockId(2)],
-    ] {
-        graph.add_block(Block {
-            predecessors: graph.list(&predecessors),
-            ..Block::default()
-        });
+    for _ in targets {
+        graph.add_block(Block::default());
     }
-    graph.blocks[2].is_loop_header = true;
+    let exit = targets.iter().position(Option::is_none).unwrap();
+    for (block, target) in targets.into_iter().enumerate() {
+        let Some(target) = target else { continue };
+        graph.blocks[target].predecessors.push(BlockId::from_index(block));
+        graph.blocks[target].is_loop_header |= block >= target;
+        let jump = node(
+            &mut graph,
+            Op::Jump {
+                target: BlockId::from_index(target),
+            },
+            vec![],
+            None,
+        );
+        graph.blocks[block].control = Some(jump);
+    }
     graph.osr_entries.push((0, BlockId(1)));
     let constant = node(&mut graph, Op::Constant(0x1234), vec![], Some(Repr::Tagged));
     let frame_state = graph.add_frame_state(crate::ir::FrameState {
@@ -804,27 +826,16 @@ fn check_elimination_keeps_checks_that_a_later_entry_reaches_blocks_before_it() 
     let first = node(&mut graph, Op::CheckObject, vec![constant], Some(Repr::Tagged));
     graph.nodes[first.index()].frame_state = Some(frame_state);
     graph.blocks[0].body.push(first);
-    for (block, target) in [(0, 4), (1, 3), (2, 4), (3, 2)] {
-        let jump = node(
-            &mut graph,
-            Op::Jump {
-                target: BlockId(target),
-            },
-            vec![],
-            None,
-        );
-        graph.blocks[block].control = Some(jump);
-    }
     let second = node(&mut graph, Op::CheckObject, vec![constant], Some(Repr::Tagged));
     graph.nodes[second.index()].frame_state = Some(frame_state);
     let ret = node(&mut graph, Op::Return, vec![second], None);
-    graph.blocks[4].body.push(second);
-    graph.blocks[4].control = Some(ret);
+    graph.blocks[exit].body.push(second);
+    graph.blocks[exit].control = Some(ret);
     verify(&graph).unwrap();
 
     super::check_elimination::run(&mut graph, crate::test_zone(), &mut crate::test_steps());
     verify(&graph).unwrap();
-    assert_eq!(graph.blocks[4].body, vec![second]);
+    assert_eq!(graph.blocks[exit].body, vec![second]);
 }
 
 #[test]
@@ -1151,6 +1162,48 @@ fn control_flow_cleanup_preserves_duplicate_edges_and_phi_input_order() {
     graph.blocks[1].control = Some(returned);
     super::edit::clean_up_control_flow(&mut graph, crate::test_zone());
     assert_eq!(graph.blocks[1].predecessors, [BlockId(0), BlockId(0)]);
+    assert_eq!(graph.node(phi).inputs, values[..2]);
+}
+
+#[test]
+fn control_flow_cleanup_counts_edges_from_all_entries() {
+    // The branch at b0 used to have two edges to b2. Only one remains.
+    // The OSR entry at b1 still reaches b2. Nothing reaches b3 even
+    // though its back edge to itself gives it a predecessor.
+    let mut graph = Graph::default();
+    for predecessors in [
+        vec![],
+        vec![],
+        vec![BlockId(0), BlockId(1), BlockId(0)],
+        vec![BlockId(3)],
+    ] {
+        graph.add_block(Block {
+            predecessors: graph.list(&predecessors),
+            ..Block::default()
+        });
+    }
+    graph.osr_entries.push((7, BlockId(1)));
+    for (block, target) in [(0, 2), (1, 2), (3, 3)] {
+        let jump = node(
+            &mut graph,
+            Op::Jump {
+                target: BlockId(target),
+            },
+            vec![],
+            None,
+        );
+        graph.blocks[block].control = Some(jump);
+    }
+    let values = (0..3)
+        .map(|bits| node(&mut graph, Op::Constant(bits), vec![], Some(Repr::Int32)))
+        .collect::<Vec<_>>();
+    let phi = node(&mut graph, Op::Phi, values.clone(), Some(Repr::Int32));
+    graph.blocks[2].phis.push(phi);
+    let returned = node(&mut graph, Op::Return, vec![phi], None);
+    graph.blocks[2].control = Some(returned);
+    super::edit::clean_up_control_flow(&mut graph, crate::test_zone());
+    assert_eq!(graph.blocks.len(), 3);
+    assert_eq!(graph.blocks[2].predecessors, [BlockId(0), BlockId(1)]);
     assert_eq!(graph.node(phi).inputs, values[..2]);
 }
 

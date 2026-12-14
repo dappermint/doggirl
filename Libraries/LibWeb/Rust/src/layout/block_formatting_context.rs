@@ -48,8 +48,6 @@ struct BlockLevelBoxOutcome {
     is_placed: bool,
     /// The sizes and box sides of the box, in the frame of its containing block.
     cells: used_values::RootInputCells,
-    /// The baselines of the contents of the box, relative to its content box.
-    content_baselines: DerivedBaselines,
     collapses_through: bool,
     is_invisible_for_line_clamp: bool,
     can_break_inside: bool,
@@ -2773,15 +2771,18 @@ impl<'pass> BlockFormattingContext<'pass> {
                 self.keep_table_inline_layout_of(node, table_inline_layout);
             }
             Some(inline_size)
-        } else if (facts.uses_button_layout() || facts.is_select_box()) && style.width().is_auto() {
+        } else if (facts.uses_button_layout() || facts.is_select_box() || facts.is_form_control_sized_by_its_content())
+            && style.width().is_auto()
+        {
             // https://html.spec.whatwg.org/multipage/rendering.html#button-layout
             // If the computed value of 'inline-size' is 'auto', then the used value is the fit-content inline size.
-            // AD-HOC: The spec gives a select no such rule, but pages expect a block-level select to fit its content,
-            //         rather than to stretch to the width of its container.
+            // AD-HOC: The spec gives a select, a date and time input, or a text control with "field-sizing: content" no
+            //         such rule, but pages expect a block-level one to fit its content, rather than to stretch to the
+            //         width of its container.
             Some(sizing.calculate_fit_content_size(
                 sizing_context::SizedBox::new(node, &self.metrics_of(sized_child)),
                 SizingAxis::Inline,
-                available_space,
+                remaining_available_space,
                 constraints,
             ))
         } else if is_content_sized_orthogonal_flow {
@@ -4581,10 +4582,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         //     and borders at the start of the list item move its contents, but not its marker.
         // A disc, circle or square marker is its symbol followed by a space, which leaves it closer to the list item's
         // text than markers usually sit. So it ends a little further from the list item's border box.
-        const PREDEFINED_SYMBOL_MARKER_END_SPACING: i64 = 5;
         let end_spacing = if super::generated_content::marker_shows_predefined_symbol(*marker_style, *list_item_style) {
-            CssPixels::from_integer(PREDEFINED_SYMBOL_MARKER_END_SPACING)
+            CssPixels::from_integer(generated_content::PREDEFINED_SYMBOL_MARKER_END_SPACING)
                 .scaled(f64::from(marker_style.effective_zoom()))
+        } else if generated_content::marker_shows_list_style_image(*marker_style) {
+            CssPixels::from_integer(generated_content::IMAGE_MARKER_END_SPACING)
         } else {
             CssPixels::default()
         };
@@ -4789,7 +4791,6 @@ impl<'pass> BlockFormattingContext<'pass> {
             content_offset,
             is_placed: laid_out.content_offset.is_some(),
             cells,
-            content_baselines,
             collapses_through: laid_out.collapses_through,
             is_invisible_for_line_clamp: laid_out.fragment_facts.show.is_invisible_for_line_clamp,
             can_break_inside: self.box_can_break_inside(node, laid_out.has_unbreakable_lines),
@@ -8760,13 +8761,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             line_box::BlockLevelBoxOnLine {
                 content_offset: outcome.content_offset,
                 cells: outcome.cells,
-                baselines: formatting_context::baselines_of_block_level_box_on_line(
-                    &self.run.pass,
-                    node,
-                    &outcome.cells,
-                    outcome.content_baselines,
-                    outcome.content_offset.y,
-                ),
+                baselines: outcome.baselines_in_containing_block,
             },
         );
         outcome.collapses_through

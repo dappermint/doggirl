@@ -24,6 +24,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/SVG/SVGStyleElement.h>
+#include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::DOM {
@@ -66,7 +67,7 @@ void StyleElementBase::style_element_moved()
 
     VERIFY(m_style_sheet_scope);
     auto& destination = as_element().document_or_shadow_root_style_scope();
-    m_style_sheet_scope->move_sheet(*m_associated_css_style_sheet, destination);
+    CSS::StyleEngineFFI::rust_style_scope_move_sheet(&m_style_sheet_scope->node(), m_associated_css_style_sheet->native_sheet().handle(), &destination.node());
     m_style_sheet_scope = &destination;
 }
 
@@ -100,12 +101,11 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
     Optional<GC::Root<Node>> replaced_sheet_root;
     bool defer_style_engine_update = false;
     if (m_associated_css_style_sheet) {
-        defer_style_engine_update = m_associated_css_style_sheet->style_engine_sheet_id() != 0 && !m_associated_css_style_sheet->shared_compiled_style_sheet();
+        defer_style_engine_update = m_associated_css_style_sheet->style_engine_sheet_id() != 0 && !m_associated_css_style_sheet->shares_compiled_style_sheet();
         replaced_sheet = m_associated_css_style_sheet;
         replaced_sheet_root = GC::Root { m_style_sheet_scope->node() };
-        m_style_sheet_scope->remove_a_css_style_sheet(
-            *m_associated_css_style_sheet,
-            defer_style_engine_update ? CSS::StyleScope::StyleEngineUpdate::Defer : CSS::StyleScope::StyleEngineUpdate::Record);
+        CSS::StyleEngineFFI::rust_style_scope_remove_sheet(&m_style_sheet_scope->node(), m_associated_css_style_sheet->native_sheet().handle(),
+            defer_style_engine_update ? CSS::StyleEngineFFI::RecordInEngine::No : CSS::StyleEngineFFI::RecordInEngine::Yes);
         m_style_sheet_scope = nullptr;
 
         // FIXME: This should probably be handled by StyleSheet::set_owner_node().
@@ -177,27 +177,23 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
     auto media_attribute_view = media_attribute.has_value() ? media_attribute->utf16_view() : u""sv;
     auto title_attribute = style_element.in_a_document_tree() ? style_element.attribute(HTML::AttributeNames::title) : Optional<Utf16String> {};
     m_style_sheet_scope = &style_element.document_or_shadow_root_style_scope();
-    m_associated_css_style_sheet = m_style_sheet_scope->create_a_css_style_sheet(
-        child_text.utf16_view(),
-        &style_element,
+    // AD-HOC: The spec never tells us when to parse this style sheet, but the most logical place is here.
+    m_associated_css_style_sheet = parse_css_stylesheet(CSS::Parser::ParsingParams { style_element.document() }, child_text.utf16_view(), {});
+    m_style_sheet_scope->initialize_a_css_style_sheet(
+        *m_associated_css_style_sheet,
+        style_element,
         media_attribute_view,
         title_attribute.has_value() ? title_attribute.release_value() : Utf16String {},
         CSS::StyleScope::Alternate::No,
         CSS::StyleScope::OriginClean::Yes,
-        {},
-        nullptr,
-        nullptr,
-        defer_style_engine_update ? CSS::StyleScope::StyleEngineUpdate::Defer : CSS::StyleScope::StyleEngineUpdate::Record);
+        defer_style_engine_update ? CSS::StyleEngineFFI::RecordInEngine::No : CSS::StyleEngineFFI::RecordInEngine::Yes);
 
     if (defer_style_engine_update) {
         m_associated_css_style_sheet->set_style_engine_sheet_id((*replaced_sheet)->style_engine_sheet_id());
         m_associated_css_style_sheet->set_style_engine_occurrence_id((*replaced_sheet)->style_engine_occurrence_id());
         CSS::record_stylesheet_rules_replaced(*m_associated_css_style_sheet);
         m_associated_css_style_sheet->evaluate_media_queries(style_element.document());
-        CSS::record_stylesheet_conditions(
-            *m_associated_css_style_sheet,
-            m_style_sheet_scope->node(),
-            !m_associated_css_style_sheet->disabled() && m_associated_css_style_sheet->native_media_list().matches());
+        CSS::record_stylesheet_conditions(*m_associated_css_style_sheet, m_style_sheet_scope->node());
         defer_style_engine_update = false;
     }
 
@@ -213,7 +209,7 @@ void StyleElementBase::update_a_style_block(UpdateSource update_source)
     // 7. If element contributes a script-blocking style sheet, append element to its node document's script-blocking style sheet set.
     if (style_element.contributes_a_script_blocking_style_sheet()) {
         m_document_load_event_delayer.emplace(style_element.document());
-        style_element.document().script_blocking_style_sheet_set().set(style_element);
+        RustFFI::rust_html_script_blocking_style_sheet_set_append(&style_element.document(), &style_element);
         m_associated_css_style_sheet_is_blocking_scripts = true;
     }
 
@@ -272,10 +268,10 @@ void StyleElementBase::finished_loading_critical_subresources(AnyFailed any_fail
         // 3. If element contributes a script-blocking style sheet:
         if (element.contributes_a_script_blocking_style_sheet()) {
             // 1. Assert: element's node document's script-blocking style sheet set contains element.
-            VERIFY(element.document().script_blocking_style_sheet_set().contains(element));
+            VERIFY(RustFFI::rust_html_script_blocking_style_sheet_set_contains(&element.document(), &element));
             VERIFY(style_element_base->m_associated_css_style_sheet_is_blocking_scripts);
             // 2. Remove element from its node document's script-blocking style sheet set.
-            element.document().remove_from_script_blocking_style_sheet_set(element);
+            RustFFI::rust_html_script_blocking_style_sheet_set_remove(&element.document(), &element);
             style_element_base->m_associated_css_style_sheet_is_blocking_scripts = false;
         }
         // 4. Unblock rendering on element.
@@ -351,8 +347,8 @@ void StyleElementBase::remove_from_script_blocking_style_sheet_set_if_needed()
         return;
 
     auto& element = as_element();
-    if (element.document().script_blocking_style_sheet_set().contains(element))
-        element.document().remove_from_script_blocking_style_sheet_set(element);
+    if (RustFFI::rust_html_script_blocking_style_sheet_set_contains(&element.document(), &element))
+        RustFFI::rust_html_script_blocking_style_sheet_set_remove(&element.document(), &element);
 
     m_associated_css_style_sheet_is_blocking_scripts = false;
     m_document_load_event_delayer.clear();

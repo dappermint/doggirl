@@ -216,6 +216,8 @@ fn lookup_through_a_configured_https_dns_server() {
         client.post(request_server::messages::ResolveHost {
             lookup_id: 1,
             host: ByteString(b"example.com".to_vec()),
+            cache_only: false,
+            bypass_cache: false,
         });
         let addresses = client
             .wait_for(|message| match message {
@@ -252,6 +254,8 @@ fn lookup_through_an_https_dns_server_at_a_path_with_a_query() {
         client.post(request_server::messages::ResolveHost {
             lookup_id: 1,
             host: ByteString(b"example.com".to_vec()),
+            cache_only: false,
+            bypass_cache: false,
         });
         let addresses = client
             .wait_for(|message| match message {
@@ -397,6 +401,8 @@ fn names_within_exceptions_are_looked_up_with_the_system_resolver() {
         client.post(request_server::messages::ResolveHost {
             lookup_id: 1,
             host: ByteString(b"wiki.intranet.example".to_vec()),
+            cache_only: false,
+            bypass_cache: false,
         });
 
         let mut looked_up_names = Vec::new();
@@ -420,6 +426,7 @@ fn names_within_exceptions_are_looked_up_with_the_system_resolver() {
                     service.post(request_server_control::messages::ResolvedHostWithSystemResolver {
                         resolution_id: resolve.resolution_id,
                         addresses: Some(addresses),
+                        canonical_name: None,
                     });
                     looked_up_names.push(String::from_utf8_lossy(&resolve.host.0).into_owned());
                 },

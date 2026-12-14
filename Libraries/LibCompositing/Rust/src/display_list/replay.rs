@@ -10,10 +10,12 @@ use crate::display_list::builder::{
 use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
     DisplayListPaintStyleType, DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath,
-    FillRect, FillRectWithRoundedCorners, InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar,
-    PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
+    FillRect, FillRectWithRoundedCorners, InlineClipKind, LayerColorFilter, OptionalFloatRect, PaintCaret,
+    PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer, SpatialNodeIndex, StrokePath,
 };
-use crate::display_list::depth_sorted_plan::{DepthSortedReplayStep, build_depth_sorted_replay_plan};
+use crate::display_list::depth_sorted_plan::{
+    DepthSortedReplayPlan, DepthSortedReplayStep, build_depth_sorted_replay_plan,
+};
 use crate::display_list::effect_geometry::{
     EffectGeometry, Extent, compute_effect_geometry, filter_read_reach_in_device_pixels,
     nearest_effects_at_or_above_where,
@@ -22,13 +24,13 @@ use crate::display_list::nested_records::{holds_nested_records, span_bytes};
 use crate::display_list::placement::{CompositeClipPath, enclosing_int_rect_within_extent_limit, is_finite_rect};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, IsolatedGroup, PresentedScrollbar, ResolvedFillRect,
-    ResolvedFillRectWithRoundedCorners, SurfaceDraw, TileRaster, VectorImagePlacement, VectorImageReplay,
+    CanvasAtStart, CompositedContextDraw, PresentedScrollbar, ResolvedFillRect, ResolvedFillRectWithRoundedCorners,
+    SurfaceDraw, TileRaster, VectorImagePlacement,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
 use crate::visual_context::{
-    ClipNodeData, ContextRef, EffectNodeData, EntriesWorkedOutAsRead, RasterRoot, SpatialNodeTransforms,
+    ClipNodeData, ContextRef, EffectNodeData, EntriesWorkedOutAsRead, RasterRoot, RectMapping, SpatialNodeTransforms,
     VisualContextTree, WorldTransformsWorkedOutAsRead, device_offset_for_index,
     matrix_translates_by_whole_device_pixels, resolve_leaf_to_context_matrices,
 };
@@ -41,6 +43,9 @@ use libgfx_rust::{
 use std::cell::{OnceCell, RefCell};
 use std::hash::Hasher;
 
+/// Paints what a raster holds through the painter of the raster, from the canvas that the raster starts with.
+pub type PaintRaster<'a, Painter> = &'a mut dyn FnMut(&mut Painter, CanvasAtStart);
+
 /// The raster primitives a replay draws through. Everything a painter is handed is resolved for the frame: it never
 /// sees the visual context tree, the scroll offsets or the scrollbars of the frame. The replay asks it nothing of its
 /// canvas, see `ReplayCanvas`.
@@ -49,38 +54,37 @@ pub trait ReplayPainter {
     fn push_clip(&mut self, clip: &ReplayClip);
     fn push_clip_path(&mut self, path: &Path, winding_rule: WindingRule);
     fn push_layer(&mut self, layer: &ReplayLayer);
-    /// `backdrop`, when given, carries the backdrop filter the mask's layer starts with.
-    fn push_mask(&mut self, mask: &ReplayMask, backdrop: Option<&ReplayLayer>);
-    /// Starts the content that masks the layer `push_mask` opened. `pop_mask` closes both.
-    fn begin_mask_content(&mut self, mask: &ReplayMask);
-    fn pop_mask(&mut self);
     fn pop(&mut self);
     fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]);
     fn push_transform(&mut self, transform: &AffineTransform);
     fn push_clip_path_bytes(&mut self, path_bytes: &[u8], winding_rule: WindingRule, mode: ClipMode);
-    /// Plays one command as it was recorded. `command` holds the command struct, which can differ from the one at the
-    /// start of `payload`; the command's spans point into `payload`.
-    fn play_command(&mut self, command_type: DisplayListCommandType, command: &[u8], payload: &[u8]);
+    /// Plays one command as it was recorded. `payload` starts with the command struct, whose spans point into it.
+    fn play_command(&mut self, command_type: DisplayListCommandType, payload: &[u8]);
     fn fill_rect(&mut self, fill: &ResolvedFillRect);
     fn fill_rect_with_rounded_corners(&mut self, fill: &ResolvedFillRectWithRoundedCorners);
     fn paint_scrollbar(&mut self, scrollbar: &PresentedScrollbar);
     fn draw_composited_context(&mut self, draw: &CompositedContextDraw);
-    fn begin_isolated_group(&mut self, group: &IsolatedGroup);
-    fn begin_isolated_group_mask(&mut self, kind: MaskKind);
-    fn end_isolated_group_mask(&mut self);
-    fn end_isolated_group(&mut self);
-    /// Answers whether the tile records are to be replayed into the raster, which `end_tile_raster` then finishes. They
-    /// go into a canvas of the size of the raster, scaled by its raster scale.
-    fn begin_tile_raster(&mut self, tile: &TileRaster) -> bool;
-    fn end_tile_raster(&mut self);
-    /// Unless the painter skips the image, the replay of its records is followed by `end_vector_image`. Records replayed
-    /// in place have the matrix and the clip of `ReplayCanvas::place_vector_image()`.
-    fn begin_vector_image(
+    /// Plays a command that draws with a raster of `tile`: one that repeats the tile, or one that paints a path with a
+    /// pattern. A painter that holds no raster of the tile makes one, of the size of the tile scaled by its raster
+    /// scale, and has `paint_tile` paint the tile through a painter of that raster.
+    fn play_command_with_tile(
+        &mut self,
+        command_type: DisplayListCommandType,
+        payload: &[u8],
+        tile: &TileRaster,
+        paint_tile: PaintRaster<'_, Self>,
+    );
+    /// Draws a vector image from a raster of its records, where the painter keeps such rasters and can show the image
+    /// from one. A painter that has to make the raster has `paint_image` paint the records through a painter of that
+    /// raster, which it only does where `may_make_raster`: a raster of some records can differ from replaying them.
+    /// Answers whether nothing is left to draw of the image: it was drawn from a raster, or none of it shows.
+    /// Otherwise the replay paints the records in place.
+    fn draw_vector_image_from_raster(
         &mut self,
         placement: &VectorImagePlacement,
-        requires_direct_replay: bool,
-    ) -> VectorImageReplay;
-    fn end_vector_image(&mut self);
+        may_make_raster: bool,
+        paint_image: PaintRaster<'_, Self>,
+    ) -> bool;
     /// Draws pixels of a surface of the compositor under the canvas's matrix and clip.
     fn draw_surface(&mut self, draw: &SurfaceDraw);
 
@@ -257,25 +261,6 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         self.painter.push_layer(layer);
     }
 
-    fn push_mask(&mut self, mask: &ReplayMask, backdrop: Option<&ReplayLayer>) {
-        self.save();
-        self.clip_to(mask.rect.to_float());
-        self.painter.push_mask(mask, backdrop);
-    }
-
-    /// The clip still holds the rect of the mask, as the replay pops what it pushed after `push_mask` first.
-    fn begin_mask_content(&mut self, mask: &ReplayMask) {
-        self.save();
-        self.painter.begin_mask_content(mask);
-    }
-
-    /// Closes the mask that `push_mask` opened, after `begin_mask_content`.
-    fn pop_mask(&mut self) {
-        self.restore();
-        self.restore();
-        self.painter.pop_mask();
-    }
-
     pub fn pop(&mut self) {
         self.restore();
         self.painter.pop();
@@ -308,129 +293,6 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         self.level.matrix = self.level.matrix.multiplied(affine_to_matrix(*transform));
         self.level.draw_space = None;
         self.painter.push_transform(transform);
-    }
-
-    fn begin_isolated_group(&mut self, group: &IsolatedGroup, filter: &[u8]) {
-        self.save();
-        self.clip_to(group.clip_rect);
-        self.grow_by_reach_of(filter);
-        self.painter.begin_isolated_group(group);
-    }
-
-    fn begin_isolated_group_mask(&mut self, kind: MaskKind) {
-        self.save();
-        self.painter.begin_isolated_group_mask(kind);
-    }
-
-    fn end_isolated_group_mask(&mut self) {
-        self.restore();
-        self.painter.end_isolated_group_mask();
-    }
-
-    fn end_isolated_group(&mut self) {
-        self.restore();
-        self.painter.end_isolated_group();
-    }
-
-    /// Where the painter takes the records, they go into a canvas of the size of the raster, scaled by its raster
-    /// scale, until `end_tile_raster`.
-    fn begin_tile_raster(&mut self, tile: &TileRaster) -> bool {
-        if !self.painter.begin_tile_raster(tile) {
-            return false;
-        }
-        self.begin_raster(tile.size, tile.raster_scale);
-        true
-    }
-
-    fn end_tile_raster(&mut self) {
-        self.restore();
-        self.painter.end_tile_raster();
-    }
-
-    /// The canvas of a raster of content of `size` at `raster_scale`, for content that the painter replays into it.
-    fn begin_raster(&mut self, size: IntSize, raster_scale: i32) {
-        self.save();
-        let scale = raster_scale.max(1) as f32;
-        self.level = CanvasLevel {
-            matrix: libgfx_rust::scale_matrix(scale, scale, 1.0),
-            draw_space: None,
-            clip_bounds: Some(FloatRect::new(
-                0.0,
-                0.0,
-                size.width as f32 * scale,
-                size.height as f32 * scale,
-            )),
-        };
-    }
-
-    fn begin_vector_image(
-        &mut self,
-        placement: &VectorImagePlacement,
-        requires_direct_replay: bool,
-    ) -> VectorImageReplay {
-        let replay = self.painter.begin_vector_image(placement, requires_direct_replay);
-        match replay {
-            VectorImageReplay::Skipped => {}
-            // NB: The raster can hold only a part of the image. The matrix and the clip leave out where that part
-            //     starts in the raster, so the clip still holds the part.
-            VectorImageReplay::IntoRaster => self.begin_raster(placement.recorded_size, placement.raster_scale),
-            VectorImageReplay::Directly => {
-                self.save();
-                self.place_vector_image(placement);
-            }
-        }
-        replay
-    }
-
-    fn end_vector_image(&mut self) {
-        self.restore();
-        self.painter.end_vector_image();
-    }
-
-    /// As a painter replays the records of a vector image in place: clipped to its rect, under a matrix that maps its
-    /// recorded size into the rect. Where the matrix only scales by positive factors and translates, the rect is first
-    /// rounded to whole pixels, and the matrix maps into the rounded rect.
-    fn place_vector_image(&mut self, placement: &VectorImagePlacement) {
-        let rect = placement.rect;
-        let (recorded_width, recorded_height) = (
-            placement.recorded_size.width as f32,
-            placement.recorded_size.height as f32,
-        );
-        let has_size = recorded_width > 0.0 && recorded_height > 0.0;
-        self.level.draw_space = None;
-        let m = &self.level.matrix.elements;
-        let scales_by_positive_factors_and_translates = m[3][0] == 0.0
-            && m[3][1] == 0.0
-            && m[3][3] == 1.0
-            && m[0][1] == 0.0
-            && m[1][0] == 0.0
-            && m[0][0] > 0.0
-            && m[1][1] > 0.0;
-        if scales_by_positive_factors_and_translates && has_size {
-            let [left, right] = [rect.x, rect.x + rect.width].map(|x| (x * m[0][0] + m[0][3]).round());
-            let [top, bottom] = [rect.y, rect.y + rect.height].map(|y| (y * m[1][1] + m[1][3]).round());
-            if right > left && bottom > top {
-                self.level.matrix = FloatMatrix4x4 {
-                    elements: [
-                        [(right - left) / recorded_width, 0.0, 0.0, left],
-                        [0.0, (bottom - top) / recorded_height, 0.0, top],
-                        [0.0, 0.0, 1.0, 0.0],
-                        [0.0, 0.0, 0.0, 1.0],
-                    ],
-                };
-                self.clip_to(FloatRect::new(0.0, 0.0, recorded_width, recorded_height));
-                return;
-            }
-        }
-        self.clip_to(rect);
-        let (scale_x, scale_y) = if has_size && !rect.is_empty() {
-            (rect.width / recorded_width, rect.height / recorded_height)
-        } else {
-            (1.0, 1.0)
-        };
-        self.level.matrix = self.level.matrix.multiplied(affine_to_matrix(AffineTransform {
-            values: [scale_x, 0.0, 0.0, scale_y, rect.x, rect.y],
-        }));
     }
 }
 
@@ -652,23 +514,161 @@ fn raster_scale_of_repeated_tile(
     scale
 }
 
-fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
+/// A clip to a rect whose edges cover in part the pixels that they cross.
+fn anti_aliased_clip_to(rect: FloatRect) -> ReplayClip {
+    ReplayClip {
+        rect,
+        corner_radii: CornerRadii::default(),
+        mode: ClipMode::Intersect,
+        anti_aliased: true,
+    }
+}
+
+/// A clip to a rect whose edges follow whole pixels.
+fn aliased_clip_to(rect: FloatRect) -> ReplayClip {
+    ReplayClip {
+        rect,
+        corner_radii: CornerRadii::default(),
+        mode: ClipMode::Intersect,
+        anti_aliased: false,
+    }
+}
+
+/// Replays the records of a vector image where the image is: clipped to its rect, under a matrix that maps its
+/// recorded size into the rect.
+///
+/// Where the matrix of the canvas only scales by positive factors and translates, the rect is first rounded to whole
+/// pixels, and a matrix that maps into the rounded rect replaces that of the canvas. Edges of the content that follow
+/// the axes then land on the pixel grid, as rects of whole pixels drawn outside of an image do, where rounding along a
+/// chain of transforms would leave slivers of antialiasing.
+fn replay_vector_image_in_place<'t, Painter: ReplayPainter + ?Sized>(
+    placement: &VectorImagePlacement,
+    records: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) {
+    let rect = placement.rect;
+    let (recorded_width, recorded_height) = (
+        placement.recorded_size.width as f32,
+        placement.recorded_size.height as f32,
+    );
+    let has_size = recorded_width > 0.0 && recorded_height > 0.0;
+    let canvas_matrix = canvas.matrix();
+    let m = &canvas_matrix.elements;
+    let has_no_perspective = m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0;
+
+    if placement.apply_force_dark {
+        // NB: Without bounds the layer would span the whole clip. A pixel of margin holds the rounded rect.
+        let bounds_with_a_pixel_of_margin =
+            has_no_perspective
+                .then(|| canvas_matrix.extract_2d_affine())
+                .and_then(|canvas_to_pixels| {
+                    let rect_in_pixels = canvas_to_pixels.map_rect(rect).inflated(2.0, 2.0);
+                    Some(canvas_to_pixels.inverse()?.map_rect(rect_in_pixels))
+                });
+        canvas.push_layer(&ReplayLayer {
+            color_filter: LayerColorFilter::ForceDarkImage,
+            ..plain_layer_of_bounds(bounds_with_a_pixel_of_margin)
+        });
+    }
+
+    let scales_by_positive_factors_and_translates =
+        has_no_perspective && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][0] > 0.0 && m[1][1] > 0.0;
+    let rect_rounded_to_whole_pixels = (scales_by_positive_factors_and_translates && has_size)
+        .then(|| {
+            let [left, right] = [rect.x, rect.x + rect.width].map(|x| (x * m[0][0] + m[0][3]).round());
+            let [top, bottom] = [rect.y, rect.y + rect.height].map(|y| (y * m[1][1] + m[1][3]).round());
+            (left, top, right, bottom)
+        })
+        .filter(|(left, top, right, bottom)| right > left && bottom > top);
+    let pushed_transform = match rect_rounded_to_whole_pixels {
+        Some((left, top, right, bottom)) => {
+            // NB: The clip goes in before the matrix does, so that popping it brings the matrix of the canvas back.
+            canvas.push_clip(&aliased_clip_to(FloatRect::new(
+                (left - m[0][3]) / m[0][0],
+                (top - m[1][3]) / m[1][1],
+                (right - left) / m[0][0],
+                (bottom - top) / m[1][1],
+            )));
+            canvas.set_matrix(
+                &FloatMatrix4x4 {
+                    elements: [
+                        [(right - left) / recorded_width, 0.0, 0.0, left],
+                        [0.0, (bottom - top) / recorded_height, 0.0, top],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                },
+                None,
+            );
+            false
+        }
+        None => {
+            canvas.push_clip(&aliased_clip_to(rect));
+            let (scale_x, scale_y) = if has_size && !rect.is_empty() {
+                (rect.width / recorded_width, rect.height / recorded_height)
+            } else {
+                (1.0, 1.0)
+            };
+            canvas.push_transform(&AffineTransform {
+                values: [scale_x, 0.0, 0.0, scale_y, rect.x, rect.y],
+            });
+            true
+        }
+    };
+
+    replay_records(records, context, canvas);
+
+    if pushed_transform {
+        canvas.pop();
+    }
+    canvas.pop();
+    if placement.apply_force_dark {
+        canvas.pop();
+    }
+}
+
+/// Plays a command that draws with a raster of `tile`, whose records are replayed where the painter has to make the
+/// raster.
+fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
+    header: &DisplayListCommandHeader,
+    payload: &'t [u8],
+    tile: &TileRaster,
+    tile_records: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) {
+    let tile_frame = context.frame.without_scroll_offsets();
+    let tile_context = RecordsContext {
+        tree: context.tree,
+        frame: &tile_frame,
+    };
+    canvas
+        .painter
+        .play_command_with_tile(header.command_type, payload, tile, &mut |tile_painter, start| {
+            replay_records(tile_records, &tile_context, &mut ReplayCanvas::new(tile_painter, start));
+        });
+}
+
+/// Plays a command that fills or strokes a path, with a raster of the tile of its pattern where it paints with one.
+fn play_path_command<'t, Painter: ReplayPainter + ?Sized>(
     paint_kind: PathPaintKind,
     paint_style: &crate::display_list::commands::DisplayListPaintStyle,
+    header: &DisplayListCommandHeader,
     payload: &'t [u8],
     context: &RecordsContext<'_, 't>,
     canvas: &mut ReplayCanvas<'_, Painter>,
 ) {
-    if paint_kind != PathPaintKind::PaintStyle || paint_style.paint_style_type != DisplayListPaintStyleType::Pattern {
-        return;
-    }
+    let paints_with_pattern =
+        paint_kind == PathPaintKind::PaintStyle && paint_style.paint_style_type == DisplayListPaintStyleType::Pattern;
     let tile_rect = paint_style.pattern_tile_rect;
     let content_scale = paint_style.pattern_content_scale;
     let tile_size = IntSize {
         width: (tile_rect.width * content_scale.width).ceil() as i32,
         height: (tile_rect.height * content_scale.height).ceil() as i32,
     };
-    if tile_size.is_empty() {
+    if !paints_with_pattern || tile_size.is_empty() {
+        canvas.painter.play_command(header.command_type, payload);
         return;
     }
     // NB: The paint style maps the pattern's raster by its tile size.
@@ -678,18 +678,8 @@ fn rasterize_tile_if_pattern<'t, Painter: ReplayPainter + ?Sized>(
         raster_scale: 1,
         cacheable: false,
     };
-    if canvas.begin_tile_raster(&tile) {
-        let tile_frame = context.frame.without_scroll_offsets();
-        replay_records(
-            span_bytes(payload, paint_style.pattern_tile),
-            &RecordsContext {
-                tree: context.tree,
-                frame: &tile_frame,
-            },
-            canvas,
-        );
-        canvas.end_tile_raster();
-    }
+    let tile_records = span_bytes(payload, paint_style.pattern_tile);
+    play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
 }
 
 fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
@@ -733,7 +723,7 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         DisplayListCommandType::PaintCaret => {
             let command = read_command::<PaintCaret>(payload);
             if caret_is_visible_at_time(&command, context.frame.time_ns) {
-                canvas.painter.play_command(header.command_type, payload, payload);
+                canvas.painter.play_command(header.command_type, payload);
             }
         }
         DisplayListCommandType::PaintScrollBar => {
@@ -817,23 +807,24 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         DisplayListCommandType::DrawIsolatedGroup => {
             let command = read_command::<DrawIsolatedGroup>(payload);
             let filter = span_bytes(payload, command.filter);
-            canvas.begin_isolated_group(
-                &IsolatedGroup {
-                    clip_rect: command.clip_rect,
-                    opacity: command.opacity,
-                    compositing_and_blending_operator: command.compositing_and_blending_operator,
-                    filter_bytes: filter.as_ptr(),
-                    filter_bytes_size: filter.len(),
-                },
-                filter,
-            );
+            canvas.push_clip(&anti_aliased_clip_to(command.clip_rect));
+            let is_masked = command.mask.size != 0;
+            canvas.push_layer(&ReplayLayer {
+                opacity: command.opacity,
+                blend_mode: command.compositing_and_blending_operator,
+                filter_bytes: filter.as_ptr(),
+                filter_bytes_size: filter.len(),
+                is_masked,
+                ..plain_layer_of_bounds(None)
+            });
             replay_records(span_bytes(payload, command.content), context, canvas);
-            if command.mask.size != 0 {
-                canvas.begin_isolated_group_mask(command.mask_kind);
+            if is_masked {
+                canvas.push_layer(&layer_masking_the_layer_around_it(command.mask_kind));
                 replay_records(span_bytes(payload, command.mask), context, canvas);
-                canvas.end_isolated_group_mask();
+                canvas.pop();
             }
-            canvas.end_isolated_group();
+            canvas.pop();
+            canvas.pop();
         }
         DisplayListCommandType::DrawRepeatedTile => {
             let command = read_command::<DrawRepeatedTile>(payload);
@@ -853,29 +844,29 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 raster_scale,
                 cacheable: true,
             };
-            if canvas.begin_tile_raster(&tile) {
-                let tile_frame = context.frame.without_scroll_offsets();
-                replay_records(
-                    tile_records,
-                    &RecordsContext {
-                        tree: context.tree,
-                        frame: &tile_frame,
-                    },
-                    canvas,
-                );
-                canvas.end_tile_raster();
-            }
-            canvas.painter.play_command(header.command_type, payload, payload);
+            play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
         }
         DisplayListCommandType::FillPath => {
             let command = read_command::<FillPath>(payload);
-            rasterize_tile_if_pattern(command.paint_kind, &command.paint_style, payload, context, canvas);
-            canvas.painter.play_command(header.command_type, payload, payload);
+            play_path_command(
+                command.paint_kind,
+                &command.paint_style,
+                header,
+                payload,
+                context,
+                canvas,
+            );
         }
         DisplayListCommandType::StrokePath => {
             let command = read_command::<StrokePath>(payload);
-            rasterize_tile_if_pattern(command.paint_kind, &command.paint_style, payload, context, canvas);
-            canvas.painter.play_command(header.command_type, payload, payload);
+            play_path_command(
+                command.paint_kind,
+                &command.paint_style,
+                header,
+                payload,
+                context,
+                canvas,
+            );
         }
         DisplayListCommandType::PaintVectorImage => {
             let command = read_command::<PaintVectorImage>(payload);
@@ -891,21 +882,28 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 ),
                 apply_force_dark: command.apply_force_dark,
             };
-            if canvas.begin_vector_image(&placement, command.requires_direct_replay) == VectorImageReplay::Skipped {
-                return;
-            }
+            let records = span_bytes(payload, command.records);
             let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
-            replay_records(
-                span_bytes(payload, command.records),
-                &RecordsContext {
-                    tree: context.tree,
-                    frame: &vector_image_frame,
+            let vector_image_context = RecordsContext {
+                tree: context.tree,
+                frame: &vector_image_frame,
+            };
+            let nothing_is_left_to_draw = canvas.painter.draw_vector_image_from_raster(
+                &placement,
+                !command.requires_direct_replay,
+                &mut |painter_of_raster, start| {
+                    replay_records(
+                        records,
+                        &vector_image_context,
+                        &mut ReplayCanvas::new(painter_of_raster, start),
+                    );
                 },
-                canvas,
             );
-            canvas.end_vector_image();
+            if !nothing_is_left_to_draw {
+                replay_vector_image_in_place(&placement, records, &vector_image_context, canvas);
+            }
         }
-        _ => canvas.painter.play_command(header.command_type, payload, payload),
+        _ => canvas.painter.play_command(header.command_type, payload),
     }
 }
 
@@ -942,6 +940,7 @@ pub fn replay_records<'t, Painter: ReplayPainter + ?Sized>(
                     rect: clip.clip_rect_or_path_device_bounds,
                     corner_radii: clip.corner_radii,
                     mode: clip.mode,
+                    anti_aliased: true,
                 }),
             }
         }
@@ -1026,6 +1025,8 @@ pub struct ReplaySelection<'a> {
     /// The node whose subtree the replay draws in its own coordinates, for rasters of a space whose anchor the
     /// compositor animates.
     pub raster_root: Option<RasterRoot>,
+    /// Whether the records are of one plane of a 3D rendering context, whose rasters the frame sorts by depth.
+    pub records_are_of_one_plane: bool,
     /// Whether nothing applies the effects and clips the replay leaves to the compositor, so that they cull nothing.
     pub composites_nothing_left_out: bool,
     /// The effect geometry of the list for the replays of one frame that share the scroll offsets and the raster root
@@ -1096,6 +1097,7 @@ fn replay_clip_of(clip: &crate::visual_context::ClipData) -> ReplayClip {
         rect: clip.rect,
         corner_radii: clip.corner_radii,
         mode: clip.mode,
+        anti_aliased: true,
     }
 }
 
@@ -1140,6 +1142,8 @@ fn replay_layer_of(
         backdrop_blur_edge: OptionalFloatRect::none(),
         filter_cache_key,
         content_bounds: OptionalFloatRect::from(content_bounds),
+        color_filter: LayerColorFilter::None,
+        is_masked: false,
     }
 }
 
@@ -1158,6 +1162,21 @@ fn plain_layer_of_bounds(content_bounds: Option<FloatRect>) -> ReplayLayer {
         backdrop_blur_edge: OptionalFloatRect::none(),
         filter_cache_key: 0,
         content_bounds: OptionalFloatRect::from(content_bounds),
+        color_filter: LayerColorFilter::None,
+        is_masked: false,
+    }
+}
+
+/// A layer that masks the layer around it: once it is popped, the layer around it keeps what it held only as far as
+/// what was drawn into this one is opaque, or as far as that is light where the mask is one of luminance.
+fn layer_masking_the_layer_around_it(kind: MaskKind) -> ReplayLayer {
+    ReplayLayer {
+        blend_mode: CompositingAndBlendingOperator::DestinationIn,
+        color_filter: match kind {
+            MaskKind::Alpha => LayerColorFilter::None,
+            MaskKind::Luminance => LayerColorFilter::LuminanceToAlpha,
+        },
+        ..plain_layer_of_bounds(None)
     }
 }
 
@@ -1189,13 +1208,6 @@ fn first_backdrop_drawn_by_masks_by_reading_mask(
         }
     }
     first_backdrop_by_reading_mask
-}
-
-fn replay_mask_of(mask: &crate::visual_context::MaskData) -> ReplayMask {
-    ReplayMask {
-        rect: mask.rect,
-        kind: mask.kind,
-    }
 }
 
 impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
@@ -1342,11 +1354,11 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
     }
 
     // https://drafts.fxtf.org/filter-effects-2/#backdrop-filter-operation
-    // The masks of a box with a backdrop filter apply to the filtered backdrop too. Skia reads a layer's
-    // backdrop from the layer's parent, so the outermost of the box's mask layers starts with the
-    // filtered backdrop, and the box's effects layer below the masks draws none. Opacity and blending
-    // come after masking, so the outermost mask layer applies them too.
-    fn backdrop_layer_of_outermost_mask(
+    // The masks of a box with a backdrop filter apply to the filtered backdrop too. A layer reads its backdrop from
+    // the layer around it, so the layer that the outermost of the box's masks is composited into starts with the
+    // filtered backdrop, and the box's effects layer inside the masks draws none. Opacity and blending come after
+    // masking, so that layer applies them too. The filter of the box stays with its effects layer.
+    fn layer_with_backdrop_for_outermost_mask(
         &self,
         mask_index_in_target_canvas_stack: usize,
         mask: &crate::visual_context::MaskData,
@@ -1382,6 +1394,8 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
             unreachable!("a backdrop that masks draw is of an effects node");
         };
         let mut layer = replay_layer_of(effects, layer_filter_cache_key(tree, backdrop_effect), None);
+        layer.filter_bytes = std::ptr::null();
+        layer.filter_bytes_size = 0;
         layer.backdrop_base_color = self.backdrop_base_color(mask_effect);
         layer.backdrop_blur_edge = self.backdrop_blur_edge(backdrop_effect);
         Some(layer)
@@ -1536,7 +1550,8 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                         }
                         EffectNodeData::Mask(mask) => {
                             self.ensure_canvas_matrix_in_draw_space_of(node.spatial);
-                            self.canvas.begin_mask_content(&replay_mask_of(mask));
+                            self.canvas.push_layer(&layer_masking_the_layer_around_it(mask.kind));
+                            self.canvas.push_clip(&aliased_clip_to(mask.rect.to_float()));
                             if let Some(content) = self.display_list.records_of_mask_content(effect) {
                                 let records_context = RecordsContext {
                                     tree,
@@ -1544,7 +1559,11 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                                 };
                                 replay_records(content, &records_context, &mut self.canvas);
                             }
-                            self.canvas.pop_mask();
+                            self.canvas.pop();
+                            self.canvas.pop();
+                            // The masked layer and the clip around it, which entering the mask pushed.
+                            self.canvas.pop();
+                            self.canvas.pop();
                         }
                         EffectNodeData::BackgroundColorAnimation => {}
                         EffectNodeData::Dead => unreachable!("a run never records under a tombstoned effect"),
@@ -1646,8 +1665,14 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                         }
                         EffectNodeData::Mask(mask) => {
                             self.ensure_canvas_matrix_in_draw_space_of(node.spatial);
-                            let backdrop_layer = self.backdrop_layer_of_outermost_mask(target_entry_index, mask);
-                            self.canvas.push_mask(&replay_mask_of(mask), backdrop_layer.as_ref());
+                            let masked_layer = self
+                                .layer_with_backdrop_for_outermost_mask(target_entry_index, mask)
+                                .unwrap_or_else(|| plain_layer_of_bounds(None));
+                            self.canvas.push_clip(&anti_aliased_clip_to(mask.rect.to_float()));
+                            self.canvas.push_layer(&ReplayLayer {
+                                is_masked: true,
+                                ..masked_layer
+                            });
                         }
                         EffectNodeData::BackgroundColorAnimation => {}
                         EffectNodeData::Dead => unreachable!("a run never records under a tombstoned effect"),
@@ -1735,6 +1760,35 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         }
     }
 
+    /// The plan that sorts the planes `runs` are drawn in by depth, under the matrices of the replay.
+    fn depth_sorted_plan_of<'r>(
+        &self,
+        runs: impl IntoIterator<Item = &'r DisplayListCommandRun>,
+    ) -> DepthSortedReplayPlan {
+        let tree = self.tree;
+        let spatial_dependency_order = tree.spatial_dependency_order();
+        let sorting_contexts = tree.resolve_sorting_contexts_in_order(&spatial_dependency_order);
+        let parent_by_spatial_node: Vec<SpatialNodeIndex> = tree.spatial_nodes.iter().map(|node| node.parent).collect();
+        let world = &self.world;
+        let spatial_nodes = || (0..tree.spatial_nodes.len() as u32).map(SpatialNodeIndex);
+        let leaf_to_context_palette = resolve_leaf_to_context_matrices(
+            &sorting_contexts,
+            &spatial_dependency_order,
+            &parent_by_spatial_node,
+            &Vec::from_iter(spatial_nodes().map(|node| world.local_matrix(node))),
+            &Vec::from_iter(spatial_nodes().map(|node| world.flattens_inherited_transform_at(node))),
+        );
+        build_depth_sorted_replay_plan(
+            runs,
+            &sorting_contexts,
+            &Vec::from_iter(spatial_nodes().map(|node| world.to_root_matrix(node))),
+            &leaf_to_context_palette,
+            &Vec::from_iter(spatial_nodes().map(|node| world.draw_space_of(node))),
+            &Vec::from_iter(spatial_nodes().map(|node| world.is_backface_culled(node))),
+            &self.culling,
+        )
+    }
+
     fn spans_hold_records_sorted_by_depth(&self, record_spans: &[ListSpan]) -> bool {
         let display_list = self.display_list;
         let depth_sorting = display_list.depth_sorting(self.tree);
@@ -1767,28 +1821,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         } else {
             let root_isolation_effect = tree.root_isolation_effect;
             let canvas_stack_length_below_plane_clips = usize::from(root_isolation_effect.is_some());
-            let spatial_dependency_order = tree.spatial_dependency_order();
-            let sorting_contexts = tree.resolve_sorting_contexts_in_order(&spatial_dependency_order);
-            let parent_by_spatial_node: Vec<SpatialNodeIndex> =
-                tree.spatial_nodes.iter().map(|node| node.parent).collect();
-            let world = &self.world;
-            let spatial_nodes = || (0..tree.spatial_nodes.len() as u32).map(SpatialNodeIndex);
-            let leaf_to_context_palette = resolve_leaf_to_context_matrices(
-                &sorting_contexts,
-                &spatial_dependency_order,
-                &parent_by_spatial_node,
-                &Vec::from_iter(spatial_nodes().map(|node| world.local_matrix(node))),
-                &Vec::from_iter(spatial_nodes().map(|node| world.flattens_inherited_transform_at(node))),
-            );
-            let depth_sorted_plan = build_depth_sorted_replay_plan(
-                self.display_list.runs(),
-                &sorting_contexts,
-                &Vec::from_iter(spatial_nodes().map(|node| world.to_root_matrix(node))),
-                &leaf_to_context_palette,
-                &Vec::from_iter(spatial_nodes().map(|node| world.draw_space_of(node))),
-                &Vec::from_iter(spatial_nodes().map(|node| world.is_backface_culled(node))),
-                &self.culling,
-            );
+            let depth_sorted_plan = self.depth_sorted_plan_of(self.display_list.runs());
             for &step in &depth_sorted_plan.steps {
                 match step {
                     DepthSortedReplayStep::RunSpan { first_run, run_count } => {
@@ -1892,7 +1925,9 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
                 scratch.world,
             ),
             culling: scratch.culling,
-            tree_sorts_planes_by_depth: tree.sorts_planes_by_depth(),
+            tree_sorts_planes_by_depth: tree.sorts_planes_by_depth()
+                && selection.raster_root.is_none()
+                && !selection.records_are_of_one_plane,
             replay_base_matrix,
             canvas_stack: scratch.canvas_stack,
             target_canvas_stack: scratch.target_canvas_stack,
@@ -1965,7 +2000,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         source_rect: IntRect,
         target_rect: IntRect,
         clips: CompositeClipsOfRaster<'_>,
-        target_to_surface: Option<AffineTransform>,
+        target_to_surface: Option<FloatMatrix4x4>,
     ) {
         let filtered = target_to_surface.is_some()
             || !matrix_translates_by_whole_device_pixels(&self.canvas_matrix_of_raster_pixels);
@@ -1986,7 +2021,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         rect: IntRect,
         color: Color,
         clips: CompositeClipsOfRaster<'_>,
-        rect_to_surface: Option<AffineTransform>,
+        rect_to_surface: Option<FloatMatrix4x4>,
     ) {
         self.draw_at_raster_pixels_inside_innermost_effect(clips, rect, rect_to_surface, |painter| {
             painter.fill_rect(&ResolvedFillRect {
@@ -2003,7 +2038,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         &mut self,
         clips: CompositeClipsOfRaster<'_>,
         drawn_rect: IntRect,
-        drawn_to_raster_pixels: Option<AffineTransform>,
+        drawn_to_raster_pixels: Option<FloatMatrix4x4>,
         draw: impl FnOnce(&mut Painter),
     ) {
         self.return_to_innermost_entered_effect();
@@ -2021,13 +2056,15 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
                 rect: rect.to_float(),
                 corner_radii,
                 mode: ClipMode::Intersect,
+                anti_aliased: true,
             });
             pushed_clip_count += 1;
         }
         // Clipping to a path costs more than clipping to a rect, and most rasters under a path lie well inside it.
         let raster_pixels_drawn_into = {
             let drawn_rect = drawn_rect.to_float();
-            let drawn = drawn_to_raster_pixels.map_or(drawn_rect, |transform| transform.map_rect(drawn_rect));
+            let drawn =
+                drawn_to_raster_pixels.map_or(drawn_rect, |matrix| RectMapping::new(matrix).map_rect(drawn_rect));
             clips
                 .rect
                 .map_or(drawn, |clip_rect| drawn.intersected(clip_rect.to_float()))
@@ -2047,9 +2084,8 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
             canvas_matrix_is_of_raster_pixels = false;
         }
         if drawn_to_raster_pixels.is_some() || !canvas_matrix_is_of_raster_pixels {
-            let matrix = drawn_to_raster_pixels.map_or(self.canvas_matrix_of_raster_pixels, |transform| {
-                self.canvas_matrix_of_raster_pixels
-                    .multiplied(affine_to_matrix(transform))
+            let matrix = drawn_to_raster_pixels.map_or(self.canvas_matrix_of_raster_pixels, |matrix| {
+                self.canvas_matrix_of_raster_pixels.multiplied(matrix)
             });
             self.driver.canvas.set_matrix(&matrix, None);
         }
@@ -2063,6 +2099,39 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
     pub fn replay_records(&mut self, span: ListSpan) {
         self.return_to_innermost_entered_effect();
         self.driver.execute_record_span(span);
+    }
+
+    /// The plan that sorts the rasters of planes of 3D rendering contexts by depth as a replay of the list sorts the
+    /// content of the planes. `planes` gives in paint order the node whose content each raster holds, and the bounds of
+    /// that content in the node's coordinates, and the run spans of the plan are of indices in `planes`, back to front.
+    /// Its plane clips are in the pixels of the surface.
+    pub fn depth_sorted_plan_of_planes(&self, planes: &[(SpatialNodeIndex, IntRect)]) -> DepthSortedReplayPlan {
+        let runs: Vec<DisplayListCommandRun> = planes
+            .iter()
+            .map(|&(plane, bounds)| DisplayListCommandRun {
+                context: ContextRef::spatial_only(plane),
+                ink_bounds: bounds,
+                ..Default::default()
+            })
+            .collect();
+        self.driver.depth_sorted_plan_of(&runs)
+    }
+
+    pub fn bounds_in_node_of_rect_of_raster_pixels(&self, node: SpatialNodeIndex, rect: IntRect) -> Option<FloatRect> {
+        let rect_on_surface = RectMapping::new(self.canvas_matrix_of_raster_pixels).map_rect(rect.to_float());
+        self.driver.world.bounds_in_space_of_root_rect(node, rect_on_surface)
+    }
+
+    /// Clips what is composited from now on to the polygon of `vertices`, in the pixels of the surface, until
+    /// `pop_plane_clip`, inside the innermost effect entered, which is left only after that.
+    pub fn push_plane_clip(&mut self, vertices: &[FloatVector3]) {
+        self.return_to_innermost_entered_effect();
+        self.driver.canvas.push_device_space_plane_clip(vertices);
+    }
+
+    pub fn pop_plane_clip(&mut self) {
+        self.return_to_innermost_entered_effect();
+        self.driver.canvas.pop();
     }
 }
 
@@ -2242,8 +2311,6 @@ mod tests {
         SetMatrix(FloatMatrix4x4),
         PushClip(FloatRect),
         PushLayer(f32),
-        PushMask(IntRect),
-        PopMask,
         Pop,
         PushPlaneClip(usize),
         Run(usize),
@@ -2256,10 +2323,9 @@ mod tests {
         layer_content_bounds: Vec<Option<FloatRect>>,
         layers_that_can_draw_directly_for_lcd_text: Vec<bool>,
         backdrop_base_colors: Vec<Color>,
-        masks_drawing_backdrop: Vec<bool>,
+        masked_layers_starting_with_backdrop: Vec<bool>,
         run_record_sizes: Vec<usize>,
         filled_rects: Vec<IntRect>,
-        begun_isolated_groups: usize,
     }
 
     impl RecordingPainter {
@@ -2271,10 +2337,9 @@ mod tests {
                 layer_content_bounds: Vec::new(),
                 layers_that_can_draw_directly_for_lcd_text: Vec::new(),
                 backdrop_base_colors: Vec::new(),
-                masks_drawing_backdrop: Vec::new(),
+                masked_layers_starting_with_backdrop: Vec::new(),
                 run_record_sizes: Vec::new(),
                 filled_rects: Vec::new(),
-                begun_isolated_groups: 0,
             }
         }
 
@@ -2310,14 +2375,10 @@ mod tests {
             if layer.backdrop_filter_bytes_size != 0 {
                 self.backdrop_base_colors.push(layer.backdrop_base_color);
             }
-        }
-        fn push_mask(&mut self, mask: &ReplayMask, backdrop: Option<&ReplayLayer>) {
-            self.events.push(PainterEvent::PushMask(mask.rect));
-            self.masks_drawing_backdrop.push(backdrop.is_some());
-        }
-        fn begin_mask_content(&mut self, _mask: &ReplayMask) {}
-        fn pop_mask(&mut self) {
-            self.events.push(PainterEvent::PopMask);
+            if layer.is_masked {
+                self.masked_layers_starting_with_backdrop
+                    .push(layer.backdrop_filter_bytes_size != 0);
+            }
         }
         fn pop(&mut self) {
             self.events.push(PainterEvent::Pop);
@@ -2329,31 +2390,29 @@ mod tests {
 
         fn push_clip_path_bytes(&mut self, _path_bytes: &[u8], _winding_rule: WindingRule, _mode: ClipMode) {}
 
-        fn play_command(&mut self, _command_type: DisplayListCommandType, _command: &[u8], _payload: &[u8]) {}
+        fn play_command(&mut self, _command_type: DisplayListCommandType, _payload: &[u8]) {}
         fn fill_rect(&mut self, fill: &ResolvedFillRect) {
             self.filled_rects.push(fill.rect);
         }
         fn fill_rect_with_rounded_corners(&mut self, _fill: &ResolvedFillRectWithRoundedCorners) {}
         fn paint_scrollbar(&mut self, _scrollbar: &PresentedScrollbar) {}
         fn draw_composited_context(&mut self, _draw: &CompositedContextDraw) {}
-        fn begin_isolated_group(&mut self, _group: &IsolatedGroup) {
-            self.begun_isolated_groups += 1;
+        fn play_command_with_tile(
+            &mut self,
+            _command_type: DisplayListCommandType,
+            _payload: &[u8],
+            _tile: &TileRaster,
+            _paint_tile: PaintRaster<'_, Self>,
+        ) {
         }
-        fn begin_isolated_group_mask(&mut self, _kind: MaskKind) {}
-        fn end_isolated_group_mask(&mut self) {}
-        fn end_isolated_group(&mut self) {}
-        fn begin_tile_raster(&mut self, _tile: &TileRaster) -> bool {
-            false
-        }
-        fn end_tile_raster(&mut self) {}
-        fn begin_vector_image(
+        fn draw_vector_image_from_raster(
             &mut self,
             _placement: &VectorImagePlacement,
-            _requires_direct_replay: bool,
-        ) -> VectorImageReplay {
-            VectorImageReplay::Skipped
+            _may_make_raster: bool,
+            _paint_image: PaintRaster<'_, Self>,
+        ) -> bool {
+            true
         }
-        fn end_vector_image(&mut self) {}
         fn draw_surface(&mut self, _draw: &SurfaceDraw) {}
 
         fn execute_run<'t>(
@@ -2783,7 +2842,12 @@ mod tests {
         append_group_holding_a_fill(&mut builder, visible);
         let mut painter = RecordingPainter::new().clipping_x_999_away();
         replay_test_records(builder.bytes(), &mut painter);
-        assert_eq!(painter.begun_isolated_groups, 1);
+        let layers_pushed_for_groups = painter
+            .events
+            .iter()
+            .filter(|event| matches!(event, PainterEvent::PushLayer(_)))
+            .count();
+        assert_eq!(layers_pushed_for_groups, 1);
         assert_eq!(painter.filled_rects, vec![visible]);
     }
 
@@ -3050,13 +3114,20 @@ mod tests {
         let mut painter = RecordingPainter::new();
         let base = painter.base_matrix;
         replay(&tree, &runs, &mut painter);
+        let mask_rect = FloatRect::new(0.0, 0.0, 20.0, 20.0);
         assert_eq!(
             painter.events,
             vec![
                 PainterEvent::SetMatrix(base),
-                PainterEvent::PushMask(IntRect::new(0, 0, 20, 20)),
+                PainterEvent::PushClip(mask_rect),
+                PainterEvent::PushLayer(1.0),
                 PainterEvent::Run(0),
-                PainterEvent::PopMask,
+                PainterEvent::PushLayer(1.0),
+                PainterEvent::PushClip(mask_rect),
+                PainterEvent::Pop,
+                PainterEvent::Pop,
+                PainterEvent::Pop,
+                PainterEvent::Pop,
                 PainterEvent::SetMatrix(base),
             ]
         );
@@ -3261,6 +3332,7 @@ mod tests {
         let base = painter.base_matrix;
         replay(&tree, &runs, &mut painter);
         let overflow = FloatRect::new(0.0, 0.0, 100.0, 100.0);
+        let mask_rect = FloatRect::new(0.0, 0.0, 20.0, 20.0);
         assert_eq!(
             painter.events,
             vec![
@@ -3269,12 +3341,18 @@ mod tests {
                 PainterEvent::PushClip(overflow),
                 PainterEvent::Run(0),
                 PainterEvent::Pop,
-                PainterEvent::PushMask(IntRect::new(0, 0, 20, 20)),
+                PainterEvent::PushClip(mask_rect),
+                PainterEvent::PushLayer(1.0),
                 PainterEvent::PushClip(overflow),
                 PainterEvent::Run(1),
                 PainterEvent::Pop,
                 PainterEvent::Run(2),
-                PainterEvent::PopMask,
+                PainterEvent::PushLayer(1.0),
+                PainterEvent::PushClip(mask_rect),
+                PainterEvent::Pop,
+                PainterEvent::Pop,
+                PainterEvent::Pop,
+                PainterEvent::Pop,
                 PainterEvent::PushClip(overflow),
                 PainterEvent::Run(3),
                 PainterEvent::Pop,
@@ -3318,7 +3396,7 @@ mod tests {
         let mut painter = RecordingPainter::new();
         replay(&tree, &[run_in(mask_drawing_backdrop)], &mut painter);
         assert!(painter.events.contains(&PainterEvent::Run(0)));
-        assert_eq!(painter.masks_drawing_backdrop, vec![false]);
+        assert_eq!(painter.masked_layers_starting_with_backdrop, vec![false]);
 
         let runs = [run_in(box_with_blurred_backdrop)];
         let mut painter = RecordingPainter::new();
@@ -3335,7 +3413,7 @@ mod tests {
                 compositing.leave_effect();
             },
         );
-        assert_eq!(painter.masks_drawing_backdrop, vec![true]);
+        assert_eq!(painter.masked_layers_starting_with_backdrop, vec![true]);
     }
 
     #[test]
@@ -3628,6 +3706,66 @@ mod tests {
     }
 
     #[test]
+    fn rasters_of_planes_are_composited_back_to_front_and_cut_where_planes_cross() {
+        let mut tree = identity_tree();
+        let context_root = tree.append_spatial(transform(FloatMatrix4x4::identity(), None), VISUAL_VIEWPORT_NODE_INDEX);
+        let plane_at_depth = |tree: &mut VisualContextTree, depth: f32| {
+            tree.append_spatial(
+                transform(libgfx_rust::translation_matrix(0.0, 0.0, depth), Some(context_root)),
+                context_root,
+            )
+        };
+        let near = plane_at_depth(&mut tree, 10.0);
+        let far = plane_at_depth(&mut tree, -10.0);
+        let turned = tree.append_spatial(transform(rotate_y(45.0), Some(context_root)), context_root);
+        let bounds = IntRect::new(-50, -50, 100, 100);
+        let runs = [run(near, ContextRef::default(), bounds)];
+        let order_and_plane_clip_count = |planes: &[(SpatialNodeIndex, IntRect)]| {
+            let mut painter = RecordingPainter::new();
+            let mut order = Vec::new();
+            composite_inside_effects(
+                &tree,
+                &list_of_runs(&runs),
+                Color::TRANSPARENT,
+                &ReplayFrame::unscrolled(0),
+                CompositedInto::SurfaceOfFrame,
+                painter.start(),
+                &mut painter,
+                |compositing| {
+                    let plan = compositing.depth_sorted_plan_of_planes(planes);
+                    for step in plan.steps {
+                        match step {
+                            DepthSortedReplayStep::RunSpan { first_run, run_count } => {
+                                order.extend(first_run as usize..(first_run + run_count) as usize);
+                            }
+                            DepthSortedReplayStep::PushPlaneClip {
+                                vertex_offset,
+                                vertex_count,
+                            } => compositing.push_plane_clip(
+                                &plan.vertices[vertex_offset as usize..(vertex_offset + vertex_count) as usize],
+                            ),
+                            DepthSortedReplayStep::PopPlaneClip => compositing.pop_plane_clip(),
+                        }
+                    }
+                },
+            );
+            let plane_clip_count = painter
+                .events
+                .iter()
+                .filter(|event| matches!(event, PainterEvent::PushPlaneClip(_)))
+                .count();
+            (order, plane_clip_count)
+        };
+        assert_eq!(
+            order_and_plane_clip_count(&[(near, bounds), (far, bounds)]),
+            (vec![1, 0], 0)
+        );
+        let (order, plane_clip_count) = order_and_plane_clip_count(&[(near, bounds), (turned, bounds)]);
+        assert!(plane_clip_count > 0);
+        assert!(order.len() > 2);
+    }
+
+    #[test]
     fn plane_clips_unwind_to_the_root_isolation_layer() {
         let mut tree = identity_tree();
         let root_layer = effect_under(&mut tree, effects(1.0), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
@@ -3660,8 +3798,8 @@ mod tests {
                     plane_clip_pushes += 1;
                     depth += 1;
                 }
-                PainterEvent::PushClip(_) | PainterEvent::PushLayer(_) | PainterEvent::PushMask(_) => depth += 1,
-                PainterEvent::Pop | PainterEvent::PopMask => depth -= 1,
+                PainterEvent::PushClip(_) | PainterEvent::PushLayer(_) => depth += 1,
+                PainterEvent::Pop => depth -= 1,
                 _ => {}
             }
         }

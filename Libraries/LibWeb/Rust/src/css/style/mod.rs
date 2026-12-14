@@ -61,7 +61,9 @@ mod dom_tree_relations;
 pub(crate) mod drag_selection;
 pub(crate) mod effect_descriptions;
 mod element_declarations;
+pub(crate) mod element_facts;
 mod element_host_facts;
+pub(crate) mod element_parts;
 mod engine;
 pub mod engine_calls;
 pub(crate) mod engine_sample;
@@ -81,9 +83,14 @@ mod inputs;
 mod installed_records;
 pub(crate) use inputs::LayoutInputsPrefetch;
 pub(crate) use inputs::next_declaration_block_version;
+pub(crate) mod arrival_walk;
+pub(crate) mod arrivals;
+pub(crate) mod departure_walk;
 pub mod instrumentation;
+pub(crate) mod language_inputs;
 pub(crate) mod layout_style;
 pub(crate) mod memory_report;
+pub(crate) mod non_author_sheets;
 pub mod order;
 mod ordering;
 pub(crate) mod pointer_key;
@@ -96,7 +103,12 @@ pub mod reaction_application;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
+pub mod scope_sheets;
+pub(crate) mod shared_sheets;
+pub mod sheet_input;
+pub(crate) mod sheet_owners;
 mod style_invalidation;
+pub(crate) mod style_nodes;
 pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
 mod transition_baselines;
@@ -112,6 +124,7 @@ pub mod input_types;
 pub mod selector;
 pub mod selector_evaluation;
 mod size_container_invalidation;
+pub(crate) mod slot_assignment;
 mod specified_value;
 
 /// Whether the host has to note what `value` reads of its element's attributes.
@@ -152,10 +165,16 @@ pub(crate) struct RelationalArrivalKeys {
     pub(crate) reached_by_any_arrival: bool,
 }
 
+impl RelationalArrivalKeys {
+    /// Whether the raw identity of a name is among `names`, which are sorted.
+    pub(crate) fn has_name(&self, raw: usize) -> bool {
+        self.names.binary_search(&raw).is_ok()
+    }
+}
+
 use crate::css::cascaded_properties::CascadeOrigin;
 #[cfg(test)]
 use crate::css::cascaded_properties::CascadedPropertyStore;
-use crate::css::computed_values::computed_group_output_mask;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;

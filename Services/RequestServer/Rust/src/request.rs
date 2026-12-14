@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use ak::time::UnixDateTime;
 use libhttp_rust::cache::{
     CacheMode, RevalidationAttributes, TEST_CACHE_REVALIDATION_STATUS_HEADER, TEST_CACHE_STATUS_HEADER,
     can_freshen_stored_response, compute_current_time_offset_for_testing,
@@ -27,7 +28,6 @@ use libhttp_rust::hsts;
 use libhttp_rust::http::normalize_header_value;
 use libhttp_rust::proxy::Proxy;
 use libhttp_rust::status::reason_phrase_for_code;
-use libhttp_rust::time::{Duration as HttpDuration, UnixDateTime as HttpTime};
 use libipc_rust::wire::{ByteString, Decoder, Encoder, Utf8String};
 use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, HostKind};
@@ -43,11 +43,11 @@ use crate::curl_sys::*;
 use crate::debug::{CURL_DEBUG, REQUESTSERVER_DEBUG, REQUESTSERVER_WIRE_DEBUG};
 use crate::dns::Resolver;
 use crate::ipc_types::{
-    AK_Duration, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_ParsedCookie, HTTP_Cookie_PartitionContext,
-    HTTP_Cookie_SameSite, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus, HTTP_HSTS_ParsedHSTSPolicy,
-    HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_CacheLevel, Requests_ALPNHttpVersion, Requests_CacheState,
+    HTTP_Cookie_IncludeCredentials, HTTP_Cookie_ParsedCookie, HTTP_Cookie_PartitionContext, HTTP_Cookie_SameSite,
+    HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus, HTTP_HSTS_ParsedHSTSPolicy, HTTP_Header,
+    HTTP_NetworkIsolationKey, RequestServer_CacheLevel, Requests_ALPNHttpVersion, Requests_CacheState,
     Requests_ExportedRequest, Requests_ExportedRequestBody, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
-    UnixDateTime, file_to_send, request_client, request_server_control_client,
+    file_to_send, request_client, request_server_control_client,
 };
 use crate::pipe::{self, PipeEnd, Received, UnwatchedPipeEnd};
 use crate::server::{Server, Transfer};
@@ -402,8 +402,8 @@ pub struct Request {
     /// The headers of the response that the client sees in place of those that arrived, as a webRequest listener gave
     /// them.
     web_request_client_headers: Option<HeaderList>,
-    /// The URL that a webRequest listener redirects the request to.
-    web_request_redirect: Option<Vec<u8>>,
+    /// Where a webRequest listener redirects the request to.
+    web_request_redirect: Option<WebRequestRedirect>,
     /// The If-None-Match and If-Modified-Since headers that the disk cache added to the request to revalidate the
     /// stored response. They belong to the cache, and leave the request when it stops revalidating.
     cache_validator_headers: Vec<Header>,
@@ -432,7 +432,7 @@ pub struct Request {
     started_waiting_for_cache_at: Option<Instant>,
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
-    request_start_time: HttpTime,
+    request_start_time: UnixDateTime,
 
     export: Option<Export>,
     import: Option<Import>,
@@ -531,14 +531,38 @@ pub struct FetchParameters {
     pub web_request: Option<WebRequestHints>,
 }
 
+/// Where a webRequest listener redirects a request to: a URL, or a data: URL, whose MIME type and body answer the
+/// request in place of the network.
+enum WebRequestRedirect {
+    Url(Vec<u8>),
+    Data { content_type: Vec<u8>, body: Vec<u8> },
+}
+
 /// What the UI process decided for a request that waits for the webRequest listeners of extensions.
 pub struct WebRequestDecision {
     pub web_request_id: u64,
     pub cancel: bool,
     pub redirect_url: Option<URL_URL>,
+    /// The body and the MIME type that answer a request that is redirected to a data: URL.
+    pub response_body: Option<Vec<u8>>,
+    pub response_content_type: Vec<u8>,
     /// The headers that replace those of the request, before it starts, or of its response.
     pub headers: Option<Vec<HTTP_Header>>,
     pub extension_request_id: u64,
+}
+
+impl WebRequestDecision {
+    fn redirect(&mut self) -> Option<WebRequestRedirect> {
+        if let Some(body) = self.response_body.take() {
+            return Some(WebRequestRedirect::Data {
+                content_type: std::mem::take(&mut self.response_content_type),
+                body,
+            });
+        }
+        self.redirect_url
+            .take()
+            .map(|redirect_url| WebRequestRedirect::Url(redirect_url.serialized.0))
+    }
 }
 
 /// The events of requests that the UI process wants to be asked about, as their webRequest listeners exist.
@@ -768,8 +792,8 @@ pub fn to_wire_cookie(cookie: ParsedCookie) -> HTTP_Cookie_ParsedCookie {
     HTTP_Cookie_ParsedCookie {
         name: Utf8String::from(cookie.name),
         value: Utf8String::from(cookie.value),
-        expiry_time_from_expires_attribute: cookie.expiry_time_from_expires_attribute.map(UnixDateTime),
-        expiry_time_from_max_age_attribute: cookie.expiry_time_from_max_age_attribute.map(UnixDateTime),
+        expiry_time_from_expires_attribute: cookie.expiry_time_from_expires_attribute,
+        expiry_time_from_max_age_attribute: cookie.expiry_time_from_max_age_attribute,
         domain: cookie.domain.map(Utf8String::from),
         path: cookie.path.map(Utf8String::from),
         secure_attribute_present: cookie.secure_attribute_present,
@@ -993,7 +1017,7 @@ impl Request {
                 wait_for_cache_timer: None,
                 started_waiting_for_cache_at: None,
                 transferred_body_file: None,
-                request_start_time: HttpTime::now(),
+                request_start_time: UnixDateTime::now(),
                 export: None,
                 import: None,
                 performance_origin: parameters.originating_page_id.map(|page_id| (client.id, page_id)),
@@ -1091,7 +1115,7 @@ impl Request {
         let request = Self::new(server, client, RequestType::Imported, parameters);
         {
             let mut request = request.borrow_mut();
-            request.request_start_time = exported.request_start_time.0;
+            request.request_start_time = exported.request_start_time;
             request.status_code = exported.status_code;
             request.reason_phrase = exported
                 .reason_phrase
@@ -1158,7 +1182,7 @@ impl Request {
             url: self.wire_url.clone(),
             method: ByteString(self.method.clone()),
             request_headers: to_wire_headers(&self.request_headers),
-            request_start_time: UnixDateTime(self.request_start_time),
+            request_start_time: self.request_start_time,
             status_code: self.status_code,
             reason_phrase: self.reason_phrase.clone().map(Utf8String::from),
             response_headers: to_wire_headers(self.client_response_headers()),
@@ -1748,7 +1772,7 @@ impl Request {
                 .find(|header| header.name.eq_ignore_ascii_case(b"Strict-Transport-Security"))
                 .and_then(|header| hsts::parse_header(&header.value))
                 .map(|policy| HTTP_HSTS_ParsedHSTSPolicy {
-                    max_age: AK_Duration(policy.max_age),
+                    max_age: policy.max_age,
                     include_sub_domains: policy.include_sub_domains,
                 });
         }
@@ -2008,7 +2032,7 @@ impl Request {
                 cache_entry_reader.revalidation_succeeded(
                     &self.response_headers,
                     self.request_start_time + current_time_offset_for_testing,
-                    HttpTime::now() + current_time_offset_for_testing,
+                    UnixDateTime::now() + current_time_offset_for_testing,
                 );
             }
             self.cache_entry_was_revalidated = true;
@@ -2083,8 +2107,8 @@ impl Request {
             .response_headers
             .get(b"Age")
             .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<u32>().ok())
-            .map_or(HttpDuration::ZERO, |seconds| {
-                HttpDuration::from_seconds(i64::from(seconds))
+            .map_or(ak::time::Duration::zero(), |seconds| {
+                ak::time::Duration::from_seconds(i64::from(seconds))
             });
 
         self.server.alternative_services.borrow_mut().update(
@@ -2092,7 +2116,7 @@ impl Request {
             host,
             port_or_default(&self.url),
             &alt_svc,
-            HttpTime::now(),
+            UnixDateTime::now(),
             age,
         );
     }
@@ -2729,7 +2753,7 @@ impl Request {
 
     /// Takes what the webRequest listeners of extensions decided for the request. Returns false if the request was not
     /// waiting for that.
-    pub fn notify_web_request_decided(&mut self, decision: WebRequestDecision) -> bool {
+    pub fn notify_web_request_decided(&mut self, mut decision: WebRequestDecision) -> bool {
         if self.web_request_state == WebRequestState::Waiting(decision.web_request_id)
             && self.state == State::WaitForWebRequest
         {
@@ -2739,8 +2763,8 @@ impl Request {
                 // NB: The UI process reports a request that a listener canceled itself.
                 self.web_request_finish_reported = true;
                 self.fail_with(Requests_NetworkError::Unknown);
-            } else if let Some(redirect_url) = decision.redirect_url {
-                self.web_request_redirect = Some(redirect_url.serialized.0);
+            } else if let Some(redirect) = decision.redirect() {
+                self.web_request_redirect = Some(redirect);
                 self.transition_to_state(State::ServeWebRequestRedirect);
             } else {
                 self.transition_to_state(State::Init);
@@ -2784,7 +2808,7 @@ impl Request {
         }
         self.web_request_headers_state = WebRequestHeadersState::Decided;
         self.note_extension_request_id(decision.extension_request_id);
-        if decision.cancel || decision.redirect_url.is_some() {
+        if decision.cancel || decision.redirect_url.is_some() || decision.response_body.is_some() {
             // NB: The cache learns of the response as it arrived, whatever the listener makes of it.
             self.invalidate_disk_cache_after_unsafe_request();
         }
@@ -2794,7 +2818,7 @@ impl Request {
             self.fail_with(Requests_NetworkError::Unknown);
             return true;
         }
-        if let Some(redirect_url) = decision.redirect_url {
+        if let Some(redirect) = decision.redirect() {
             // NB: The response that arrived is dropped for the redirect, which the client learns of in its place.
             self.free_curl_structs();
             self.close_disk_cache_entry(DiskCacheEntryOutcome::Incomplete);
@@ -2802,7 +2826,7 @@ impl Request {
             self.cache_status = CacheStatus::NotCached;
             let buffered = self.response_buffer.len();
             self.response_buffer.consume(buffered);
-            self.web_request_redirect = Some(redirect_url.serialized.0);
+            self.web_request_redirect = Some(redirect);
             self.transition_to_state(State::ServeWebRequestRedirect);
             return true;
         }
@@ -2854,6 +2878,7 @@ impl Request {
                 document_local_id: hints.document_id.map(|(_, local_id)| local_id),
                 status_code,
                 response_headers: to_wire_headers(&self.response_headers),
+                from_cache: self.cache_status == CacheStatus::ReadFromCache,
             });
         if !is_sent {
             return false;
@@ -2930,24 +2955,46 @@ impl Request {
                 network_error,
                 was_stopped,
                 awaited_web_request_id,
+                from_cache: self.cache_status == CacheStatus::ReadFromCache,
             });
     }
 
     // NB: A listener redirects a request as if the server answered with a redirect, which the client follows as it
-    //     follows any other.
+    //     follows any other. A redirect to a data: URL is answered with its body instead, as the client follows no
+    //     redirect to one.
     fn handle_serve_web_request_redirect_state(&mut self) {
-        let location = self
+        let redirect = self
             .web_request_redirect
             .take()
             .expect("a request that serves a redirect of a webRequest listener has its URL");
         self.web_request_client_headers = None;
-        self.status_code = Some(307);
-        self.reason_phrase = Some(reason_phrase_for_code(307).to_owned());
         self.response_headers.clear();
-        self.response_headers.append(Header::new(b"Location", location));
-        self.response_headers.append(Header::new(b"Content-Length", b"0"));
+        let mut body = match redirect {
+            WebRequestRedirect::Url(location) => {
+                self.status_code = Some(307);
+                self.response_headers.append(Header::new(b"Location", location));
+                Vec::new()
+            }
+            WebRequestRedirect::Data { content_type, body } => {
+                self.status_code = Some(200);
+                self.response_headers.append(Header::new(b"Content-Type", content_type));
+                // NB: The answer of a listener is for any page that the request is for to embed, also one that asks
+                //     for the resource policy of what it embeds.
+                self.response_headers
+                    .append(Header::new(b"Cross-Origin-Resource-Policy", b"cross-origin"));
+                body
+            }
+        };
+        self.reason_phrase = self.status_code.map(|code| reason_phrase_for_code(code).to_owned());
+        self.response_headers
+            .append(Header::new(b"Content-Length", body.len().to_string().as_bytes()));
+        // NB: The answer to a HEAD request has the headers that a GET would get, and no body.
+        if self.method == b"HEAD" {
+            body.clear();
+        }
         // NB: The client checks a redirect of a CORS request as it checks any response to one, also for a request with
-        //     credentials, for which only the origin of the request passes.
+        //     credentials, for which only the origin of the request passes. As other browsers do, the answer of a
+        //     listener is for the request's origin to read.
         match self.request_headers.get(b"Origin") {
             Some(origin) => {
                 self.response_headers
@@ -2964,6 +3011,8 @@ impl Request {
             return;
         }
         self.transfer_headers_to_client_if_needed();
+        self.keep_response_body_prefix(&body);
+        self.response_buffer.write(&body);
         self.curl_result_code = Some(CURLE_OK);
         if self.write_queued_bytes_without_blocking().is_err() {
             self.transition_to_state(State::Error);
@@ -3101,7 +3150,7 @@ impl Request {
                 self.client.is_private,
                 self.url.serialized_host().unwrap_or_default(),
                 port_or_default(&self.url),
-                HttpTime::now(),
+                UnixDateTime::now(),
             );
             if self.alternative_service.is_some() && !can_pin_host_in_curl_resolve_list(self.connect_host()) {
                 self.alternative_service = None;
@@ -3173,7 +3222,7 @@ impl Request {
                 host,
                 port_or_default(&self.url),
                 &alternative_service,
-                HttpTime::now(),
+                UnixDateTime::now(),
             );
         }
         self.alternative_services_disabled = true;

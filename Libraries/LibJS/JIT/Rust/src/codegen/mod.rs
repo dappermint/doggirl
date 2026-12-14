@@ -1003,46 +1003,21 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         //     load it, see `entry.rs`) and does not keep the scratch register.
         let mut saved = GprSet::EMPTY.with(self.pinned.frame);
         let mut saved_fprs = FprSet::EMPTY;
-        self.for_each_used_register(|register| match register {
-            Register::General(register) if M::CALLEE_SAVED_GPRS.contains(register) => {
-                saved = saved.with(register);
+        for register in self.allocation.used_registers().iter() {
+            match register_of(register) {
+                Register::General(register) if M::CALLEE_SAVED_GPRS.contains(register) => {
+                    saved = saved.with(register);
+                }
+                Register::Float(register) if M::CALLEE_SAVED_FPRS.contains(register) => {
+                    saved_fprs = saved_fprs.with(register);
+                }
+                _ => {}
             }
-            Register::Float(register) if M::CALLEE_SAVED_FPRS.contains(register) => {
-                saved_fprs = saved_fprs.with(register);
-            }
-            _ => {}
-        });
+        }
         self.frame = M::frame(saved, saved_fprs, size);
         // NB: The prologue addresses the lowest byte of the frame relative to the stack pointer.
         checked_i32(u64::from(self.frame.caller_stack_offset))?;
         Ok(())
-    }
-
-    /// Calls `visit` with each register that the allocation uses, once for each use.
-    fn for_each_used_register(&self, mut visit: impl FnMut(Register)) {
-        let mut add = |location: &Location| {
-            if let Location::Register(register) = location {
-                visit(register_of(*register));
-            }
-        };
-        for node in 0..self.allocation.node_count() {
-            let node = self.allocation.node(NodeId::from_index(node));
-            node.inputs.iter().for_each(&mut add);
-            node.output.iter().for_each(&mut add);
-            for m in node.moves_before {
-                add(&m.from);
-                add(&m.to);
-            }
-            for temp in node.temps {
-                add(&Location::Register(*temp));
-            }
-        }
-        for block in 0..self.graph.blocks.len() {
-            for m in self.allocation.block_end_moves(BlockId::from_index(block)) {
-                add(&m.from);
-                add(&m.to);
-            }
-        }
     }
 
     /// Calls `with` with what the site of kind `kind` for the frame state of
@@ -1527,7 +1502,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         // Phis in registers that need their spill slots get them here.
         for phi in &block_data.phis {
             if let (Some(Location::Register(register)), Some(slot)) = (
-                self.allocation.node(*phi).output,
+                self.allocation.output(*phi),
                 crate::regalloc::phi_spill_store(self.graph, self.allocation, *phi),
             ) {
                 self.emit_move(&Move {
@@ -1616,7 +1591,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     }
 
     fn input(&self, node: NodeId, index: usize) -> Gpr {
-        match self.allocation.node(node).inputs[index] {
+        match self.allocation.inputs(node)[index] {
             Location::Register(register) => match register_of(register) {
                 Register::General(register) => register,
                 Register::Float(_) => unreachable!("float64 inputs are read with `float_input()`"),
@@ -1627,7 +1602,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     /// Input `index` of `node`, a `Repr::Float64` value.
     fn float_input(&self, node: NodeId, index: usize) -> Fpr {
-        match self.allocation.node(node).inputs[index] {
+        match self.allocation.inputs(node)[index] {
             Location::Register(register) => match register_of(register) {
                 Register::Float(register) => register,
                 Register::General(_) => unreachable!("only float64 inputs are in floating point registers"),
@@ -1638,7 +1613,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     /// The output register of `node`, a `Repr::Float64` value.
     fn float_output(&self, node: NodeId) -> Fpr {
-        match self.allocation.node(node).output {
+        match self.allocation.output(node) {
             Some(Location::Register(register)) => match register_of(register) {
                 Register::Float(register) => register,
                 Register::General(_) => unreachable!("only float64 values are in floating point registers"),
@@ -1650,7 +1625,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     /// Input `index` of `node`: in a register, or a constant for inputs that
     /// may be immediates.
     fn input_value(&self, node: NodeId, index: usize) -> InputValue {
-        match self.allocation.node(node).inputs[index] {
+        match self.allocation.inputs(node)[index] {
             Location::Register(register) => match register_of(register) {
                 Register::General(register) => InputValue::Register(register),
                 Register::Float(_) => unreachable!("float64 inputs are read with `float_input()`"),
@@ -1661,7 +1636,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     }
 
     fn output(&self, node: NodeId) -> Gpr {
-        match self.allocation.node(node).output {
+        match self.allocation.output(node) {
             Some(Location::Register(register)) => match register_of(register) {
                 Register::General(register) => register,
                 Register::Float(_) => unreachable!("float64 outputs are written with `float_output()`"),
@@ -1678,7 +1653,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         }
         let node = self.graph.node(node_id);
         self.emit_stress_exit(node_id);
-        self.find_virtual_arguments_slots(node_id);
+        if self.graph.has_virtual_arguments {
+            self.find_virtual_arguments_slots(node_id);
+        }
         self.leave_frame = self.leave_frame_of(node_id).map(|node| LeaveFrame {
             node,
             restore: RegisterList::new(),
@@ -2418,7 +2395,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     /// `slot`.
     fn emit_store_slot(&mut self, node_id: NodeId, slot: u32) -> Result<(), CompileFailure> {
         let address = self.slot_address(slot)?;
-        let Location::Register(value) = self.allocation.node(node_id).inputs[0] else {
+        let Location::Register(value) = self.allocation.inputs(node_id)[0] else {
             unreachable!("inputs are in registers");
         };
         match self.graph.node(self.graph.node(node_id).inputs[0]).repr {
@@ -3185,7 +3162,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             self.emit_store_operand_inputs(node, &operands, &registers)?;
             self.emit_generic(opcode, executable, pc)?;
             if let (Some(destination), Some(Location::Register(output))) =
-                (ssa_outputs.first(), self.allocation.node(node).output)
+                (ssa_outputs.first(), self.allocation.output(node))
             {
                 let address = self.slot_address(*destination)?;
                 self.masm.load64(Gpr(output), &address);
@@ -3204,7 +3181,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let source = source?;
         // NB: The value of a conditional jump is the control word, which is
         //     in the output register already.
-        if let (Some(source), Some(Location::Register(output))) = (source, self.allocation.node(node).output) {
+        if let (Some(source), Some(Location::Register(output))) = (source, self.allocation.output(node)) {
             let output = Gpr(output);
             match source {
                 OutputSource::Register(register) => self.masm.move64(output, register),
@@ -3227,7 +3204,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     fn save_input_registers(&mut self, node: NodeId) -> RegisterList<Gpr> {
         let clobbered = slow_path_calls::slow_path_saved_registers::<M>();
         let mut saved = RegisterList::new();
-        for location in self.allocation.node(node).inputs {
+        for location in self.allocation.inputs(node) {
             if let Location::Register(register) = *location
                 && let Register::General(register) = register_of(register)
                 && clobbered.contains(register)
@@ -3424,7 +3401,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     fn load_input(&mut self, dst: Gpr, node: NodeId, index: usize, registers: &InputRegisters) {
         let input = self.graph.node(node).inputs[index];
         let repr = self.graph.node(input).repr.unwrap_or(crate::code::Repr::Tagged);
-        match self.allocation.node(node).inputs[index] {
+        match self.allocation.inputs(node)[index] {
             Location::Register(register) => {
                 let saved_at = match (registers, register_of(register)) {
                     (InputRegisters::Saved(saved), Register::General(gpr)) => saved

@@ -30,7 +30,18 @@ u8 web_fetch_response_type(ResponseView*);
 bool web_fetch_response_redirected(ResponseView*);
 Infrastructure::Body* web_fetch_response_body(ResponseView*);
 Infrastructure::Body* web_fetch_response_unsafe_body(ResponseView*);
+bool web_fetch_response_body_length(ResponseView*, u64* out_length);
+bool web_fetch_response_body_source(ResponseView*, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes));
 ResponseView* web_fetch_response_clone(HTML::EnvironmentSettingsObject*, ResponseView*);
+
+// Declared in Bindings/Rust/src/fetch/infrastructure/http/responses.rs.
+Infrastructure::Response* web_fetch_response_record_clone(ResponseView const*);
+Infrastructure::Response* web_fetch_response_record_create_network_error(FlatPtr message);
+void web_fetch_response_record_set_unsafe_body(Infrastructure::Response*, Core::ImmutableBytes const*);
+void web_fetch_immutable_bytes(Core::ImmutableBytes const&, ReadonlyBytes& out_bytes);
+bool web_fetch_response_record_is_network_error(Infrastructure::Response const*);
+void web_fetch_response_record_ref(Infrastructure::Response const*);
+void web_fetch_response_record_unref(Infrastructure::Response const*);
 }
 
 GC::Ref<Response> Response::create(GC::Ref<ResponseView> response, Headers::Guard guard)
@@ -109,9 +120,62 @@ Infrastructure::Body* web_fetch_response_unsafe_body(ResponseView* response)
     return response->unsafe_response()->body().ptr();
 }
 
+bool web_fetch_response_body_length(ResponseView* response, u64* out_length)
+{
+    auto length = response->body_length();
+    if (!length.has_value())
+        return false;
+    *out_length = *length;
+    return true;
+}
+
+bool web_fetch_response_body_source(ResponseView* response, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes))
+{
+    auto source = response->body_source();
+    if (!source.has_value())
+        return false;
+    on_bytes(bytes, source->bytes());
+    return true;
+}
+
 ResponseView* web_fetch_response_clone(HTML::EnvironmentSettingsObject* settings_object, ResponseView* response)
 {
     return response->clone(*settings_object).ptr();
+}
+
+Infrastructure::Response* web_fetch_response_record_clone(ResponseView const* response)
+{
+    return &response->record()->clone().leak_ref();
+}
+
+Infrastructure::Response* web_fetch_response_record_create_network_error(FlatPtr message)
+{
+    return &Infrastructure::Response::network_error(Utf16String::from_raw(message).to_utf8()).leak_ref();
+}
+
+void web_fetch_response_record_set_unsafe_body(Infrastructure::Response* response, Core::ImmutableBytes const* bytes)
+{
+    response->unsafe_response()->set_body(Infrastructure::ResponseBody::from_bytes(*bytes));
+}
+
+void web_fetch_immutable_bytes(Core::ImmutableBytes const& immutable_bytes, ReadonlyBytes& out_bytes)
+{
+    out_bytes = immutable_bytes.bytes();
+}
+
+bool web_fetch_response_record_is_network_error(Infrastructure::Response const* response)
+{
+    return response->is_network_error();
+}
+
+void web_fetch_response_record_ref(Infrastructure::Response const* response)
+{
+    response->ref();
+}
+
+void web_fetch_response_record_unref(Infrastructure::Response const* response)
+{
+    response->unref();
 }
 
 }

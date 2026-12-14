@@ -27,6 +27,7 @@
 //! signal slots of the similar-origin window agent, is done through SlotHooks, whose callbacks fire only where an
 //! assignment changes.
 
+use crate::css::style::scope_sheets::StyleScopeField;
 use core::cell::Cell;
 
 use ak::Utf16StringUnits;
@@ -39,7 +40,6 @@ use super::element_objects::RustPayload;
 use super::element_objects::payload_class;
 use super::hooks;
 use super::hooks::SLOT_CHANGE_INVALIDATE;
-use super::hooks::SLOT_CHANGE_RECORD_ASSIGNED_NODES;
 use super::hooks::SLOT_CHANGE_SIGNAL;
 use super::id_map::IdMapField;
 use super::node::NodeCell;
@@ -56,6 +56,7 @@ use super::strings::BorrowedString;
 use super::strings::OptionalFlyStringField;
 use super::strings::raw_strings_equal;
 use super::strings::units_equal;
+use crate::css::style::slot_assignment;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
 use crate::stage::MainThread;
 
@@ -92,6 +93,10 @@ impl NodeListField {
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 
     #[inline(always)]
@@ -166,6 +171,18 @@ impl NodeListField {
         unsafe {
             let items = self.0.as_ptr();
             core::ptr::copy(items.add(index + 1), items.add(index), size - index - 1);
+            self.0.set_len(size - 1);
+        }
+    }
+
+    /// Removes the node at `index`, which the last node takes the place of.
+    pub(crate) fn swap_remove(&self, index: usize) {
+        let size = self.len();
+        assert!(index < size);
+        // SAFETY: The buffer holds `size` nodes, the last of which moves onto `index`.
+        unsafe {
+            let items = self.0.as_ptr();
+            (*items.add(index)).set((*items.add(size - 1)).get());
             self.0.set_len(size - 1);
         }
     }
@@ -274,6 +291,8 @@ pub const SHADOW_ROOT_CLONABLE: u8 = 1 << 4;
 pub const SHADOW_ROOT_SERIALIZABLE: u8 = 1 << 5;
 /// https://dom.spec.whatwg.org/#shadowroot-keep-custom-element-registry-null
 pub const SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL: u8 = 1 << 6;
+/// Whether the shadow tree takes the style sheets of its document, as the tree an SVG `<use>` clones from it does.
+pub const SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS: u8 = 1 << 7;
 
 /// The values of a shadow root's slot assignment, as C++'s Bindings::SlotAssignmentMode has them.
 /// https://dom.spec.whatwg.org/#shadowroot-slot-assignment
@@ -301,6 +320,8 @@ pub struct ShadowRootCore {
     /// The elements of the shadow tree by their IDs, while it is connected, see id_map.rs.
     #[gc(untraced = "the map holds its elements weakly")]
     ids: IdMapField,
+    /// The style sheets of the shadow root, see css/style/scope_sheets.rs.
+    style_scope: StyleScopeField,
 }
 
 impl ShadowRootCore {
@@ -315,6 +336,7 @@ impl ShadowRootCore {
             flags: Cell::new(0),
             custom_element_registry: CustomElementRegistryMember::null(),
             ids: IdMapField::empty(),
+            style_scope: StyleScopeField::new(),
         }
     }
 
@@ -331,9 +353,14 @@ impl ShadowRootCore {
     ///
     /// The core must be that of a shadow root that is being destroyed, and nothing may read it after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
+        self.style_scope.release();
         self.slots.free();
         self.slots_needing_assignment.free();
         self.ids.release(main_thread);
+    }
+
+    pub(crate) fn style_scope(&self) -> &StyleScopeField {
+        &self.style_scope
     }
 
     /// The field of the custom element registry of the shadow root.
@@ -403,6 +430,11 @@ fn slot_core(slot: &NodeRef) -> &SlotCore {
 #[inline(always)]
 pub(crate) fn delegates_focus(shadow_root: NodeRef) -> bool {
     core_of(&shadow_root).flags() & SHADOW_ROOT_DELEGATES_FOCUS != 0
+}
+
+#[inline(always)]
+pub(crate) fn uses_document_style_sheets(shadow_root: NodeRef) -> bool {
+    core_of(&shadow_root).flags() & SHADOW_ROOT_USES_DOCUMENT_STYLE_SHEETS != 0
 }
 
 /// The number of assigned nodes of `slot`, as they are, without bringing them up to date.
@@ -595,7 +627,7 @@ fn settle_slot(main_thread: &mut MainThread<'_>, slot: NodeRef, shadow_root: Nod
         core.assigned_nodes().set_to(&assigned_nodes);
     }
     if slot.core().style_node_id().is_some() {
-        hooks::slot_changed(main_thread, slot, SLOT_CHANGE_RECORD_ASSIGNED_NODES);
+        slot_assignment::record_slot_assignment_changed(main_thread, slot);
     }
 }
 
@@ -692,15 +724,14 @@ pub(super) fn assign_slottables(main_thread: &mut MainThread<'_>, slot: NodeRef)
     // AD-HOC: The whole ordered list is published to the style engine, which only the list tells in what order the
     //         slot projects its slottables, and which Text nodes are among them. A changed assignment also invalidates
     //         the slot's layout and style.
-    let mut steps = 0;
     if assignment_changed {
-        steps |= SLOT_CHANGE_SIGNAL | SLOT_CHANGE_INVALIDATE;
+        hooks::slot_changed(main_thread, slot, SLOT_CHANGE_SIGNAL);
     }
     if slot.core().style_node_id().is_some() {
-        steps |= SLOT_CHANGE_RECORD_ASSIGNED_NODES;
+        slot_assignment::record_slot_assignment_changed(main_thread, slot);
     }
-    if steps != 0 {
-        hooks::slot_changed(main_thread, slot, steps);
+    if assignment_changed {
+        hooks::slot_changed(main_thread, slot, SLOT_CHANGE_INVALIDATE);
     }
 }
 

@@ -82,13 +82,6 @@ void handle_request(WebContentPage& page, Extension& extension, Web::HTML::Cross
         Application::the().extensions_did_change();
 }
 
-// The user invoked the extension in the tab, with a click on its toolbar button.
-static void extension_was_invoked(Extension&, ViewImplementation&)
-{
-    // FIXME: Grant the extension the host of the tab for activeTab, and let a call of permissions.request() that the
-    //        click handles ask the user.
-}
-
 // The last click on the toolbar button of each extension that fired onClicked, until a document of the extension says it
 // listens, or all say they do not, which the terminal notes for the developer.
 // NB: A document that goes away never answers, so only the last click of each extension waits for answers.
@@ -145,8 +138,7 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
         return "No extension has this ID"_string;
     if (!ExtensionTabs::is_tab(tab))
         return "Only a tab has the toolbar buttons of extensions"_string;
-    auto tab_json = ExtensionTabs::tab_json(*extension, tab);
-    if (!tab_json.has_value())
+    if (!ExtensionTabs::tab_json(*extension, tab).has_value())
         return "The tab is in no window yet"_string;
     auto state = extension->action_state(tab.view_id());
     if (!state.has_value())
@@ -154,7 +146,12 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
     // NB: A disabled button does nothing, as a page action that is not shown for the tab does.
     if (!state->enabled)
         return {};
-    extension_was_invoked(*extension, tab);
+    extension->grant_active_tab(tab);
+    // FIXME: Let a call of permissions.request() that the click handles ask the user.
+    // NB: The click granted activeTab, so the tab of the event may tell more.
+    auto tab_json = ExtensionTabs::tab_json(*extension, tab);
+    if (!tab_json.has_value())
+        return "The tab is in no window yet"_string;
     if (state->popup_url_path.has_value())
         return Application::the().open_extension_popup(tab, extension_id);
 
@@ -174,6 +171,23 @@ ErrorOr<void, String> click(ViewImplementation& tab, StringView extension_id)
         clicks_awaiting_listeners().set(extension->id(), move(click));
     }
     return {};
+}
+
+// NB: An extension that may not see the tab, as one in a private window that it does not run in, has no entry there.
+static RefPtr<Extension> extension_with_options_page_for(ViewImplementation const& tab, StringView extension_id)
+{
+    auto extension = loaded_extension(extension_id);
+    if (!extension || !extension->options_url().has_value() || !ExtensionTabs::tab_json(*extension, tab).has_value())
+        return {};
+    return extension;
+}
+
+ErrorOr<void, String> open_options_page(ViewImplementation& tab, StringView extension_id)
+{
+    auto extension = extension_with_options_page_for(tab, extension_id);
+    if (!extension)
+        return "No extension with an options page for the tab has this ID"_string;
+    return ExtensionTabs::open_options_page(*extension, tab);
 }
 
 String click_for_testing(ViewImplementation& tab, StringView extension_id)
@@ -202,6 +216,7 @@ String state_for_testing(ViewImplementation const& tab, StringView extension_id)
     json.set("badgeBackgroundColor"sv, color(state->badge_background_color));
     json.set("badgeTextColor"sv, color(state->badge_text_color));
     json.set("enabled"sv, state->enabled);
+    json.set("hasOptionsPage"sv, extension_with_options_page_for(tab, extension_id) != nullptr);
     auto popup_url = extension->popup_url(tab.view_id());
     json.set("popup"sv, popup_url.is_error() ? JsonValue {} : JsonValue { popup_url.value().serialize() });
     if (state->icon_serial != 0) {

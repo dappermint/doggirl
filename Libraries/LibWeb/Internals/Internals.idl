@@ -430,6 +430,20 @@ interface Internals {
     // Unloads the extension with the ID, as disabling it would. Resolves with the empty string once it is unloaded, or
     // with why it was not.
     Promise<DOMString> unloadExtension(DOMString id);
+    // Unloads the extension with the ID and forgets its UUID, as removing it would, then loads it again with the same
+    // UUID, as an extension with a fixed UUID would load. Resolves with the empty string once its background page has
+    // loaded, or with why it could not.
+    Promise<DOMString> forgetExtensionAndLoadAgain(DOMString id);
+    // Loads the extension with the ID again as it loads when the browser starts, with the blocking webRequest listeners
+    // of its background page holding the requests they match, but does not start that page until
+    // startExtensionBackgroundPage(). Resolves with the empty string, or with why it could not.
+    Promise<DOMString> restartExtensionAsAtBrowserStart(DOMString id);
+    Promise<DOMString> startExtensionBackgroundPage(DOMString id);
+    // Resolves with the empty string once a request waits for the background page of an extension that starts.
+    Promise<DOMString> extensionRequestHeldAtStart();
+    Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
+    // How many speculative connections, lookups and prefetches this process made so far.
+    unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
     Promise<DOMString> clickExtensionAction(DOMString id);
@@ -459,6 +473,13 @@ interface Internals {
     Promise<DOMString> extensionMenuItemClickForTesting(unsigned long long id);
     // Resolves with "true" if a top-level page of the origin asked the browser for a prompt to unload, else "false".
     Promise<DOMString> beforeUnloadPromptRequested(DOMString origin);
+    // Holds the prompts to unload of a top-level page of the origin from now on, as a user who does not answer yet, and
+    // resolves with how many the origin asked for since they were first held.
+    Promise<DOMString> holdBeforeUnloadPrompts(DOMString origin);
+    // Resolves with that number once the origin has a held prompt.
+    Promise<DOMString> waitForBeforeUnloadPrompt(DOMString origin);
+    // Answers the oldest held prompt of the origin, and resolves with that number.
+    Promise<DOMString> answerBeforeUnloadPrompt(DOMString origin, boolean accept);
 
     // Runs a command of the WebAuthn WebDriver extension, https://w3c.github.io/webauthn/#sctn-automation, with its
     // parameters as JSON, and returns {"value": ...} or {"error": a WebDriver error code} as JSON.
@@ -681,7 +702,7 @@ interface Internals {
     undefined setMediaElementSeeking(HTMLMediaElement element, boolean seeking);
     // Closes this process's connection to its media server, which is what a media server crash looks like from here.
     undefined disconnectMediaServer();
-    // Closes this process's connection to its AudioServer, which is what an AudioServer crash looks like from here.
+    // Closes this process's connections to its AudioServer, which is what an AudioServer crash looks like from here.
     undefined disconnectAudioServer();
 
     DOMString viewportOverflowX();

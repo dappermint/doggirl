@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use super::parse_url;
 use super::tabs::{optional_bool, optional_string};
+use super::web_request::DocumentKey;
 
 /// The most items that an extension may have.
 pub const MAX_ITEMS: usize = 1000;
@@ -70,8 +71,15 @@ const CONTEXTS: [(&str, u16); 8] = [
     ("audio", 1 << 7),
 ];
 
-/// "all" stands for every context of a page.
+/// "all" stands for every context of a page, and for BUTTON_CONTEXT.
 const ALL_CONTEXTS: u16 = (1 << 8) - 1;
+
+/// The context of the menu of the extension's toolbar button, which "all" stands for too, as in other browsers. Its name
+/// depends on the manifest, see ExtensionMenus::new().
+const BUTTON_CONTEXT: u16 = 1 << 8;
+
+/// The most top-level items of the extension that the menu of its toolbar button shows, as other browsers show.
+const MAX_BUTTON_TOP_LEVEL_ITEMS: usize = 6;
 
 /// The contexts that the other browser takes, but that no menu of this browser is for, so an item for them alone is
 /// never shown.
@@ -99,12 +107,22 @@ struct Item {
     enabled: bool,
     visible: bool,
     checked: bool,
+    /// The document whose onclick of the item runs on a click. The pages of the extension each keep the onclick that
+    /// they gave, so only the last one to give or clear it may run its own.
+    onclick_document: Option<DocumentKey>,
 }
 
 /// What a context menu is for, as the Hub knows it.
 #[derive(Debug, Default)]
 pub struct MenuContext<'a> {
+    /// Whether the menu is that of the extension's toolbar button, for the tab that shows the page, rather than one of
+    /// the page.
+    pub for_button: bool,
     pub page_url: &'a str,
+    /// The URL of the document in a frame that the menu is for, and the ID of the frame. The menu of the page itself
+    /// has none, and frame ID 0.
+    pub frame_url: Option<&'a str>,
+    pub frame_id: u64,
     pub link_url: Option<&'a str>,
     /// The URL of the image, video or audio.
     pub src_url: Option<&'a str>,
@@ -125,6 +143,9 @@ pub struct PageAccess {
 
 impl MenuContext<'_> {
     fn contexts(&self) -> u16 {
+        if self.for_button {
+            return BUTTON_CONTEXT;
+        }
         let bit = |name: &str| {
             CONTEXTS
                 .iter()
@@ -144,6 +165,9 @@ impl MenuContext<'_> {
         if self.editable {
             contexts |= bit("editable");
         }
+        if self.frame_url.is_some() {
+            contexts |= bit("frame");
+        }
         // NB: As in the other browser, "page" is for a menu that is for nothing more specific.
         if contexts == 0 {
             contexts = bit("page");
@@ -153,9 +177,17 @@ impl MenuContext<'_> {
 }
 
 /// The menu items of one extension, in their order. The items under one item are in that order too.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExtensionMenus {
     items: Vec<Item>,
+    /// The name of the context of the menu of the toolbar button.
+    button_context: &'static str,
+}
+
+impl Default for ExtensionMenus {
+    fn default() -> Self {
+        Self::new("action")
+    }
 }
 
 fn is_valid_id(id: &Value) -> bool {
@@ -184,7 +216,13 @@ fn patterns(properties: &Map<String, Value>, key: &str) -> Result<Option<Option<
                         .ok_or_else(|| format!("{key} has an item that is not a string"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Some(Some(MatchPatternSet::parse_naming_invalid(patterns)?)))
+            // NB: As other browsers do, the patterns of link targets may name any scheme, as they only select links.
+            let set = if key == "targetUrlPatterns" {
+                MatchPatternSet::parse_link_targets(patterns)?
+            } else {
+                MatchPatternSet::parse_naming_invalid(patterns)?
+            };
+            Ok(Some(Some(set)))
         }
         Some(_) => Err(format!("{key} is not a list of at most {MAX_PATTERNS} patterns")),
     }
@@ -203,6 +241,21 @@ impl Tree {
 }
 
 impl ExtensionMenus {
+    /// The menus of an extension whose toolbar button is for the context of the name: "action" in Manifest V3, and
+    /// "browser_action" or "page_action" before it, as other browsers name them. An item for the other names is valid
+    /// there too, but no menu shows it.
+    pub fn new(button_context: &'static str) -> Self {
+        Self {
+            items: Vec::new(),
+            button_context,
+        }
+    }
+
+    /// Forgets all items, as removeAll() does.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
     fn find(&self, id: &Value) -> Option<usize> {
         self.items.iter().position(|item| item.id == *id)
     }
@@ -277,7 +330,9 @@ impl ExtensionMenus {
             for context in contexts {
                 let name = context.as_str().unwrap_or_default();
                 if name == "all" {
-                    item.contexts |= ALL_CONTEXTS;
+                    item.contexts |= ALL_CONTEXTS | BUTTON_CONTEXT;
+                } else if name == self.button_context {
+                    item.contexts |= BUTTON_CONTEXT;
                 } else if let Some((_, bit)) = CONTEXTS.iter().find(|(context, _)| *context == name) {
                     item.contexts |= bit;
                 } else if !OTHER_CONTEXTS.contains(&name) {
@@ -375,9 +430,10 @@ impl ExtensionMenus {
         }
     }
 
-    /// Runs the function of the menus API that a page of the extension called, with its arguments. remove() answers
-    /// with the IDs of the items that it removed, the item and those under it.
-    pub fn handle(&mut self, function: &str, arguments: &[Value]) -> Result<Value, String> {
+    /// Runs the function of the menus API that the document of the extension called, with its arguments. remove()
+    /// answers with the IDs of the items that it removed, the item and those under it. The properties of create() and
+    /// update() have "onclick" only where the page gave one: true for a function, and false for null.
+    pub fn handle(&mut self, document: DocumentKey, function: &str, arguments: &[Value]) -> Result<Value, String> {
         let properties_of = |value: &Value| -> Result<Map<String, Value>, String> {
             value
                 .as_object()
@@ -409,8 +465,12 @@ impl ExtensionMenus {
                     enabled: true,
                     visible: true,
                     checked: false,
+                    onclick_document: None,
                 };
                 self.apply(&mut item, &properties, true)?;
+                if let Some(onclick) = optional_bool(&properties, "onclick")? {
+                    item.onclick_document = onclick.then_some(document);
+                }
                 self.items.push(item);
                 // NB: The new item is the last of the items under its parent, so it is checked if it says so.
                 self.check_one_of_each_radio_group(None);
@@ -423,6 +483,9 @@ impl ExtensionMenus {
                     .ok_or_else(|| format!("Cannot find menu item with id {}", id_text(id)))?;
                 let mut item = self.items[index].clone();
                 self.apply(&mut item, &properties, false)?;
+                if let Some(onclick) = optional_bool(&properties, "onclick")? {
+                    item.onclick_document = onclick.then_some(document);
+                }
                 // NB: As in other browsers, an item that moves comes after the items that are under its new parent.
                 if properties.contains_key("parentId") {
                     self.items.remove(index);
@@ -454,7 +517,7 @@ impl ExtensionMenus {
                 Ok(Value::Array(ids))
             }
             ("removeAll", []) => {
-                self.items.clear();
+                self.clear();
                 Ok(Value::Null)
             }
             // NB: The browser builds each menu as it opens, from what the items are then, so a menu that is open
@@ -467,7 +530,8 @@ impl ExtensionMenus {
     /// The items that a context menu for the context shows, each before the items under it, which keep their order.
     fn shown_order(&self, context: &MenuContext) -> Vec<usize> {
         let contexts = context.contexts();
-        let page_url = parse_url(context.page_url);
+        // NB: As in other browsers, the patterns of documents match the document that the menu is for.
+        let document_url = parse_url(context.frame_url.unwrap_or(context.page_url));
         let target_urls: Vec<_> = [context.link_url, context.src_url]
             .into_iter()
             .flatten()
@@ -479,7 +543,7 @@ impl ExtensionMenus {
                 && item
                     .document_patterns
                     .as_ref()
-                    .is_none_or(|patterns| page_url.as_ref().is_some_and(|url| patterns.matches(url)))
+                    .is_none_or(|patterns| document_url.as_ref().is_some_and(|url| patterns.matches(url)))
                 && item
                     .target_patterns
                     .as_ref()
@@ -487,16 +551,32 @@ impl ExtensionMenus {
         };
         let tree = self.tree();
         let mut shown = Vec::new();
+        let mut shown_top_level_items = 0;
         // NB: A menu shows no item under an item that it does not show.
         let mut stack: Vec<usize> = tree.roots.iter().rev().copied().collect();
         while let Some(index) = stack.pop() {
             let item = &self.items[index];
             if shows(item) {
+                if context.for_button && item.parent.is_none() {
+                    if shown_top_level_items == MAX_BUTTON_TOP_LEVEL_ITEMS {
+                        continue;
+                    }
+                    shown_top_level_items += 1;
+                }
                 shown.push(index);
                 stack.extend(tree.children_of(item).iter().rev());
             }
         }
         shown
+    }
+
+    /// Whether any item may show for selected text.
+    pub fn has_selection_items(&self) -> bool {
+        let selection = CONTEXTS
+            .iter()
+            .find(|(name, _)| *name == "selection")
+            .map_or(0, |(_, bit)| *bit);
+        self.items.iter().any(|item| item.contexts & selection != 0)
     }
 
     /// The items that a context menu for the context shows, as a JSON list, each before the items under it, with its
@@ -529,17 +609,28 @@ impl ExtensionMenus {
         Value::Array(items)
     }
 
+    /// The document whose onclick runs when the user clicks the item with the ID, see Item::onclick_document.
+    pub fn onclick_document(&self, id: &Value) -> Option<DocumentKey> {
+        self.items[self.find(id)?].onclick_document
+    }
+
     /// The user clicked the item with the ID in a context menu for the context. A checkbox changes its state, and a
     /// radio item becomes the checked one of its group. Returns the OnClickData of menus.onClicked without the
     /// modifiers and the button, or none if the item is gone, or no longer shown for the context. The URL of the page
     /// is there only with `PageAccess::page`, and the link, the media and the selected text only with
     /// `PageAccess::documents`.
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/OnClickData
+    /// Whether the menu for the context shows the item, enabled, so that a click on it counts.
+    pub fn can_click(&self, id: &Value, context: &MenuContext) -> bool {
+        self.find(id)
+            .is_some_and(|index| self.items[index].enabled && self.shown_order(context).contains(&index))
+    }
+
     pub fn click(&mut self, id: &Value, context: &MenuContext, access: PageAccess) -> Option<Map<String, Value>> {
-        let index = self.find(id)?;
-        if !self.items[index].enabled || !self.shown_order(context).contains(&index) {
+        if !self.can_click(id, context) {
             return None;
         }
+        let index = self.find(id)?;
         let was_checked = self.items[index].checked;
         match self.items[index].kind {
             Kind::Checkbox => self.items[index].checked = !was_checked,
@@ -555,17 +646,24 @@ impl ExtensionMenus {
         if let Some(parent) = &item.parent {
             info.insert("parentMenuItemId".to_owned(), parent.clone());
         }
-        info.insert("viewType".to_owned(), json!("tab"));
+        // NB: The menu of the toolbar button is for no document of the page.
+        if !context.for_button {
+            info.insert("viewType".to_owned(), json!("tab"));
+        }
         if let Some(media_type) = context.media_type {
             info.insert("mediaType".to_owned(), json!(media_type));
         }
         info.insert("editable".to_owned(), json!(context.editable));
-        // NB: The browser does not tell which frame the menu is for, so it is the top one.
-        info.insert("frameId".to_owned(), json!(0));
+        if !context.for_button {
+            info.insert("frameId".to_owned(), json!(context.frame_id));
+        }
         if access.page {
             info.insert("pageUrl".to_owned(), json!(context.page_url));
         }
         if access.documents {
+            if let Some(frame_url) = context.frame_url {
+                info.insert("frameUrl".to_owned(), json!(frame_url));
+            }
             if let Some(link_url) = context.link_url {
                 info.insert("linkUrl".to_owned(), json!(link_url));
             }
@@ -597,12 +695,17 @@ fn id_text(id: &Value) -> String {
 mod tests {
     use super::*;
 
+    const DOCUMENT: DocumentKey = (1, 1);
+
     fn create(menus: &mut ExtensionMenus, properties: Value) -> Result<Value, String> {
-        menus.handle("create", &[properties])
+        menus.handle(DOCUMENT, "create", &[properties])
     }
 
     const PAGE: MenuContext = MenuContext {
+        for_button: false,
         page_url: "https://a.example/",
+        frame_url: None,
+        frame_id: 0,
         link_url: None,
         src_url: None,
         media_type: None,
@@ -622,6 +725,90 @@ mod tests {
             .iter()
             .map(|item| item["id"].clone())
             .collect()
+    }
+
+    #[test]
+    fn the_menu_of_the_toolbar_button_shows_its_own_items_and_at_most_six_at_the_top() {
+        let button = MenuContext {
+            for_button: true,
+            ..PAGE
+        };
+        let mut menus = ExtensionMenus::new("browser_action");
+        for (id, contexts) in [
+            ("page", json!(["page"])),
+            ("all", json!(["all"])),
+            ("action", json!(["action"])),
+            ("page_action", json!(["page_action"])),
+            ("button", json!(["browser_action"])),
+            ("both", json!(["page", "browser_action"])),
+        ] {
+            assert!(create(&mut menus, json!({ "id": id, "title": id, "contexts": contexts })).is_ok());
+        }
+        assert!(
+            create(
+                &mut menus,
+                json!({ "id": "child", "title": "Child", "parentId": "button" })
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            ids(&menus.shown_items(&button)),
+            [json!("all"), json!("button"), json!("child"), json!("both")]
+        );
+        assert_eq!(
+            ids(&menus.shown_items(&PAGE)),
+            [json!("page"), json!("all"), json!("both")]
+        );
+        for n in 0..6 {
+            let id = format!("more {n}");
+            assert!(
+                create(
+                    &mut menus,
+                    json!({ "id": id, "title": id, "contexts": ["browser_action"] })
+                )
+                .is_ok()
+            );
+        }
+        assert!(
+            menus
+                .handle(DOCUMENT, "update", &[json!("both"), json!({ "visible": false })])
+                .is_ok()
+        );
+        let shown = ids(&menus.shown_items(&button));
+        assert_eq!(
+            shown,
+            [
+                json!("all"),
+                json!("button"),
+                json!("child"),
+                json!("more 0"),
+                json!("more 1"),
+                json!("more 2"),
+                json!("more 3")
+            ]
+        );
+        assert!(!menus.can_click(&json!("more 4"), &button));
+        let info = menus.click(&json!("child"), &button, SEES).unwrap();
+        assert_eq!(info.get("pageUrl"), Some(&json!("https://a.example/")));
+        assert_eq!(info.get("frameId"), None);
+        assert_eq!(info.get("viewType"), None);
+        // NB: Manifest V3 names the button "action".
+        let mut menus = ExtensionMenus::default();
+        assert!(
+            create(
+                &mut menus,
+                json!({ "id": "v3", "title": "V3", "contexts": ["action", "browser_action"] })
+            )
+            .is_ok()
+        );
+        assert!(
+            create(
+                &mut menus,
+                json!({ "id": "v2", "title": "V2", "contexts": ["browser_action"] })
+            )
+            .is_ok()
+        );
+        assert_eq!(ids(&menus.shown_items(&button)), [json!("v3")]);
     }
 
     #[test]
@@ -645,11 +832,15 @@ mod tests {
         assert!(create(&mut menus, json!({ "id": "e", "title": "E", "contexts": ["bogus"] })).is_err());
         assert!(create(&mut menus, json!({ "id": "f", "title": "F", "parentId": "a" })).is_ok());
         assert_eq!(
-            menus.handle("update", &[json!("a"), json!({ "parentId": "f" })]),
+            menus.handle(DOCUMENT, "update", &[json!("a"), json!({ "parentId": "f" })]),
             Err("MenuItem cannot be an ancestor (or self) of its new parent.".to_owned())
         );
-        assert!(menus.handle("remove", &[json!("a")]).is_ok());
-        assert!(menus.handle("update", &[json!("f"), json!({ "title": "F" })]).is_err());
+        assert!(menus.handle(DOCUMENT, "remove", &[json!("a")]).is_ok());
+        assert!(
+            menus
+                .handle(DOCUMENT, "update", &[json!("f"), json!({ "title": "F" })])
+                .is_err()
+        );
         let mut parent = json!("a");
         assert!(create(&mut menus, json!({ "id": "a", "title": "A" })).is_ok());
         for depth in 0..MAX_DEPTH {
@@ -700,6 +891,129 @@ mod tests {
         let shown = menus.shown_items(&selection);
         assert_eq!(ids(&shown), [json!("sel"), json!("b")]);
         assert_eq!(shown[0]["title"], "Find word");
+    }
+
+    #[test]
+    fn link_targets_may_have_any_scheme() {
+        let mut menus = ExtensionMenus::default();
+        create(
+            &mut menus,
+            json!({ "id": "abp", "title": "Subscribe", "contexts": ["link"], "targetUrlPatterns": ["abp:*", "https://*/*abp=*"] }),
+        )
+        .unwrap();
+        assert!(
+            create(
+                &mut menus,
+                json!({ "id": "bad", "title": "B", "documentUrlPatterns": ["abp:*"] })
+            )
+            .is_err()
+        );
+        assert!(
+            create(
+                &mut menus,
+                json!({ "id": "bad", "title": "B", "targetUrlPatterns": ["abp:"] })
+            )
+            .is_err()
+        );
+        for pattern in ["1bad:*", "a b:*", "-x:*"] {
+            assert!(
+                create(
+                    &mut menus,
+                    json!({ "id": "bad", "title": "B", "targetUrlPatterns": [pattern] })
+                )
+                .is_err()
+            );
+        }
+        let link = |url| MenuContext {
+            link_url: Some(url),
+            ..PAGE
+        };
+        assert_eq!(
+            ids(&menus.shown_items(&link("abp:subscribe?location=https://a.example/list.txt"))),
+            [json!("abp")]
+        );
+        assert_eq!(
+            ids(&menus.shown_items(&link("abp://subscribe/?location=https://a.example/list.txt"))),
+            [json!("abp")]
+        );
+        assert!(ids(&menus.shown_items(&link("https://c.example/"))).is_empty());
+        assert_eq!(
+            ids(&menus.shown_items(&link("https://c.example/?abp=1"))),
+            [json!("abp")]
+        );
+    }
+
+    #[test]
+    fn selection_items_are_those_for_the_selection_or_all() {
+        let mut menus = ExtensionMenus::default();
+        create(
+            &mut menus,
+            json!({ "id": "link", "title": "Link", "contexts": ["link"] }),
+        )
+        .unwrap();
+        assert!(!menus.has_selection_items());
+        create(&mut menus, json!({ "id": "all", "title": "All", "contexts": ["all"] })).unwrap();
+        assert!(menus.has_selection_items());
+    }
+
+    #[test]
+    fn menus_of_frames_match_the_document_of_the_frame() {
+        let mut menus = ExtensionMenus::default();
+        create(&mut menus, json!({ "id": "page", "title": "Page" })).unwrap();
+        create(
+            &mut menus,
+            json!({ "id": "frame", "title": "Frame", "contexts": ["frame"] }),
+        )
+        .unwrap();
+        create(
+            &mut menus,
+            json!({ "id": "b", "title": "B", "contexts": ["all"], "documentUrlPatterns": ["https://b.example/*"] }),
+        )
+        .unwrap();
+        let frame = MenuContext {
+            frame_url: Some("https://b.example/frame"),
+            frame_id: 7,
+            ..PAGE
+        };
+        assert_eq!(ids(&menus.shown_items(&frame)), [json!("frame"), json!("b")]);
+        let info = menus.click(&json!("frame"), &frame, SEES).unwrap();
+        assert_eq!(
+            (info["frameId"].clone(), info["frameUrl"].clone()),
+            (json!(7), json!("https://b.example/frame"))
+        );
+        let info = menus.click(&json!("frame"), &frame, PageAccess::default()).unwrap();
+        assert_eq!(info["frameId"], 7);
+        assert!(!info.contains_key("frameUrl"));
+    }
+
+    #[test]
+    fn only_the_last_document_to_give_an_onclick_runs_it() {
+        let mut menus = ExtensionMenus::default();
+        let other = (1, 2);
+        create(&mut menus, json!({ "id": "a", "title": "A", "onclick": true })).unwrap();
+        assert_eq!(menus.onclick_document(&json!("a")), Some(DOCUMENT));
+        menus
+            .handle(other, "update", &[json!("a"), json!({ "onclick": true })])
+            .unwrap();
+        assert_eq!(menus.onclick_document(&json!("a")), Some(other));
+        assert!(
+            menus
+                .handle(
+                    DOCUMENT,
+                    "update",
+                    &[json!("a"), json!({ "type": "x", "onclick": false })]
+                )
+                .is_err()
+        );
+        assert_eq!(menus.onclick_document(&json!("a")), Some(other));
+        menus
+            .handle(DOCUMENT, "update", &[json!("a"), json!({ "title": "B" })])
+            .unwrap();
+        assert_eq!(menus.onclick_document(&json!("a")), Some(other));
+        menus
+            .handle(DOCUMENT, "update", &[json!("a"), json!({ "onclick": false })])
+            .unwrap();
+        assert_eq!(menus.onclick_document(&json!("a")), None);
     }
 
     #[test]
@@ -774,10 +1088,15 @@ mod tests {
     fn failed_updates_change_nothing() {
         let mut menus = ExtensionMenus::default();
         create(&mut menus, json!({ "id": "a", "title": "A" })).unwrap();
-        assert!(menus.handle("update", &[json!("a"), json!({ "title": "" })]).is_err());
+        assert!(
+            menus
+                .handle(DOCUMENT, "update", &[json!("a"), json!({ "title": "" })])
+                .is_err()
+        );
         assert!(
             menus
                 .handle(
+                    DOCUMENT,
                     "update",
                     &[
                         json!("a"),
@@ -805,23 +1124,23 @@ mod tests {
             }
         }
         assert_eq!(
-            menus.handle("update", &[json!("b0"), json!({ "parentId": "a7" })]),
+            menus.handle(DOCUMENT, "update", &[json!("b0"), json!({ "parentId": "a7" })]),
             Err(format!("A menu goes at most {MAX_DEPTH} levels deep"))
         );
         // NB: The deepest item that moves would have MAX_DEPTH items above it.
         assert!(
             menus
-                .handle("update", &[json!("b6"), json!({ "parentId": "a6" })])
+                .handle(DOCUMENT, "update", &[json!("b6"), json!({ "parentId": "a6" })])
                 .is_ok()
         );
         assert!(
             menus
-                .handle("update", &[json!("b4"), json!({ "parentId": "a7" })])
+                .handle(DOCUMENT, "update", &[json!("b4"), json!({ "parentId": "a7" })])
                 .is_err()
         );
         assert!(
             menus
-                .handle("update", &[json!("b5"), json!({ "parentId": "a7" })])
+                .handle(DOCUMENT, "update", &[json!("b5"), json!({ "parentId": "a7" })])
                 .is_ok()
         );
     }
@@ -835,14 +1154,17 @@ mod tests {
         create(&mut menus, json!({ "id": "a1", "title": "A1", "parentId": "a" })).unwrap();
         create(&mut menus, json!({ "id": "c1", "title": "C1", "parentId": "c" })).unwrap();
         menus
-            .handle("update", &[json!("a"), json!({ "parentId": "c" })])
+            .handle(DOCUMENT, "update", &[json!("a"), json!({ "parentId": "c" })])
             .unwrap();
         // NB: An item that moves goes after the items under its new parent, and the other items keep their order.
         assert_eq!(
             ids(&menus.shown_items(&PAGE)),
             [json!("b"), json!("c"), json!("c1"), json!("a"), json!("a1")]
         );
-        assert_eq!(menus.handle("remove", &[json!("c")]), Ok(json!(["c", "c1", "a", "a1"])));
+        assert_eq!(
+            menus.handle(DOCUMENT, "remove", &[json!("c")]),
+            Ok(json!(["c", "c1", "a", "a1"]))
+        );
         assert_eq!(ids(&menus.shown_items(&PAGE)), [json!("b")]);
     }
 
@@ -852,12 +1174,12 @@ mod tests {
         create(&mut menus, json!({ "id": "p", "title": "P" })).unwrap();
         create(&mut menus, json!({ "id": "c", "title": "C", "parentId": "p" })).unwrap();
         assert_eq!(
-            menus.handle("update", &[json!("p"), json!({ "type": "separator" })]),
+            menus.handle(DOCUMENT, "update", &[json!("p"), json!({ "type": "separator" })]),
             Err("A separator cannot have menu items".to_owned())
         );
         assert!(
             menus
-                .handle("update", &[json!("c"), json!({ "type": "separator" })])
+                .handle(DOCUMENT, "update", &[json!("c"), json!({ "type": "separator" })])
                 .is_ok()
         );
     }
@@ -890,11 +1212,11 @@ mod tests {
         .unwrap();
         assert_eq!(checked(&menus), [json!("r1")]);
         menus
-            .handle("update", &[json!("r2"), json!({ "checked": true })])
+            .handle(DOCUMENT, "update", &[json!("r2"), json!({ "checked": true })])
             .unwrap();
         assert_eq!(checked(&menus), [json!("r2")]);
         menus
-            .handle("update", &[json!("r2"), json!({ "checked": false })])
+            .handle(DOCUMENT, "update", &[json!("r2"), json!({ "checked": false })])
             .unwrap();
         assert_eq!(checked(&menus), [json!("r2")]);
         create(
@@ -907,10 +1229,10 @@ mod tests {
         assert_eq!(checked(&menus), [json!("r1")]);
         // NB: An item of another type between them makes two groups.
         menus
-            .handle("update", &[json!("r2"), json!({ "type": "normal" })])
+            .handle(DOCUMENT, "update", &[json!("r2"), json!({ "type": "normal" })])
             .unwrap();
         assert_eq!(checked(&menus), [json!("r1"), json!("r3")]);
-        menus.handle("remove", &[json!("r1")]).unwrap();
+        menus.handle(DOCUMENT, "remove", &[json!("r1")]).unwrap();
         assert_eq!(checked(&menus), [json!("r3")]);
     }
 }

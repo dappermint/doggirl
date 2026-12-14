@@ -123,6 +123,7 @@ public:
     void choose_select_picker_item(Utf16String const& label);
     WebIDL::UnsignedLong select_picker_item_id(Utf16String const& label);
     WebIDL::UnsignedLongLong select_picker_request_id();
+    WebIDL::UnsignedLongLong speculative_request_count();
     void complete_select_picker(WebIDL::UnsignedLongLong request_id, WebIDL::UnsignedLong item_id);
     void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers, Utf16String const& unmodified_character);
     WebIDL::ExceptionOr<void> send_text_editing_command(HTML::HTMLElement&, Utf16String const& command_name, bool extend_selection);
@@ -331,6 +332,11 @@ public:
     GC::Ref<WebIDL::Promise> extension_popup_state_change(Utf16String const& state);
     GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
     GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> forget_extension_and_load_again(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> restart_extension_as_at_browser_start(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> start_extension_background_page(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> extension_request_held_at_start();
+    GC::Ref<WebIDL::Promise> no_extension_event_waits_for_request(Utf16String const& url);
     GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);
@@ -338,6 +344,9 @@ public:
     GC::Ref<WebIDL::Promise> window_request_for_testing();
     GC::Ref<WebIDL::Promise> answer_window_request_for_testing(Utf16String const& answer);
     GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
+    GC::Ref<WebIDL::Promise> hold_before_unload_prompts(Utf16String const& origin);
+    GC::Ref<WebIDL::Promise> wait_for_before_unload_prompt(Utf16String const& origin);
+    GC::Ref<WebIDL::Promise> answer_before_unload_prompt(Utf16String const& origin, bool accept);
     GC::Ref<WebIDL::Promise> extension_menu_items_for_testing(Utf16String const& context);
     GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);

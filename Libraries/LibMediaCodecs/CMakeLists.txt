@@ -1,37 +1,29 @@
+# The header of the vocabulary that libmedia_rust defines and C++ shares, LibMediaCodecs/VocabularyRustFFI.h. A crate of
+# its own writes it, so that the C++ that includes it waits for the header alone, not for libmedia_rust.
+generate_rust_ffi_headers(
+    MANIFEST_PATH ../LibMedia/Rust/vocabulary_headers/Cargo.toml
+    CRATE_NAME libmedia_vocabulary_headers
+    FFI_OUTPUT_DIR ${CMAKE_BINARY_DIR}/Libraries
+    FFI_HEADERS LibMediaCodecs/VocabularyRustFFI.h
+)
+
 set(SOURCES
-    AlphaVideoDecoders.cpp
-    AudioDecoderRegistry.cpp
-    CodecParameters.cpp
-    Codecs/AAC.cpp
-    Codecs/AV1.cpp
-    Codecs/DolbyVision.cpp
-    Codecs/H264.cpp
-    Codecs/H265.cpp
-    Codecs/HDR10Plus.cpp
-    Codecs/MPEG4Audio.cpp
-    Codecs/RawYUV.cpp
-    Codecs/StreamFormatTracker.cpp
-    Codecs/SupplementalEnhancementInformation.cpp
-    Codecs/VideoBitstreamMetadataTracker.cpp
-    Codecs/VP8.cpp
-    Codecs/VP9.cpp
     Color/CodingIndependentCodePoints.cpp
     Color/ColorMetadata.cpp
-    DecoderCapabilities.cpp
-    DecoderError.cpp
+    DecoderFFI.cpp
+    FFmpeg/FFmpegAudioConverter.cpp
+    FFmpeg/FFmpegAudioConverterFFI.cpp
+    FFmpeg/FFmpegAudioEncoder.cpp
+    FFmpeg/FFmpegChannelLayout.cpp
+    FFmpeg/FFmpegDecoderShim.cpp
     FFmpeg/FFmpegFunctions.cpp
     FFmpeg/FFmpegHelpers.cpp
-    FFmpeg/FFmpegVideoDecoder.cpp
+    FFmpeg/FFmpegVideoEncoder.cpp
     FFmpeg/MallocTuning.cpp
-    FFmpeg/VideoFramesAwaitingOutput.cpp
     GpuDeviceFailure.cpp
-    HardwareVideoDecoders.cpp
-    NonReferenceFrameDetector.cpp
-    PairedVideoDecoders.cpp
-    RawYUVVideoDecoder.cpp
-    SeparateAlphaVideoDecoder.cpp
-    VideoDecoderRegistry.cpp
-    VideoDecoderServerConnection.cpp
+    I420Picture.cpp
+    PlatformFeaturesFFI.cpp
+    RustProcessState.cpp
     VideoFrame.cpp
     VideoFrameMetadata.cpp
     VideoFramePool.cpp
@@ -39,25 +31,36 @@ set(SOURCES
 )
 
 if (LINUX)
-    list(APPEND SOURCES FFmpeg/SystemFFmpeg.cpp)
+    list(APPEND SOURCES
+        FFmpeg/SystemFFmpeg.cpp
+    )
+endif()
+
+if (WIN32 OR (LINUX AND NOT ANDROID))
+    list(APPEND SOURCES
+        FFmpeg/FFmpegHardwareDecoderShim.cpp
+    )
 endif()
 
 if (APPLE)
-    list(APPEND SOURCES VideoToolbox/VideoToolboxVideoDecoder.mm)
+    list(APPEND SOURCES
+        AudioToolbox/CoreAudioChannelLayoutFFI.cpp
+    )
 endif()
 
 if (WIN32)
     list(APPEND SOURCES
         Direct3D12/D3D12VideoDevice.cpp
         FFmpeg/FFmpegD3D12VAVideoDecoder.cpp
+        FFmpeg/FFmpegHardwareDecoderSession.cpp
         FFmpeg/FFmpegHardwareVideoDecoder.cpp
-        WindowsMediaFoundation/WindowsMediaFoundation.cpp
-        WindowsMediaFoundation/WindowsMediaFoundationVideoDecoder.cpp
+        WindowsMediaFoundation/WindowsChannelMaskFFI.cpp
     )
 endif()
 
 if (USE_VULKAN_DMABUF_IMAGES)
     list(APPEND SOURCES
+        FFmpeg/FFmpegHardwareDecoderSession.cpp
         FFmpeg/FFmpegHardwareVideoDecoder.cpp
         FFmpeg/FFmpegVulkanVideoDecoder.cpp
         FFmpeg/FFmpegVulkanVideoDecoderImplementation.cpp
@@ -84,6 +87,7 @@ foreach(major IN LISTS SYSTEM_FFMPEG_HEADER_MAJORS)
     set(objects LibMediaCodecsForLibAVCodec${major})
     add_library(${objects} OBJECT
         FFmpeg/FFmpegFunctions.cpp
+        FFmpeg/FFmpegHardwareDecoderSession.cpp
         FFmpeg/FFmpegHardwareVideoDecoder.cpp
         FFmpeg/FFmpegHelpers.cpp
         FFmpeg/FFmpegVulkanVideoDecoderImplementation.cpp
@@ -93,6 +97,7 @@ foreach(major IN LISTS SYSTEM_FFMPEG_HEADER_MAJORS)
         target_include_directories(${objects} SYSTEM PRIVATE $<TARGET_PROPERTY:PkgConfig::LIBVA,INTERFACE_INCLUDE_DIRECTORIES>)
     endif()
     ladybird_library_setup(${objects})
+    add_dependencies(${objects} libmedia_vocabulary_headers-ffi-headers)
     target_compile_definitions(${objects} PRIVATE LADYBIRD_SYSTEM_FFMPEG_NAMESPACE=AVCodec${major} LibMediaCodecs_EXPORTS)
     set_target_properties(${objects} PROPERTIES DEFINE_SYMBOL LibMediaCodecs_EXPORTS)
     target_include_directories(${objects} SYSTEM BEFORE PRIVATE "${SYSTEM_FFMPEG_${major}_INCLUDE_DIRECTORY}")
@@ -101,21 +106,16 @@ foreach(major IN LISTS SYSTEM_FFMPEG_HEADER_MAJORS)
     list(APPEND SOURCES $<TARGET_OBJECTS:${objects}>)
 endforeach()
 
-set(GENERATED_SOURCES
-    VideoDecoderClientEndpoint.h
-    VideoDecoderServerEndpoint.h
-    ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h
-    ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h
-)
-
-compile_ipc(VideoDecoderClient.ipc VideoDecoderClientEndpoint.h)
-compile_ipc(VideoDecoderServer.ipc VideoDecoderServerEndpoint.h)
-compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
-compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
-
 ladybird_lib(LibMediaCodecs mediacodecs EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibMediaCodecs PRIVATE LibCore LibGfx LibIPC LibPlatformFeatures LibThreading)
-target_link_libraries(LibMediaCodecs PUBLIC LibAudio)
+add_dependencies(LibMediaCodecs libmedia_vocabulary_headers-ffi-headers)
+target_link_libraries(LibMediaCodecs PRIVATE LibAudio LibCore LibGfx LibIPC LibPlatformFeatures LibThreading)
+
+# The decoders that the MediaServer and the VideoDecoderServer share are the crate, which their archives hold.
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libmediadecoders_rust
+    ENVIRONMENT "LADYBIRD_BUILD_DIRECTORY=${CMAKE_BINARY_DIR}" "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_LINKER_FILE_DIR:LibMediaCodecs>"
+        "LADYBIRD_BUNDLED_LIBAVCODEC=${LADYBIRD_BUNDLED_AVCODEC_SONAME}")
+# The unit tests call into LibMediaCodecs' C interfaces, and so link it.
+add_dependencies(libmediadecoders_rust-test LibCore LibIPC LibMediaCodecs)
 
 if (ANDROID)
     target_include_directories(LibMediaCodecs PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -138,12 +138,11 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibMediaCodecs PRIVATE "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
+    target_link_libraries(LibMediaCodecs PRIVATE "-framework AudioToolbox")
 endif()
 
 if (WIN32)
-    target_link_libraries(LibMediaCodecs PRIVATE dxguid mfplat mfuuid)
-    ladybird_delay_load(LibMediaCodecs ole32.dll)
+    target_link_libraries(LibMediaCodecs PRIVATE dxguid)
 endif()
 
 # libva is loaded at runtime, rather than linked, so only its headers are used.

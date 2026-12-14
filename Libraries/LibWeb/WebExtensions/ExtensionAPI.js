@@ -50,6 +50,7 @@
     const TypeErrorConstructor = TypeError;
     const URLConstructor = URL;
     const consoleError = console.error;
+    const consoleWarn = console.warn;
     const fetchFunction = globalObject.fetch;
     const createImageBitmapFunction = globalObject.createImageBitmap;
     const OffscreenCanvasConstructor = globalObject.OffscreenCanvas;
@@ -156,6 +157,8 @@
     const onStorageChanged = makeEvent();
     const onAlarm = makeEvent();
     const onCookieChanged = makeEvent();
+    // NB: The onChange events of the settings, by "namespace.name", one in each of the chrome and browser namespaces.
+    const settingChangeEvents = new MapConstructor();
     const onActionClicked = makeEvent();
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onClicked
     // NB: The browser and chrome namespaces share the menu items that this page made, with their onclick functions.
@@ -288,6 +291,7 @@
     // The Hub keeps the filter of each listener, and sends the event of a request with the IDs of the listeners that
     // see it.
     const webRequestListeners = new MapConstructor();
+    let hasWarnedOfAuthAnswers = false;
 
     function makeWebRequestEvent(eventName) {
         return makeHubEvent("webRequest", eventName, webRequestListeners, (filter, extraInfoSpec) => {
@@ -299,6 +303,19 @@
             if (extraInfoSpec !== undefined && extraInfoSpec !== null && !ArrayIsArray(extraInfoSpec))
                 throw new TypeErrorConstructor("The options of the listener must be a list");
             const options = extraInfoSpec === undefined ? null : extraInfoSpec;
+            if (
+                eventName === "onAuthRequired" &&
+                options !== null &&
+                (call(ArrayPrototypeIncludes, options, "blocking") ||
+                    call(ArrayPrototypeIncludes, options, "asyncBlocking")) &&
+                !hasWarnedOfAuthAnswers
+            ) {
+                // FIXME: Let the answer of such a listener give credentials to the request, once the Hub can pass them
+                //        to the network without the process of the page seeing them. Until then the listener only
+                //        sees the event, as password managers add it as they start and must not fail there.
+                hasWarnedOfAuthAnswers = true;
+                call(consoleWarn, console, "webRequest.onAuthRequired: answers of listeners are not supported yet");
+            }
             return id => [eventName, id, filter, options];
         });
     }
@@ -370,6 +387,18 @@
     // NB: The Hub reads an answer of up to 4 MiB, which this many UTF-16 code units of JSON never exceed. What a listener
     //     gives for a part that does not fit is left out, and the rest of the answer still counts.
     const maxBlockingResponseLength = 1024 * 1024;
+    // The Hub refused the data: URL that a listener of this document redirected a request to, for the reason that it
+    // names, and the request goes on. The length is that of web_request.rs.
+    const maxDataRedirectLength = 512 * 1024;
+    function reportRefusedDataRedirect(reason, url, type) {
+        let message = `A redirect to a data: URL is not allowed for this ${type} request: ${url}`;
+        if (reason === "length")
+            message = `A redirect to a data: URL of more than ${maxDataRedirectLength} bytes is not allowed: ${url}`;
+        else if (reason === "body") message = `A redirect to a data: URL without a body is not allowed: ${url}`;
+        else if (reason === "decode")
+            message = `A redirect to a data: URL that cannot be decoded is not allowed: ${url}`;
+        report(new ErrorConstructor(message));
+    }
     function dispatchWebRequestEvent(token, ids, details) {
         // NB: The answers are kept by the position of their listener, in a Map, as arrays use built-ins that the page
         //     can change.
@@ -770,6 +799,11 @@
             return;
         }
         if (kind !== "event") return;
+        if (text === "webRequest.dataRedirectRefused") {
+            const refusal = JSONParse(json);
+            reportRefusedDataRedirect(refusal[0], refusal[1], refusal[2]);
+            return;
+        }
         if (call(StringPrototypeStartsWith, text, "webRequest.")) {
             const idsAndDetails = JSONParse(json);
             dispatchWebRequestEvent(id, idsAndDetails[0], idsAndDetails[1]);
@@ -814,14 +848,23 @@
             return;
         }
         if (text === "menus.onClicked") {
-            const args = JSONParse(json);
-            const onclick = call(MapPrototypeGet, menuItemOnclicks, args[0].menuItemId);
+            const parsed = JSONParse(json);
+            const args = [parsed[0], parsed[1]];
+            // NB: The Hub tells which page gave the onclick that stays, as each page keeps the onclicks it gave.
+            const onclick =
+                parsed[2] === true ? call(MapPrototypeGet, menuItemOnclicks, parsed[0].menuItemId) : undefined;
             if (onclick !== undefined) callListeners(new MapConstructor([[onclick, true]]), args);
             dispatchEvent(onMenuClicked, args);
             return;
         }
         if (text === "cookies.onChanged") {
             dispatchEvent(onCookieChanged, JSONParse(json));
+            return;
+        }
+        if (text === "settings.onChange") {
+            const parsed = JSONParse(json);
+            const settingEvents = call(MapPrototypeGet, settingChangeEvents, parsed[0] + "." + parsed[1]) ?? [];
+            for (let i = 0; i < settingEvents.length; ++i) dispatchEvent(settingEvents[i], [parsed[2]]);
             return;
         }
         if (text === "alarms.onAlarm") {
@@ -1194,6 +1237,297 @@
         return typeof value === "string" ? value : "";
     }
 
+    // The types with an enum of the namespaces, as the schemas of the other browser define them, each a list of its
+    // values. A namespace that the extension has gets an object per type, with each value under its name in upper case.
+    // A value that is an array holds only for that manifest version. Values the browser does not support are listed too,
+    // as the other browser lists them.
+    const schemaEnums = {
+        browserSettings: {
+            ImageAnimationBehavior: ["normal", "none", "once"],
+            ContextMenuMouseEvent: ["mouseup", "mousedown"],
+            ColorManagementMode: ["off", "full", "tagged_only"],
+        },
+        cookies: {
+            SameSiteStatus: ["unspecified", "no_restriction", "lax", "strict"],
+            OnChangedCause: ["evicted", "expired", "explicit", "expired_overwrite", "overwrite"],
+        },
+        declarativeNetRequest: {
+            ResourceType: [
+                "main_frame",
+                "sub_frame",
+                "stylesheet",
+                "script",
+                "image",
+                "object",
+                "object_subrequest",
+                "xmlhttprequest",
+                "xslt",
+                "ping",
+                "beacon",
+                "xml_dtd",
+                "font",
+                "media",
+                "websocket",
+                "csp_report",
+                "imageset",
+                "web_manifest",
+                "speculative",
+                "json",
+                "other",
+            ],
+            UnsupportedRegexReason: ["syntaxError", "memoryLimitExceeded"],
+        },
+        downloads: {
+            FilenameConflictAction: ["uniquify", "overwrite", "prompt"],
+            InterruptReason: [
+                "FILE_FAILED",
+                "FILE_ACCESS_DENIED",
+                "FILE_NO_SPACE",
+                "FILE_NAME_TOO_LONG",
+                "FILE_TOO_LARGE",
+                "FILE_VIRUS_INFECTED",
+                "FILE_TRANSIENT_ERROR",
+                "FILE_BLOCKED",
+                "FILE_SECURITY_CHECK_FAILED",
+                "FILE_TOO_SHORT",
+                "NETWORK_FAILED",
+                "NETWORK_TIMEOUT",
+                "NETWORK_DISCONNECTED",
+                "NETWORK_SERVER_DOWN",
+                "NETWORK_INVALID_REQUEST",
+                "SERVER_FAILED",
+                "SERVER_NO_RANGE",
+                "SERVER_BAD_CONTENT",
+                "SERVER_UNAUTHORIZED",
+                "SERVER_CERT_PROBLEM",
+                "SERVER_FORBIDDEN",
+                "USER_CANCELED",
+                "USER_SHUTDOWN",
+                "CRASH",
+            ],
+            DangerType: ["file", "url", "content", "uncommon", "host", "unwanted", "safe", "accepted"],
+            State: ["in_progress", "interrupted", "complete"],
+        },
+        extension: {
+            ViewType: ["tab", "popup", "sidebar"],
+        },
+        idle: {
+            IdleState: ["active", "idle"],
+        },
+        management: {
+            ExtensionDisabledReason: ["unknown", "permissions_increase"],
+            ExtensionType: ["extension", "theme"],
+            ExtensionInstallType: ["development", "normal", "sideload", "admin", "other"],
+        },
+        menus: {
+            ContextType: [
+                "all",
+                "page",
+                "frame",
+                "selection",
+                "link",
+                "editable",
+                "password",
+                "image",
+                "video",
+                "audio",
+                "launcher",
+                "bookmark",
+                "page_action",
+                "tab",
+                "tools_menu",
+                ["browser_action", 2],
+                ["action", 3],
+            ],
+            ItemType: ["normal", "checkbox", "radio", "separator"],
+        },
+        notifications: {
+            TemplateType: ["basic", "image", "list", "progress"],
+            PermissionLevel: ["granted", "denied"],
+        },
+        "privacy.network": {
+            IPHandlingPolicy: [
+                "default",
+                "default_public_and_private_interfaces",
+                "default_public_interface_only",
+                "disable_non_proxied_udp",
+                "proxy_only",
+            ],
+            HTTPSOnlyModeOption: ["always", "private_browsing", "never"],
+        },
+        "privacy.websites": {
+            TrackingProtectionModeOption: ["always", "never", "private_browsing"],
+        },
+        publicSuffix: {
+            DomainEncoding: ["punycode", "display"],
+        },
+        runtime: {
+            ContextType: ["BACKGROUND", "POPUP", "SIDE_PANEL", "TAB"],
+            PlatformOs: ["mac", "win", "android", "cros", "linux", "openbsd"],
+            PlatformArch: ["arm", "arm64", "ppc64", "riscv64", "s390x", "sparc64", "x86-32", "x86-64", "noarch"],
+            RequestUpdateCheckStatus: ["throttled", "no_update", "update_available"],
+            OnInstalledReason: ["install", "update", "browser_update"],
+            OnRestartRequiredReason: ["app_update", "os_update", "periodic"],
+            OnPerformanceWarningCategory: ["content_script"],
+            OnPerformanceWarningSeverity: ["low", "medium", "high"],
+        },
+        scripting: {
+            ExecutionWorld: ["ISOLATED", "MAIN"],
+        },
+        search: {
+            Disposition: ["CURRENT_TAB", "NEW_TAB", "NEW_WINDOW"],
+        },
+        tabGroups: {
+            Color: ["blue", "cyan", "grey", "green", "orange", "pink", "purple", "red", "yellow"],
+        },
+        tabs: {
+            MutedInfoReason: ["user", "capture", "extension"],
+            ZoomSettingsMode: ["automatic", "manual", "disabled"],
+            ZoomSettingsScope: ["per-origin", "per-tab"],
+            TabStatus: ["loading", "complete"],
+            WindowType: ["normal", "popup", "panel", "app", "devtools"],
+            UpdatePropertyName: [
+                "attention",
+                "audible",
+                "autoDiscardable",
+                "discarded",
+                "favIconUrl",
+                "groupId",
+                "hidden",
+                "isArticle",
+                "mutedInfo",
+                "pinned",
+                "sharingState",
+                "splitViewId",
+                "status",
+                "title",
+                "url",
+            ],
+        },
+        userScripts: {
+            ExecutionWorld: [
+                ["MAIN", 3],
+                ["USER_SCRIPT", 3],
+            ],
+        },
+        webNavigation: {
+            TransitionType: [
+                "link",
+                "typed",
+                "auto_bookmark",
+                "auto_subframe",
+                "manual_subframe",
+                "generated",
+                "start_page",
+                "form_submit",
+                "reload",
+                "keyword",
+                "keyword_generated",
+            ],
+            TransitionQualifier: ["client_redirect", "server_redirect", "forward_back", "from_address_bar"],
+        },
+        webRequest: {
+            ResourceType: [
+                "main_frame",
+                "sub_frame",
+                "stylesheet",
+                "script",
+                "image",
+                "object",
+                "xmlhttprequest",
+                "xslt",
+                "ping",
+                "beacon",
+                "xml_dtd",
+                "font",
+                "media",
+                "websocket",
+                "csp_report",
+                "imageset",
+                "web_manifest",
+                "speculative",
+                "json",
+                "other",
+            ],
+            OnBeforeRequestOptions: ["blocking", "requestBody"],
+            OnBeforeSendHeadersOptions: ["requestHeaders", "blocking"],
+            OnSendHeadersOptions: ["requestHeaders"],
+            OnHeadersReceivedOptions: ["blocking", "responseHeaders"],
+            OnAuthRequiredOptions: ["responseHeaders", "blocking", "asyncBlocking"],
+            OnResponseStartedOptions: ["responseHeaders"],
+            OnBeforeRedirectOptions: ["responseHeaders"],
+            OnCompletedOptions: ["responseHeaders"],
+            CertificateTransparencyStatus: [
+                "not_applicable",
+                "policy_compliant",
+                "policy_not_enough_scts",
+                "policy_not_diverse_scts",
+            ],
+            TransportWeaknessReasons: ["cipher"],
+            UrlClassificationFlags: [
+                "fingerprinting",
+                "fingerprinting_content",
+                "cryptomining",
+                "cryptomining_content",
+                "emailtracking",
+                "emailtracking_content",
+                "tracking",
+                "tracking_ad",
+                "tracking_analytics",
+                "tracking_social",
+                "tracking_content",
+                "any_basic_tracking",
+                "any_strict_tracking",
+                "any_social_tracking",
+                "consentmanager",
+                "antifraud",
+            ],
+        },
+        windows: {
+            WindowType: ["normal", "popup", "panel", "app", "devtools"],
+            WindowState: ["normal", "minimized", "maximized", "fullscreen", "docked"],
+            CreateType: ["normal", "popup", "panel", "detached_panel"],
+        },
+    };
+    schemaEnums.contextMenus = schemaEnums.menus;
+
+    // NB: The enums that the schemas give content scripts too.
+    const contentScriptEnumNames = {
+        __proto__: null,
+        runtime: [
+            "PlatformOs",
+            "PlatformArch",
+            "RequestUpdateCheckStatus",
+            "OnInstalledReason",
+            "OnRestartRequiredReason",
+        ],
+    };
+
+    function addSchemaEnums(api, isContentScript) {
+        const namespaces = ObjectKeys(schemaEnums);
+        for (let i = 0; i < namespaces.length; ++i) {
+            const path = call(StringPrototypeSplit, namespaces[i], ".");
+            let target = api;
+            for (let j = 0; j < path.length && target !== undefined; ++j) target = target[path[j]];
+            if (target === undefined) continue;
+            const types = schemaEnums[namespaces[i]];
+            const typeNames = isContentScript ? (contentScriptEnumNames[namespaces[i]] ?? []) : ObjectKeys(types);
+            for (let j = 0; j < typeNames.length; ++j) {
+                const object = {};
+                const values = types[typeNames[j]];
+                for (let k = 0; k < values.length; ++k) {
+                    let value = values[k];
+                    if (ArrayIsArray(value)) {
+                        if (value[1] !== bootstrap.manifest.manifest_version) continue;
+                        value = value[0];
+                    }
+                    object[call(StringPrototypeToUpperCase, value)] = value;
+                }
+                target[typeNames[j]] = ObjectFreeze(object);
+            }
+        }
+    }
+
     const windowIdCurrent = -2;
 
     // The namespaces of extension pages that the browser has no feature for yet. Their functions do nothing and settle
@@ -1272,7 +1606,7 @@
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands
-        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run.
+        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run, and none can be given one.
         if (manifest.commands !== null && typeof manifest.commands === "object") {
             const commands = ObjectEntries(manifest.commands);
             api.commands = {
@@ -1289,7 +1623,7 @@
                     }
                     return result;
                 }),
-                update: stubFunction(takesCallbacks, nothing),
+                update: notSupported(takesCallbacks, "commands.update"),
                 reset: stubFunction(takesCallbacks, nothing),
                 onCommand: makeEvent().event,
                 onChanged: makeEvent().event,
@@ -1347,8 +1681,7 @@
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/privacy
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/browserSettings
-        // NB: The Hub tells what each setting is, and no extension can change one, so set() and clear() resolve with
-        //     false.
+        // NB: The Hub tells what each setting is, and decides which an extension may set.
         const settingNamespaces = ObjectEntries(bootstrap.settings);
         for (let i = 0; i < settingNamespaces.length; ++i) {
             const namespaceName = settingNamespaces[i][0];
@@ -1357,12 +1690,18 @@
             const names = settingNamespaces[i][1];
             for (let j = 0; j < names.length; ++j) {
                 const withName = args => [names[j], args[0] ?? null];
+                const onChange = makeEvent();
+                const key = namespaceName + "." + names[j];
+                const events = call(MapPrototypeGet, settingChangeEvents, key) ?? [];
+                call(ArrayPrototypePush, events, onChange);
+                call(MapPrototypeSet, settingChangeEvents, key, events);
                 settings[names[j]] = {
                     get: settingFunction("get", withName),
                     set: settingFunction("set", withName),
                     clear: settingFunction("clear", withName),
-                    // FIXME: Fire onChange as the user changes the setting.
-                    onChange: makeEvent().event,
+                    // NB: The Hub fires it as an extension changes the setting.
+                    // FIXME: Fire it as the user changes the setting.
+                    onChange: onChange.event,
                 };
             }
             const path = call(StringPrototypeSplit, namespaceName, ".");
@@ -1399,6 +1738,8 @@
                     );
             }
             onclickOf(onclick);
+            // NB: The Hub notes which page gave the onclick, or cleared it with null.
+            if (onclick !== undefined) copy.onclick = typeof onclick === "function";
             return copy;
         };
         // NB: As in other browsers, the pages of an extension whose background page is not persistent give every item an
@@ -1668,7 +2009,10 @@
         const api = { runtime, i18n, extension };
         // NB: Only an extension with the storage permission has the storage API.
         if (bootstrap.storage !== null) api.storage = buildStorage(takesCallbacks);
-        if (isContentScript) return api;
+        if (isContentScript) {
+            addSchemaEnums(api, true);
+            return api;
+        }
         api.tabs = tabs;
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/windows
         const windowsEvent = name => call(MapPrototypeGet, tabsEvents, `windows.${name}`).event;
@@ -1736,17 +2080,13 @@
             api.webNavigation = webNavigation;
         }
         // NB: Only an extension with the webRequest permission has the webRequest API.
-        if (bootstrap.webRequest !== null) {
-            const resourceTypes = {};
-            const types = bootstrap.webRequest.resourceTypes;
-            for (let i = 0; i < types.length; ++i) resourceTypes[call(StringPrototypeToUpperCase, types[i])] = types[i];
+        if (bootstrap.webRequest === true) {
             const webRequest = {
                 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/handlerBehaviorChanged
                 // NB: No memory cache serves a response to a request that a listener may see, and no cache keeps what a
                 //     listener changed, so there is nothing to flush.
                 handlerBehaviorChanged: stubFunction(takesCallbacks, nothing),
                 MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
-                ResourceType: ObjectFreeze(resourceTypes),
             };
             for (let i = 0; i < webRequestEventNames.length; ++i)
                 webRequest[webRequestEventNames[i]] = webRequestEvents[webRequestEventNames[i]];
@@ -1756,6 +2096,7 @@
         if (bootstrap.action !== null) api[bootstrap.action] = buildAction(bootstrap.action, takesCallbacks);
         // NB: Only an extension with the publicSuffix permission has the publicSuffix API.
         if (bootstrap.publicSuffix === true) api.publicSuffix = publicSuffixAPI;
+        addSchemaEnums(api, false);
         return api;
     }
 

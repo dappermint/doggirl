@@ -60,32 +60,25 @@ GC_DEFINE_ALLOCATOR(StyleSheetStateCell);
 
 // NB: What the implementation of the sheets in Rust offers to the C++ code of LibWeb.
 extern "C" {
-void* web_css_style_sheet_create(void* state);
+void* web_css_style_sheet_create(void* state, Parser::ValueParserFFI::NativeStyleSheet const* native);
 void* web_css_style_sheet_state(void* sheet);
-void* web_css_style_sheet_list_create(void* scope, void* node);
+void* web_css_style_sheet_list_create(void* node);
 }
 
 // NB: What the implementation of the sheets in Rust asks of the C++ code of LibWeb.
 extern "C" {
 void* web_css_style_sheet_construct(void* document, bool has_base_url, FlatPtr base_url, void* media_list, FlatPtr media_text, bool disabled);
 size_t web_css_sheet_state_external_memory_size(void* state);
-bool web_css_sheet_state_flag(void* state, u8 flag);
-void web_css_sheet_state_set_disabled(void* state, bool disabled);
 bool web_css_sheet_state_location(void* state, FlatPtr* location);
-FlatPtr web_css_sheet_state_title(void* state);
-void* web_css_sheet_state_owner_node(void* state);
 void* web_css_sheet_state_parent_style_sheet(void* state);
 void* web_css_sheet_state_media(void* state);
-Parser::ValueParserFFI::NativeRuleList const* web_css_sheet_state_native_rules(void* state);
 void* web_css_sheet_state_owner_rule(void* state);
 void* web_css_sheet_state_rule_list(void* state);
 Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void* state, FlatPtr rule);
-void web_css_sheet_state_rule_inserted(void* state, Parser::ValueParserFFI::NativeRule const* rule);
 void web_css_sheet_state_remove_rule(void* state, u32 index);
 void web_css_sheet_state_replace(void* state, FlatPtr text, WebIDL::Promise* promise);
 void web_css_sheet_state_replace_rules(void* state, FlatPtr text);
-u32 web_css_style_sheet_list_length(void* scope);
-void* web_css_style_sheet_list_item(void* scope, u32 index);
+void* web_css_sheet_state_cssom_sheet(void const* companion);
 }
 
 static StyleSheetStateCell& state_cell_of(void* cell)
@@ -102,7 +95,7 @@ GC::Ref<CSSStyleSheet> CSSStyleSheet::create(StyleSheetState& state)
 {
     auto cell = GC::Heap::the().allocate<StyleSheetStateCell>(state);
     cell->update_owner_chain();
-    auto* sheet = web_css_style_sheet_create(static_cast<GC::Cell*>(cell.ptr()));
+    auto* sheet = web_css_style_sheet_create(static_cast<GC::Cell*>(cell.ptr()), state.native_sheet().handle());
     return *static_cast<CSSStyleSheet*>(sheet);
 }
 
@@ -116,9 +109,9 @@ void CSSStyleSheet::update_owner_chain()
     state_cell_of(web_css_style_sheet_state(this)).update_owner_chain();
 }
 
-GC::Ref<StyleSheetList> StyleSheetList::create(StyleScope& scope)
+GC::Ref<StyleSheetList> StyleSheetList::create(DOM::Node& document_or_shadow_root)
 {
-    auto* list = web_css_style_sheet_list_create(&scope, static_cast<GC::Cell*>(&scope.node()));
+    auto* list = web_css_style_sheet_list_create(static_cast<GC::Cell*>(&document_or_shadow_root));
     return *static_cast<StyleSheetList*>(list);
 }
 
@@ -147,16 +140,6 @@ size_t web_css_sheet_state_external_memory_size(void* state)
     return state_of(state).external_memory_size();
 }
 
-bool web_css_sheet_state_flag(void* state, u8 flag)
-{
-    return state_of(state).native_sheet().flag(static_cast<RustStyleSheet::Flag>(flag));
-}
-
-void web_css_sheet_state_set_disabled(void* state, bool disabled)
-{
-    state_of(state).set_disabled(disabled);
-}
-
 bool web_css_sheet_state_location(void* state, FlatPtr* location)
 {
     auto href = state_of(state).href_for_bindings();
@@ -164,16 +147,6 @@ bool web_css_sheet_state_location(void* state, FlatPtr* location)
         return false;
     *location = href.release_value().into_raw();
     return true;
-}
-
-FlatPtr web_css_sheet_state_title(void* state)
-{
-    return Utf16String { state_of(state).title() }.into_raw();
-}
-
-void* web_css_sheet_state_owner_node(void* state)
-{
-    return static_cast<GC::Cell*>(state_of(state).owner_node());
 }
 
 void* web_css_sheet_state_parent_style_sheet(void* state)
@@ -185,11 +158,6 @@ void* web_css_sheet_state_parent_style_sheet(void* state)
 void* web_css_sheet_state_media(void* state)
 {
     return state_of(state).media().ptr();
-}
-
-Parser::ValueParserFFI::NativeRuleList const* web_css_sheet_state_native_rules(void* state)
-{
-    return state_of(state).native_rules().handle();
 }
 
 void* web_css_sheet_state_owner_rule(void* state)
@@ -211,11 +179,6 @@ Parser::ValueParserFFI::NativeRule const* web_css_sheet_state_parse_rule(void* s
     return Parser::ValueParserFFI::rust_rule_retain(parsed_rule->handle());
 }
 
-void web_css_sheet_state_rule_inserted(void* state, Parser::ValueParserFFI::NativeRule const* rule)
-{
-    state_of(state).rule_inserted(RustRule { rule });
-}
-
 void web_css_sheet_state_remove_rule(void* state, u32 index)
 {
     state_of(state).remove_rule(index);
@@ -231,17 +194,9 @@ void web_css_sheet_state_replace_rules(void* state, FlatPtr text)
     state_of(state).replace_rules(Utf16String::adopt_raw(text));
 }
 
-u32 web_css_style_sheet_list_length(void* scope)
+void* web_css_sheet_state_cssom_sheet(void const* companion)
 {
-    return static_cast<StyleScope*>(scope)->style_sheets().size();
-}
-
-void* web_css_style_sheet_list_item(void* scope, u32 index)
-{
-    auto const& sheets = static_cast<StyleScope*>(scope)->style_sheets();
-    if (index >= sheets.size())
-        return nullptr;
-    return &sheets[index]->cssom_sheet();
+    return &static_cast<StyleSheetState const*>(companion)->cssom_sheet();
 }
 
 }

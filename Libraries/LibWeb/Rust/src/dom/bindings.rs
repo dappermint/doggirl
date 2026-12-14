@@ -78,6 +78,8 @@ use super::node::decompress;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::DocumentCore;
+use super::node_core::DocumentLoadingFlag;
+use super::node_core::DocumentReadyState;
 use super::node_core::NodeCore;
 use super::node_core::NodeType;
 use super::node_interface::node_value as node_interface_node_value;
@@ -90,7 +92,6 @@ pub use super::node_mixins::NodeOrString;
 pub use super::node_mixins::NodeOrStringKind;
 pub use super::node_mixins::NodesOrStringsMethod;
 use super::node_mixins::insert_nodes_or_strings as node_mixins_insert_nodes_or_strings;
-use super::node_objects::DOM_IMPLEMENTATION_DOCUMENT_OFFSET;
 use super::node_objects::create_attr;
 use super::node_objects::create_cdata_section as node_objects_create_cdata_section;
 use super::node_objects::create_comment as node_objects_create_comment;
@@ -205,6 +206,7 @@ pub use crate::html::form_submission::EntryListOps;
 pub use crate::html::form_submission::EntryListSerialization;
 pub use crate::html::form_submission::FormDataError;
 pub use crate::html::form_submission::register_entry_list_ops;
+use crate::html::fragment_fast_path;
 use crate::html::gauges;
 use crate::html::html_element;
 pub use crate::html::html_element::HTMLElementBooleanMember;
@@ -233,11 +235,15 @@ use crate::html::options_collection;
 use crate::html::options_collection::AddBefore;
 pub use crate::html::options_collection::OptionsException;
 use crate::html::output;
+use crate::html::parser;
+use crate::html::parser::HtmlParser;
+pub use crate::html::parser::ParserScriptingMode;
 use crate::html::popover;
 pub use crate::html::popover::PopoverException;
 use crate::html::radio_button_group;
 use crate::html::radio_node_list;
 use crate::html::reflected_token_lists;
+use crate::html::sanitizer_configuration::SanitizerConfiguration;
 use crate::html::script;
 use crate::html::select;
 use crate::html::select_rendering;
@@ -248,6 +254,7 @@ use crate::html::template;
 use crate::html::text_area;
 use crate::html::text_control;
 pub use crate::html::text_control::SelectionMode;
+use crate::html::the_end;
 use crate::html::title;
 use crate::stage::MainThread;
 pub use crate::stage::OnMainThread;
@@ -1227,25 +1234,6 @@ pub unsafe fn html_all_collection_indexed_or_named<'a>(
     }
 }
 
-/// The associated document of the DOMImplementation whose cell starts at `implementation`.
-/// https://dom.spec.whatwg.org/#interface-domimplementation
-///
-/// # Safety
-///
-/// `implementation` must be the start of the cell of a live DOMImplementation.
-#[inline(always)]
-pub unsafe fn dom_implementation_document<'a>(implementation: NonNull<c_void>) -> &'a NodeCell {
-    // SAFETY: A DOMImplementation holds a pointer to its associated document DOM_IMPLEMENTATION_DOCUMENT_OFFSET bytes
-    //         into its cell, which keeps the document alive, and the caller passes a live one.
-    unsafe {
-        &**implementation
-            .as_ptr()
-            .cast_const()
-            .byte_add(DOM_IMPLEMENTATION_DOCUMENT_OFFSET)
-            .cast::<*const NodeCell>()
-    }
-}
-
 /// https://dom.spec.whatwg.org/#valid-doctype-name
 fn is_valid_doctype_name(name: ak::Utf16StringUnits<'_>) -> bool {
     // A string is a valid doctype name if it does not contain ASCII whitespace, U+0000 NULL, or U+003E (>).
@@ -2106,6 +2094,202 @@ pub fn document_has_pending_parsing_blocking_script(cx: impl OnMainThread, this:
     script::pending_parsing_blocking_script(node(cx, this)).is_some()
 }
 
+/// Cancels "the end" of the parser of `this`, a document, as document.open() replaces the parser.
+#[inline(always)]
+pub fn document_cancel_parser_completion_for_open(_cx: impl OnMainThread, this: &NodeCell) {
+    the_end::cancel(this);
+    the_end::discard_speculative_preloads(this);
+}
+
+/// The HTML parser of a document, as the steps that run it hold it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct DocumentParser(NonNull<HtmlParser>);
+
+impl DocumentParser {
+    fn parser(&self) -> &HtmlParser {
+        // SAFETY: Whoever the parser was given to keeps it alive.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
+    pub fn is_script_created(self) -> bool {
+        self.parser().is_script_created()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#script-nesting-level
+    pub fn script_nesting_level(self) -> usize {
+        self.parser().script_nesting_level()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#parser-pause-flag
+    pub fn is_paused(self) -> bool {
+        self.parser().is_paused()
+    }
+
+    pub fn is_input_stream_closed(self) -> bool {
+        self.parser().is_input_stream_closed()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#insertion-point
+    pub fn is_insertion_point_defined(self) -> bool {
+        self.parser().is_insertion_point_defined()
+    }
+
+    pub fn update_insertion_point(self) {
+        self.parser().update_insertion_point();
+    }
+
+    pub fn insert_input_at_insertion_point(self, input: &ak::Utf16String) {
+        self.parser().insert_input_at_insertion_point(input.as_units().into());
+    }
+
+    pub fn insert_eof(self) {
+        self.parser().insert_eof();
+    }
+
+    /// Runs the parser until it has processed its input, or with `stop_at_insertion_point`, until the insertion point.
+    /// NB: Can run script.
+    pub fn run(self, stop_at_insertion_point: bool) {
+        self.parser().run(stop_at_insertion_point);
+    }
+
+    pub fn is_aborted(self) -> bool {
+        self.parser().is_aborted()
+    }
+
+    pub fn set_allow_declarative_shadow_roots(self, allow: bool) {
+        self.parser().set_allow_declarative_shadow_roots(allow);
+    }
+
+    pub fn switch_the_tokenizer_to_the_plaintext_state(self) {
+        self.parser().switch_the_tokenizer_to_the_plaintext_state();
+    }
+
+    /// Records the input the parser was created with as the source of its document, and runs the parser on it.
+    /// NB: Can run script.
+    pub fn run_and_record_source(self) {
+        self.parser().run_and_record_source();
+    }
+
+    /// The cell of the parser.
+    pub fn as_ptr(self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+
+    /// # Safety
+    ///
+    /// `parser` must be a cell that as_ptr() returned, which is live for as long as the result is used.
+    pub unsafe fn from_raw(parser: *mut c_void) -> Self {
+        Self(NonNull::new(parser.cast()).expect("as_ptr() returns a parser"))
+    }
+
+    pub fn run_the_end_when_parsing_stops(self) {
+        self.parser().run_the_end_when_parsing_stops();
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    /// NB: Can run script.
+    pub fn run_the_end(self) {
+        the_end::run_the_end(self.parser().document().cell(), self.parser());
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#abort-a-parser
+    pub fn abort(self) {
+        self.parser().abort(false);
+    }
+}
+
+/// The HTML parser associated with `this`, a document.
+///
+/// # Safety
+///
+/// The document only keeps the parser until another is associated with it, so the caller must hold the parser on the
+/// stack for as long as it uses it.
+#[inline(always)]
+pub unsafe fn document_parser(cx: impl OnMainThread, this: &NodeCell) -> Option<DocumentParser> {
+    node(cx, this).document_core().parser().map(DocumentParser)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#active-parser
+///
+/// # Safety
+///
+/// As for document_parser().
+#[inline(always)]
+pub unsafe fn document_active_parser(cx: impl OnMainThread, this: &NodeCell) -> Option<DocumentParser> {
+    parser::active_parser(node(cx, this)).map(DocumentParser)
+}
+
+/// A number that changes each time the document is associated with a parser.
+#[inline(always)]
+pub fn document_parser_generation(cx: impl OnMainThread, this: &NodeCell) -> u64 {
+    node(cx, this).document_core().parser_generation()
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#script-created-parser
+///
+/// # Safety
+///
+/// As for document_parser().
+pub unsafe fn document_create_script_created_parser(cx: impl OnMainThread, this: &NodeCell) -> DocumentParser {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    DocumentParser(parser::create_script_created_parser(&mut main_thread, document))
+}
+
+/// Creates a parser of `this`, a document, whose input stream is open, and empty.
+#[cfg(not(test))]
+pub fn document_create_parser_with_open_input_stream(cx: impl OnMainThread, this: &NodeCell) -> DocumentParser {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    DocumentParser(parser::create_parser_with_open_input_stream(
+        &mut main_thread,
+        document,
+        parser::EncodingConfidence::Irrelevant,
+    ))
+}
+
+/// Creates a parser of `this`, a document, whose input is `input`, the bytes of a resource.
+#[cfg(not(test))]
+pub fn document_create_parser_with_uncertain_encoding(
+    cx: impl OnMainThread,
+    this: &NodeCell,
+    input: &[u8],
+    transport_layer_charset: Option<&str>,
+) -> DocumentParser {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    DocumentParser(parser::create_parser_with_uncertain_encoding(
+        &mut main_thread,
+        document,
+        input,
+        transport_layer_charset,
+    ))
+}
+
+/// Runs "the end" for `this`, a document that no HTML parser parses.
+/// https://html.spec.whatwg.org/multipage/parsing.html#the-end
+pub fn document_run_the_end_without_an_html_parser(_cx: impl OnMainThread, this: &NodeCell) {
+    the_end::run_the_end_without_an_html_parser(this);
+}
+
+#[inline(always)]
+pub fn document_has_loading_flag(cx: impl OnMainThread, this: &NodeCell, flag: DocumentLoadingFlag) -> bool {
+    node(cx, this).document_core().has_loading_flag(flag)
+}
+
+#[inline(always)]
+pub fn document_set_loading_flag(cx: impl OnMainThread, this: &NodeCell, flag: DocumentLoadingFlag, value: bool) {
+    node(cx, this).document_core().set_loading_flag(flag, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#update-the-current-document-readiness
+#[inline(always)]
+pub fn document_update_the_current_document_readiness(
+    _cx: impl OnMainThread,
+    this: &NodeCell,
+    readiness: DocumentReadyState,
+) {
+    the_end::update_the_current_document_readiness(this, readiness);
+}
+
 /// Discards the scripts that the parser of `this`, a document, left to execute, as document.open() replaces the parser.
 #[inline(always)]
 pub fn document_discard_pending_scripts_for_open(cx: impl OnMainThread, this: &NodeCell) {
@@ -2117,6 +2301,44 @@ pub fn document_discard_pending_scripts_for_open(cx: impl OnMainThread, this: &N
 #[inline(always)]
 pub fn document_ignore_destructive_writes_counter(cx: impl OnMainThread, this: &NodeCell) -> u32 {
     script::ignore_destructive_writes_counter(node(cx, this))
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
+#[inline(always)]
+pub fn document_throw_on_dynamic_markup_insertion_counter(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    node(cx, this)
+        .document_core()
+        .throw_on_dynamic_markup_insertion_counter()
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
+#[inline(always)]
+pub fn document_active_parser_was_aborted(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this)
+        .document_core()
+        .has_loading_flag(DocumentLoadingFlag::ActiveParserWasAborted)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+#[inline(always)]
+pub fn document_is_initial_about_blank(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    node(cx, this)
+        .document_core()
+        .has_loading_flag(DocumentLoadingFlag::IsInitialAboutBlank)
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
+#[inline(always)]
+pub fn document_set_is_initial_about_blank(cx: impl OnMainThread, this: &NodeCell, value: bool) {
+    node(cx, this)
+        .document_core()
+        .set_loading_flag(DocumentLoadingFlag::IsInitialAboutBlank, value);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-readystate
+#[inline(always)]
+pub fn document_ready_state(cx: impl OnMainThread, this: &NodeCell) -> DocumentReadyState {
+    node(cx, this).document_core().readiness()
 }
 
 /// https://dom.spec.whatwg.org/#concept-child-text-content
@@ -2967,6 +3189,40 @@ pub fn node_name(cx: impl OnMainThread, this: &NodeCell) -> ak::Utf16String {
         NodeType::DOCUMENT_FRAGMENT_NODE => constant_node_name(&main_thread, ConstantNodeName::DocumentFragment),
         _ => unreachable!("a node has one of the types of the interfaces that inherit from Node"),
     }
+}
+
+/// https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+pub unsafe fn parse_html_fragment<'a>(
+    cx: impl OnMainThread,
+    target: &'a NodeCell,
+    input: &ak::Utf16String,
+    allow_declarative_shadow_roots: bool,
+    scripting_mode: ParserScriptingMode,
+    allow_fast_path: bool,
+    configuration: Option<Box<SanitizerConfiguration>>,
+) -> &'a NodeCell {
+    let (mut main_thread, target_node) = main_thread_and_node(cx, target);
+    let fragment = parser::parse_html_fragment(
+        &mut main_thread,
+        target_node,
+        input.as_units().into(),
+        allow_declarative_shadow_roots,
+        scripting_mode,
+        allow_fast_path,
+        configuration,
+    );
+    cell_of(target, fragment)
+}
+
+/// See fragment_fast_path::try_replace_all_with_parsed_html().
+pub fn replace_all_with_fast_parsed_html(cx: impl OnMainThread, element: &NodeCell, markup: &ak::Utf16String) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    fragment_fast_path::try_replace_all_with_parsed_html(&mut main_thread, element, markup.as_units().into())
 }
 
 /// The HTML fragment serialization of `node` given `serializable_shadow_roots` and `shadow_roots`, or with `outer`, the

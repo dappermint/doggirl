@@ -1,5 +1,6 @@
 <!doctype html>
 <script src="../include.js"></script>
+<script src="message-queue.js"></script>
 <script>
     // Extensions add items to the context menus of pages, and hear of clicks on them. Only an extension with host access
     // to the page learns what is on it.
@@ -7,19 +8,7 @@
         // NB: Other copies of this test may run at the same time, so each loads extensions of its own.
         const { id, uuid } = JSON.parse(await internals.loadTestExtension("menus"));
         const other = JSON.parse(await internals.loadTestExtension("menus-no-hosts"));
-        const messages = [];
-        let waiter = null;
-        addEventListener("message", event => {
-            messages.push(event.data);
-            waiter?.();
-        });
-        const nextMessage = async predicate => {
-            for (;;) {
-                const index = messages.findIndex(predicate);
-                if (index !== -1) return messages.splice(index, 1)[0];
-                await new Promise(resolve => (waiter = resolve));
-            }
-        };
+        const { messages, nextMessage } = messageQueue();
         const frame = src => {
             const iframe = document.createElement("iframe");
             iframe.src = src;
@@ -49,6 +38,14 @@
                 println(`${label}: ${own.map(describe).join(", ")}`);
                 return { own, without };
             };
+            // NB: A menu that opens waits for the selected text, so this waits for the menu to differ from the last one,
+            //     whose items have IDs of their own.
+            const openMenu = async open => {
+                const last = await internals.extensionMenuItemsForTesting("");
+                await open();
+                while ((await internals.extensionMenuItemsForTesting("")) === last)
+                    await new Promise(resolve => setTimeout(resolve, 10));
+            };
             const click = async item => {
                 const answer = await internals.extensionMenuItemClickForTesting(item.id);
                 println(`click ${item.title}: "${answer}"`);
@@ -59,6 +56,8 @@
                 println(`onclick: ${onclick === -1 ? "none" : messages.splice(onclick, 1)[0].onclick}`);
                 println(`pageUrl is this page: ${clicked.pageUrl === location.href}, tab: ${tabIsNumber}`);
                 delete clicked.pageUrl;
+                // NB: The IDs of frames are not the same from run to run.
+                if (clicked.frameId !== 0) clicked.frameId = typeof clicked.frameId;
                 println(`onClicked: ${JSON.stringify(clicked)}`);
             };
 
@@ -100,14 +99,36 @@
             await click(audioItems.find(item => item.title === "Callback"));
             await click(audioItems.find(item => item.title === "C2 again"));
 
+            // NB: The onclick that another frame of the extension gives replaces that of the first frame there too.
+            const taker = frame(`moz-extension://${uuid}/war/menus-page.html`);
+            await nextMessage(message => message.ready);
+            await run("takeOnclick", taker);
+            const callback = (await items("audio after another frame took the onclick", audio)).own.find(
+                item => item.title === "Callback"
+            );
+            println(`click Callback: "${await internals.extensionMenuItemClickForTesting(callback.id)}"`);
+            // NB: A frame posts what its onclick does before what its listener hears.
+            await nextMessage(message => message.clicked !== undefined);
+            await nextMessage(message => message.clicked !== undefined);
+            const onclicks = messages.filter(message => message.onclick !== undefined).map(message => message.onclick);
+            messages.splice(0, messages.length, ...messages.filter(message => message.onclick === undefined));
+            println(`onclicks: ${onclicks.join(", ")}`);
+            taker.remove();
+
             // NB: A link of this page tells its URL, but one of a frame of another site does not.
             const link = document.createElement("a");
             link.href = "https://a.example/link";
             link.textContent = "a link";
             document.body.prepend(link);
             const rect = link.getBoundingClientRect();
-            internals.click(rect.left + 2, rect.top + rect.height / 2, 1, internals.BUTTON_RIGHT);
-            await click((await items("link of this page", "")).own[0]);
+            const rightClickLink = () =>
+                openMenu(() => internals.click(rect.left + 2, rect.top + rect.height / 2, 1, internals.BUTTON_RIGHT));
+            // NB: Text that is selected in a link gives the menu of the link the selection too. Some platforms select the
+            //     text of a link that a right click lands on, so this selects it on all of them.
+            getSelection().selectAllChildren(link);
+            await rightClickLink();
+            await click((await items("selected link of this page", "")).own[0]);
+            getSelection().removeAllRanges();
 
             // NB: The frame is right below the link, so a right click at its top left is on its link.
             const server = httpTestServer();
@@ -115,7 +136,7 @@
                 await server.createEcho("GET", "/menus-frame", {
                     status: 200,
                     headers: { "Content-Type": "text/html" },
-                    body: `<!doctype html><style>body { margin: 0 }</style><a href="https://a.example/framed">framed link</a><script>
+                    body: `<!doctype html><style>body { margin: 0; user-select: none }</style><a href="https://a.example/framed">framed link</a><script>
                         parent.postMessage({ frameReady: true }, "*");
                     <\/script>`,
                 })
@@ -127,8 +148,10 @@
             const frameRect = otherSite.getBoundingClientRect();
             // NB: The frame is in another process, which the input reaches only through the UI process.
             const [x, y] = [frameRect.left + otherSite.clientLeft + 4, frameRect.top + otherSite.clientTop + 6];
-            await internals.mouseEventThroughUIProcess("mousedown", x, y, { button: internals.BUTTON_RIGHT });
-            await internals.mouseEventThroughUIProcess("mouseup", x, y, { button: internals.BUTTON_RIGHT });
+            await openMenu(async () => {
+                await internals.mouseEventThroughUIProcess("mousedown", x, y, { button: internals.BUTTON_RIGHT });
+                await internals.mouseEventThroughUIProcess("mouseup", x, y, { button: internals.BUTTON_RIGHT });
+            });
             await click((await items("link of a frame of another site", "")).own[0]);
 
             await run("removeAll");

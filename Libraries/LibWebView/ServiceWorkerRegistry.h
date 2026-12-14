@@ -83,7 +83,7 @@ public:
     static void environment_was_discarded(Web::HTML::EnvironmentId const&);
 
     using NavigationFetchEventId = u64;
-    Optional<NavigationFetchEventId> handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const&, Web::Fetch::Infrastructure::Request const&, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete);
+    Optional<NavigationFetchEventId> handle_fetch_of_navigation(Web::Fetch::Infrastructure::ReservedClientContext const&, Web::Fetch::Infrastructure::Request const&, NavigationFrame, Function<void(Web::ServiceWorker::FetchEventResult)> on_complete);
 
     // The navigation's fetch was stopped before its fetch event settled, so on_complete never runs.
     void cancel_fetch_event_of_navigation(NavigationFetchEventId);
@@ -136,6 +136,7 @@ public:
 
     // Clears the registrations that changed at or after the time, as an unregistration that waits for nothing does.
     void clear_site_data_since(UnixDateTime);
+    void clear_site_data_of(Web::StorageAPI::StorageKey const&);
 
     void clear_registrations_for_testing(URL::Origin const& top_level_origin);
     void reload_stored_registrations_for_testing(URL::Origin const& top_level_origin);
@@ -326,10 +327,11 @@ private:
         u64 job_id { 0 };
         RegistrationKey job_queue_key;
         Optional<Web::ServiceWorker::ServiceWorkerId> newest_worker;
-        NonnullRefPtr<ServiceWorkerScriptFetch> script_fetch;
+        HashMap<size_t, NonnullRefPtr<ServiceWorkerScriptFetch>> pending_script_fetches;
         Vector<Web::ServiceWorker::ServiceWorkerScriptResource> updated_resource_map;
         bool has_updated_resources { false };
-        Vector<Web::ServiceWorker::ServiceWorkerScriptResource> imported_scripts_to_check;
+
+        void cancel_fetches() const;
     };
 
     struct ReadyRequest {
@@ -365,8 +367,7 @@ private:
     ServiceWorkerScriptFetch::Job script_fetch_job_of(Job const&, Registration const&) const;
     ServiceWorkerScriptFetch::Client script_fetch_client_of(Job const&, Registration const&) const;
     bool abandon_update_if_registration_was_removed(RegistrationKey const& job_queue_key, Job&);
-    void check_the_next_imported_script(u64 job_id);
-    void did_fetch_imported_script_to_check(u64 job_id, ServiceWorkerScriptFetch::Result);
+    void did_fetch_imported_script_to_check(u64 job_id, size_t resource_index, ServiceWorkerScriptFetch::Result);
     void finish_update(OngoingUpdate);
     void set_last_update_check_time(Registration&);
     bool is_stale(Registration const&) const;

@@ -121,35 +121,6 @@ impl BoxFacts {
             .then_some(effects.blend_mode)
     }
 
-    /// Gathers a box's facts for the visual context update, with the bounds of the SVG filter the box references,
-    /// which the update keeps on its row.
-    pub(crate) fn gather(
-        layout_arena: &impl PaintableRowsRead,
-        slot: NodeSlotId,
-        pixel_ratio: f64,
-        force_dark: bool,
-        consults_default_scroll_shift_anchors: bool,
-    ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
-        let default_scroll_shift_anchor = if consults_default_scroll_shift_anchors {
-            layout_arena.default_scroll_shift_anchor(slot)
-        } else {
-            NodeSlotId::INVALID
-        };
-        let mut svg_filter_bounds = None;
-        let facts = Self::gather_with_effects(
-            layout_arena,
-            slot,
-            pixel_ratio,
-            default_scroll_shift_anchor,
-            |layout_arena| {
-                let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio, force_dark)?;
-                svg_filter_bounds = resolved.svg_filter_bounds;
-                resolved.effects
-            },
-        );
-        (facts, svg_filter_bounds)
-    }
-
     /// Gathers the facts of a box painted inside an SVG resource, which the visual context update
     /// does not reach, along with the bounds of the SVG filter it references. Nothing is stored.
     pub(crate) fn gather_for_resource_content(
@@ -158,22 +129,26 @@ impl BoxFacts {
         pixel_ratio: f64,
         force_dark: bool,
     ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
-        let mut svg_filter_bounds = None;
-        let facts = Self::gather_with_effects(layout_arena, slot, pixel_ratio, NodeSlotId::INVALID, |layout_arena| {
-            let resolved = super::node_values::resolve_effects_data(layout_arena, slot, pixel_ratio, force_dark)?;
-            svg_filter_bounds = resolved.svg_filter_bounds;
-            resolved.effects
-        });
-        (facts, svg_filter_bounds)
+        Self::gather(
+            layout_arena,
+            slot,
+            pixel_ratio,
+            force_dark,
+            NodeSlotId::INVALID,
+            crate::painting::style_queries::establishes_stacking_context(layout_arena, slot),
+        )
     }
 
-    fn gather_with_effects<Arena: PaintRead>(
-        layout_arena: &Arena,
+    /// The box's stacking context controls both isolation and masking. Use the same
+    /// decision here as in the stacking context record for this box.
+    pub(super) fn gather(
+        layout_arena: &impl PaintRead,
         slot: NodeSlotId,
         pixel_ratio: f64,
+        force_dark: bool,
         default_scroll_shift_anchor: NodeSlotId,
-        effects: impl FnOnce(&Arena) -> Option<EffectsData>,
-    ) -> Self {
+        establishes_stacking_context: bool,
+    ) -> (Self, Option<crate::layout::used_values::FfiCssPixelRect>) {
         use crate::css::css_enums::{backface_visibility, content_visibility, overflow};
         use crate::layout::node_data::{CompositorAnimationFrameKind, NodeFlag};
         use crate::layout::node_facts::NodeShape;
@@ -226,7 +201,15 @@ impl BoxFacts {
             facts.backface_hidden = transform_values.backface_visibility == backface_visibility::HIDDEN
                 && style_queries::is_transformable(layout_arena, slot);
         }
-        facts.effects = effects(layout_arena).map(std::rc::Rc::new);
+        let effects = super::node_values::resolve_effects_data(
+            layout_arena,
+            slot,
+            pixel_ratio,
+            force_dark,
+            establishes_stacking_context,
+        );
+        let svg_filter_bounds = effects.as_ref().and_then(|resolved| resolved.svg_filter_bounds);
+        facts.effects = effects.and_then(|resolved| resolved.effects).map(std::rc::Rc::new);
         let node = slot;
         if flags & NodeFlag::HasPreserve3dTransformStyle as u32 != 0 {
             facts.establishes_or_extends_3d_rendering_context =
@@ -252,15 +235,16 @@ impl BoxFacts {
                     .effects
                     .as_ref()
                     .is_some_and(|effects| effects.backdrop_filter.is_some());
-                facts.mask_layers = super::node_values::mask_layer_presence(layout_arena, slot)
-                    .into_iter()
-                    .map(|layer| MaskData {
-                        rect: converter.enclosing_device_rect(layer.area),
-                        kind: layer.kind,
-                        origin: layer.origin,
-                        masks_backdrop,
-                    })
-                    .collect();
+                facts.mask_layers =
+                    super::node_values::mask_layer_presence(layout_arena, slot, establishes_stacking_context)
+                        .into_iter()
+                        .map(|layer| MaskData {
+                            rect: converter.enclosing_device_rect(layer.area),
+                            kind: layer.kind,
+                            origin: layer.origin,
+                            masks_backdrop,
+                        })
+                        .collect();
             }
             if style.effects().clip_is_rect && style.is_absolutely_positioned() {
                 facts.css_clip = super::node_values::compute_css_clip_data(layout_arena, slot, pixel_ratio);
@@ -275,15 +259,16 @@ impl BoxFacts {
                 .effects
                 .as_ref()
                 .is_some_and(|effects| effects.backdrop_filter.is_some());
-            facts.mask_layers = super::node_values::mask_layer_presence(layout_arena, slot)
-                .into_iter()
-                .map(|layer| MaskData {
-                    rect: converter.enclosing_device_rect(layer.area),
-                    kind: layer.kind,
-                    origin: layer.origin,
-                    masks_backdrop,
-                })
-                .collect();
+            facts.mask_layers =
+                super::node_values::mask_layer_presence(layout_arena, slot, establishes_stacking_context)
+                    .into_iter()
+                    .map(|layer| MaskData {
+                        rect: converter.enclosing_device_rect(layer.area),
+                        kind: layer.kind,
+                        origin: layer.origin,
+                        masks_backdrop,
+                    })
+                    .collect();
         }
         facts.clip_decided_by_parent = layout_arena
             .with_committed_fragment_link(slot, |link| {
@@ -346,7 +331,7 @@ impl BoxFacts {
                 overflow_clip.corner_radii = CornerRadii::default();
             }
         }
-        facts
+        (facts, svg_filter_bounds)
     }
 
     pub(crate) fn clip_path_data(&self) -> Option<ClipPathData> {

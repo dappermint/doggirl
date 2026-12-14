@@ -55,18 +55,23 @@ click C2 again: ""
 onclick: none
 pageUrl is this page: true, tab: true
 onClicked: {"menuItemId":"c2","viewType":"tab","mediaType":"audio","editable":false,"frameId":0,"srcUrl":"https://a.example/a.ogg","modifiers":[],"button":0}
+take onclick: undefined
 without host access: Everywhere
-link of this page: Open %s
+audio after another frame took the onclick: Second, First (child), Callback, C2 again
+click Callback: ""
+onclicks: taken
+without host access: Everywhere
+selected link of this page: Open a link, Box (checked), ---
+click Open a link: ""
+onclick: none
+pageUrl is this page: true, tab: true
+onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":0,"linkUrl":"https://a.example/link","selectionText":"a link","modifiers":[],"button":0}
+without host access: Everywhere
+link of a frame of another site: Open %s, In a frame
 click Open %s: ""
 onclick: none
 pageUrl is this page: true, tab: true
-onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":0,"linkUrl":"https://a.example/link","modifiers":[],"button":0}
-without host access: Everywhere
-link of a frame of another site: Open %s
-click Open %s: ""
-onclick: none
-pageUrl is this page: true, tab: true
-onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":0,"modifiers":[],"button":0}
+onClicked: {"menuItemId":"link","viewType":"tab","editable":false,"frameId":"number","modifiers":[],"button":0}
 removeAll: undefined
 without host access: Everywhere
 page after removeAll: 

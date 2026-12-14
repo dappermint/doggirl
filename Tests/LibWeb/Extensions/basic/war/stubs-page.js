@@ -51,6 +51,7 @@
     report(`contextMenus.onClicked: ${isEvent(browser.contextMenus.onClicked)}`);
 
     report(`commands.getAll(): ${await settle(browser.commands.getAll())}`);
+    report(`commands.update(): ${await settle(browser.commands.update({ name: "x", shortcut: "Ctrl+Shift+Y" }))}`);
     report(`commands.onCommand: ${isEvent(browser.commands.onCommand)}`);
 
     report(
@@ -77,6 +78,7 @@
         ["contains", { permissions: ["storage"] }],
         ["contains", { permissions: ["storage", "cookies"] }],
         ["contains", { origins: ["*://a.webrequest.localhost/*"] }],
+        ["contains", { origins: ["*://a.contentscript.localhost/*"] }],
         ["contains", { origins: ["https://example.com/*"] }],
         ["contains", { origins: ["not a pattern"] }],
         ["request", { permissions: ["storage"] }],
@@ -91,7 +93,9 @@
         `chrome.permissions.contains() with a callback: ${await new Promise(resolve => chrome.permissions.contains({ permissions: ["alarms"] }, resolve))}`
     );
     const all = await browser.permissions.getAll();
-    report(`permissions.getAll(): ${all.permissions.includes("storage")}, ${all.origins.length}`);
+    report(
+        `permissions.getAll(): ${all.permissions.includes("storage")}, ${all.origins.includes("*://*.contentscript.localhost/*")}`
+    );
     report(`permissions events: ${isEvent(browser.permissions.onAdded) && isEvent(browser.permissions.onRemoved)}`);
     // NB: The arguments of a listener with a filter are serialized once, which runs code of the extension once.
     let toJSONCalls = 0;
@@ -136,14 +140,18 @@
     const setting = browser.privacy.services.passwordSavingEnabled;
     report(`privacy.services.passwordSavingEnabled.get(): ${await settle(setting.get({}))}`);
     report(`privacy.services.passwordSavingEnabled.set(): ${await settle(setting.set({ value: true }))}`);
+    // NB: The namespaces also have the objects of their enum types, which are no settings.
+    const settingNames = namespace =>
+        Object.keys(namespace)
+            .filter(name => typeof namespace[name].get === "function")
+            .sort();
+    // NB: Extensions may control these, which extension-privacy-settings does while other tests run.
+    const controllable = ["networkPredictionEnabled", "webRTCIPHandlingPolicy", "hyperlinkAuditingEnabled"];
     for (const [group, names] of Object.entries(browser.privacy)) {
-        for (const name of Object.keys(names).sort())
+        for (const name of settingNames(names).filter(name => !controllable.includes(name)))
             report(`privacy.${group}.${name}: ${await settle(browser.privacy[group][name].get({}))}`);
     }
-    report(
-        `privacy.websites.hyperlinkAuditingEnabled.clear(): ${await settle(browser.privacy.websites.hyperlinkAuditingEnabled.clear({}))}`
-    );
-    for (const name of Object.keys(browser.browserSettings).sort())
+    for (const name of settingNames(browser.browserSettings))
         report(`browserSettings.${name}: ${await settle(browser.browserSettings[name].get({}))}`);
     report(
         `browserSettings.verticalTabs.set(): ${await settle(chrome.browserSettings.verticalTabs.set({ value: true }))}`

@@ -72,6 +72,12 @@ pub(super) fn location_for_instructions(location: Option<BindingLocation>) -> Op
     }
 }
 
+pub(super) enum LexicalBindingKind {
+    Mutable,
+    Immutable,
+    StrictImmutable,
+}
+
 pub(super) enum ScopeLookup {
     Found(u32),
     NotFound,
@@ -114,6 +120,7 @@ pub(super) enum EnvironmentCoordinateScopeKind {
 }
 
 pub(super) struct EnvironmentCoordinateScope {
+    environment: Operand,
     bindings: HashMap<Utf16FlyString, u32>,
     next_binding_index: u32,
     kind: EnvironmentCoordinateScopeKind,
@@ -134,24 +141,18 @@ impl Drop for EnvironmentCoordinateScope {
 }
 
 impl Generator<'_> {
-    pub(super) fn current_lexical_environment(&mut self) -> Operand {
+    pub(super) fn current_lexical_environment(&self) -> Operand {
         self.context
-            .lexical_environment_register_stack
+            .environment_coordinate_scope_stack
             .last()
-            .cloned()
+            .map(|scope| scope.environment)
             .unwrap_or_else(|| Operand::register(Register::SAVED_LEXICAL_ENVIRONMENT))
     }
 
     pub(super) fn capture_saved_lexical_environment_with_coordinates(&mut self, has_function_environment: bool) {
-        let env_reg = Operand::register(Register::SAVED_LEXICAL_ENVIRONMENT);
-        if self.creates_environment {
-            self.put(op::GetLexicalEnvironment { dst: env_reg });
+        if has_function_environment {
+            self.push_static_variable_environment(Operand::register(Register::SAVED_LEXICAL_ENVIRONMENT));
         }
-        if !has_function_environment {
-            self.push_untracked_lexical_environment(env_reg);
-            return;
-        }
-        self.push_static_variable_environment(env_reg);
     }
 
     /// Makes `environment` the running one again, on the way out of an environment or at the start of a handler, where
@@ -163,37 +164,35 @@ impl Generator<'_> {
         }
     }
 
-    pub(super) fn push_new_lexical_environment(&mut self, capacity: u32) -> Operand {
-        self.push_new_lexical_environment_impl(capacity, false)
+    pub(super) fn push_new_lexical_environment(&mut self, capacity: u32) {
+        let register = self.held_register();
+        self.create_lexical_environment(register, capacity, false);
     }
 
-    fn push_new_lexical_environment_impl(&mut self, capacity: u32, is_catch_environment: bool) -> Operand {
+    /// Makes a new environment in `register` the running one.
+    pub(super) fn create_lexical_environment(&mut self, register: Operand, capacity: u32, is_catch_environment: bool) {
+        assert!(
+            self.creates_environment,
+            "scope analysis missed an environment of this code"
+        );
         let parent = self.current_lexical_environment();
-        let new_env = self.held_register();
         let shape_cache = self.next_environment_shape_cache();
         self.put(op::CreateLexicalEnvironment {
-            dst: new_env,
+            dst: register,
             parent,
             capacity,
             shape_cache,
             is_catch_environment,
         });
-        self.push_static_lexical_environment(new_env);
-        new_env
-    }
-
-    pub(super) fn push_untracked_lexical_environment(&mut self, environment: Operand) {
-        self.context.lexical_environment_register_stack.push(environment);
+        self.push_static_lexical_environment(register);
     }
 
     pub(super) fn push_static_lexical_environment(&mut self, environment: Operand) {
-        self.push_untracked_lexical_environment(environment);
-        self.push_environment_coordinate_scope(EnvironmentCoordinateScopeKind::Static);
+        self.push_environment_coordinate_scope(environment, EnvironmentCoordinateScopeKind::Static);
     }
 
     pub(super) fn push_dynamic_lexical_environment(&mut self, environment: Operand) {
-        self.push_untracked_lexical_environment(environment);
-        self.push_environment_coordinate_scope(EnvironmentCoordinateScopeKind::Dynamic);
+        self.push_environment_coordinate_scope(environment, EnvironmentCoordinateScopeKind::Dynamic);
     }
 
     pub(super) fn push_static_variable_environment(&mut self, environment: Operand) {
@@ -204,20 +203,12 @@ impl Generator<'_> {
         self.variable_environment_coordinate_scope_index = Some(scope_index);
     }
 
-    pub(super) fn pop_untracked_lexical_environment(&mut self) -> Option<Operand> {
-        self.context.lexical_environment_register_stack.pop()
-    }
-
-    pub(super) fn pop_tracked_lexical_environment(&mut self) -> Option<Operand> {
-        self.pop_environment_coordinate_scope();
-        self.pop_untracked_lexical_environment()
-    }
-
-    fn push_environment_coordinate_scope(&mut self, kind: EnvironmentCoordinateScopeKind) {
+    fn push_environment_coordinate_scope(&mut self, environment: Operand, kind: EnvironmentCoordinateScopeKind) {
         self.context.environment_generation = self.context.environment_generation.wrapping_add(1);
         self.context
             .environment_coordinate_scope_stack
             .push(EnvironmentCoordinateScope {
+                environment,
                 bindings: HashMap::default(),
                 next_binding_index: 0,
                 kind,
@@ -252,9 +243,35 @@ impl Generator<'_> {
         self.context.environment_coordinate_scope_stack.clear();
     }
 
-    fn pop_environment_coordinate_scope(&mut self) {
+    pub(super) fn pop_lexical_environment(&mut self) {
         self.context.environment_generation = self.context.environment_generation.wrapping_add(1);
         self.context.environment_coordinate_scope_stack.pop();
+    }
+
+    /// Creates a binding in the innermost environment.
+    pub(super) fn create_lexical_binding(&mut self, identifier: IdentifierTableIndex, kind: LexicalBindingKind) {
+        let name = self.context.names.identifier_fly_string(self.tree, identifier);
+        self.record_environment_binding(name);
+        self.put(op::CreateVariable {
+            identifier,
+            mode: libjs_abi::EnvironmentMode::Lexical as u8,
+            is_immutable: !matches!(kind, LexicalBindingKind::Mutable),
+            is_strict: matches!(kind, LexicalBindingKind::StrictImmutable),
+        });
+    }
+
+    /// Creates a binding in the innermost variable environment.
+    pub(super) fn create_variable_binding(&mut self, identifier: IdentifierTableIndex) {
+        if let Some(scope_index) = self.variable_environment_coordinate_scope_index {
+            let name = self.context.names.identifier_fly_string(self.tree, identifier);
+            self.record_environment_binding_at_scope_index(name, scope_index);
+        }
+        self.put(op::CreateVariable {
+            identifier,
+            mode: libjs_abi::EnvironmentMode::Var as u8,
+            is_immutable: false,
+            is_strict: false,
+        });
     }
 
     /// Records a binding of the innermost environment that an instruction other than CreateVariable creates.
@@ -265,13 +282,6 @@ impl Generator<'_> {
 
     pub(super) fn record_environment_binding(&mut self, name: Utf16FlyString) {
         let Some(scope_index) = self.context.environment_coordinate_scope_stack.len().checked_sub(1) else {
-            return;
-        };
-        self.record_environment_binding_at_scope_index(name, scope_index);
-    }
-
-    pub(super) fn record_variable_environment_binding(&mut self, name: Utf16FlyString) {
-        let Some(scope_index) = self.variable_environment_coordinate_scope_index else {
             return;
         };
         self.record_environment_binding_at_scope_index(name, scope_index);

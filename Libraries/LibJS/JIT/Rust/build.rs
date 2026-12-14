@@ -17,8 +17,6 @@ use flapc::metadata::ParameterMode;
 use flapc::metadata::SlowPathAbi as FlapSlowPathAbi;
 use flapc::metadata::SlowPathLayout;
 use flapc::metadata::field_type_info;
-use flapc::metadata::user_fields;
-use flapc::rust_bytecode::ArrayFields;
 use flapc::rust_bytecode::InstructionSet;
 use flapc::rust_bytecode::count_field_name;
 use flapc::rust_bytecode::generate_encode_method;
@@ -56,8 +54,8 @@ fn is_label_type(ty: &str) -> bool {
 
 /// Binds the fields selected by `bind` by name and ignores the others.
 fn binding_pattern(op: &InstructionDefinition, bind: impl Fn(&Field) -> bool) -> String {
-    let fields = user_fields(op);
-    if !fields.iter().any(|field| bind(field)) {
+    let fields = &op.fields;
+    if !fields.iter().any(&bind) {
         return wildcard_pattern(op);
     }
     let bindings = fields
@@ -103,7 +101,7 @@ fn generate_opcode_impl(mut w: impl Write, ops: &[InstructionDefinition]) -> Gen
     writeln!(w, "    pub fn can_fall_through(self) -> bool {{")?;
     let enders = ops
         .iter()
-        .filter(|op| op.is_terminator && !op.falls_through)
+        .filter(|op| !op.can_fall_through())
         .map(|op| format!("OpCode::{}", op.name))
         .collect::<Vec<_>>();
     writeln!(w, "        !matches!(self, {})", enders.join(" | "))?;
@@ -137,7 +135,7 @@ fn generate_decode_function(mut w: impl Write, ops: &[InstructionDefinition]) ->
     )?;
     writeln!(w, "    match opcode {{")?;
     for (i, op) in ops.iter().enumerate() {
-        let fields = user_fields(op);
+        let fields = &op.fields;
         writeln!(w, "        {i} => {{ // {}", op.name)?;
         generate_field_reads(&mut w, op, READER)?;
         for field in fields.iter().filter(|field| field.is_array) {
@@ -209,8 +207,9 @@ fn generate_for_each_operand_method(mut w: impl Write, ops: &[InstructionDefinit
     writeln!(w, "        match self {{")?;
     for op in ops {
         let pattern = binding_pattern(op, |field| is_operand_type(&field.ty));
-        let operand_fields = user_fields(op)
-            .into_iter()
+        let operand_fields = op
+            .fields
+            .iter()
             .filter(|field| is_operand_type(&field.ty))
             .collect::<Vec<_>>();
         if operand_fields.is_empty() {
@@ -261,8 +260,9 @@ fn generate_for_each_jump_target_method(mut w: impl Write, ops: &[InstructionDef
     writeln!(w, "        match self {{")?;
     for op in ops {
         let pattern = binding_pattern(op, |field| is_label_type(&field.ty));
-        let label_fields = user_fields(op)
-            .into_iter()
+        let label_fields = op
+            .fields
+            .iter()
             .filter(|field| is_label_type(&field.ty))
             .collect::<Vec<_>>();
         if label_fields.is_empty() {
@@ -363,8 +363,9 @@ fn generate_feedback_slots_method(mut w: impl Write, ops: &[InstructionDefinitio
     writeln!(w, "    pub fn feedback_slots(&self) -> FeedbackSlots {{")?;
     writeln!(w, "        match self {{")?;
     for op in ops {
-        let feedback_fields = user_fields(op)
-            .into_iter()
+        let feedback_fields = op
+            .fields
+            .iter()
             .filter_map(|field| {
                 FEEDBACK_KINDS
                     .iter()
@@ -418,8 +419,9 @@ fn generate_feedback_slots_from_bytes_function(mut w: impl Write, ops: &[Instruc
     writeln!(w, "    match opcode {{")?;
     for (i, op) in ops.iter().enumerate() {
         // NB: Every kind of feedback slot index, cache indices too, takes two bytes in the bytecode.
-        let slots = user_fields(op)
-            .into_iter()
+        let slots = op
+            .fields
+            .iter()
             .filter_map(|field| {
                 FEEDBACK_KINDS.iter().find(|(ty, _)| *ty == field.ty).map(|(_, kind)| {
                     assert_eq!(
@@ -457,7 +459,7 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     generate_opcode_enum(&mut w, ops)?;
     generate_num_opcodes_const(&mut w, ops)?;
     generate_opcode_impl(&mut w, ops)?;
-    generate_instruction_enum(&mut w, ops, "Debug, Clone, Copy, PartialEq, Eq", ArrayFields::Borrowed)?;
+    generate_instruction_enum(&mut w, ops, "Debug, Clone, Copy, PartialEq, Eq")?;
     generate_instruction_length_from_bytes(&mut w, ops, "DecodeErrorKind")?;
     generate_decode_function(&mut w, ops)?;
     generate_feedback_slots_from_bytes_function(&mut w, ops)?;
@@ -476,7 +478,7 @@ fn generate_rust_code(mut w: impl Write, ops: &[InstructionDefinition], record_f
     writeln!(w, "#[cfg(test)]")?;
     writeln!(w, "#[allow(dead_code)]")?;
     writeln!(w, "impl Instruction<'_> {{")?;
-    generate_encode_method(&mut w, ops, "encode_with", "TestEncoder<'_>", ArrayFields::Borrowed)?;
+    generate_encode_method(&mut w, ops, "encode_with", "TestEncoder<'_>")?;
     generate_encoded_size_method(&mut w, ops)?;
     writeln!(
         w,

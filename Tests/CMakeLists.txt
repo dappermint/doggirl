@@ -64,9 +64,16 @@ if (NOT WIN32)
     # The unit tests of the RequestServer crate run the service in-process, and so link the C++ libraries that it
     # calls into. A test binary has no sanitizer runtime for libraries that are built with one.
     set(rust_test_exclusions)
+    # The MediaServer crate's tests of the C++ it calls into link the libraries of this directory. They are left out
+    # when the directory is empty.
+    set(rust_test_cpp_library_directory "")
     if (ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER OR ENABLE_UNDEFINED_SANITIZER)
         list(APPEND rust_test_exclusions --exclude requestserver_service)
+    elseif (TARGET LibMediaCodecs)
+        set(rust_test_cpp_library_directory "${CMAKE_BINARY_DIR}")
+        list(APPEND rust_test_env "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_FILE_DIR:LibMediaCodecs>")
     endif()
+    list(APPEND rust_test_env "LADYBIRD_BUILD_DIRECTORY=${rust_test_cpp_library_directory}")
 
     # --all-targets leaves out doctests. The workspace has none that run, but scheduling them would still make Cargo
     # compile the plain library of every crate, on top of its unit test binary.
@@ -102,7 +109,6 @@ if (NOT WIN32)
             "${RUST_CARGO}" test
                 --manifest-path "${LADYBIRD_SOURCE_DIR}/Libraries/LibJS/Flap/Cargo.toml"
                 --target "${RUST_TARGET_TRIPLE}"
-                --all-targets
     )
 
     set(rust_tests_stamp "${CMAKE_CURRENT_BINARY_DIR}/rust-tests.stamp")
@@ -112,7 +118,7 @@ if (NOT WIN32)
     add_custom_command(
         COMMAND ${rust_workspace_test_command} --no-run --quiet
         COMMAND ${wasm_engine_test_command} --no-run --quiet
-        COMMAND ${flap_test_command} --no-run --quiet
+        COMMAND ${flap_test_command} --all-targets --no-run --quiet
         COMMAND
             "${Python3_EXECUTABLE}" "${rust_tests_merge_depfiles}"
             --output "${rust_tests_depfile}"
@@ -139,10 +145,13 @@ if (NOT WIN32)
     if (NOT rust_test_exclusions)
         add_dependencies(rust-tests AK LibUnicode LibURL)
     endif()
+    if (rust_test_cpp_library_directory)
+        add_dependencies(rust-tests LibAudio LibAudioTestSupport LibCore LibMediaCodecs)
+    endif()
 
     add_test(NAME RustWorkspace COMMAND ${rust_workspace_test_command})
     add_test(NAME RustWasmEngine COMMAND ${wasm_engine_test_command})
-    add_test(NAME Flap COMMAND ${flap_test_command})
+    add_test(NAME Flap COMMAND ${flap_test_command} --lib --bins --tests)
     # cargo test already uses every core.
     set_tests_properties(RustWorkspace RustWasmEngine Flap PROPERTIES RUN_SERIAL TRUE)
 endif()

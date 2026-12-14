@@ -13,7 +13,7 @@ use ak::Utf16FlyString;
 use libjs_abi::PutKind;
 use libjs_abi::value as nan_box;
 
-use super::strict_at;
+use super::{strict_at, throw_error};
 use crate::bytecode::executable::{
     KeyedPropertyLookup, KeyedPropertyLookupCache, ObjectPropertyIteratorCache, ObjectPropertyIteratorCacheData,
     ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntryType,
@@ -28,7 +28,7 @@ use crate::bytecode::property_access::{
 use crate::gc::class::GcCell;
 use crate::gc::class::class_of;
 use crate::gc::root::MarkedVec;
-use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
+use crate::interpreter::runtime_functions::{SlowPathControl, asm_try};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::shape::{Shape, WatchpointSet};
@@ -41,7 +41,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::object::{IndexedStorageKind, Object, WantedAccessorParts};
+use crate::runtime::object::{IndexedStorageKind, Object, SeenObjects, WantedAccessorParts};
 use crate::runtime::private_environment::{PrivateEnvironment, PrivateName};
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
@@ -79,10 +79,7 @@ fn running_private_environment(vm: &Vm) -> Gc<PrivateEnvironment> {
 
 #[cold]
 fn throw_type_error(vm: &Vm, pc: u32, error_type: ErrorType) -> SlowPathControl {
-    match vm.throw_completion::<()>(ErrorKind::TypeError, error_type, &[]) {
-        Err(throw) => handle_asm_exception(vm, pc, throw.value()),
-        Ok(()) => unreachable!("throw_completion always throws"),
-    }
+    throw_error(vm, pc, ErrorKind::TypeError, error_type, &[])
 }
 
 // 6.2.4.9 MakePrivateReference ( baseValue, privateIdentifier ), https://tc39.es/ecma262/#sec-makeprivatereference
@@ -374,7 +371,7 @@ fn get_by_value_impl(
     }
     if try_host_indexed
         && base_value.is_object()
-        && property_key_value.is_non_negative_int32()
+        && is_non_negative_int32(property_key_value)
         && let Some(result) = crate::embedding::host::host_object::try_get_indexed_value_hook_fast(
             &base_value.as_object(),
             property_key_value.as_i32() as u32,
@@ -383,8 +380,15 @@ fn get_by_value_impl(
         values.dst = asm_try!(vm, pc, result);
         return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
     }
-    if let Some(value) = try_get_indexed_element_without_lookup(base_value, property_key_value) {
-        values.dst = value;
+    // A non-negative int32 is already an array index. Neither the keyed site cache nor the
+    // VM's named property cache can answer it. Keep [[Get]] for exotic objects and holes.
+    if base_value.is_object() && is_non_negative_int32(property_key_value) {
+        let object = base_value.as_object();
+        let index = property_key_value.as_i32() as u32;
+        values.dst = match try_get_indexed_element_without_lookup(object, index) {
+            Some(value) => value,
+            None => asm_try!(vm, pc, object.get(vm, &PropertyKey::from(index))),
+        };
         return SlowPathControl::continue_at(pc + op::GetByValue::LENGTH);
     }
     let object = asm_try!(
@@ -794,9 +798,28 @@ pub fn create_data_property_or_throw(
     values: &mut op::CreateDataPropertyOrThrowValues,
 ) -> SlowPathControl {
     let object = values.object.as_object();
-    let property = asm_try!(vm, pc, values.property.to_property_key(vm));
     let value = values.value;
-    asm_try!(vm, pc, object.create_data_property_or_throw(vm, &property, value));
+
+    // Defining an own data property ignores inherited setters. Recheck the result array
+    // on every write, as a species constructor can expose it to the callback.
+    if is_non_negative_int32(values.property)
+        && let Some(array) = object.downcast::<Array>()
+        && !array.may_interfere_with_indexed_property_access()
+        && !array.is_proxy_target()
+        && array.extensible()
+        && array.length_is_writable()
+        && array.indexed_storage_kind() != IndexedStorageKind::Dictionary
+    {
+        let index = values.property.as_i32() as u32;
+        if index == array.indexed_array_like_size() {
+            array.indexed_append(value, DEFAULT_ATTRIBUTES);
+        } else {
+            array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
+        }
+    } else {
+        let property = asm_try!(vm, pc, values.property.to_property_key(vm));
+        asm_try!(vm, pc, object.create_data_property_or_throw(vm, &property, value));
+    }
     SlowPathControl::continue_at(pc + op::CreateDataPropertyOrThrow::LENGTH)
 }
 
@@ -1044,36 +1067,6 @@ fn object_property_iterator_cache_matches(object: Gc<Object>, cache: &ObjectProp
     property_name_iterator_fast_path_is_still_eligible(object, cache)
 }
 
-/// The objects a walk up a prototype chain has visited, kept alive so that their addresses stay theirs.
-struct SeenObjects<'vm> {
-    objects: MarkedVec<'vm, Gc<Object>>,
-    addresses: HashSet<usize>,
-}
-
-impl<'vm> SeenObjects<'vm> {
-    fn new(vm: &'vm Vm) -> Self {
-        Self {
-            objects: MarkedVec::new(vm),
-            addresses: HashSet::new(),
-        }
-    }
-
-    fn contains(&self, object: Gc<Object>) -> bool {
-        self.addresses.contains(&object.as_ptr().addr())
-    }
-
-    fn set(&mut self, object: Gc<Object>) {
-        if self.addresses.insert(object.as_ptr().addr()) {
-            self.objects.push(object);
-        }
-    }
-
-    fn clear(&mut self) {
-        self.addresses.clear();
-        while self.objects.pop().is_some() {}
-    }
-}
-
 /// The keys a for-in has already decided about while it walks up the prototype chain.
 struct ShadowingState {
     seen_non_enumerable_properties: HashSet<NonSymbolPropertyKey>,
@@ -1150,9 +1143,8 @@ fn try_get_fast_property_name_iterator_data(
     let mut prototype_chain_needs_enumeration_check = false;
     let mut object_to_check = Some(object);
     while let Some(current) = object_to_check
-        && !seen_objects.contains(current)
+        && seen_objects.insert(current)
     {
-        seen_objects.set(current);
         if let Some(check) = current.own_property_enumeration_check() {
             if !check(&current) {
                 return Ok(None);
@@ -1217,10 +1209,8 @@ fn try_get_fast_property_name_iterator_data(
     let mut in_prototype_chain = false;
     let mut object_to_check = Some(object);
     while let Some(current) = object_to_check
-        && !seen_objects.contains(current)
+        && seen_objects.insert(current)
     {
-        seen_objects.set(current);
-
         // Arrays keep a non-enumerable magical `length` property outside the shape
         // table, but it still shadows enumerable `length` properties higher up the
         // prototype chain during for-in.
@@ -1320,9 +1310,8 @@ fn get_object_property_iterator_impl(
     let mut seen_objects = SeenObjects::new(vm);
     let mut object_to_check = Some(object);
     while let Some(current) = object_to_check
-        && !seen_objects.contains(current)
+        && seen_objects.insert(current)
     {
-        seen_objects.set(current);
         estimated_properties_count += current.own_properties_count();
         object_to_check = current.internal_get_prototype_of(vm)?;
     }
@@ -1335,9 +1324,8 @@ fn get_object_property_iterator_impl(
     let mut in_prototype_chain = false;
     let mut object_to_check = Some(object);
     while let Some(current) = object_to_check
-        && !seen_objects.contains(current)
+        && seen_objects.insert(current)
     {
-        seen_objects.set(current);
         current.for_each_own_property_with_enumerability(vm, |property_key, enumerable| {
             shadowing.visit(&properties, property_key, enumerable, in_prototype_chain);
             Ok(())
@@ -1397,10 +1385,9 @@ fn object_property_iterator_next_step(
             // A prototype cycle passes through an object with its own [[GetPrototypeOf]].
             if !current.has_ordinary_get_prototype_of() {
                 let visited = visited.get_or_insert_with(|| SeenObjects::new(vm));
-                if visited.contains(current) {
+                if !visited.insert(current) {
                     break false;
                 }
-                visited.set(current);
             }
             if let Some(descriptor) =
                 current.internal_get_own_property_with_parts(vm, &entry, WantedAccessorParts::Neither)?
@@ -1458,20 +1445,16 @@ pub fn object_property_iterator_next(
     SlowPathControl::continue_at(pc + op::ObjectPropertyIteratorNext::LENGTH)
 }
 
-/// The value that reading the element at the index `property` of `base` gives, where the indexed storage of `base`
-/// alone decides it: an element that an ordinary object holds in packed or holey storage, or undefined for an element
+/// The value that reading the element at `index` gives where indexed storage alone decides it: an element
+/// that an ordinary object holds in packed or holey storage, or undefined for an element
 /// that an array lacks while nothing above it in its default prototype chain can hold one.
-fn try_get_indexed_element_without_lookup(base: Value, property: Value) -> Option<Value> {
-    if !base.is_object() || !is_non_negative_int32(property) {
-        return None;
-    }
-    let object = base.as_object();
+fn try_get_indexed_element_without_lookup(object: Gc<Object>, index: u32) -> Option<Value> {
     if object.may_interfere_with_indexed_property_access()
         || object.indexed_storage_kind() == IndexedStorageKind::Dictionary
     {
         return None;
     }
-    if let Some(element) = object.indexed_get(property.as_i32() as u32) {
+    if let Some(element) = object.indexed_get(index) {
         return Some(element.value);
     }
     let array = object.downcast::<Array>()?;

@@ -6,21 +6,26 @@
 
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/VideoFrameSkia.h>
+#include <Compositor/VideoFrameView.h>
 #include <LibCore/File.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/VulkanContext.h>
-#include <LibMedia/Demuxer.h>
-#include <LibMedia/DemuxerRegistry.h>
-#include <LibMedia/IncrementallyPopulatedStream.h>
-#include <LibMediaCodecs/CodedFrame.h>
+#include <LibMediaCodecs/DecoderError.h>
 #include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
-#include <LibMediaCodecs/FFmpeg/FFmpegVulkanVideoDecoder.h>
 #include <LibMediaCodecs/FFmpeg/SystemFFmpeg.h>
-#include <LibMediaCodecs/VideoFrame.h>
-#include <LibMediaCodecs/VideoSurface.h>
 #include <LibMediaCodecs/Vulkan/VulkanVideoDevice.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
 #include <LibTest/TestCase.h>
+
+// Tests/LibMedia/RustDemuxer/src/vulkan_decoded_frame.rs defines these functions.
+extern "C" {
+struct LadybirdMediaTestVideoFrame;
+
+using LadybirdMediaTestWriteError = void (*)(void* context, u8 category, u8 const* description, size_t size);
+
+LadybirdMediaTestVideoFrame const* ladybird_media_test_decode_first_video_frame_with_vulkan(u8 const* data, size_t size, LadybirdMediaVideoFrameView* view, void* error_context, LadybirdMediaTestWriteError);
+void ladybird_media_test_video_frame_release(LadybirdMediaTestVideoFrame const*);
+}
 
 namespace {
 
@@ -65,57 +70,77 @@ bool create_process_device()
     return !Media::VulkanVideoDevice::create_for_process(Gfx::gpu_device_identity_of(vulkan_context()->physical_device)).is_error();
 }
 
-using VideoDecoderFactory = Function<Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>>(Media::ParsedCodec const&, Media::CodedFrame const&)>;
+// A frame that the Rust Vulkan decoder decoded, which the view borrows from.
+class DecodedVideoFrame {
+    AK_MAKE_NONCOPYABLE(DecodedVideoFrame);
+    AK_MAKE_NONMOVABLE(DecodedVideoFrame);
 
-// Decodes the first frame of a file with the decoder the factory creates for it.
-Media::DecoderErrorOr<NonnullRefPtr<Media::VideoFrame>> decode_first_frame(StringView path, VideoDecoderFactory const& create_decoder)
-{
-    auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
-    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(MUST(file->read_until_eof()));
-    auto demuxer = MUST(Media::create_demuxer(stream));
-    auto track = MUST(demuxer->get_preferred_track_for_type(Media::TrackType::Video)).release_value();
-    MUST(demuxer->create_context_for_track(track));
+public:
+    AK_ALLOC_WITH_KMALLOC;
 
-    auto first_sample = MUST(demuxer->get_next_sample_for_track(track));
-    auto decoder = TRY(create_decoder(Media::parsed_codec_for_coded_frame(first_sample, track.parsed_codec()), first_sample));
-
-    TRY(decoder->receive_coded_data(first_sample, Media::DecodeIntent::Output));
-    while (true) {
-        auto frame_result = decoder->take_next_output(track.video_data().color_metadata);
-        if (!frame_result.is_error() || frame_result.error().category() != Media::DecoderErrorCategory::NeedsMoreInput)
-            return frame_result;
-        auto sample_result = demuxer->get_next_sample_for_track(track);
-        if (sample_result.is_error()) {
-            decoder->signal_end_of_stream();
-            continue;
-        }
-        TRY(decoder->receive_coded_data(sample_result.release_value(), Media::DecodeIntent::Output));
+    static Media::DecoderErrorOr<NonnullOwnPtr<DecodedVideoFrame>> decode_first_frame(StringView path)
+    {
+        auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
+        auto data = MUST(file->read_until_eof());
+        Compositor::VideoFrameView view;
+        Optional<Media::DecoderError> error;
+        auto const* frame = ladybird_media_test_decode_first_video_frame_with_vulkan(data.data(), data.size(), &view, &error, write_error);
+        if (frame == nullptr)
+            return error.release_value();
+        return adopt_own(*new DecodedVideoFrame(frame, view));
     }
-}
 
-RefPtr<Media::VideoFrame> decode_first_frame_onto_a_surface(StringView path, VideoDecoderFactory const& create_decoder)
+    ~DecodedVideoFrame() { ladybird_media_test_video_frame_release(m_frame); }
+
+    Compositor::VideoFrameView const& view() const { return m_view; }
+
+    // The view with the frame's luma attached to the frame as alpha.
+    Compositor::VideoFrameView view_with_alpha_from_itself(Gfx::AlphaType alpha_type) const
+    {
+        auto view = m_view;
+        view.has_alpha_type = true;
+        view.alpha_type = alpha_type;
+        view.has_attached_alpha = true;
+        view.attached_alpha_bit_depth = m_view.bit_depth;
+        view.attached_alpha_pixels = m_view.pixels;
+        return view;
+    }
+
+private:
+    DecodedVideoFrame(LadybirdMediaTestVideoFrame const* frame, Compositor::VideoFrameView view)
+        : m_frame(frame)
+        , m_view(view)
+    {
+    }
+
+    static void write_error(void* context, u8 category, u8 const* description, size_t size)
+    {
+        auto& error = *static_cast<Optional<Media::DecoderError>*>(context);
+        error = Media::DecoderError::with_description(static_cast<Media::DecoderErrorCategory>(category), ByteString { ReadonlyBytes { description, size } });
+    }
+
+    LadybirdMediaTestVideoFrame const* m_frame;
+    Compositor::VideoFrameView m_view;
+};
+
+OwnPtr<DecodedVideoFrame> decode_first_frame_onto_a_surface(StringView path)
 {
     if (!create_process_device() || !skia_backend_context()) {
         warnln("No Vulkan device can decode video and draw it, skipping");
         return nullptr;
     }
     Compositor::allow_video_surface_import();
-    auto frame = decode_first_frame(path, create_decoder);
+    auto frame = DecodedVideoFrame::decode_first_frame(path);
     if (frame.is_error()) {
         EXPECT_EQ(frame.error().category(), Media::DecoderErrorCategory::NotImplemented);
         warnln("No Vulkan decoder decodes {}, skipping: {}", path, frame.error().description());
         return nullptr;
     }
-    EXPECT_NE(frame.value()->surface(), nullptr);
+    EXPECT(Compositor::pixels_are_in_surface(frame.value()->view().pixels));
     return frame.release_value();
 }
 
-Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>> create_vulkan_decoder(Media::ParsedCodec const& codec, Media::CodedFrame const& first_sample)
-{
-    return Media::FFmpeg::FFmpegVulkanVideoDecoder::try_create(codec.codec_id(), first_sample.new_codec_configuration().value());
-}
-
-void expect_frame_drawn_as_premultiplied_pixel(Media::VideoFrame const& frame, Gfx::IntPoint position, Array<u8, 4> expected_rgba)
+void expect_frame_drawn_as_premultiplied_pixel(Compositor::VideoFrameView const& frame, Gfx::IntPoint position, Array<u8, 4> expected_rgba)
 {
     auto bitmap = MUST(Compositor::bitmap_from_video_frame(frame, skia_backend_context())).bitmap;
     auto const* pixel = bitmap->scanline_u8(position.y()) + (static_cast<size_t>(position.x()) * 4);
@@ -133,12 +158,10 @@ void expect_frame_drawn_as_premultiplied_pixel(Media::VideoFrame const& frame, G
 // The clip's luma is 128 throughout, studio range, so its grey is about 130, and taken as alpha it is 128.
 TEST_CASE(frames_with_alpha_attached_in_a_surface_are_drawn_premultiplied_once)
 {
-    auto frame = decode_first_frame_onto_a_surface("../LibMedia/hevc_gray_128.mp4"sv, create_vulkan_decoder);
+    auto frame = decode_first_frame_onto_a_surface("../LibMedia/hevc_gray_128.mp4"sv);
     if (!frame)
         return;
 
-    auto straight = MUST(frame->with_alpha_from(*frame, Gfx::AlphaType::Unpremultiplied));
-    expect_frame_drawn_as_premultiplied_pixel(*straight, { 80, 80 }, { 65, 65, 65, 128 });
-    auto premultiplied = MUST(frame->with_alpha_from(*frame, Gfx::AlphaType::Premultiplied));
-    expect_frame_drawn_as_premultiplied_pixel(*premultiplied, { 80, 80 }, { 128, 128, 128, 128 });
+    expect_frame_drawn_as_premultiplied_pixel(frame->view_with_alpha_from_itself(Gfx::AlphaType::Unpremultiplied), { 80, 80 }, { 65, 65, 65, 128 });
+    expect_frame_drawn_as_premultiplied_pixel(frame->view_with_alpha_from_itself(Gfx::AlphaType::Premultiplied), { 80, 80 }, { 128, 128, 128, 128 });
 }

@@ -1,4 +1,4 @@
-$a308166b using-declaration-exits.js:4:1
+$122adb16 using-declaration-exits.js:4:1
   Registers: 7
   Blocks:    4
   Constants:
@@ -25,12 +25,11 @@ block1:
 block2:
   [  4d] Catch value_feedback:4, dst:reg6
   [  51] Mov dst:reg5, src:Undefined
-  [  54] Jump target:block3
 
 block3:
-  [  59] GetGlobal value_feedback:5, dst:reg6, `asyncReturnOnly`
-  [  61] Call call_feedback:4, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Null]
-  [  69] End value:reg5
+  [  54] GetGlobal value_feedback:5, dst:reg6, `asyncReturnOnly`
+  [  5c] Call call_feedback:4, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Null]
+  [  64] End value:reg5
 
 Exception handlers:
   [  38 ..   4d] => handler block2
@@ -172,7 +171,7 @@ Exception handlers:
   [   3 ..    f] => handler block2
 
 
-asyncReturnOnly$3c5d9349 using-declaration-exits.js:31:17
+asyncReturnOnly$0863e8c2 using-declaration-exits.js:31:17
   Registers: 12
   Blocks:    8
   Locals:    r~0
@@ -199,21 +198,20 @@ block2:
 block3:
   [  1f] Mov dst:reg8, src:Int32(1)
   [  22] Mov dst:reg9, src:Undefined
-  [  25] Jump target:block4
 
 block4:
-  [  2a] AsyncDisposeResourcesStep done:reg10, awaited_value:reg11, stack:reg5, completion_type:reg6, completion_value:reg7, await_completion_type:reg8, await_completion_value:reg9
-  [  32] JumpIf condition:reg10, true_target:block7, false_target:block5
+  [  25] AsyncDisposeResourcesStep done:reg10, awaited_value:reg11, stack:reg5, completion_type:reg6, completion_value:reg7, await_completion_type:reg8, await_completion_value:reg9
+  [  2d] JumpTrue condition:reg10, target:block7
 
 block5:
-  [  3c] Await continuation_label:block6, argument:reg11
+  [  33] Await continuation_label:block6, argument:reg11
 
 block6:
-  [  42] GetCompletionFields type_dst:reg8, value_dst:reg9, completion:reg0
-  [  46] Jump target:block4
+  [  39] GetCompletionFields type_dst:reg8, value_dst:reg9, completion:reg0
+  [  3d] JumpLoop target:block4
 
 block7:
-  [  4b] Yield value:reg7
+  [  42] Yield value:reg7
 
 Exception handlers:
   [   3 ..   18] => handler block2

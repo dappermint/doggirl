@@ -7,11 +7,8 @@
 
 #pragma once
 
-#include <AK/Badge.h>
-#include <AK/Function.h>
 #include <AK/Optional.h>
 #include <LibGC/Function.h>
-#include <LibGC/Member.h>
 #include <LibJS/Export.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/FunctionObject.h>
@@ -25,74 +22,6 @@ class JS_API NativeFunction : public FunctionObject {
 public:
     static GC::Ref<NativeFunction> create(Realm&, GC::Ref<GC::Function<ThrowCompletionOr<Value>(VM&)>> behaviour, i32 length, PropertyKey const& name = Utf16FlyString {}, Optional<GC::Ptr<Realm>> = {}, Optional<StringView> const& prefix = {});
     static GC::Ref<NativeFunction> create(Realm&, NativeFunctionPointer behaviour, i32 length, PropertyKey const& name = Utf16FlyString {}, Optional<GC::Ptr<Realm>> = {}, Optional<StringView> const& prefix = {});
-    static GC::Ref<NativeFunction> create(Realm&, Utf16FlyString const& name, GC::Ref<GC::Function<ThrowCompletionOr<Value>(VM&)>>);
-
-    static bool is_engine_class_of(Object const& object) { return object.is_of_engine_class_or_subclass(JS_LAYOUT_CLASS_ID_NATIVE_FUNCTION); }
-};
-
-class JS_API RawNativeFunction : public NativeFunction {
-public:
-    static bool is_engine_class_of(Object const& object) { return object.has_engine_object_flag(JS_LAYOUT_OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION); }
-};
-
-enum class DirectGetterValueKind : u8 {
-    Pointer = 0,
-    CompressedPointer = 1,
-    UnsignedShort = 2,
-    Boolean = 3,
-};
-
-// The byte offset of the field of an implementation that a direct getter returns, which holds a full-width pointer,
-// a compressed pointer (GC::Member), an unsigned short (u16), or a bool.
-struct DirectGetterValueOffset {
-    constexpr DirectGetterValueOffset(size_t offset)
-        : offset(offset)
-    {
-    }
-
-    constexpr DirectGetterValueOffset(GC::MemberOffset member_offset)
-        : offset(member_offset.value)
-        , kind(DirectGetterValueKind::CompressedPointer)
-    {
-    }
-
-    static constexpr DirectGetterValueOffset unsigned_short(size_t offset)
-    {
-        return DirectGetterValueOffset(offset, DirectGetterValueKind::UnsignedShort);
-    }
-
-    static constexpr DirectGetterValueOffset boolean(size_t offset)
-    {
-        return DirectGetterValueOffset(offset, DirectGetterValueKind::Boolean);
-    }
-
-    size_t offset { 0 };
-    DirectGetterValueKind kind { DirectGetterValueKind::Pointer };
-
-private:
-    constexpr DirectGetterValueOffset(size_t offset, DirectGetterValueKind kind)
-        : offset(offset)
-        , kind(kind)
-    {
-    }
-};
-
-struct DirectGetterConfiguration {
-    // These are byte offsets to fields read directly by the interpreter. The bindings generator obtains them from
-    // HostObject::wrappable_offset(), the implementation field's generated offset helper,
-    // Wrappable::main_world_wrapper_offset(), and GC::WeakImpl::value_offset(), respectively. The implementation value is
-    // a pointer-sized field or a member, the others are pointer-sized. DirectGetterFunction validates their alignment.
-    size_t wrapper_implementation_offset { 0 };
-    DirectGetterValueOffset implementation_value_offset { 0 };
-    size_t main_world_wrapper_offset { 0 };
-    size_t weak_impl_value_offset { 0 };
-};
-
-class JS_API DirectGetterFunction final : public RawNativeFunction {
-public:
-    static GC::Ref<DirectGetterFunction> create(Realm&, NativeFunctionPointer behaviour, i32 length, PropertyKey const& name, DirectGetterConfiguration, Optional<StringView> const& prefix = {});
-
-    static bool is_engine_class_of(Object const& object) { return object.has_engine_object_flag(JS_LAYOUT_OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION); }
 };
 
 }

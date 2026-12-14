@@ -18,9 +18,7 @@ use crate::ast::LocalType;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
 use crate::ast::UnaryOp;
-use crate::bytecode::constant_fold::ascii_code_units_to_string;
 use crate::bytecode::constant_fold::constant_to_string;
-use crate::bytecode::constant_fold::parse_bigint;
 use crate::bytecode::executable_data::PendingClassBlueprint;
 use crate::bytecode::executable_data::PendingClassElement;
 use crate::bytecode::executable_data::PendingLiteralValue;
@@ -29,7 +27,6 @@ use crate::bytecode::operand::*;
 use crate::bytecode::source_map::SourceOffset;
 use crate::parser::literals::EscapeMode;
 use crate::u32_from_usize;
-use crate::utf16::Utf16StringBuilder;
 use libjs_parser::base::OutOfStack;
 use libjs_parser::columns::tag;
 
@@ -43,12 +40,12 @@ use super::scope::ParameterShape;
 use super::scope::ScopeBindings;
 use super::stream::ClassPrivateEnvironment;
 use super::stream::Control;
+use super::stream::FinalizerKind;
 use super::stream::Handler;
 use super::stream::LoopKind;
 use super::stream::OpenIterator;
 use super::stream::ScopeEnvironment;
 use super::stream::TargetBinding;
-use super::stream::ValKind;
 use super::stream::operand_list_count;
 use super::sweep::declaration_kind_of_mark;
 use super::sweep::is_anonymous_function_definition;
@@ -58,29 +55,6 @@ use crate::parser::literals::raw_template_value;
 
 /// Where the parameters of the function that a tree is of start.
 const FIRST_ROW_OF_REPARSED_FUNCTION: usize = 1;
-
-/// The name of a field whose key is not computed, which a computed key gets only when the class is defined.
-fn class_field_name(tree: &SyntaxTree<'_>, field: NodeId) -> Option<ak::Utf16String> {
-    if tree.node_tag(field) == tag::COMPUTED_CLASS_FIELD {
-        return None;
-    }
-    let key = NodeId(tree.node_a(field));
-    match tree.node_tag(key) {
-        tag::PRIVATE_NAME => {
-            let mut text = Utf16StringBuilder::new();
-            text.append_ascii("#");
-            text.append(tree.name_text(Name(tree.node_a(key))));
-            Some(text.to_utf16_string())
-        }
-        tag::IDENT | tag::IDENT_KEY | tag::STR_KEY | tag::NUM_KEY => Some(tree.pattern_key_text(key).view().into()),
-        _ => {
-            let literal = tree.source_range_units(tree.node_pos(key), tree.node_a(key));
-            let digits = ascii_code_units_to_string(crate::ast::bigint_literal_digits(literal))?;
-            let value = parse_bigint(&digits).expect("the lexer only produces valid BigInt literals");
-            Some(ak::Utf16String::from_utf8(&value.to_string()))
-        }
-    }
-}
 
 /// What the targets of a pattern are.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,14 +72,10 @@ enum LoopTarget {
         target: NodeId,
         first_row: usize,
         kind: DeclarationKind,
-        /// Whether the value is a resource that gets disposed of, and if so whether that is asynchronous.
-        resource: Option<bool>,
+        /// The disposal hint for a `using` or `await using` binding.
+        resource: Option<DisposableResourceKind>,
     },
-    Expression {
-        target: NodeId,
-        first_row: usize,
-    },
-    Pattern {
+    Assignment {
         target: NodeId,
         first_row: usize,
     },
@@ -266,11 +236,7 @@ impl Generator<'_> {
 
         let mut has_private_environment = false;
         for element in data.elements_without_constructor() {
-            let key = match tree.class_element(element) {
-                ClassElementData::Method { key, .. } | ClassElementData::Field { key, .. } => key,
-                ClassElementData::StaticInitializer { .. } => continue,
-            };
-            if let ClassElementKey::Private(name) = key {
+            if let Some(ClassElementKey::Private(name)) = tree.class_element(element).key() {
                 if !has_private_environment {
                     self.enter_class_private_environment();
                     has_private_environment = true;
@@ -289,11 +255,7 @@ impl Generator<'_> {
                 continue;
             }
             let element_data = tree.class_element(element);
-            let key = match element_data {
-                ClassElementData::Method { key, .. } | ClassElementData::Field { key, .. } => Some(key),
-                ClassElementData::StaticInitializer { .. } => None,
-            };
-            if let Some(ClassElementKey::Computed(expression)) = key {
+            if let Some(ClassElementKey::Computed(expression)) = element_data.key() {
                 let value = self.sweep_value(first_element_row, expression)?;
                 let operand = emit_to_primitive_property_key(self, value);
                 if let ClassElementData::Method { is_static: true, .. } = element_data {
@@ -301,12 +263,12 @@ impl Generator<'_> {
                 }
                 element_keys.push(operand);
             }
-            class_elements.push(self.pending_class_element(element_data, key));
+            class_elements.push(self.pending_class_element(element_data));
         }
 
         let constructor_row = match data.constructor {
             Some(constructor) => tree.node_b(constructor),
-            None => tree.extra_at(tree.node_b(class) + 5),
+            None => tree.extra_at(tree.node_b(class) + 4),
         };
         let constructor_sfd_index = self.register_function_of_class(constructor_row);
         let blueprint_index = u32_from_usize(self.class_blueprints.len());
@@ -329,12 +291,7 @@ impl Generator<'_> {
         if let Some(environment) = environment {
             self.end_class_scope(environment);
         }
-        let element_keys_are_in_array = element_keys.len() > MAX_OPERAND_LIST_LENGTH;
-        if element_keys_are_in_array {
-            let array = self.temporary();
-            self.put_new_array(array, &element_keys);
-            element_keys = vec![array];
-        }
+        let element_keys_are_in_array = self.fit_operand_list(&mut element_keys);
         self.put(op::NewClass {
             dst,
             super_class,
@@ -422,23 +379,10 @@ impl Generator<'_> {
     }
 
     /// What `NewClass` has to know of an element of a class.
-    fn pending_class_element(
-        &mut self,
-        element: ClassElementData,
-        key: Option<ClassElementKey>,
-    ) -> PendingClassElement {
+    fn pending_class_element(&mut self, element: ClassElementData) -> PendingClassElement {
         let tree = self.tree;
-        let identifier = key.and_then(|key| match key {
-            ClassElementKey::Private(name) => {
-                let mut text = Utf16StringBuilder::new();
-                text.append_ascii("#");
-                text.append(tree.name_text(name));
-                Some(text.to_utf16_string())
-            }
-            ClassElementKey::Name(name) => Some(tree.name_text(name).into()),
-            ClassElementKey::Literal(key) => Some(tree.pattern_key_text(key).view().into()),
-            ClassElementKey::Computed(_) => None,
-        });
+        let key = element.key();
+        let identifier = key.and_then(|key| key.identifier(tree));
         let is_private = matches!(key, Some(ClassElementKey::Private(_)));
         match element {
             ClassElementData::Method {
@@ -470,9 +414,8 @@ impl Generator<'_> {
             } => {
                 let literal_value = initializer.and_then(|initializer| literal_initializer(self, initializer));
                 let shared_function_data_index = (initializer.is_some() && literal_value.is_none()).then(|| {
-                    let row = tree.extra_at(tree.node_b(NodeId(tree.node_b(field))) + 1);
-                    let name = class_field_name(tree, field);
-                    self.register_field_initializer(row, name, is_private)
+                    let row = tree.node_b(NodeId(tree.node_b(field)));
+                    self.register_field_initializer(row, identifier.clone(), is_private)
                 });
                 PendingClassElement {
                     kind: ClassElementKind::Field,
@@ -484,7 +427,7 @@ impl Generator<'_> {
                 }
             }
             ClassElementData::StaticInitializer { block } => {
-                let row = tree.extra_at(tree.node_b(block) + 1);
+                let row = tree.node_b(block);
                 let index = self.register_function_of_class(row);
                 PendingClassElement {
                     kind: ClassElementKind::StaticInitializer,
@@ -505,7 +448,8 @@ impl Generator<'_> {
         let initializer = NodeId(tree.node_a(NodeId(tree.node_b(field))));
         let is_computed = tree.node_tag(field) == tag::COMPUTED_CLASS_FIELD;
         let first_row = key.index() + 1 + usize::from(is_computed || tree.node_tag(key) == tag::BIGINT);
-        let value = if let Some(name) = class_field_name(tree, field) {
+        let key = tree.class_element_key(key, is_computed);
+        let value = if let Some(name) = key.identifier(tree) {
             let name = self.intern_identifier_text(crate::utf16::Utf16View::of_string(&name));
             self.set_pending_function_name(initializer, Some(name));
             self.sweep_value(first_row, initializer)?
@@ -750,12 +694,10 @@ impl Generator<'_> {
             self.jump(test_label);
         }
         self.bind_reachable_label(body_label);
-        let break_depth = self.control_depth() + 1;
         self.push_control(Control::Loop {
             continue_label,
             break_label: end_label,
-            break_depth,
-            kind: LoopKind::Structured,
+            kind: LoopKind::Ordinary,
         });
         self.sweep_rows(row, body as usize + 1)?;
         self.pop_control();
@@ -774,9 +716,9 @@ impl Generator<'_> {
             self.bind_reachable_label(test_label);
             let value = self.sweep_value(test_first_row, NodeId(test))?;
             self.end_of_statement();
-            self.jump_back_if(value, body_label);
+            self.jump_if(value, body_label);
         } else {
-            self.jump_back(body_label);
+            self.jump(body_label);
         }
         self.bind_label(end_label);
 
@@ -804,28 +746,35 @@ impl Generator<'_> {
         if first_function != 0 {
             self.instantiate_functions_of_block(NodeId(first_function));
         }
-        let end_label = self.new_label();
 
+        // The last failed test goes straight to the default clause, or to the end if there is none.
+        let fallback = self.new_label();
+        let mut end_label = fallback;
+        let last_test = cases.iter().rfind(|case| tree.node_a(*case) != 0);
         let mut labels = Vec::with_capacity(cases.len());
-        let mut default_label = None;
         let mut row = discriminant.index() + 1;
         for case in cases.iter() {
-            let label = self.new_label();
-            labels.push(label);
             let test = tree.node_a(case);
-            if test != 0 {
-                self.sweep_rows(row, test as usize + 1)?;
-                self.value_of_constant(register);
-                self.binary(BinaryOp::StrictlyEquals);
-                let (is_equal, _) = self.pop_operand();
-                self.jump_if(is_equal, label);
-                self.end_of_statement();
+            if test == 0 {
+                labels.push(fallback);
+                end_label = self.new_label();
             } else {
-                default_label = Some(label);
+                let label = self.new_label();
+                labels.push(label);
+                let value = self.sweep_value(row, NodeId(test))?;
+                let miss = if Some(case) == last_test {
+                    fallback
+                } else {
+                    self.new_label()
+                };
+                self.emit_comparison_jump(BinaryOp::StrictlyEquals, value, register, label, miss);
+                if miss != fallback {
+                    self.bind_label(miss);
+                }
+                self.end_of_statement();
             }
             row = case.index() + 1;
         }
-        self.jump(default_label.unwrap_or(end_label));
         // NB: Every test comes before the code of the cases, so nothing reads the discriminant from here on. The
         //     environment of the cases comes after it in the registers, though, so that it stays held if there is one.
         let held = match environment {
@@ -863,15 +812,6 @@ impl Generator<'_> {
 
     // --- try ---
 
-    /// The code of a `try` got to its end, and whatever comes next.
-    fn leave_try_part(&mut self, finally: Option<u32>, end_label: Label) {
-        let Some(finally) = finally else {
-            self.jump(end_label);
-            return;
-        };
-        self.leave_finally_part(finally);
-    }
-
     fn sweep_try(&mut self, statement: NodeId, first_row: usize, first_function: u32) -> Result<(), OutOfStack> {
         let tree = self.tree;
         let data = tree.try_data(statement);
@@ -882,15 +822,7 @@ impl Generator<'_> {
         let outer_handler = self.handler();
         let entry_environment = self.current_lexical_environment();
         let end_label = self.new_label();
-        let finally = data.finalizer.map(|_| {
-            let index = self.begin_finally();
-            self.push_control(Control::Finally(index));
-            index
-        });
-        let finally_handler = finally.map(|_| Handler {
-            label: self.new_label(),
-            catches: false,
-        });
+        let finally_handler = data.finalizer.map(|_| self.begin_finally(FinalizerKind::Finally));
         let catch_handler = data.handler.map(|_| Handler {
             label: self.new_label(),
             catches: true,
@@ -898,10 +830,14 @@ impl Generator<'_> {
 
         self.set_handler(catch_handler.or(finally_handler).or(outer_handler));
         self.sweep_rows(first_row, data.block.index() + 1)?;
-        self.leave_try_part(finally, end_label);
         let mut row = data.block.index() + 1;
 
         if let (Some(handler), Some(body)) = (catch_handler, data.handler) {
+            if finally_handler.is_some() {
+                self.leave_finally_part();
+            } else {
+                self.jump(end_label);
+            }
             self.set_handler(finally_handler.or(outer_handler));
             self.bind_reachable_label(handler.label);
             self.current_source_offset = SourceOffset(tree.node_pos(statement));
@@ -913,22 +849,15 @@ impl Generator<'_> {
                 entry_environment,
                 first_function,
             )?;
-            self.leave_try_part(finally, end_label);
             row = body.index() + 1;
         }
 
-        if let (Some(handler), Some(finalizer), Some(finally)) = (finally_handler, data.finalizer, finally) {
-            self.pop_control();
-            self.set_handler(outer_handler);
-            let finally = finally as usize;
-            let body = self.bind_finally_handler(finally, handler, entry_environment);
-            self.bind_label(body);
+        if let Some(finalizer) = data.finalizer {
+            let finally = self.begin_finally_body();
             let saved_completion = self.save_completion();
             self.sweep_rows(row, finalizer.index() + 1)?;
             self.restore_completion(saved_completion);
             self.finally_dispatch(finally, end_label, true);
-        } else {
-            self.set_handler(outer_handler);
         }
 
         self.bind_label(end_label);
@@ -1028,15 +957,11 @@ impl Generator<'_> {
                 resource: resource_of_mark(u32::from(left_tag)),
             });
         }
-        if matches!(left_tag, tag::ARRAY_PATTERN | tag::OBJECT_PATTERN) {
-            return Ok(LoopTarget::Pattern {
-                target: left,
-                first_row: first_row + 1,
-            });
-        }
-        Ok(LoopTarget::Expression {
-            target: tree.skip_parens(left),
-            first_row,
+        // A destructuring pattern starts with its own subtree mark.
+        let is_pattern = matches!(left_tag, tag::ARRAY_PATTERN | tag::OBJECT_PATTERN);
+        Ok(LoopTarget::Assignment {
+            target: left,
+            first_row: first_row + usize::from(is_pattern),
         })
     }
 
@@ -1049,9 +974,9 @@ impl Generator<'_> {
                 kind,
                 resource,
             } => {
-                if let Some(is_async) = resource {
-                    self.begin_disposal(is_async);
-                    self.add_disposable_resource(value, is_async);
+                if let Some(hint) = resource {
+                    self.begin_disposal(hint);
+                    self.add_disposable_resource(value, hint);
                 }
                 let mode = if matches!(self.tree.node_tag(target), tag::ARRAY_PATTERN | tag::OBJECT_PATTERN) {
                     self.mode_of_declared_pattern(kind)
@@ -1060,20 +985,9 @@ impl Generator<'_> {
                 };
                 self.bind_target(target, first_row, value, mode)
             }
-            LoopTarget::Pattern { target, first_row } => {
+            LoopTarget::Assignment { target, first_row } => {
+                self.prepare_pattern_target(target, first_row, PatternMode::Assigns)?;
                 self.bind_target(target, first_row, value, PatternMode::Assigns)
-            }
-            LoopTarget::Expression { target, first_row } => {
-                let position = self.current_source_offset;
-                self.sweep_reference(target, first_row)?;
-                self.current_source_offset = position;
-                if self.tree.node_tag(target) == tag::IDENT {
-                    let ident = self.identifier_of(Name(self.tree.node_a(target)));
-                    self.check_target_is_initialized(&ident);
-                }
-                let target = self.pop_value();
-                self.store_to_target(target, value, false);
-                Ok(())
             }
         }
     }
@@ -1161,8 +1075,6 @@ impl Generator<'_> {
         let end_label = self.new_label();
         let update_label = self.new_label();
         let not_nullish = self.new_label();
-        self.reference_label(end_label);
-        self.reference_label(not_nullish);
         self.put(op::JumpNullish {
             condition: source,
             true_target: end_label,
@@ -1189,16 +1101,14 @@ impl Generator<'_> {
         });
         self.jump_if(done, end_label);
 
-        let break_depth = self.control_depth() + 1;
         self.push_control(Control::Loop {
             continue_label: update_label,
             break_label: end_label,
-            break_depth,
-            kind: LoopKind::Structured,
+            kind: LoopKind::Ordinary,
         });
         self.sweep_loop_body(statement, target, bindings, value)?;
         self.pop_control();
-        self.jump_back(update_label);
+        self.jump(update_label);
         self.bind_label(end_label);
 
         self.context.scope.block_end();
@@ -1251,18 +1161,13 @@ impl Generator<'_> {
         let iterator = OpenIterator {
             object,
             next,
-            done: iterator_done,
             outer_handler,
-            may_be_done: false,
             is_async: is_await,
         };
-        let iterator_depth = self.control_depth();
-        self.push_control(Control::Iterator(iterator));
         self.push_control(Control::Loop {
             continue_label: update_label,
             break_label: end_label,
-            break_depth: iterator_depth,
-            kind: LoopKind::Structured,
+            kind: LoopKind::ForOf(iterator),
         });
 
         self.bind_reachable_label(update_label);
@@ -1301,13 +1206,12 @@ impl Generator<'_> {
         // NB: What goes wrong in the iterator itself is no reason to close it.
         self.set_handler(Some(close_handler));
         self.sweep_loop_body(statement, target, bindings, value)?;
-        self.jump_back(update_label);
-        self.pop_control();
+        self.jump(update_label);
         self.pop_control();
         self.set_handler(outer_handler);
 
         self.bind_reachable_label(close_handler.label);
-        self.close_iterator_after_exception(iterator, entry_environment);
+        self.close_iterator_after_exception(iterator, None, entry_environment);
 
         self.bind_label(end_label);
         self.context.scope.block_end();
@@ -1317,7 +1221,12 @@ impl Generator<'_> {
     }
 
     /// Closes an iterator on the way to whoever handles an exception, which stays what gets thrown.
-    fn close_iterator_after_exception(&mut self, iterator: OpenIterator, entry_environment: Operand) {
+    fn close_iterator_after_exception(
+        &mut self,
+        iterator: OpenIterator,
+        done: Option<Operand>,
+        entry_environment: Operand,
+    ) {
         let error = self.temporary();
         let value_feedback = self.next_value_feedback();
         self.put(op::Catch {
@@ -1350,14 +1259,13 @@ impl Generator<'_> {
             self.put(op::Throw { src: error });
             return;
         }
-        if iterator.may_be_done {
-            self.jump_if(iterator.done, rethrow);
+        if let Some(done) = done {
+            self.jump_if(done, rethrow);
         }
         let cache = self.next_property_lookup_cache();
         self.put(op::IteratorClose {
             iterator_object: iterator.object,
             iterator_next: iterator.next,
-            iterator_done: iterator.done,
             completion_type: libjs_abi::CompletionType::Throw as u8,
             completion_value: error,
             cache,
@@ -1416,7 +1324,7 @@ impl Generator<'_> {
     pub(super) fn sweep_parameters(&mut self, function: NodeId) -> Result<(), OutOfStack> {
         let tree = self.tree;
         let parameters = parameters_of(tree, function);
-        if !self.checks_parameters() {
+        if self.context.scope.current_parameter.is_none() {
             self.end_of_parameters();
             return Ok(());
         }
@@ -1425,6 +1333,7 @@ impl Generator<'_> {
             let first_row = row;
             row = parameter.index() + 1;
             let index = u32_from_usize(index);
+            self.context.scope.current_parameter = Some(index);
             let argument = Operand::argument(index);
             self.current_source_offset = SourceOffset(tree.node_pos(parameter));
             let target = match tree.node_tag(parameter) {
@@ -1447,7 +1356,6 @@ impl Generator<'_> {
             if tree.node_tag(target) == tag::IDENT {
                 let ident = self.identifier_of(Name(tree.node_a(target)));
                 if ident.is_local() {
-                    self.mark_argument_initialized(index);
                     // NB: A generator leaves its frame, and with it the arguments that the frame was called with.
                     if tree.node_tag(parameter) == tag::REST && self.enclosing_function_kind == FunctionKind::Normal {
                         self.context.stream.rest_parameter = Some(index);
@@ -1458,7 +1366,6 @@ impl Generator<'_> {
                 }
             } else {
                 self.bind_target(target, first_row, argument, PatternMode::Declares(DeclarationKind::Let))?;
-                self.mark_argument_initialized(index);
             }
             self.end_of_statement();
         }
@@ -1619,10 +1526,7 @@ impl Generator<'_> {
             (tag::OBJECT_PATTERN, _) => self.bind_object_pattern(target, first_row, value, mode),
             (_, PatternMode::Assigns) => {
                 let reference = self.pop_value();
-                if reference.kind == ValKind::LocalTarget {
-                    let ident = self.identifier_of(Name(reference.name));
-                    self.check_target_is_initialized(&ident);
-                }
+                self.check_target_is_initialized(reference);
                 self.store_to_target(reference, value, false);
                 Ok(())
             }
@@ -1650,8 +1554,6 @@ impl Generator<'_> {
         self.copy_locals_on_stack();
         let end_label = self.new_label();
         let next = self.new_label();
-        self.reference_label(end_label);
-        self.reference_label(next);
         self.put(op::JumpUndefined {
             condition: value,
             true_target: next,
@@ -1778,7 +1680,7 @@ impl Generator<'_> {
                 }
                 _ => {
                     let key = NodeId(tree.node_a(item));
-                    let text = tree.pattern_key_text(key);
+                    let text = tree.fixed_key_text(key.0);
                     element = NodeId(tree.node_b(item));
                     // NB: The mark of a BigInt key has nothing to go by here.
                     element_first_row = key.index() + 1 + usize::from(tree.node_tag(key) == tag::BIGINT);
@@ -1857,12 +1759,10 @@ impl Generator<'_> {
         let iterator = OpenIterator {
             object,
             next,
-            done,
             outer_handler,
-            may_be_done: !items.is_empty(),
             is_async: false,
         };
-        self.push_control(Control::Iterator(iterator));
+        self.push_control(Control::ArrayPattern { iterator, done });
         self.set_handler(element_handler);
 
         let mut row = first_row;
@@ -1922,11 +1822,12 @@ impl Generator<'_> {
         } else {
             self.pop_control();
             self.set_handler(outer_handler);
-            self.put_iterator_close(iterator, end_label);
+            // NB: An empty pattern never steps the iterator, so it always needs closing.
+            self.put_iterator_close(iterator, (!items.is_empty()).then_some(done), end_label);
         }
         if needs_close_handler {
             self.bind_reachable_label(close_handler.label);
-            self.close_iterator_after_exception(iterator, entry_environment);
+            self.close_iterator_after_exception(iterator, Some(done), entry_environment);
         }
         self.bind_label(end_label);
         self.release_held_registers(held);
@@ -1942,8 +1843,10 @@ fn literal_initializer(generator: &Generator<'_>, initializer: NodeId) -> Option
         tag::TRUE => Some(PendingLiteralValue::Boolean(true)),
         tag::FALSE => Some(PendingLiteralValue::Boolean(false)),
         tag::NULL => Some(PendingLiteralValue::Null),
-        tag::STR => Some(PendingLiteralValue::String(tree.string_literal_value(initializer))),
-        tag::UNARY if tree.unary_operator(initializer) == UnaryOp::Minus => {
+        tag::STR => Some(PendingLiteralValue::String(
+            tree.string_literal_text(initializer.0).into_string(),
+        )),
+        tag::UNARY if UnaryOp::from_token(tree.node_b(initializer)) == UnaryOp::Minus => {
             let operand = tree.expression_a(initializer);
             (tree.node_tag(operand) == tag::NUM).then(|| PendingLiteralValue::Number(-tree.number_value(operand)))
         }
