@@ -2113,14 +2113,17 @@ mod tests {
     #[test]
     fn writes_of_the_paint_state_alone_leave_fresh_layout_known() {
         use crate::layout::layout_changes::LayoutChange;
-        use crate::painting::paint_changes::PaintChange;
         let (host, viewport) = host_with_fresh_layout();
         host.queue_change(ArenaChange::Layout(LayoutChange::InvalidateSearchableText));
-        host.queue_change(ArenaChange::Paint(PaintChange::NoteVisualContextBoxDirty {
-            node: viewport,
-            kind: crate::painting::visual_context::dirty::VisualContextBoxDirtyKind::StyleValueChange,
-            check_table_wrapper: false,
-        }));
+        for changes_structure in [false, true] {
+            host.paint_preparation().visual_contexts_need_update.set(false);
+            crate::painting::paint_changes::render_state_note_visual_context_style_change(
+                &host,
+                viewport,
+                changes_structure,
+            );
+            assert!(host.paint_preparation().visual_contexts_need_update.get());
+        }
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
         assert_eq!(host.changes.moves().rows, RowWrite::None);
 

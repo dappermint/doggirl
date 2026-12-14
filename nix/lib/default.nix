@@ -12,6 +12,7 @@ in
     showBookmarksBarValues
     themePreferences
     colorThemes
+    horizontalTabSizes
     verticalTabsPositions
     tabProcessesValues
     autoplayPolicies

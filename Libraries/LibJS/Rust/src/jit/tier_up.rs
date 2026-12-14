@@ -88,7 +88,15 @@ pub fn initial_tier(jit: &JitState, executable: &Executable) -> (InterpreterTier
         && !jit.options.dump_feedback
         && executable.code().was_jit_compiled()
     {
-        (InterpreterTier::Profiling, hot_shared_budget(&jit.options))
+        // Shared bytecode can be hot without having reusable machine code. Once
+        // template capture has been abandoned, give the next realm the normal
+        // feedback budget before paying for another full compilation.
+        let budget = if executable.code().jit_template_skipped() {
+            threshold_budget(&jit.options)
+        } else {
+            hot_shared_budget(&jit.options)
+        };
+        (InterpreterTier::Profiling, budget)
     } else if jit.options.collects_feedback() {
         (InterpreterTier::WarmingUp, warmup_budget(jit))
     } else {
@@ -634,6 +642,16 @@ pub(crate) fn uses_jit_templates(options: &Options, sync: bool) -> bool {
 /// right away if `sync`, otherwise on a compile thread, whose code a later tier-up check installs.
 fn compile(vm: &Vm, executable: Gc<Executable>, target: CompileTarget, osr_pc: Option<u32>, sync: bool) {
     assert_eq!(executable.jit_compile_state(), CompileState::None);
+    // A synchronous compile runs the inliner on the caller's native stack. Leave
+    // the same headroom as JIT entry and retry after the caller has unwound.
+    if sync {
+        let marker = 0u8;
+        let current = core::ptr::from_ref(&marker) as usize;
+        if current < vm.jit_native_stack_limit.load(core::sync::atomic::Ordering::Relaxed) {
+            super::hints::replace_profiling_budget(&executable, initial_tier_up_budget(&vm.jit));
+            return;
+        }
+    }
     executable.code().mark_jit_compiled();
     super::hints::note_compile_started(&executable);
     executable.set_jit_compile_state(CompileState::Queued);

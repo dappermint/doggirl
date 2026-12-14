@@ -710,6 +710,15 @@ pub extern "C" fn render_state_note_visual_context_style_change(
     node: NodeSlotId,
     changes_structure: bool,
 ) {
+    note_visual_context_style_change(host, node, changes_structure, false);
+}
+
+fn note_visual_context_style_change(
+    host: &DocumentHost,
+    node: NodeSlotId,
+    changes_structure: bool,
+    check_table_wrapper: bool,
+) {
     let kind = if changes_structure {
         VisualContextBoxDirtyKind::StyleStructuralChange
     } else {
@@ -720,9 +729,12 @@ pub extern "C" fn render_state_note_visual_context_style_change(
         PaintChange::NoteVisualContextBoxDirty {
             node,
             kind,
-            check_table_wrapper: false,
+            check_table_wrapper,
         },
     );
+    // The compositor checks this flag before it drains queued paint changes. A new
+    // animation can require a visual context node even when layout is already current.
+    host.paint_preparation().visual_contexts_need_update.set(true);
 }
 
 /// Notes a style change of the committed box bound to `style_node` (and `generated_for`, or 0 for the element itself)
@@ -756,19 +768,7 @@ pub extern "C" fn render_state_note_visual_context_style_change_for_style_node(
     if !populated {
         return false;
     }
-    let kind = if changes_structure {
-        VisualContextBoxDirtyKind::StyleStructuralChange
-    } else {
-        VisualContextBoxDirtyKind::StyleValueChange
-    };
-    queue(
-        host,
-        PaintChange::NoteVisualContextBoxDirty {
-            node,
-            kind,
-            check_table_wrapper: true,
-        },
-    );
+    note_visual_context_style_change(host, node, changes_structure, true);
     true
 }
 

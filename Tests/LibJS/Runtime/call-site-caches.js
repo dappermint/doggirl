@@ -125,6 +125,9 @@ function makeDoubling(value) {
 if (typeof jit !== "undefined") jit.neverCompile(callThroughSite);
 const movingCallee = { f: makeReturning("moved") };
 for (let i = 0; i < 20; ++i) callThroughSite(movingCallee.f);
+// A pending compile job pins its snapshot until installation. Finish the callee's compilation
+// before recording its address so the collection can move it even with background compilation.
+if (typeof jit !== "undefined") jit.compile(movingCallee.f);
 const movingCalleeAddress = addressOf(movingCallee.f);
 
 runAfterMovingCollection(() => {

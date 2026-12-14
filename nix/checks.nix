@@ -118,6 +118,7 @@ let
     appearance = {
       showAllTabsButton = false;
       showSidebarButton = false;
+      showHomeButton = true;
       showMenuBar = true;
       alwaysShowScrollbars = true;
       showBookmarksBar = "onHover";
@@ -138,6 +139,7 @@ let
       };
     };
     tabs = {
+      horizontalTabSize = "medium";
       verticalTabsEnabled = true;
       verticalTabsExpanded = true;
       verticalTabsExpandOnHover = true;
@@ -552,6 +554,7 @@ in
         assert settings["appearance"] == {
             "showAllTabsButton": False,
             "showSidebarButton": False,
+            "showHomeButton": True,
             "showMenuBar": True,
             "alwaysShowScrollbars": True,
             "showBookmarksBar": "onHover",
@@ -579,6 +582,7 @@ in
             "docs.example.org": 0.9,
             "example.com": 1.25,
         }
+        assert settings["tabs"]["horizontalTabSize"] == "medium"
         assert settings["tabs"]["verticalTabsExpandedWidth"] == 260
         assert settings["tabs"]["tabProcesses"] == "perSite"
         assert settings["searchEngine"]["engine"] == "SearXNG"

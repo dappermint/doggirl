@@ -69,6 +69,7 @@ let
 
       tabAttrs = {
         inherit (profile.tabs)
+          horizontalTabSize
           verticalTabsEnabled
           verticalTabsExpanded
           verticalTabsExpandOnHover
@@ -150,6 +151,7 @@ let
           inherit (profile.appearance)
             showAllTabsButton
             showSidebarButton
+            showHomeButton
             showMenuBar
             alwaysShowScrollbars
             showBookmarksBar

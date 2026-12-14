@@ -318,6 +318,12 @@ let
             description = "Show the sidebar button in the toolbar.";
           };
 
+          showHomeButton = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Show the home button in the toolbar.";
+          };
+
           showMenuBar = mkOption {
             type = types.bool;
             default = false;
@@ -400,6 +406,12 @@ let
     tabs = mkOption {
       type = types.submodule {
         options = {
+          horizontalTabSize = mkOption {
+            type = types.enum constants.horizontalTabSizes;
+            default = "small";
+            description = "Minimum width preset for horizontal tabs.";
+          };
+
           verticalTabsEnabled = mkOption {
             type = types.bool;
             default = false;

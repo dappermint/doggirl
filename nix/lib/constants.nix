@@ -82,6 +82,12 @@
     "lavender"
   ];
 
+  horizontalTabSizes = [
+    "small"
+    "medium"
+    "large"
+  ];
+
   verticalTabsPositions = [
     "left"
     "right"
@@ -162,6 +168,15 @@
     "vaapi_video.system_ffmpeg"
     "vaapi_video.system_ffmpeg.h264"
     "vaapi_video.system_ffmpeg.h265"
+    "direct3d_video_import"
+    "d3d12_video"
+    "d3d12_video.media_foundation"
+    "d3d12_video.media_foundation.h264"
+    "d3d12_video.media_foundation.h265"
+    "d3d12_video.bundled_ffmpeg"
+    "d3d12_video.bundled_ffmpeg.vp9"
+    "d3d12_video.bundled_ffmpeg.av1"
+    "system_ffmpeg.h265_alpha_layers"
   ];
 
   # Exact mapping from Nix option names under configVariables to Ladybird's
