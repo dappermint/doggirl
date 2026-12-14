@@ -1,5 +1,6 @@
 Shares code across realms: true
 Realm 2 relinked results & prototypes after Realm 1 GC: true
+Hot calls respect the new field position and getter: true
 Realm 2 relinked code survives post-relink GC: true
 Realm 3 monkey-patched intrinsics and globals respected: true
 Realm 4 lexical global shadow respected: true

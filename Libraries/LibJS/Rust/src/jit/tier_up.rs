@@ -134,6 +134,18 @@ pub fn charge_call_from_compiled_code(vm: &Vm, executable: &Executable) {
     {
         return;
     }
+    // A cache-guided template needs feedback from this realm before its one relink attempt.
+    // Entry charges the budget before running the body, so a boosted call can otherwise spend
+    // the entire profiling budget before the callee has populated any of its caches.
+    if executable.code().jit_template_requires_profiling()
+        && executable
+            .jit_state_if_created()
+            .is_none_or(|state| state.template_relink_attempts.get() == 0)
+        && vm.jit.options.warmup != 0
+        && uses_jit_templates(&vm.jit.options, false)
+    {
+        return;
+    }
     let extra = i32::try_from(boost - 1)
         .unwrap_or(i32::MAX)
         .saturating_mul(tier_up_costs::FUNCTION_ENTRY);

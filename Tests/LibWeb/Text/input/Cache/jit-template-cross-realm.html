@@ -72,6 +72,7 @@
                         return Math.max(n, 10) + Array(2).length;
                     };
 
+                    globalThis.readAmount = function (row) { return row.amount; };
                     globalThis.Point = Point;
                 })();
             `,
@@ -88,6 +89,13 @@
         await warmUp(i => win1.computeWithInlining(i));
         await warmUp(() => win1.sumForOf(win1Arr));
         await warmUp(i => win1.useGlobalMath(i));
+
+        function callReader(read, row) {
+            return read(row);
+        }
+        let firstRow = win1.eval("({ amount: 42, other: 0 })");
+        await warmUp(() => callReader(win1.readAmount, firstRow));
+        firstRow = null;
 
         const refPair = win1.makePair(5);
         const refClosure = win1.makeClosure(10)(4);
@@ -135,6 +143,22 @@
                 realm2Ok = false;
         }
         println(`Realm 2 relinked results & prototypes after Realm 1 GC: ${realm2Ok}`);
+
+        // A hot caller can reach the second realm's reader before its property cache has
+        // seen the new layout. Then replace the field with an observable getter.
+        const secondRow = win2.eval("({ other: 0, amount: 17 })");
+        let readerOk = true;
+        for (let i = 0; i < 32; ++i) {
+            if (callReader(win2.readAmount, secondRow) !== 17)
+                readerOk = false;
+        }
+        let reads = 0;
+        Object.defineProperty(secondRow, "amount", { get() { return ++reads; } });
+        for (let i = 1; i <= 32; ++i) {
+            if (callReader(win2.readAmount, secondRow) !== i)
+                readerOk = false;
+        }
+        println(`Hot calls respect the new field position and getter: ${readerOk && reads === 32}`);
 
         // Trigger moving GC while Realm 2's relinked JIT code is installed, then re-verify.
         for (let i = 0; i < 4; ++i)
