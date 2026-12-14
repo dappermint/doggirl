@@ -17,7 +17,9 @@ use crate::bytecode::executable::PropertyLookupCacheEntryType;
 use crate::interpreter::vm::Vm;
 use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
+use crate::runtime::abstract_operations::{
+    can_be_held_weakly, max_js_string_length, preserve_identity_of_value_held_weakly,
+};
 use crate::runtime::array::Array;
 use crate::runtime::array_prototype::{
     array_join_has_seen, can_use_holey_shift_fast_path, can_use_packed_or_empty_array_fast_path,
@@ -563,7 +565,14 @@ extern "C" fn array_join(vm: &Vm, this_value: u64, separator_arg: u64) -> u64 {
             return Value::from_string(vm.empty_string()).0;
         }
     }
-    let separator_string = (!separator_val.is_undefined()).then(|| separator_val.as_string());
+    let separator_string = (length > 1 && !separator_val.is_undefined()).then(|| separator_val.as_string());
+    // Coercion is side-effect free for the primitives checked above. On overflow, let the
+    // ordinary join throw its RangeError before flattening a rope that cannot fit.
+    let limit = max_js_string_length();
+    let separator_length = separator_string.as_ref().map_or(1, |s| s.length_in_utf16_code_units());
+    if (length as usize - 1).saturating_mul(separator_length) > limit {
+        return Value::EMPTY.0;
+    }
     let separator = separator_string
         .as_ref()
         .map_or(Utf16View::Ascii(b","), |string| string.utf16_string_view());
@@ -572,6 +581,9 @@ extern "C" fn array_join(vm: &Vm, this_value: u64, separator_arg: u64) -> u64 {
     let mut builder = Utf16StringBuilder::with_capacity(element_capacity + separator_capacity);
     for index in 0..length {
         if index > 0 {
+            if separator_length > limit - builder.len() {
+                return Value::EMPTY.0;
+            }
             builder.append(separator);
         }
         let element = array.indexed_element(index);
@@ -579,11 +591,20 @@ extern "C" fn array_join(vm: &Vm, this_value: u64, separator_arg: u64) -> u64 {
             continue;
         }
         if element.is_string() {
-            builder.append(element.as_string().utf16_string_view());
-        } else if element.is_number() {
-            append_number_to_string(&mut builder, element.as_f64());
-        } else if element.is_boolean() {
-            builder.append(Utf16View::Ascii(if element.as_bool() { b"true" } else { b"false" }));
+            let string = element.as_string();
+            if string.length_in_utf16_code_units() > limit - builder.len() {
+                return Value::EMPTY.0;
+            }
+            builder.append(string.utf16_string_view());
+        } else {
+            if element.is_number() {
+                append_number_to_string(&mut builder, element.as_f64());
+            } else {
+                builder.append(Utf16View::Ascii(if element.as_bool() { b"true" } else { b"false" }));
+            }
+            if builder.len() > limit {
+                return Value::EMPTY.0;
+            }
         }
     }
     Value::from_string(PrimitiveString::create(vm, builder.to_utf16_string())).0

@@ -441,31 +441,33 @@ fn try_push_inline_call(
             Ok(executable) => executable,
             Err(throw) => return Some(handle_asm_exception(vm, pc, throw.value())),
         };
-        if allow_jit_entry {
-            try_install_ready_compile_for(vm, &executable);
+        // A compiled callee can resume in the interpreter. A profiling caller needs
+        // the call to return through record_call_value_after even in that case.
+        if caller_profiles {
+            if allow_jit_entry {
+                try_install_ready_compile_for(vm, &executable);
+            }
+            return None;
         }
-        let enter_jit = allow_jit_entry && can_enter_jit_code(vm, &executable);
-        if !caller_profiles || enter_jit {
-            let Some(callee_frame) = vm.push_inline_frame(
-                callee_fn, executable, arguments, return_pc, dst_raw, this_value, None, false,
-            ) else {
-                return Some(throw_error(
-                    vm,
-                    pc,
-                    ErrorKind::InternalError,
-                    ErrorType::CallStackSizeExceeded,
-                    &[],
-                ));
-            };
-            return Some(finish_pushed_inline_frame(
+        let Some(callee_frame) = vm.push_inline_frame(
+            callee_fn, executable, arguments, return_pc, dst_raw, this_value, None, false,
+        ) else {
+            return Some(throw_error(
                 vm,
-                callee_frame,
-                executable,
-                return_pc,
-                dst,
-                enter_jit,
+                pc,
+                ErrorKind::InternalError,
+                ErrorType::CallStackSizeExceeded,
+                &[],
             ));
-        }
+        };
+        return Some(finish_pushed_inline_frame(
+            vm,
+            callee_frame,
+            executable,
+            return_pc,
+            dst,
+            allow_jit_entry,
+        ));
     }
 
     if let Some(builtin) = value_as_native_javascript_backed_function(callee)
