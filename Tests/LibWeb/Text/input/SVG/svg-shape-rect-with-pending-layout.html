@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<style>
+    #host { position: relative; width: 300px; height: 180px; }
+    svg { position: absolute; overflow: hidden; }
+</style>
+<div id="spacer"></div>
+<div id="host"></div>
+<script src="../include.js"></script>
+<script src="svg-geometry-read-oracles.js"></script>
+<script>
+    function check(label, change, groupStyle = "") {
+        const spacer = document.getElementById("spacer");
+        spacer.style.height = "0px";
+        const svg = svgElement("svg", { width: 300, height: 180, viewBox: "0 0 300 180" });
+        const group = svgElement("g", { transform: "translate(6.5 4.5)", style: groupStyle });
+        const target = svgElement("rect", { x: 12, y: 20, width: 40, height: 24 });
+        const plot = svgElement("g");
+        const bar = svgElement("rect", { x: 64, width: 5, height: 36 });
+        plot.append(bar);
+        group.append(plot, target);
+        svg.append(group);
+        document.getElementById("host").replaceChildren(svg);
+        internals.updateLayoutForTesting();
+
+        const origin = { x: 0, y: 0 };
+        const read = () => [geometryReads.rect(target, origin), geometryReads.clientRects(target, origin)].join(" / ");
+        const before = read();
+        change({ svg, group, plot, bar, target, spacer });
+        internals.beginLayoutTrace();
+        const answer = read();
+        const laidOut = internals.takeLayoutTrace().trim() !== "";
+        internals.updateLayoutForTesting();
+        const fresh = read();
+        println(`${label}: changed=${answer !== before}, layout=${laidOut}, ${answer === fresh ? "PASS" : "FAIL " + answer + " vs " + fresh}`);
+    }
+
+    test(() => {
+        const resizeBar = ({ bar }) => bar.setAttribute("width", "100");
+        check("sibling resized", resizeBar);
+        const addPoint = ({ plot }) => plot.append(svgElement("circle", { cx: 135, cy: 20, r: 10 }));
+        // An insertion by itself can still be waiting for a tree build to identify the layout boundary.
+        check("sibling added", addPoint);
+        check("sibling added and resized", ({ plot, bar }) => {
+            addPoint({ plot });
+            resizeBar({ bar });
+        });
+        check("group depends on its children", resizeBar, "transform-box: fill-box; transform: translateX(50%)");
+        check("shape resized", ({ target }) => target.setAttribute("width", "80"));
+        check("viewport changed", ({ svg }) => svg.setAttribute("viewBox", "0 0 600 360"));
+        check("outside content moved", ({ bar, spacer }) => {
+            resizeBar({ bar });
+            spacer.style.height = "32px";
+        });
+    });
+</script>

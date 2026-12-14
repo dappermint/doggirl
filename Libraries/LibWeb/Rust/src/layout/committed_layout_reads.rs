@@ -18,13 +18,15 @@
 //! A box with no marked box inside it needs no held size. Another layout gives it the same sizes, as long as it gets
 //! the same layout input and nothing beside it reaches into it.
 //!
-//! This file knows no rule of CSS. The code that sizes a box decides what it holds.
+//! The code that sizes a box decides what it holds. For SVG shapes, the viewport and transform
+//! reference boxes determine whether changes to other shapes can move the one being read.
 
-use crate::css::css_enums::{content_visibility, overflow};
+use crate::css::css_enums::{content_visibility, overflow, transform_box};
 use crate::css::css_pixels::{CssPixels, FIXED_POINT_DENOMINATOR};
 use crate::layout::LayoutNodeArena;
 use crate::layout::fragment_tree::SizeHeld;
-use crate::layout::node_data::{NodeKind, NodeSlotId};
+use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
+use crate::layout::node_facts;
 use crate::painting::client_rects::can_compute_client_rects_without_visual_context_update;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_geometry::{absolute_rect_or_default, fragment_count};
@@ -122,7 +124,7 @@ impl LayoutNodeArena {
     }
 
     /// Whether the committed border box of the box `node` still holds, with its place in the viewport, while layout
-    /// work is pending. No ancestor but the viewport may transform or scroll the box. See
+    /// work is pending. Any transforms must be ones that the SVG rect mapping handles. See
     /// [`Self::committed_box_size_holds`].
     pub(crate) fn committed_box_rect_holds(
         &self,
@@ -136,7 +138,8 @@ impl LayoutNodeArena {
         let holds_in_document = self.committed_boxes_are_those_of(node, chain, viewport_size)
             && can_compute_client_rects_without_visual_context_update(self, node, true)
             && fragment_count(self, node) == 1
-            && self.box_keeps_place_and_sizes(node);
+            && (self.box_keeps_place_and_sizes(node)
+                || (viewport_scroll_offset == (0, 0) && self.svg_shape_keeps_rect(node)));
         // NB: Script can see a scroll offset that a layout update changed, whatever it reads.
         if !holds_in_document || !self.viewport_scroll_offset_holds(node, viewport_size, viewport_scroll_offset) {
             return CommittedRect::DoesNotHold;
@@ -159,6 +162,85 @@ impl LayoutNodeArena {
             CommittedRect::HoldsInScrolledDocument
         } else {
             CommittedRect::DoesNotHold
+        }
+    }
+
+    /// An SVG shape takes its geometry from its own attributes and style and the SVG viewport.
+    /// Changes elsewhere inside that viewport can resize a group on the way up, so its transforms
+    /// must refer to the viewport rather than to the bounds of its children.
+    fn svg_shape_keeps_rect(&self, node: NodeSlotId) -> bool {
+        if self.data(node).kind.get() != NodeKind::SVGGeometryBox
+            || self.row_has_row_marked_for_layout_inside(node)
+            || self.node_needs_layout_update(node)
+            || self.pending_updates_escape_partial_relayout
+        {
+            return false;
+        }
+        // The caller already checked the box chain through to the viewport, including its
+        // transforms and scroll offsets. Only an outer SVG viewport can isolate this read.
+        let mut current = node;
+        let viewport = loop {
+            let data = self.data(current);
+            let Some(style) = node_facts::node_style_view(data) else {
+                return false;
+            };
+            if style.transform().has_offset_path || style.transform().transform_box != transform_box::VIEW_BOX {
+                return false;
+            }
+            if data.kind.get() == NodeKind::SVGSVGBox {
+                if !matches!(style.overflow_x(), overflow::HIDDEN | overflow::CLIP)
+                    || !matches!(style.overflow_y(), overflow::HIDDEN | overflow::CLIP)
+                {
+                    return false;
+                }
+                break current;
+            }
+            if current != node && data.kind.get() != NodeKind::SVGGraphicsBox {
+                return false;
+            }
+            current = data.parent.get();
+        };
+        if self.partial_relayout_boundary_roots.roots() != [viewport]
+            || !self.node_is_partial_relayout_boundary(viewport)
+            || node_facts::has_flag(self.data(viewport), NodeFlag::NeedsOwnGeometryUpdate)
+            || fragment_count(self, viewport) != 1
+        {
+            return false;
+        }
+
+        self.changes_are_confined_to(viewport)
+    }
+
+    fn changes_are_confined_to(&self, mut current: NodeSlotId) -> bool {
+        // A pending build may introduce work outside the registered boundary. Check the same
+        // change marks as a flow read, on both sides of the subtree all the way to the root.
+        // An ancestor positioned by an anchor can move even where it has no mark of its own.
+        let mut siblings_left = MOST_SIBLINGS_A_PROOF_WALKS;
+        loop {
+            let data = self.data(current);
+            if self.row_has_change_of_its_own(current)
+                || node_facts::node_uses_anchor_positioning(data)
+                || self.implicit_anchor_element(current).is_some()
+                || node_facts::node_style_view(data).is_some_and(node_facts::style_sizes_use_anchor_functions)
+            {
+                return false;
+            }
+            if data.kind.get() == NodeKind::Viewport {
+                return true;
+            }
+            let parent = data.parent.get();
+            if self.node_needs_layout_update(parent) {
+                return false;
+            }
+            let mut sibling = self.data(parent).first_child.get();
+            while !sibling.is_invalid() {
+                if siblings_left == 0 || (sibling != current && self.row_has_row_marked_for_layout_inside(sibling)) {
+                    return false;
+                }
+                siblings_left -= 1;
+                sibling = self.data(sibling).next_sibling.get();
+            }
+            current = parent;
         }
     }
 

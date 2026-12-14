@@ -1,0 +1,7 @@
+sibling resized: changed=false, layout=false, PASS
+sibling added: changed=false, layout=true, PASS
+sibling added and resized: changed=false, layout=false, PASS
+group depends on its children: changed=true, layout=true, PASS
+shape resized: changed=true, layout=true, PASS
+viewport changed: changed=true, layout=true, PASS
+outside content moved: changed=true, layout=true, PASS
