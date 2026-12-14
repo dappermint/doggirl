@@ -1362,15 +1362,28 @@ fn collect_native_custom_declarations(
         .collect()
 }
 
-pub(super) fn register_element_declared_properties<'a>(
+pub(super) fn register_element_declared_properties(
     engine: &mut StyleEngine,
     node: StyleNodeID,
     kind: FfiElementDeclarationKind,
-    declarations: impl ExactSizeIterator<Item = crate::css::declaration_block::DeclarationRef<'a>>,
+    properties: Vec<crate::css::declaration_block::DeclaredProperty>,
 ) {
-    let declarations = super::specified_value::element_declared_properties(declarations);
+    use crate::css::declaration_block::{DeclarationEntry, declaration_operator};
+
+    // The hint block has already expanded shorthands in specified order, including pending
+    // substitutions. The engine can take ownership of each value as the queued write is consumed.
+    let declarations = properties
+        .into_iter()
+        .map(|property| {
+            let entry = DeclarationEntry::new(
+                property.property_id,
+                property.important,
+                declaration_operator(&property.value),
+            );
+            (entry, RetainedStyleValueData::from_arc(property.value))
+        })
+        .collect();
     engine.set_element_declared_properties(node, decode_element_declaration_kind(kind), declarations);
-    // The engine holds the declarations as they were published.
 }
 
 /// Records the custom properties an element's inline declaration block declares.
@@ -1465,7 +1478,10 @@ pub unsafe extern "C" fn style_engine_set_element_presentational_hint_properties
     };
     // A hint may name a shorthand. Expanded as any declaration block is, it declares every longhand it decides, and so
     // do all declarations the engine is given.
-    let mut hints = crate::css::declaration_block::DeclarationBlockBuilder::default();
+    let mut hints = crate::css::declaration_block::DeclarationBlockBuilder {
+        properties: Vec::with_capacity(properties.len()),
+        ..Default::default()
+    };
     for property in properties {
         // SAFETY: Guaranteed by the caller.
         hints.append_in_specified_order(unsafe { declaration_from_view(property) });
@@ -1706,6 +1722,51 @@ mod tests {
     use crate::css::style::index::AttributeFact;
     use crate::css::style::instrumentation::Counter;
     use crate::css::style::pipeline::projection::ElementChange;
+
+    #[test]
+    fn published_hints_keep_the_same_declarations_as_a_borrowed_block() {
+        use crate::css::declaration_block::{DeclarationBlockBuilder, DeclaredProperty};
+        use crate::css::property_metadata::property_id;
+        use crate::css::style_compute::keyword;
+        use crate::css::style_value::{StyleValueData, shared_style_value};
+
+        let mut hints = DeclarationBlockBuilder::default();
+        for (property_id, keyword, important) in [
+            (property_id::WIDTH, keyword::INITIAL, true),
+            (property_id::BORDER, keyword::INHERIT, false),
+            (property_id::BORDER_LEFT_COLOR, keyword::UNSET, false),
+            (property_id::WIDTH, keyword::INHERIT, false),
+        ] {
+            hints.append_in_specified_order(DeclaredProperty {
+                property_id,
+                important,
+                value: shared_style_value(StyleValueData::Keyword { keyword }),
+            });
+        }
+        let expected = crate::css::style::specified_value::element_declared_properties(
+            hints.properties.iter().map(DeclaredProperty::borrowed),
+        );
+        let mut engine = StyleEngine::new();
+        let mut nodes = [0];
+        engine.allocate_style_nodes(&mut nodes);
+        let node = StyleNodeID::from_raw(nodes[0]).unwrap();
+        register_element_declared_properties(
+            &mut engine,
+            node,
+            FfiElementDeclarationKind::SvgPresentationAttribute,
+            hints.properties,
+        );
+        let published = engine
+            .element_declarations
+            .declarations(node, ElementDeclarationKind::SvgPresentationAttribute)
+            .unwrap();
+        assert_eq!(expected.len(), 18);
+        assert!(
+            published
+                .iter()
+                .eq(expected.iter().map(|(entry, value)| (entry, value)))
+        );
+    }
 
     fn arrived(engine: &StyleEngine, node: StyleNodeID) -> bool {
         engine

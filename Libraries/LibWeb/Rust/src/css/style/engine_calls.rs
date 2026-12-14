@@ -261,14 +261,7 @@ impl EngineWrite {
                 }
             }
             Self::PresentationalHints { node, kind, properties } => {
-                super::bridge::register_element_declared_properties(
-                    engine,
-                    node,
-                    kind,
-                    properties
-                        .iter()
-                        .map(crate::css::declaration_block::DeclaredProperty::borrowed),
-                );
+                super::bridge::register_element_declared_properties(engine, node, kind, properties.into_vec());
             }
             Self::AnimationKeyframes { tree_scope, row } => engine.animation_keyframes.set(tree_scope, row),
             Self::PositionTryRules { tree_scope, row } => engine.position_try_rules.set(tree_scope, row),

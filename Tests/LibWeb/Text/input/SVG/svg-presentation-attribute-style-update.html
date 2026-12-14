@@ -41,6 +41,35 @@ test(() => {
     duplicateTarget.removeAttribute("FILL");
     println(getComputedStyle(duplicateTarget).fill);
 
+    // Change several values without changing the property list. A CSS rule temporarily
+    // masks a changed hint, which must still be there when the rule stops matching.
+    const style = document.createElement("style");
+    style.textContent = "svg:has(.selected) #target { fill: blue; }";
+    document.head.appendChild(style);
+    target.setAttribute("fill", "red");
+    target.setAttribute("stroke", "black");
+    const read = () => {
+        const computed = getComputedStyle(target);
+        const box = target.getBBox();
+        println([box.width, box.height, computed.fill, computed.stroke].join(" / "));
+    };
+    read();
+    target.classList.add("selected");
+    target.setAttribute("width", "15");
+    target.setAttribute("height", "20");
+    target.setAttribute("fill", "green");
+    read();
+    target.classList.remove("selected");
+    read();
+
+    // Removing and re-adding an attribute changes the order but preserves the count.
+    target.removeAttribute("fill");
+    target.setAttribute("fill", "purple");
+    target.setAttribute("stroke", "red");
+    read();
+    target.setAttribute("fill", "orange");
+    read();
+
     const transitionStyle = document.createElement("style");
     transitionStyle.textContent = ".transition { transition: fill 1000s linear; }";
     document.head.appendChild(transitionStyle);

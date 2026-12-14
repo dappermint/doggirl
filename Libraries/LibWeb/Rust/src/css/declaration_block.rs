@@ -645,9 +645,17 @@ impl DeclarationBlockBuilder {
         // The specified order for declarations is the same as specified, but with shorthand properties expanded into their
         // longhand properties, in canonical order. If a property is specified more than once (after shorthand expansion), only
         // the one with greatest cascading order must be represented, at the same relative position as it was specified.
+        // A longhand can transfer its value straight to the block. Expanding a shorthand borrows
+        // the value because more than one declaration may need to keep it.
+        if !property_is_shorthand(declaration.property_id)
+            && !matches!(&*declaration.value, StyleValueData::Shorthand(_))
+        {
+            self.append_normalized_property(declaration);
+            return;
+        }
         expand_shorthands_with(
             declaration.property_id,
-            &crate::css::style_value::RetainedStyleValueData::from_arc(declaration.value),
+            &RetainedStyleValueData::from_arc(declaration.value),
             false,
             &mut |property_id, value, _| {
                 self.append_normalized_property(DeclaredProperty {
