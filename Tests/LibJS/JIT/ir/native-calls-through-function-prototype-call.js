@@ -54,6 +54,29 @@ for (let i = 0; i < 10; ++i) countArrays(objects);
 jit.compile(countArrays);
 if (countArrays(objects) !== 2) throw new Error("wrong count");
 
+// Object.prototype.toString has a dedicated intrinsic. Exercise ordinary native calls too,
+// including a call with no arguments and one inside an inlined function.
+const isPrototypeOf = Object.prototype.isPrototypeOf;
+function noArguments() {
+    return isPrototypeOf.call();
+}
+jit.prepare(noArguments);
+for (let i = 0; i < 10; ++i) noArguments();
+jit.compile(noArguments);
+if (noArguments() !== false) throw new Error("wrong result with no arguments");
+
+function hasPrototype(proto, object) {
+    return isPrototypeOf.call(proto, object);
+}
+function checkPrototype(proto, object) {
+    return hasPrototype(proto, object);
+}
+jit.prepare(hasPrototype);
+jit.prepare(checkPrototype);
+for (let i = 0; i < 10; ++i) checkPrototype(Array.prototype, array);
+jit.compile(checkPrototype);
+if (!checkPrototype(Array.prototype, array) || checkPrototype(Array.prototype, {})) throw new Error("wrong prototype");
+
 // A replaced Function.prototype.call is what the call calls.
 function callOf(f, object) {
     return f.call(object);
@@ -73,17 +96,28 @@ if (result !== "replaced") throw new Error("replaced call not called");
 
 // CHECK-FUNCTION: toType
 // CHECK-PASS: graph building
-// CHECK-NOT: CallSlowPath Call
-// CHECK: CallNative @{{[^ ]+}} through call
+// CHECK: [[TYPE:v\d+]] = CallIntrinsic ObjectPrototypeToString ({{v\d+}})
+// CHECK-NEXT: BranchTaggedEquals ([[TYPE]], #empty)
+// CHECK: CallSlowPath Call
 
 // CHECK-FUNCTION: typeOfNothing
 // CHECK-PASS: graph building
-// CHECK: CallNative @{{[^ ]+}} through call
+// CHECK: CallIntrinsic ObjectPrototypeToString (#undefined)
 
 // CHECK-FUNCTION: pushTwo
 // CHECK-PASS: graph building
 // CHECK: CallNative @{{[^ ]+}} through call
 
 // CHECK-FUNCTION: countArrays
+// CHECK-PASS: graph building
+// CHECK: CallIntrinsic ObjectPrototypeToString ({{v\d+}})
+// CHECK: CallSlowPath Call @e1:{{[0-9]+}}
+
+// CHECK-FUNCTION: noArguments
+// CHECK-PASS: graph building
+// CHECK-NOT: CallSlowPath Call
+// CHECK: CallNative @{{[^ ]+}} through call
+
+// CHECK-FUNCTION: checkPrototype
 // CHECK-PASS: graph building
 // CHECK: CallNative @e1:{{[0-9]+}} through call without inlined frames

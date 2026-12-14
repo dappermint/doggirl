@@ -24,8 +24,8 @@ if (sum([4, 5]) !== 9) throw new Error("wrong sum");
 // CHECK-NOT: Uint32Min
 // CHECK: LoadElementAt Holey
 // CHECK-PASS: frame initialization
-// CHECK: BranchHoldsValidWatchpointSet (#pointer:{{[0-9a-fx]+}})
-// CHECK: BranchHoldsValidWatchpointSet (#pointer:{{[0-9a-fx]+}})
+// CHECK: BranchHoldsValidWatchpointSet +{{[0-9]+}} ([[REALM:#pointer:0x[0-9a-f]+]])
+// CHECK: BranchHoldsValidWatchpointSet +{{[0-9]+}} ([[REALM]])
 // CHECK: BranchObject
 // CHECK: [[ADDRESS:v\d+]]:pointer = CellAddress
 // CHECK-NEXT: BranchArrayWithRealmArrayPrototypeAndNoNamedProperties ([[ADDRESS]])

@@ -3214,8 +3214,8 @@ fn object_is_and_collection_helper_intrinsics_lower_and_verify() {
     };
 
     let object_is_ir = build_intrinsic_call(Intrinsic::ObjectIs, 2);
-    assert!(object_is_ir.contains("BranchTaggedEquals"), "{object_is_ir}");
-    assert!(object_is_ir.contains("CallIntrinsic ObjectIs"), "{object_is_ir}");
+    assert!(object_is_ir.contains("SameValue"), "{object_is_ir}");
+    assert!(!object_is_ir.contains("CallIntrinsic ObjectIs"), "{object_is_ir}");
     assert!(object_is_ir.contains("BoxBool"), "{object_is_ir}");
 
     // With an argument the builder tests for an array inline and leaves proxies to the slow path.

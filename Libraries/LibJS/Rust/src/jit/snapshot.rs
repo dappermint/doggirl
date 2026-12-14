@@ -1538,10 +1538,16 @@ impl SnapshotBuilder<'_> {
             ..CallFeedbackSnapshot::default()
         };
         if let Some(function) = ecmascript_function(Some(target)) {
-            if monomorphic {
+            // Closures of one function share code. CheckClosure guards its shared data and
+            // inlined code loads the lexical environment from the callee at the call site.
+            let single_function =
+                monomorphic || flags & (call_feedback_flags::OTHER_FUNCTIONS | call_feedback_flags::SAW_NATIVE) == 0;
+            if single_function {
                 snapshot.inline_executable = self
                     .inlining_candidate_ecmascript(function, entry.realm)
                     .and_then(|f| self.inlined_function_index(f, entry));
+            }
+            if monomorphic {
                 if flags & call_feedback_flags::SAW_CONSTRUCT != 0 {
                     snapshot.construct = self.construct_target_ecmascript(function, entry);
                 }
@@ -1552,7 +1558,7 @@ impl SnapshotBuilder<'_> {
             // NB: The environment of a direct call's function environment is the target's, so closures with their own
             //     environments are only called directly if they need no function environment.
             let closures = !monomorphic;
-            if !(closures && flags & (call_feedback_flags::OTHER_FUNCTIONS | call_feedback_flags::SAW_NATIVE) != 0)
+            if single_function
                 && function.can_inline_call()
                 && let Some(environment) = self.direct_call_environment(function)
                 && !(closures && environment.is_some())
