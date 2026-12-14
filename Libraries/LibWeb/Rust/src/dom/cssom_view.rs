@@ -1028,6 +1028,7 @@ pub unsafe extern "C" fn rust_dom_element_layout_metric(element: &NodeCell, metr
 fn query_client_rects<R: Default>(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
+    direct: impl FnOnce(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, CssPixelPoint, f32) -> Option<R>,
     query: impl FnOnce(&crate::painting::paint_read::PaintSource<'_>, NodeSlotId, &ViewportMapping<'_>, CssPixelPoint) -> R,
 ) -> R {
     // NOTE: Ensure that layout is up-to-date before looking at metrics.
@@ -1058,7 +1059,7 @@ fn query_client_rects<R: Default>(
     let viewport_scroll_offset_is_zero = facts.viewport_x == 0 && facts.viewport_y == 0;
     let visual_contexts_need_update =
         facts.has_layout_root && host.paint_preparation().visual_contexts_need_update.get();
-    let (principal, needs_no_visual_context_update) = host.read_rows(forced_read(), false, |rows| {
+    let (principal, needs_no_visual_context_update, answer) = host.read_rows(forced_read(), false, |rows| {
         let principal = principal_box(rows, element_box);
         let needs_no_visual_context_update = visual_contexts_need_update
             && client_rects::can_compute_client_rects_without_visual_context_update(
@@ -1066,8 +1067,22 @@ fn query_client_rects<R: Default>(
                 principal,
                 viewport_scroll_offset_is_zero,
             );
-        (principal, needs_no_visual_context_update)
+        // A pending visual update can include a transform on this chain. Map the fragments
+        // directly when the chain supports it, falling back to the full mapping otherwise.
+        let answer = if visual_contexts_need_update && !needs_no_visual_context_update && facts.is_rendered {
+            let scroll = CssPixelPoint::new(
+                CssPixels::from_raw(facts.viewport_x),
+                CssPixels::from_raw(facts.viewport_y),
+            );
+            direct(rows, principal, scroll, facts.device_pixels_per_css_pixel as f32)
+        } else {
+            None
+        };
+        (principal, needs_no_visual_context_update, answer)
     });
+    if let Some(answer) = answer {
+        return answer;
+    }
     let viewport_mapping = if needs_no_visual_context_update || !facts.is_rendered {
         ResolvedViewportMapping::unmapped()
     } else {
@@ -1081,21 +1096,35 @@ fn query_client_rects<R: Default>(
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-getclientrects
 pub(crate) fn client_rects_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> Vec<CssPixelRect> {
-    query_client_rects(main_thread, element, |rows, slot, viewport_mapping, take_off| {
-        let mut rects = Vec::new();
-        client_rects::for_each_client_rect(rows, slot, viewport_mapping, |rect| {
-            rects.push(rect.translated(-take_off.x, -take_off.y));
-        });
-        rects
-    })
+    query_client_rects(
+        main_thread,
+        element,
+        |rows, slot, scroll, ratio| {
+            let mut rects = Vec::new();
+            client_rects::try_for_each_direct_client_rect(rows, slot, scroll, ratio, |rect| rects.push(rect))
+                .then_some(rects)
+        },
+        |rows, slot, viewport_mapping, take_off| {
+            let mut rects = Vec::new();
+            client_rects::for_each_client_rect(rows, slot, viewport_mapping, |rect| {
+                rects.push(rect.translated(-take_off.x, -take_off.y));
+            });
+            rects
+        },
+    )
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect
 fn bounding_client_rect_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> CssPixelRect {
     // 1. Let list be the result of invoking getClientRects() on element.
-    query_client_rects(main_thread, element, |rows, slot, viewport_mapping, take_off| {
-        client_rects::bounding_client_rect(rows, slot, viewport_mapping).translated(-take_off.x, -take_off.y)
-    })
+    query_client_rects(
+        main_thread,
+        element,
+        |rows, slot, scroll, ratio| client_rects::try_direct_bounding_client_rect(rows, slot, scroll, ratio),
+        |rows, slot, viewport_mapping, take_off| {
+            client_rects::bounding_client_rect(rows, slot, viewport_mapping).translated(-take_off.x, -take_off.y)
+        },
+    )
 }
 
 /// The rects that getClientRects() answers for `element`.

@@ -10,3 +10,6 @@ visual context updates after unrelated transform read: (none)
 transformed rect x: 18
 visual context updates after non-identity transform read: (none)
 transformed rect matches updated visual contexts: true
+nested fragment x: 38
+visual context updates after fragment read: (none)
+fragment matches updated visual contexts: true

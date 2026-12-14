@@ -43,6 +43,17 @@
         lines.push(`transformed rect matches updated visual contexts: ${target.getBoundingClientRect().x === directX}`);
         internals.takeVisualContextTrace();
 
+        internals.beginVisualContextTrace();
+        target.style.transform = 'translateX(20px)';
+        const fragment = transformedChild.getClientRects()[0];
+        lines.push(`nested fragment x: ${fragment.x}`);
+        lines.push(`visual context updates after fragment read:${visualContextUpdates()}`);
+        internals.updateVisualContextsForTesting();
+        const updated = transformedChild.getClientRects()[0];
+        const matches = ["x", "y", "width", "height"].every(key => fragment[key] === updated[key]);
+        lines.push(`fragment matches updated visual contexts: ${matches}`);
+        internals.takeVisualContextTrace();
+
         for (const line of lines)
             println(line);
     });
