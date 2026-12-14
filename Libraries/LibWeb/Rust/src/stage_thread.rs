@@ -125,10 +125,10 @@ pub extern "C" fn stage_thread_set_flight_finished(finished: extern "C" fn()) {
     let _ = FLIGHT_FINISHED.set(finished);
 }
 
-// Building and laying out boxes recurse once per tree level. The 8 MiB Linux and macOS give a process's main thread
-// overflowed at about 5700 nested elements in release builds and fewer in debug builds. A thread stack is reserved,
-// not committed, so the larger size costs address space only.
-pub(crate) const STAGE_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
+// Block layout recurses once per tree level. On arm64 macOS a profile-guided build used 8448 bytes per
+// level, exceeding 64 MiB for 8000 nested blocks. Reserve headroom where address space permits it.
+// The stack grows on demand.
+pub(crate) const STAGE_THREAD_STACK_SIZE: usize = if cfg!(target_pointer_width = "64") { 96 } else { 64 } * 1024 * 1024;
 
 /// How long a stage thread waits for a job before it gives back the memory it freed.
 const IDLE_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(1);
