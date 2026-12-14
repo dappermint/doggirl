@@ -190,6 +190,21 @@ pub(crate) fn text_node(text_control: &NodeRef) -> Option<NodeRef> {
     }
 }
 
+/// Points the text node of `text_control`, an input or textarea element, at `text_node`.
+pub(crate) fn set_text_node(text_control: NodeRef, text_node: Option<NodeRef>) {
+    assert!(is_text_control(&text_control));
+    // SAFETY: As for text_node() above. The field is a GC::Ptr, which takes no write barrier, and the element keeps the
+    //         node alive from here on, as it visits the field.
+    unsafe {
+        NonNull::from(text_control.cell())
+            .cast::<u8>()
+            .add(TEXT_CONTROL_TEXT_NODE_OFFSET)
+            .cast::<Cell<Option<NonNull<NodeCell>>>>()
+            .as_ref()
+            .set(text_node.map(|node| NonNull::from(node.cell())));
+    }
+}
+
 impl TextControlCore {
     #[inline(always)]
     pub(crate) fn has(&self, flag: u16) -> bool {
@@ -260,7 +275,7 @@ pub(crate) fn relevant_value(main_thread: &mut MainThread<'_>, text_control: Nod
 }
 
 /// The length of the relevant value of `text_control`, which only a value that C++ works out needs a copy of.
-fn relevant_value_length(main_thread: &mut MainThread<'_>, text_control: NodeRef) -> usize {
+pub(crate) fn relevant_value_length(main_thread: &mut MainThread<'_>, text_control: NodeRef) -> usize {
     if text_control.class_id() == NodeClassId::HTMLTextAreaElement {
         return text_area::api_value_length(text_control);
     }
@@ -969,18 +984,6 @@ pub unsafe extern "C" fn rust_html_text_control_relevant_value(text_control: &No
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
     relevant_value(&mut main_thread, text_control).into_raw()
-}
-
-/// Runs what changing the relevant value of `text_control`, an input or textarea element, does, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_relevant_value_was_changed(text_control: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
-    relevant_value_was_changed(&mut main_thread, text_control);
 }
 
 /// Sets the selection range of `text_control`, an input or textarea element, where `has_start` and `has_end` say

@@ -580,8 +580,6 @@ pub struct KeyInputHooks {
     ) -> RawNullableNodeRef,
     /// See [`fire_a_trusted_synthetic_click_event`].
     pub fire_a_trusted_synthetic_click_event: unsafe extern "C" fn(element: RawNodeRef, modifiers: u32),
-    /// See [`show_the_picker_if_applicable`].
-    pub show_the_picker_if_applicable: unsafe extern "C" fn(input: RawNodeRef),
     /// See [`scroll_for_key`].
     pub scroll_for_key:
         unsafe extern "C" fn(handler: EventHandlerRef, document: RawNodeRef, key: u32, scroll: KeyScroll),
@@ -752,12 +750,16 @@ pub struct ElementStepHooks {
     pub is_fully_active: unsafe extern "C" fn(document: RawNodeRef) -> bool,
     /// See [`is_search_cancel_button`].
     pub is_search_cancel_button: unsafe extern "C" fn(button: RawNodeRef) -> bool,
+    /// See [`set_associated_shadow_host_pseudo_element`].
+    pub set_associated_shadow_host_pseudo_element:
+        unsafe extern "C" fn(element: RawNodeRef, pseudo_element: ShadowHostPseudoElement),
     /// See [`constraint_flags`].
     pub constraint_flags: unsafe extern "C" fn(element: RawNodeRef, wanted: u16) -> u16,
     /// See [`input_step`].
-    pub input_step: unsafe extern "C" fn(input: RawNodeRef, step: InputStep, flag: bool) -> bool,
+    pub input_step:
+        unsafe extern "C" fn(input: RawNodeRef, step: InputStep, flag: bool, other: RawNullableNodeRef) -> bool,
     /// See [`input_type_changed`].
-    pub input_type_changed: unsafe extern "C" fn(input: RawNodeRef, new_state: u8),
+    pub input_type_changed: unsafe extern "C" fn(input: RawNodeRef, new_state: u8) -> bool,
     /// See [`format_date_time_parts`].
     pub format_date_time_parts: unsafe extern "C" fn(
         pattern: u8,
@@ -772,7 +774,7 @@ pub struct ElementStepHooks {
     pub text_control_step:
         unsafe extern "C" fn(text_control: RawNodeRef, step: TextControlStep, flag: bool, source: SelectionSource),
     /// See [`input_string`].
-    pub input_string: unsafe extern "C" fn(input: RawNodeRef, string: InputString, value: usize) -> usize,
+    pub input_string: unsafe extern "C" fn(input: RawNodeRef, string: InputString) -> usize,
     /// See [`before_stepping_by_user_interaction`].
     pub before_stepping_by_user_interaction: unsafe extern "C" fn(input: RawNodeRef, value: usize) -> bool,
     /// See [`form_step`].
@@ -782,6 +784,8 @@ pub struct ElementStepHooks {
     pub form_string: unsafe extern "C" fn(target: RawNodeRef, string: FormString) -> usize,
     /// See [`fire_formdata_event`].
     pub fire_formdata_event: unsafe extern "C" fn(form: RawNodeRef, form_data: NonNull<c_void>),
+    /// See [`selected_file_count`].
+    pub selected_file_count: unsafe extern "C" fn(input: RawNodeRef) -> usize,
     /// See [`selected_files`].
     pub selected_files: unsafe extern "C" fn(
         input: RawNodeRef,
@@ -1221,9 +1225,41 @@ pub(crate) fn is_search_cancel_button(main_thread: &mut MainThread<'_>, button: 
     unsafe { (hooks(main_thread).element_steps.is_search_cancel_button)(button) }
 }
 
+/// A pseudo-element of a shadow host that an element of its internal shadow tree can be, see
+/// [`set_associated_shadow_host_pseudo_element`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowHostPseudoElement {
+    Placeholder,
+    WebkitSearchCancelButton,
+    WebkitColorSwatchWrapper,
+    ColorSwatch,
+    SliderTrack,
+    SliderFill,
+    SliderThumb,
+    FileSelectorButton,
+}
+
+/// Makes `element`, an element of the internal shadow tree of its shadow host, the element of `pseudo_element` of that
+/// host.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_associated_shadow_host_pseudo_element(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    pseudo_element: ShadowHostPseudoElement,
+) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .set_associated_shadow_host_pseudo_element)(element, pseudo_element);
+    }
+}
+
 /// Which of the VALIDITY_* bits of html/constraint_validation.rs in `wanted` `element`, an input element, is suffering
-/// from, among being missing in the Radio Button and File Upload states, a type mismatch, a pattern mismatch and bad
-/// input, which C++ works out.
+/// from, of which C++ works out only a pattern mismatch.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
@@ -1250,43 +1286,49 @@ pub enum InputStep {
     /// Empties the list of selected files of the target, where it has one.
     EmptySelectedFiles,
     /// Empties the list of selected files of the target, as setting its value to the empty string in the filename mode
-    /// does, and updates its shadow tree.
+    /// does.
     ClearSelectedFiles,
-    /// Has the target, whose value a script just set, show it: its text node, its selection and its shadow tree. The
-    /// flag says whether the value changed.
-    ShowValueSetByScript,
-    /// Has the target, whose value the reset or clear algorithm just set, show it, as for ShowValueSetByScript. The
-    /// flag says whether the value changed.
-    ShowResetValue,
     /// Forgets the undo history of the target, a text control whose value a script sets.
     ForgetUndoHistory,
-    /// Shows or hides the decorations of the text input of the target, which follow its relevant value.
-    UpdateTextInputDecorations,
-    /// Makes the text node of the editor of the target, a text input, where it has an editor but no text node yet, so
-    /// that the node can hold the raw text that is about to be written.
-    EnsureTextNode,
     /// Whether the value of the target parses as a URL.
     ValueParsesAsAURL,
-    /// Updates the shadow tree of the target for its value.
-    UpdateShadowTree,
-    /// Whether parsing the relevant value of the target as a CSS color value succeeds.
-    RelevantValueParsesAsACSSColor,
-    /// Shows the picker of the target, if applicable.
+    /// Removes the shadow root of the target.
+    RemoveShadowRoot,
+    /// Tells the style engine which box the target asks for, which may have changed.
+    RecordBoxKind,
+    /// Tells the style engine what the replaced content of the target shows, which may have changed.
+    RecordReplacedContentInput,
+    /// Whether the style that the target installed needs its shadow tree.
+    InstalledStyleNeedsShadowTree,
+    /// Allocates the TextInputParts of the target, where it has none yet.
+    EnsureTextInputParts,
+    /// Allocates the type specific state of the target, and with it its InputShadowParts, where it has none yet.
+    EnsureTypeSpecificState,
+    /// Restyles the target, whose placeholder may have started or stopped showing.
+    InvalidateStyleAfterPlaceholderShownChange,
+    /// Whether the computed appearance of the target is textfield.
+    ComputedAppearanceIsTextfield,
+    /// Whether the computed appearance of the target is none.
+    ComputedAppearanceIsNone,
+    /// Listens for the mousedown events at the other node, the container of the date and time fields of the target.
+    ListenForDateTimeFieldsMousedown,
+    /// Listens for the events at the other node, the stepper button of the target that steps down where the flag says
+    /// so, and up otherwise.
+    ListenForStepperButtonEvents,
+    /// Listens for the click events at the other node, the picker indicator or the file selector button of the target,
+    /// to show the picker of the target, if applicable.
+    ListenForPickerIndicatorClick,
+    /// Asks the page to show the picker of the target, which supports one, as steps 5 and 6 of showing the picker, if
+    /// applicable, do.
     /// https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
-    ShowThePickerIfApplicable,
+    ShowPicker,
     /// Fetches the image of the target, an input element, for its src attribute, where it is in the Image Button state.
     /// The flag says that its type attribute just changed back to that state, for which the image is fetched only where
     /// the src attribute changed since the last time.
     /// https://html.spec.whatwg.org/multipage/input.html#attr-input-src
     HandleSrcAttribute,
-    /// Has the target show its placeholder attribute, which changed.
-    PlaceholderAttributeChanged,
-    /// Gives the text node of the target the maximum length its maxlength attribute says, where that applies.
-    HandleMaxlengthAttribute,
     /// Has layout take the default preferred size of the target again, which an attribute changed.
     DefaultPreferredSizeAttributeChanged,
-    /// Has the target show the suggestions of its suggestions source element, which changed.
-    SuggestionsSourceElementChanged,
     /// Notes that the picker of the target, which the user closed, is no longer open.
     ClosePicker,
 }
@@ -1361,17 +1403,33 @@ pub(crate) fn format_date_time_parts(
 #[inline]
 pub(crate) fn input_step(main_thread: &mut MainThread<'_>, input: NodeRef, step: InputStep, flag: bool) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).element_steps.input_step)(input, step, flag) }
+    unsafe { (hooks(main_thread).element_steps.input_step)(input, step, flag, None.into()) }
+}
+
+/// Runs `step` for `input`, with `flag` and `other` as `step` says.
+///
+/// Runs no script.
+#[inline]
+pub(crate) fn input_step_with(
+    main_thread: &mut MainThread<'_>,
+    input: NodeRef,
+    step: InputStep,
+    flag: bool,
+    other: NodeRef,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with live nodes.
+    unsafe { (hooks(main_thread).element_steps.input_step)(input, step, flag, Some(other).into()) }
 }
 
 /// Sets the type attribute state of `input` to `new_state`, a state other than the one it is in, and updates its
 /// rendering and behavior to that state: its style, its box, its image, its shadow tree, its radio button group and
-/// what its form owner shows as its default button, as step 4 of the input type change steps does.
+/// what its form owner shows as its default button, as step 4 of the input type change steps does, but for the parts
+/// of its shadow tree that Rust makes again. Answers whether the element needs its shadow tree made again.
 /// https://html.spec.whatwg.org/multipage/input.html#input-type-change
 ///
-/// Allocates and changes the shadow tree of `input`. Runs no script.
+/// Drops the shadow tree of `input`. Runs no script.
 #[inline]
-pub(crate) fn input_type_changed(main_thread: &mut MainThread<'_>, input: NodeRef, new_state: u8) {
+pub(crate) fn input_type_changed(main_thread: &mut MainThread<'_>, input: NodeRef, new_state: u8) -> bool {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.input_type_changed)(input, new_state) }
 }
@@ -1380,22 +1438,22 @@ pub(crate) fn input_type_changed(main_thread: &mut MainThread<'_>, input: NodeRe
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAreaStep {
-    /// Has the target, whose API value changed, show it: its text node, its placeholder and its style.
-    ShowValue,
-    /// Has the target, whose value the reset algorithm just set, show it, as for ShowValue.
-    ShowResetValue,
-    /// Has the target, whose value the clear algorithm just set, show it in its text node and its placeholder.
-    ShowClearedValue,
+    /// Restyles the target, whose placeholder may have started or stopped showing.
+    InvalidateStyleAfterPlaceholderShownChange,
+    /// Has layout work out the default preferred size of the target again.
+    DefaultPreferredSizeAttributeChanged,
     /// Fires the input event of the clear algorithm at the target.
     FireClearInputEvent,
     /// Forgets the undo history of the target, a text control whose value a script sets.
     ForgetUndoHistory,
+    /// Updates the layout of the text node of the target, where the rendering wraps the text that the target's value
+    /// wraps at hard.
+    UpdateLayoutForHardWrap,
 }
 
 /// Runs `step` for `text_area`.
 ///
-/// Allocates and changes the shadow tree of `text_area`. Runs script for FireChangeEvent and FireClearInputEvent, and no
-/// script for the other steps.
+/// Runs script for FireClearInputEvent, and no script for the other steps.
 #[inline]
 pub(crate) fn text_area_step(main_thread: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep) {
     // SAFETY: The callback is called on the main thread with a live element.
@@ -1417,9 +1475,9 @@ pub enum TextControlStep {
     InvalidateStyleAfterDirectionalityChange,
     /// Focuses the target without scrolling it into view.
     FocusWithoutScrolling,
-    /// Tells the page that the user interacted with the target, which offers the credentials of a request with
-    /// conditional mediation for a target with the "webauthn" autofill token.
-    UserInteractedWithWebAuthenticationField,
+    /// Tells the page that the user interacted with the target, a field with the "webauthn" autofill token, which
+    /// offers the credentials of a request with conditional mediation.
+    DidFocusWebAuthenticationField,
     /// Selects all the text of the target, as the user does.
     SelectAll,
 }
@@ -1443,34 +1501,22 @@ pub(crate) fn text_control_step(
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputString {
-    /// The result of running update a color well control color for the target, given the value.
-    /// https://html.spec.whatwg.org/multipage/input.html#update-a-color-well-control-color
-    UpdateColorWellControlColor,
     /// The value of the target in the filename mode: "C:\fakepath\" followed by the name of the first selected file,
     /// or the empty string where it has none.
     /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value-filename
     Filename,
+    /// The name of the first selected file of the target, or the empty string where it has none.
+    FirstSelectedFileName,
 }
 
-/// The string `string` of `input`, given `value`.
+/// The string `string` of `input`.
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn input_string(
-    main_thread: &mut MainThread<'_>,
-    input: NodeRef,
-    string: InputString,
-    value: ak::Utf16String,
-) -> ak::Utf16String {
-    // SAFETY: The callback is called on the main thread with a live element and one reference to the string, and
-    //         passes one reference to the string it returns to the caller.
-    unsafe {
-        ak::Utf16String::from_raw_owned((hooks(main_thread).element_steps.input_string)(
-            input,
-            string,
-            value.into_raw(),
-        ))
-    }
+pub(crate) fn input_string(main_thread: &mut MainThread<'_>, input: NodeRef, string: InputString) -> ak::Utf16String {
+    // SAFETY: The callback is called on the main thread with a live element, and passes one reference to the string it
+    //         returns to the caller.
+    unsafe { ak::Utf16String::from_raw_owned((hooks(main_thread).element_steps.input_string)(input, string)) }
 }
 
 /// Fires a cancelable beforeinput event at `input`, an input element whose value the user steps to `value`, and answers
@@ -1574,6 +1620,15 @@ pub(crate) fn form_string(
 pub(crate) fn fire_formdata_event(main_thread: &mut MainThread<'_>, form: NodeRef, form_data: NonNull<c_void>) {
     // SAFETY: The callback is called on the main thread with a live form and a live FormData object.
     unsafe { (hooks(main_thread).element_steps.fire_formdata_event)(form, form_data) }
+}
+
+/// The number of files in the list of selected files of `input`, an input element in the File Upload state.
+/// https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
+///
+/// Runs no script, and leaves the tree as it is.
+pub(crate) fn selected_file_count(main_thread: &mut MainThread<'_>, input: NodeRef) -> usize {
+    // SAFETY: The callback is called on the main thread with a live input element.
+    unsafe { (hooks(main_thread).element_steps.selected_file_count)(input) }
 }
 
 /// The cells of the Files in the list of selected files of `input`, an input element in the File Upload state, in
@@ -2082,8 +2137,6 @@ pub enum FocusAction {
     PublishFocusState,
     /// Has the style engine hear that :focus and :focus-visible moved from the node, an element, to the other node.
     InvalidateFocusPseudoClasses,
-    /// Notes that the user interacted with the node, a text control, as a web authentication field.
-    UserInteractedWithWebAuthenticationField,
 }
 
 /// Runs `step` for `node`, and answers what the step answers and the node it gives, or none.
@@ -2685,21 +2738,23 @@ pub enum SelectStep {
     /// Removes the shadow root of the other node, an option, which may be the element itself where the option has no
     /// select element.
     RemoveShadowRootOfOption,
-    /// Answers whether the relevant global object of the element has transient activation.
+    /// Answers whether the relevant global object of the element, which may be an input element, has transient
+    /// activation.
     /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
     HasTransientActivation,
-    /// Consumes user activation given the relevant global object of the element.
+    /// Consumes user activation given the relevant global object of the element, which may be an input element.
     /// https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
     ConsumeUserActivation,
-    /// Answers whether the origin of the relevant settings object of the element is same origin with its top-level
-    /// origin.
+    /// Answers whether the origin of the relevant settings object of the element, which may be an input element, is
+    /// same origin with its top-level origin.
     IsSameOriginWithTopLevelOrigin,
     /// Answers whether the element meets the rendering requirements of a focusable area, which treats an element
     /// outside a display: none subtree as being rendered, without forcing layout.
     MeetsFocusableAreaRenderingRequirements,
 }
 
-/// Runs `step` for `select`, a select element, with `other` and `flag` as `step` says.
+/// Runs `step` for `select`, a select element, or an input element for the steps that say so, with `other` and `flag`
+/// as `step` says.
 ///
 /// Can run script, allocate and change the tree, where `step` fires events.
 #[inline]
@@ -2810,11 +2865,10 @@ pub(crate) fn create_user_agent_shadow_root(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataListStep {
     /// Queues an element task given the DOM manipulation task source and the element, to call
-    /// rust_html_data_list_input_notification_ran() with it, and then to tell each input element in its root whose
-    /// list attribute is the element's id that its suggestions source element changed.
+    /// rust_html_data_list_input_notification_ran() with it and no root.
     QueueInputNotification,
-    /// Queues an element task given the DOM manipulation task source and the element, to tell each input element in
-    /// the given root that has a list attribute that its suggestions source element may have changed.
+    /// Queues an element task given the DOM manipulation task source and the element, to call
+    /// rust_html_data_list_input_notification_ran() with it and the given root.
     QueueInputNotificationInTree,
 }
 
@@ -5031,8 +5085,8 @@ pub(crate) fn text_control_will_fire_user_edit_input_event(
     unsafe { (hooks(main_thread).editing.text_control_will_fire_user_edit_input_event)(control, data_changed) }
 }
 
-/// Finishes a user edit of the text control `control` after its input event fired: shows or hides the placeholder of
-/// a textarea element, has the spellchecker and the writing suggestions look at the edit, and reveals the cursor.
+/// Finishes a user edit of the text control `control` after its input event fired: has the spellchecker and the
+/// writing suggestions look at the edit, and reveals the cursor.
 ///
 /// Runs no script.
 #[inline]
@@ -5433,13 +5487,6 @@ pub(crate) fn keyboard_activation_target(
 pub(crate) fn fire_a_trusted_synthetic_click_event(main_thread: &mut MainThread<'_>, element: NodeRef, modifiers: u32) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).key_input.fire_a_trusted_synthetic_click_event)(element, modifiers) }
-}
-
-/// Shows the picker of `input`, if applicable. Can run script.
-/// https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
-pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live element.
-    unsafe { (hooks(main_thread).key_input.show_the_picker_if_applicable)(input) }
 }
 
 /// Scrolls `document`, the active document of the navigable of the event handler `handler`, as the key does, which

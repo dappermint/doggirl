@@ -755,6 +755,8 @@ define_ops! {
         TaggedEquals {
             equal: bool,
         },
+        /// SameValue of the tagged inputs as a boolean. Identical bits suffice even for NaN.
+        SameValue,
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
         /// elements of `kind`. For `ElementsKind::Holey`, packed ones qualify too.
         CheckElements {
@@ -1217,6 +1219,9 @@ define_ops! {
         /// empty value where only the slow path can tell: for strings with the
         /// same length whose characters are not in a word of their own.
         StringsEqual,
+        /// Whether string 0 equals value 1, as a tagged boolean. A non-string
+        /// compares unequal. Calls the SameValue helper for the contents if needed.
+        StringEqualsValue,
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
         /// other one; a rope string is allocated inline, or by the runtime where

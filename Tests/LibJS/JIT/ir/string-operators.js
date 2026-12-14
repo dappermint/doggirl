@@ -1,7 +1,7 @@
 // REQUIRES: inline-allocation
 // Adding strings concatenates them, and an integer the VM has the string of to a string concatenates its string.
-// Strict equality of strings compares them, and loose equality with null tests for undefined and null. What the
-// inline nodes cannot do they leave to the slow path, with the empty value.
+// Strict equality of strings uses the SameValue helper when the inline comparison needs their contents.
+// Other types compare unequal to a string literal. Loose equality with null tests for undefined and null.
 
 function text(a, b) {
     return a + b === "x1" || a == null;
@@ -22,9 +22,10 @@ jit.compile(text);
 // CHECK: [[SUM:v[0-9]+]] = ConcatenateStrings
 // CHECK-NEXT: BranchTaggedNotEquals ([[SUM]], #empty)
 // CHECK: CallSlowPath Add
-// CHECK: [[EQUAL:v[0-9]+]] = StringsEqual
-// CHECK-NEXT: BranchTaggedEquals ([[EQUAL]], #empty)
-// CHECK: CallSlowPath StrictlyEquals
+// CHECK: [[EQUAL:v[0-9]+]] = StringEqualsValue
+// CHECK-NOT: BranchTaggedEquals ([[EQUAL]], #empty)
+// CHECK-NOT: CallIntrinsic ObjectIs
+// CHECK-NOT: CallSlowPath StrictlyEquals
 // CHECK: BranchNullish ([[A]])
 
 // Adding the empty string on either side keeps the converted operand.

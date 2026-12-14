@@ -297,6 +297,30 @@ impl NodeRef {
         core::iter::successors(self.first_child(), |child| child.next_sibling())
     }
 
+    /// The ancestors of this node, from its parent up.
+    /// https://dom.spec.whatwg.org/#concept-tree-ancestor
+    pub(crate) fn ancestors(self) -> impl Iterator<Item = NodeRef> {
+        core::iter::successors(self.parent(), |node| node.parent())
+    }
+
+    /// This node and its ancestors, from the node up.
+    /// https://dom.spec.whatwg.org/#concept-tree-inclusive-ancestor
+    pub(crate) fn inclusive_ancestors(self) -> impl Iterator<Item = NodeRef> {
+        core::iter::successors(Some(self), |node| node.parent())
+    }
+
+    /// The descendants of this node, in tree order.
+    /// https://dom.spec.whatwg.org/#concept-tree-descendant
+    pub(crate) fn descendants(self) -> impl Iterator<Item = NodeRef> {
+        core::iter::successors(self.first_child(), move |node| node.next_in_subtree(self))
+    }
+
+    /// This node and its descendants, in tree order.
+    /// https://dom.spec.whatwg.org/#concept-tree-inclusive-descendant
+    pub(crate) fn inclusive_descendants(self) -> impl Iterator<Item = NodeRef> {
+        core::iter::successors(Some(self), move |node| node.next_in_subtree(self))
+    }
+
     /// https://dom.spec.whatwg.org/#concept-tree-first-child
     #[inline(always)]
     pub fn first_child(self) -> Option<NodeRef> {
@@ -504,6 +528,29 @@ impl NodeRef {
         }
         // SAFETY: The node is a Text node.
         unsafe { self.rare_data().text_core() }?.max_length()
+    }
+
+    /// Marks this node, a Text node, as one that holds the value of a password input, or not.
+    pub(crate) fn set_is_password_input_text(self, value: bool) {
+        self.core().set_is_password_input_text(value);
+    }
+
+    /// Sets the maximum length of the text of the form control whose value this node, a Text node, holds.
+    pub(crate) fn set_text_max_length(self, main_thread: &mut MainThread<'_>, max_length: Option<u32>) {
+        debug_assert!(matches!(
+            self.node_type(),
+            NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE
+        ));
+        // NB: A Text node without rare data has no maximum length.
+        // SAFETY: The node is a Text node.
+        if max_length.is_none() && unsafe { self.rare_data().text_core() }.is_none() {
+            return;
+        }
+        super::hooks::ensure_rare_data(main_thread, self);
+        // SAFETY: The node is a Text node, which now has its rare data.
+        unsafe { self.rare_data().text_core() }
+            .expect("a Text node with rare data has a core")
+            .set_max_length(max_length);
     }
 
     /// The node after this one in tree order that is a descendant of `root`, an inclusive ancestor of it, or none.

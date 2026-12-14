@@ -17,7 +17,6 @@
 use crate::dom::character_data::units_of_view;
 use crate::dom::dispatch;
 use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
 use crate::dom::hooks::TextControlStep;
 use crate::dom::hooks::TextSegmenterGranularity;
 use crate::dom::node::NodeCell;
@@ -32,6 +31,8 @@ use crate::editing::deletion::backspace_start;
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history;
 use crate::editing::history::UndoStepCategory;
+use crate::html::autocomplete::credential_type_is_webauthn;
+use crate::html::input_shadow_tree;
 use crate::html::text_area;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
 use crate::html::text_control::SELECTION_DIRECTION_BACKWARD;
@@ -57,11 +58,8 @@ crate::stage::main_thread_ffi_entries!(without_host);
 /// The text node that shows the value of `control`, which an input element that makes it only when it is needed makes
 /// here.
 fn ensure_text_node(main_thread: &mut MainThread<'_>, control: NodeRef) -> Option<NodeRef> {
-    if let Some(text_node) = text_node(&control) {
-        return Some(text_node);
-    }
     if control.class_id() == NodeClassId::HTMLInputElement {
-        hooks::input_step(main_thread, control, InputStep::EnsureTextNode, false);
+        return input_shadow_tree::ensure_text_node(main_thread, control);
     }
     text_node(&control)
 }
@@ -75,13 +73,60 @@ fn user_typed_in_web_authentication_field(main_thread: &mut MainThread<'_>, cont
     if text_control_core(&control).has(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS) {
         return;
     }
+    user_interacted_with_web_authentication_field(main_thread, control);
+}
+
+/// https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
+/// Says to the page that the user interacted with `control`, an input or textarea element, where it has the "webauthn"
+/// token. NB: The browser process holds the request with conditional mediation, if the document has one, and offers
+/// the credentials for it when the user interacts with a form control that has the "webauthn" token.
+pub(crate) fn user_interacted_with_web_authentication_field(main_thread: &mut MainThread<'_>, control: NodeRef) {
+    text_control_core(&control).set(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, true);
+    if !credential_type_is_webauthn(main_thread, control) {
+        return;
+    }
     hooks::text_control_step(
         main_thread,
         control,
-        TextControlStep::UserInteractedWithWebAuthenticationField,
+        TextControlStep::DidFocusWebAuthenticationField,
         false,
         SelectionSource::Ui,
     );
+}
+
+/// Notes that `control`, an input or textarea element, got the focus, which the user gave with the pointer or the
+/// keyboard where `given_by_user` holds, for C++.
+///
+/// # Safety
+///
+/// The element must be a live input or textarea element, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_web_authentication_field_received_focus(control: &NodeCell, given_by_user: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
+    text_control_core(&control).set(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS, false);
+    // NB: Only on focus that the user gave with the pointer or the keyboard. A page can focus a control in many ways
+    //     without the user, such as with autofocus, with a fragment or with the activation of a label.
+    if given_by_user {
+        user_interacted_with_web_authentication_field(&mut main_thread, control);
+    }
+}
+
+/// Notes that a request with conditional mediation started while `control`, an input or textarea element, has the
+/// focus, for C++.
+///
+/// # Safety
+///
+/// The element must be a live input or textarea element, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_conditional_web_authentication_request_started(control: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
+    // NB: A page can start its request when the user is already in the control, such as from the focus event. The
+    //     browser process heard of the focus before it had a request to offer credentials for, so it hears again.
+    if text_control_core(&control).has(TEXT_CONTROL_USER_INTERACTED_SINCE_FOCUS) {
+        user_interacted_with_web_authentication_field(&mut main_thread, control);
+    }
 }
 
 /// Inserts `data` in place of the selection of `control`, as the user does, with the input type `input_type`.
@@ -121,19 +166,14 @@ fn handle_insert_of_units(
         user_typed_in_web_authentication_field(main_thread, control);
     }
 
-    let mut units_for_insertion = data;
-    let mut data_string = data_string;
-    if let Some(max_length) = text_node.text_max_length() {
-        let length = text_node.read(main_thread).data().units().len();
-        let remaining_length = (max_length as usize).wrapping_sub(length);
-        if remaining_length < units_for_insertion.len() {
-            units_for_insertion = units_slice(units_for_insertion, 0, remaining_length);
-            data_string = None;
-        }
-    }
+    let remaining_length = text_node
+        .text_max_length()
+        .map(|max_length| (max_length as usize).wrapping_sub(text_node.read(main_thread).data().units().len()));
     let data_for_insertion = match data_string {
-        Some(data_string) => data_string.clone(),
-        None => ak::Utf16String::from_units_concatenation([units_for_insertion]),
+        Some(data_string) if remaining_length.is_none_or(|remaining_length| remaining_length >= data.len()) => {
+            data_string.clone()
+        }
+        _ => ak::Utf16String::from_units_concatenation([units_slice(data, 0, remaining_length.unwrap_or(usize::MAX))]),
     };
 
     let core = text_control_core(&control);
@@ -171,22 +211,14 @@ fn handle_insert_of_units(
         || is_input_type("insertReplacementText"))
     .then_some(data_for_insertion);
 
-    // NB: Typing into a control that is at its maximum length changes nothing. A listener for the input event may undo
-    //     the edit, so this checks before it runs.
-    // OPTIMIZATION: Only a document that has not recorded a user edit records one for a change, so the data is not
-    //               compared for one that has.
-    let data_changed = !control.document().document_core().had_user_edits()
-        && !units_equal(
-            text_node.read(main_thread).data().units(),
-            old_text_node_data.as_units(),
-        );
     did_edit_text_node(
         main_thread,
         control,
+        text_node,
         input_type,
         data_for_input_event.as_ref(),
         &old_value,
-        data_changed,
+        &old_text_node_data,
     );
 }
 
@@ -238,10 +270,7 @@ pub(crate) fn deletion_target_range(
                 }
             }
         } else if is_input_type("deleteHardLineForward") {
-            let value = text.read(main_thread).data().units();
-            while end < length && value.code_unit_at(end) != u16::from(b'\n') {
-                end += 1;
-            }
+            end = end_of_line(text.read(main_thread).data().units(), end);
             if start == end && end < length {
                 end += 1;
             }
@@ -250,16 +279,19 @@ pub(crate) fn deletion_target_range(
     (start != end).then_some((start, end))
 }
 
+/// The offset of the first line feed at or after `offset` in `value`, or its length where there is none.
+fn end_of_line(value: ak::Utf16StringUnits<'_>, offset: usize) -> usize {
+    (offset..value.len())
+        .find(|&index| value.code_unit_at(index) == u16::from(b'\n'))
+        .unwrap_or(value.len())
+}
+
 /// Deletes the part of the value of `control` that deleting with the input type `input_type` removes, as the user
 /// does.
 pub(crate) fn handle_delete(main_thread: &mut MainThread<'_>, control: NodeRef, input_type: &ak::Utf16FlyString) {
     let Some(text_node) = text_node(&control) else {
         return;
     };
-    if !is_mutable(main_thread, control) {
-        return;
-    }
-
     let Some((selection_start, selection_end)) = deletion_target_range(main_thread, control, input_type) else {
         return;
     };
@@ -276,46 +308,45 @@ pub(crate) fn handle_delete(main_thread: &mut MainThread<'_>, control: NodeRef, 
     };
     let old_value = relevant_value(main_thread, control);
     let old_text_node_data = text_node.read(main_thread).data().to_utf16_string();
-    // NB: The offsets are those of the data of the text node, whose length fits the 32-bit offsets of the selection.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the offsets of the selection are 32 bits wide"
-    )]
     history::replace_text_control_range(
         main_thread,
         control,
         &ak::Utf16String::default(),
-        selection_start as u32,
-        selection_end as u32,
+        to_offset(selection_start),
+        to_offset(selection_end),
         category,
         false,
     );
-
-    // NB: Deleting at the start or end of a control changes nothing. A listener for the input event may undo the edit,
-    //     so this checks before it runs.
-    // OPTIMIZATION: See handle_insert_of_units().
-    let data_changed = !control.document().document_core().had_user_edits()
-        && !units_equal(
-            text_node.read(main_thread).data().units(),
-            old_text_node_data.as_units(),
-        );
-    did_edit_text_node(main_thread, control, input_type, None, &old_value, data_changed);
+    did_edit_text_node(
+        main_thread,
+        control,
+        text_node,
+        input_type,
+        None,
+        &old_value,
+        &old_text_node_data,
+    );
 }
 
 /// What a user edit with the input type `input_type` and the data `data` did to `control`, whose relevant value was
-/// `previous_value` before it, and which changed the data of its text node in a document that has not recorded a user
-/// edit where `data_changed` says so.
+/// `previous_value` and the data of whose text node `text_node` was `previous_data` before it.
 fn did_edit_text_node(
     main_thread: &mut MainThread<'_>,
     control: NodeRef,
+    text_node: NodeRef,
     input_type: &ak::Utf16FlyString,
     data: Option<&ak::Utf16String>,
     previous_value: &ak::Utf16String,
-    data_changed: bool,
+    previous_data: &ak::Utf16String,
 ) {
+    // NB: Typing into a control that is at its maximum length, or deleting at its start or end, changes nothing. A
+    //     listener for the input event may undo the edit, so this checks before it runs.
+    // OPTIMIZATION: Only a document that has not recorded a user edit records one for a change, so the data is not
+    //               compared for one that has.
+    let data_changed = !control.document().document_core().had_user_edits()
+        && !units_equal(text_node.read(main_thread).data().units(), previous_data.as_units());
     let core = text_control_core(&control);
     if control.class_id() == NodeClassId::HTMLTextAreaElement {
-        let text_node = text_node(&control).expect("an edited textarea element has a text node");
         let data = text_node.read(main_thread).data().to_utf16_string();
         text_area::set_raw_value_to_edited_data(main_thread, control, data);
         text_area::record_user_edit(control, previous_value);
@@ -346,6 +377,9 @@ fn did_edit_text_node(
     // INTEROP: HTML queues this event, but other browsers dispatch it synchronously. Controlled form controls rely on
     //          observing each edit before rendering can restore an older value.
     dispatch::fire_input_event(main_thread, control, input_type.raw_identity(), data);
+    if control.class_id() == NodeClassId::HTMLTextAreaElement {
+        text_area::update_placeholder_visibility(main_thread, control);
+    }
     hooks::text_control_did_fire_user_edit_input_event(main_thread, control);
 }
 
@@ -383,15 +417,13 @@ pub(crate) fn edit_text_control(
             &input_type("insertParagraph"),
             &ak::Utf16String::from_ascii(b"\n"),
         ),
-        EditingCommand::SelectAll => {
-            hooks::text_control_step(
-                main_thread,
-                control,
-                TextControlStep::SelectAll,
-                false,
-                SelectionSource::Ui,
-            );
-        }
+        EditingCommand::SelectAll => hooks::text_control_step(
+            main_thread,
+            control,
+            TextControlStep::SelectAll,
+            false,
+            SelectionSource::Ui,
+        ),
         _ => unreachable!("only the commands that make sense for plain text apply to a text control"),
     }
 
@@ -539,48 +571,16 @@ fn move_cursor(
         return false;
     };
     let core = text_control_core(&control);
-    let length = text.read(main_thread).data().units().len();
-    match movement {
-        TextControlCaretMovement::Start => {
-            move_selection_end_to(main_thread, control, 0, TEXT_AFFINITY_DOWNSTREAM, collapse);
-        }
-        TextControlCaretMovement::End => {
-            move_selection_end_to(
-                main_thread,
-                control,
-                to_offset(length),
-                TEXT_AFFINITY_DOWNSTREAM,
-                collapse,
-            );
-        }
-        TextControlCaretMovement::StartOfParagraph => {
-            let value = text.read(main_thread).data().units();
-            let mut offset = (core.selection_end.get() as usize).min(length);
-            while offset > 0 && value.code_unit_at(offset - 1) != u16::from(b'\n') {
-                offset -= 1;
-            }
-            move_selection_end_to(
-                main_thread,
-                control,
-                to_offset(offset),
-                TEXT_AFFINITY_DOWNSTREAM,
-                collapse,
-            );
-        }
-        TextControlCaretMovement::EndOfParagraph => {
-            let value = text.read(main_thread).data().units();
-            let mut offset = (core.selection_end.get() as usize).min(length);
-            while offset < length && value.code_unit_at(offset) != u16::from(b'\n') {
-                offset += 1;
-            }
-            move_selection_end_to(
-                main_thread,
-                control,
-                to_offset(offset),
-                TEXT_AFFINITY_DOWNSTREAM,
-                collapse,
-            );
-        }
+    let value = text.read(main_thread).data().units();
+    let length = value.len();
+    let end = (core.selection_end.get() as usize).min(length);
+    let offset = match movement {
+        TextControlCaretMovement::Start => 0,
+        TextControlCaretMovement::End => length,
+        TextControlCaretMovement::StartOfParagraph => (0..end)
+            .rfind(|&index| value.code_unit_at(index) == u16::from(b'\n'))
+            .map_or(0, |index| index + 1),
+        TextControlCaretMovement::EndOfParagraph => end_of_line(value, end),
         TextControlCaretMovement::NextWord | TextControlCaretMovement::PreviousWord => {
             let forward = movement == TextControlCaretMovement::NextWord;
             loop {
@@ -615,8 +615,16 @@ fn move_cursor(
                     break;
                 }
             }
+            return true;
         }
-    }
+    };
+    move_selection_end_to(
+        main_thread,
+        control,
+        to_offset(offset),
+        TEXT_AFFINITY_DOWNSTREAM,
+        collapse,
+    );
     true
 }
 

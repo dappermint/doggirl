@@ -397,6 +397,7 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
+    deferred_same_value_calls: ZoneVec<'a, (NodeId, Label, Label)>,
     /// `InitializeNamed` nodes whose constant the allocation of their object
     /// stored already.
     absorbed_initializations: ZoneVec<'a, NodeId>,
@@ -566,6 +567,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         deferred_direct_calls: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
         deferred_storage_growths: ZoneVec::new_in(work),
+        deferred_same_value_calls: ZoneVec::new_in(work),
         absorbed_initializations: ZoneVec::new_in(work),
         inline_initializations: ZoneSet::new_in(work),
         leave_arguments: ZoneVec::new_in(work),
@@ -1879,6 +1881,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
             Op::CheckNotHole => self.emit_check_not_hole(node_id),
+            Op::SameValue => self.emit_same_value(node_id),
             Op::TaggedEquals { equal } => {
                 let (lhs, output) = (self.input(node_id, 0), self.output(node_id));
                 let condition = if *equal { Condition::Equal } else { Condition::NotEqual };
@@ -2226,7 +2229,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::Float64ToUint8Clamped => self.emit_float64_to_uint8_clamped(node_id),
             Op::Uint32ShiftRight => self.emit_uint32_shift_right(node_id),
             Op::Uint32ToFloat64 => self.emit_uint32_to_float64(node_id),
-            Op::StringsEqual => self.emit_strings_equal(node_id),
+            Op::StringsEqual => self.emit_strings_equal(node_id, false),
+            Op::StringEqualsValue => self.emit_strings_equal(node_id, true),
             Op::ConcatenateStrings { key } => self.emit_concatenate_strings(node_id, *key)?,
             Op::IntegerToString => self.emit_integer_to_string(node_id),
             Op::StringAddress => {

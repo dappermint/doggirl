@@ -385,7 +385,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         OpKind::CheckInt32 => OpMeta::PURE.exiting(ExitKind::NotInt32),
         OpKind::CheckNumber => OpMeta::PURE.exiting(ExitKind::BadType),
         OpKind::BoxInt32 | OpKind::BoxBool => OpMeta::PURE.never_empty(),
-        OpKind::Int32WrappingBinary | OpKind::Int32Compare | OpKind::TaggedEquals => OpMeta::PURE,
+        OpKind::Int32WrappingBinary | OpKind::Int32Compare | OpKind::TaggedEquals | OpKind::SameValue => OpMeta::PURE,
         OpKind::CheckTypedArray => OpMeta::check(ExitKind::BadElements),
         OpKind::CheckArray => OpMeta::check(ExitKind::BadType),
         OpKind::CheckPropertyAbsenceCacheable => OpMeta::check(ExitKind::BadShape),
@@ -493,6 +493,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         | OpKind::LoadStringCodeUnit
         | OpKind::SingleCharacterString
         | OpKind::StringsEqual
+        | OpKind::StringEqualsValue
         | OpKind::IntegerToString
         | OpKind::LoadPropertyIteratorKeyCount
         | OpKind::LoadPropertyIteratorKey
@@ -740,11 +741,13 @@ impl Op<'_> {
             | Op::ProbePropertyCache { .. } => I::TAGGED,
             Op::ToObject
             | Op::TaggedEquals { .. }
+            | Op::SameValue
             | Op::InitializeNamed { .. }
             | Op::InitializeElement { .. }
             | Op::CheckIdentityComparable
             | Op::HasInPrototypeChain
             | Op::StringsEqual
+            | Op::StringEqualsValue
             | Op::ConcatenateStrings { .. }
             | Op::CallArrayPush
             | Op::ProbePropertyStore { .. } => I::TAGGED_2,

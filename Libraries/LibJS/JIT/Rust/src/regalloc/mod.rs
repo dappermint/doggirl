@@ -60,6 +60,7 @@ pub use verify::verify;
 
 use crate::CompileFailure;
 use crate::asm::Gpr;
+use crate::asm::GprSet;
 use crate::code::Repr;
 use crate::codegen::lowering_info::Clobbers;
 use crate::codegen::lowering_info::FixedRegister;
@@ -306,6 +307,9 @@ pub struct NodeAllocation<'a> {
     /// inputs that may be immediates.
     pub inputs: &'a [Location],
     pub temps: &'a [u8],
+    /// General purpose registers holding values that live across the node. Excludes the output and
+    /// inputs that die here, including values needed only to exit.
+    pub live_gprs: GprSet,
     /// Where the node puts its value: a register, or a stack slot for phis.
     pub output: Option<Location>,
     /// If set and the output is a register, the value must be stored to this
@@ -323,6 +327,7 @@ struct NodeRow {
     moves_before: Run,
     inputs: Run,
     exit_values: Run,
+    live_gprs: GprSet,
     output: Option<Location>,
     spill_slot: Option<u32>,
     temps: [u8; MAX_TEMPS],
@@ -438,6 +443,7 @@ impl<'w> Allocation<'w> {
             moves_before: &self.moves[row.moves_before.range()],
             inputs: &self.locations[row.inputs.range()],
             temps: &row.temps[..usize::from(row.temp_count)],
+            live_gprs: row.live_gprs,
             output: row.output,
             spill_slot: row.spill_slot,
             exit_values: &self.exit_values[row.exit_values.range()],
@@ -1230,6 +1236,9 @@ impl<'w> Allocator<'_, 'w> {
             }
         }
 
+        // The output belongs to the code after the node. A helper returning it must not overwrite
+        // it by restoring the old contents of its register.
+        self.allocation.nodes[node_id.index()].live_gprs = GprSet(self.occupied.0 as u32);
         if let Some(register) = output {
             self.assign_register(register, node_id);
             if self.needs_home_in(node_id, register) {

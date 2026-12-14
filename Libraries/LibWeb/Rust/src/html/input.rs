@@ -36,6 +36,7 @@ use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::editing::algorithms::string;
+use crate::html::color_well;
 use crate::html::date_time_fields;
 use crate::html::dates;
 use crate::html::dates::MAX_TIME_VALUE;
@@ -798,8 +799,8 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         // While the element's value is not the empty string and parsing it returns failure, the control is suffering
         // from bad input.
         INPUT_TYPE_STATE_COLOR => {
-            !text_control::relevant_value(main_thread, input).is_empty()
-                && !hooks::input_step(main_thread, input, InputStep::RelevantValueParsesAsACSSColor, false)
+            let relevant_value = text_control::relevant_value(main_thread, input);
+            !relevant_value.is_empty() && !color_well::parses_as_a_css_color_value(&relevant_value)
         }
 
         _ => false,
@@ -1411,22 +1412,6 @@ pub unsafe extern "C" fn rust_html_input_allowed_value_step(input: &NodeCell) ->
     // SAFETY: Guaranteed by the caller.
     let (main_thread, input) = unsafe { main_thread_and_node(input) };
     allowed_value_step(&main_thread, input).into()
-}
-
-/// The result of the algorithm to convert a string to a number of `input`, an input element, on the string whose raw
-/// reference `string` passes in, for C++.
-///
-/// # Safety
-///
-/// The element must be live, `string` must be a raw reference to a string, and the call must be made on the main
-/// thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_convert_string_to_number(input: &NodeCell, string: usize) -> InputNumber {
-    // SAFETY: Guaranteed by the caller.
-    let (_, input) = unsafe { main_thread_and_node(input) };
-    // SAFETY: The caller passes one reference to the string.
-    let string = unsafe { ak::Utf16String::from_raw_owned(string) };
-    convert_string_to_number(type_state(input), &string.to_utf16()).into()
 }
 
 /// Whether the valueAsNumber attribute applies to `input`, an input element, for C++.

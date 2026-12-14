@@ -164,8 +164,6 @@ public:
     HTMLElement const& text_control_to_html_element() const { return const_cast<FormAssociatedTextControlElement&>(*this).text_control_to_html_element(); }
 
     GC::Ptr<DOM::Text> form_associated_element_to_text_node() { return m_text_node; }
-    // The text node that shows the value, which a control that makes it only when it is needed makes here.
-    virtual GC::Ptr<DOM::Text> ensure_text_node() { return m_text_node; }
     GC::Ptr<DOM::Text const> form_associated_element_to_text_node() const { return m_text_node; }
 
     virtual GC::Ptr<DOM::Element> text_control_scroll_container() = 0;
@@ -206,17 +204,7 @@ public:
     static void will_fire_user_edit_input_event(DOM::Node* control, bool data_changed);
     static void did_fire_user_edit_input_event(DOM::Node* control);
 
-    // https://w3c.github.io/webauthn/#GetAssn-ConditionalMediation-Interact-FormControl
-    // NB: The browser process holds the request with conditional mediation, if the document has one, and offers the
-    //     credentials for it when the user interacts with a form control that has the "webauthn" token.
-    void user_interacted_with_web_authentication_field();
-    void web_authentication_field_received_focus(FocusTrigger);
-    void conditional_web_authentication_request_started();
-
 protected:
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
-    void relevant_value_was_changed();
-
     // NB: libweb_rust keeps the value, the selection and the flags of a text control in its core, see
     //     Rust/src/html/text_control.rs.
     bool has_text_control_flag(u16 flag) const { return m_text_control_core.flags & flag; }
@@ -261,6 +249,10 @@ private:
     void reveal_cursor_after_edit();
     void selection_was_changed(SelectionSource);
 };
+
+// NB: libweb_rust makes the elements of the internal shadow trees of form controls the elements of these pseudo-elements
+//     of their hosts with this, see Rust/src/dom/hooks.rs.
+void set_associated_shadow_host_pseudo_element(DOM::Node* element, DOM::RustFFI::ShadowHostPseudoElement);
 
 }
 

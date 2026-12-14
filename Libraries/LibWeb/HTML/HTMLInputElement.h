@@ -91,17 +91,16 @@ public:
     WebIDL::ExceptionOr<void> set_value(Utf16View);
 
     // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
-    bool run_input_step(DOM::RustFFI::InputStep, bool flag);
-    Utf16String input_string(DOM::RustFFI::InputString, Utf16String value);
+    bool run_input_step(DOM::RustFFI::InputStep, bool flag, DOM::Node* other);
+    Utf16String input_string(DOM::RustFFI::InputString);
 
     bool user_validity() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY); }
     void set_user_validity(bool);
 
     bool has_uncommitted_changes() const { return has_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES); }
 
-    void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { create_shadow_tree_if_needed(); }
+    void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { DOM::RustFFI::rust_html_input_shadow_tree_step(this, DOM::RustFFI::InputShadowTreeStep::CreateIfNeeded, false); }
 
-    Utf16String placeholder() const;
     bool shows_placeholder() const;
 
     bool checked() const { return has_text_control_flag(DOM::RustFFI::INPUT_CHECKED); }
@@ -110,14 +109,11 @@ public:
 
     bool can_have_text_editing_cursor() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR); }
 
-    GC::Ptr<HTMLDataListElement const> list() const;
-    void suggestions_source_element_did_change();
-
     void did_pick_color(Optional<Color> picked_color, ColorPickerUpdateState state);
     void did_dismiss_color_picker(Optional<Utf16String> value_before_picker);
     void did_pick_date(Optional<Utf16String> picked_value);
     bool has_date_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_DATE_PICKER); }
-    void show_the_picker_if_applicable();
+    void show_the_picker_if_applicable() { DOM::RustFFI::rust_html_input_show_the_picker_if_applicable(this); }
     Optional<double> min() const;
     Optional<double> max() const;
     Optional<double> allowed_value_step() const;
@@ -138,10 +134,6 @@ public:
 
     bool should_apply_middle_ellipsis() const;
 
-    FileFilter parse_accept_attribute() const;
-
-    WebIDL::Long max_length() const;
-
     WebIDL::UnsignedLong size() const;
     Optional<u32> number_input_size_in_characters() const;
 
@@ -157,8 +149,6 @@ public:
     };
     void set_slider_value_from_user(double, CommitChange);
     bool before_stepping_by_user_interaction(Utf16String const& value_as_string);
-
-    WebIDL::ExceptionOr<void> show_picker();
 
     // ^EventTarget
     // https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-input-element
@@ -187,11 +177,9 @@ public:
     };
     void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { set_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES, state == ParserIsAppendingAttributes::Yes); }
 
-    // NB: libweb_rust runs this as step 4 of the type change steps, see Rust/src/html/input_attributes.rs.
-    void input_type_changed(TypeAttributeState new_state);
-
-    GC::Ptr<Element> placeholder_element() { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
-    GC::Ptr<Element const> placeholder_element() const { return m_text_input_parts ? m_text_input_parts->placeholder_element : nullptr; }
+    // NB: libweb_rust runs this as step 4 of the type change steps, see Rust/src/html/input_attributes.rs. Answers
+    //     whether the element needs its shadow tree made again, which libweb_rust does.
+    bool input_type_changed(TypeAttributeState new_state);
 
     virtual bool has_activation_behavior() const override;
 
@@ -214,14 +202,12 @@ public:
 
     // ^FormAssociatedTextControlElement
     virtual HTMLElement& text_control_to_html_element() override { return *this; }
-    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_text_input_parts ? m_text_input_parts->inner_text_element : nullptr; }
+    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return m_text_input_parts ? static_cast<DOM::Element*>(m_text_input_parts->parts.inner_text_element.ptr()) : nullptr; }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
-    bool suffering_from_being_missing() const;
     bool suffering_from_a_pattern_mismatch() const;
 
     virtual bool is_mutable() const override;
-    virtual GC::Ptr<DOM::Text> ensure_text_node() override;
 
     // Whether the element holds the editable text of a text input, inside the input's internal shadow tree.
     static bool is_inner_editor_of_text_input(DOM::Element const&);
@@ -235,6 +221,7 @@ private:
     explicit HTMLInputElement(DOM::RustMadePrefix);
 
     void update_radio_button_group_registration();
+    void show_picker_of_supported_type();
     virtual void computed_properties_changed() override;
     bool installed_style_needs_shadow_tree() const;
 
@@ -254,38 +241,7 @@ private:
     virtual void finalize() override;
     virtual void adopted_from(DOM::Document&) override;
 
-    Optional<double> convert_string_to_number(Utf16View input) const;
-
-    Utf16String button_label() const;
-
-    void create_shadow_tree_if_needed();
-    void update_shadow_tree();
-    void create_button_input_shadow_tree();
-    void create_image_button_alt_text_shadow_tree();
-    void remove_image_button_alt_text_shadow_tree();
-    void update_image_button_alt_text_shadow_tree();
-    Utf16String image_button_alternative_text() const;
-    void create_text_input_shadow_tree();
-    void create_placeholder_element_if_needed();
-    void create_color_input_shadow_tree();
-    void create_file_input_shadow_tree();
-    void create_range_input_shadow_tree();
-
-    void handle_maxlength_attribute();
     WebIDL::ExceptionOr<void> handle_src_attribute(Utf16View value);
-
-    // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
-    Utf16String value_sanitization_algorithm(Utf16View) const;
-
-    enum class ColorSpaceState : u8 {
-        LimitedSRGB,
-        DisplayP3,
-    };
-    ColorSpaceState color_space_state() const;
-    Utf16String update_a_color_well_control_color(Utf16View element_value) const;
-    Utf16String serialize_a_color_well_control_color(CSS::StyleValue const&) const;
-
-    void update_text_input_decorations();
 
     // NB: libweb_rust finds this as the first member of the element, see Rust/src/html/radio_button_group.rs.
     DOM::RustFFI::RadioButtonGroupMembership m_radio_button_group_membership {};
@@ -293,19 +249,13 @@ private:
     // OPTIMIZATION: The parts of the shadow tree of a text input live outside the element, which allocates them the
     //               first time it makes that shadow tree and keeps them until it dies, so that every input is a smaller
     //               cell.
+    //               libweb_rust reads the parts, see Rust/src/html/input_shadow_tree.rs.
     struct TextInputParts {
         AK_ALLOC_WITH_KMALLOC;
 
-        GC::Ptr<DOM::Element> inner_text_element;
-        GC::Ptr<DOM::Element> placeholder_element;
-        GC::Ptr<DOM::Text> placeholder_text_node;
+        DOM::RustFFI::TextInputParts parts {};
     };
-    TextInputParts& ensure_text_input_parts();
     OwnPtr<TextInputParts> m_text_input_parts;
-
-    void update_button_input_shadow_tree();
-
-    void update_text_input_shadow_tree();
 
     // OPTIMIZATION: The state that only inputs of some types need lives outside the element, which allocates it the
     //               first time it needs it and keeps it until it dies, so that every input is a smaller cell.
@@ -318,32 +268,17 @@ private:
 
         GC::Ptr<SharedResourceRequest> resource_request() const { return static_cast<SharedResourceRequest*>(const_cast<void*>(image_provider_core.resource_request)); }
 
-        // The parts of the shadow tree of a range input.
-        GC::Ptr<DOM::Element> slider_runnable_track;
-        GC::Ptr<DOM::Element> slider_progress_element;
-        GC::Ptr<DOM::Element> slider_thumb_container;
-        GC::Ptr<DOM::Element> slider_thumb;
-        GC::Ptr<DOM::Element> slider_ticks_element;
-        Vector<double> slider_tick_positions;
+        // The parts of the shadow tree of a range, color, search, number or file input or an image button, which
+        // libweb_rust reads right after the image, see Rust/src/html/input_shadow_tree.rs.
+        DOM::RustFFI::InputShadowParts shadow_parts {};
 
         // The state of an image button.
-        GC::Ptr<DOM::Text> image_button_alt_text_node;
         Optional<DOM::DocumentLoadEventDelayer> load_event_delayer;
         Utf16String last_src_value;
 
-        // The part of the shadow tree of a color input that shows its color.
-        GC::Ptr<DOM::Element> color_well_element;
-
-        // The parts of the shadow tree of a file input, and its selected files.
-        GC::Ptr<DOM::Element> file_button;
-        GC::Ptr<DOM::Element> file_label;
+        // The selected files of a file input.
         // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
         GC::Ptr<FileAPI::FileList> selected_files;
-
-        // The clear button of a search input, and the stepper buttons of a number input.
-        GC::Ptr<DOM::Element> search_clear_button;
-        GC::Ptr<DOM::Element> up_button_element;
-        GC::Ptr<DOM::Element> down_button_element;
 
         // Whether the picker of an input that supports one is open.
         bool is_open { false };
@@ -351,21 +286,9 @@ private:
     TypeSpecificState& ensure_type_specific_state();
     OwnPtr<TypeSpecificState> m_type_specific_state;
 
-    void update_color_well_element();
-
-    void update_file_input_shadow_tree();
-
-    void update_slider_shadow_tree_elements();
-    void update_slider_ticks();
-
     GC::Ptr<DecodedImageData> image_data() const;
-    bool is_image_pending() const;
-    // https://html.spec.whatwg.org/multipage/rendering.html#images-3
-    bool image_button_renders_as_alt_text() const { return !image_data() && !is_image_pending(); }
 
     Optional<regex::ECMAScriptRegex> compiled_pattern_regular_expression() const;
-
-    Optional<GC::Ref<HTMLDataListElement const>> suggestions_source_element() const;
 };
 
 }

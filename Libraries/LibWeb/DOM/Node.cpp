@@ -3510,27 +3510,19 @@ public:
 
     static u16 constraint_flags(Node* element, u16 wanted)
     {
-        u16 flags = 0;
-        auto add = [&](u16 flag, auto suffering) {
-            if ((wanted & RustFFI::VALIDITY_STOP_AT_FIRST) && flags)
-                return;
-            if ((wanted & flag) && suffering())
-                flags |= flag;
-        };
-        auto& input = as<HTML::HTMLInputElement>(*element);
-        add(RustFFI::VALIDITY_VALUE_MISSING, [&] { return input.suffering_from_being_missing(); });
-        add(RustFFI::VALIDITY_PATTERN_MISMATCH, [&] { return input.suffering_from_a_pattern_mismatch(); });
-        return flags;
+        if ((wanted & RustFFI::VALIDITY_PATTERN_MISMATCH) && as<HTML::HTMLInputElement>(*element).suffering_from_a_pattern_mismatch())
+            return RustFFI::VALIDITY_PATTERN_MISMATCH;
+        return 0;
     }
 
-    static bool input_step(Node* input, RustFFI::InputStep step, bool flag)
+    static bool input_step(Node* input, RustFFI::InputStep step, bool flag, Node* other)
     {
-        return as<HTML::HTMLInputElement>(*input).run_input_step(step, flag);
+        return as<HTML::HTMLInputElement>(*input).run_input_step(step, flag, other);
     }
 
-    static void input_type_changed(Node* input, u8 new_state)
+    static bool input_type_changed(Node* input, u8 new_state)
     {
-        as<HTML::HTMLInputElement>(*input).input_type_changed(static_cast<HTML::HTMLInputElement::TypeAttributeState>(new_state));
+        return as<HTML::HTMLInputElement>(*input).input_type_changed(static_cast<HTML::HTMLInputElement::TypeAttributeState>(new_state));
     }
 
     static void text_area_step(Node* text_area, RustFFI::TextAreaStep step)
@@ -3543,9 +3535,9 @@ public:
         as<HTML::FormAssociatedTextControlElement>(*text_control).run_text_control_step(step, flag, static_cast<HTML::SelectionSource>(source));
     }
 
-    static size_t input_string(Node* input, RustFFI::InputString string, size_t value)
+    static size_t input_string(Node* input, RustFFI::InputString string)
     {
-        return as<HTML::HTMLInputElement>(*input).input_string(string, Utf16String::adopt_raw(value)).into_raw();
+        return as<HTML::HTMLInputElement>(*input).input_string(string).into_raw();
     }
 
     static bool before_stepping_by_user_interaction(Node* input, size_t value)
@@ -3609,6 +3601,11 @@ public:
     static void fire_formdata_event(Node* form, void* form_data)
     {
         HTML::fire_formdata_event(as<HTML::HTMLFormElement>(*form), *static_cast<XHR::FormData*>(form_data));
+    }
+
+    static size_t selected_file_count(Node* input)
+    {
+        return as<HTML::HTMLInputElement>(*input).files()->length();
     }
 
     static void selected_files(Node* input, void* context, void (*on_file)(void*, void*))
@@ -3998,9 +3995,6 @@ public:
             CSS::Invalidation::invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass::Focus, node, other);
             CSS::Invalidation::invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass::FocusVisible, node, other);
             return;
-        case RustFFI::FocusAction::UserInteractedWithWebAuthenticationField:
-            as<HTML::FormAssociatedTextControlElement>(*node).user_interacted_with_web_authentication_field();
-            return;
         }
         VERIFY_NOT_REACHED();
     }
@@ -4298,6 +4292,22 @@ public:
             as<Element>(*other).set_shadow_root(nullptr);
             return false;
         }
+        // NB: An input element asks these too, as it shows its picker, see Rust/src/html/input_activation.rs.
+        switch (step) {
+        case RustFFI::SelectStep::HasTransientActivation: {
+            auto* window = as_if<HTML::Window>(*select->document().relevant_global_event_target());
+            return window && window->has_transient_activation();
+        }
+        case RustFFI::SelectStep::ConsumeUserActivation:
+            HTML::relevant_window(*select).consume_user_activation();
+            return false;
+        case RustFFI::SelectStep::IsSameOriginWithTopLevelOrigin: {
+            auto& settings = HTML::relevant_settings_object(*select);
+            return settings.origin().is_same_origin(settings.top_level_origin.value());
+        }
+        default:
+            break;
+        }
         auto& element = as<HTML::HTMLSelectElement>(*select);
         switch (step) {
         case RustFFI::SelectStep::QueueListBoxUpdate:
@@ -4344,18 +4354,10 @@ public:
         case RustFFI::SelectStep::TypeAheadIsSearching:
             return type_ahead_search().select == element.unique_id() && type_ahead_search().search.is_searching();
         case RustFFI::SelectStep::RemoveShadowRootOfOption:
-            VERIFY_NOT_REACHED();
-        case RustFFI::SelectStep::HasTransientActivation: {
-            auto* window = as_if<HTML::Window>(*element.document().relevant_global_event_target());
-            return window && window->has_transient_activation();
-        }
+        case RustFFI::SelectStep::HasTransientActivation:
         case RustFFI::SelectStep::ConsumeUserActivation:
-            HTML::relevant_window(element).consume_user_activation();
-            return false;
-        case RustFFI::SelectStep::IsSameOriginWithTopLevelOrigin: {
-            auto& settings = HTML::relevant_settings_object(element);
-            return settings.origin().is_same_origin(settings.top_level_origin.value());
-        }
+        case RustFFI::SelectStep::IsSameOriginWithTopLevelOrigin:
+            VERIFY_NOT_REACHED();
         case RustFFI::SelectStep::MeetsFocusableAreaRenderingRequirements:
             return element.meets_focusable_area_rendering_requirements();
         }
@@ -4429,21 +4431,12 @@ public:
         switch (step) {
         case RustFFI::DataListStep::QueueInputNotification:
             element.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(element), [](HTML::HTMLDataListElement& self) {
-                RustFFI::rust_html_data_list_input_notification_ran(&self);
-                self.root().for_each_in_inclusive_subtree_of_type<HTML::HTMLInputElement>([&](HTML::HTMLInputElement& input) {
-                    if (auto list = input.get_attribute(HTML::AttributeNames::list); list.has_value() && self.id() == *list)
-                        input.suggestions_source_element_did_change();
-                    return TraversalDecision::Continue;
-                });
+                RustFFI::rust_html_data_list_input_notification_ran(&self, nullptr);
             }));
             return;
         case RustFFI::DataListStep::QueueInputNotificationInTree:
-            element.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *root }), [](GC::Ref<Node>& root) {
-                root->for_each_in_inclusive_subtree_of_type<HTML::HTMLInputElement>([](HTML::HTMLInputElement& input) {
-                    if (input.has_attribute(HTML::AttributeNames::list))
-                        input.suggestions_source_element_did_change();
-                    return TraversalDecision::Continue;
-                });
+            element.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(element, GC::Ref { *root }), [](HTML::HTMLDataListElement& self, GC::Ref<Node>& root) {
+                RustFFI::rust_html_data_list_input_notification_ran(&self, root.ptr());
             }));
             return;
         }
@@ -4695,6 +4688,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .invalidate_style_after_validity_change = RustDOMHooks::invalidate_style_after_validity_change,
         .is_fully_active = RustDOMHooks::is_fully_active,
         .is_search_cancel_button = RustDOMHooks::is_search_cancel_button,
+        .set_associated_shadow_host_pseudo_element = HTML::set_associated_shadow_host_pseudo_element,
         .constraint_flags = RustDOMHooks::constraint_flags,
         .input_step = RustDOMHooks::input_step,
         .input_type_changed = RustDOMHooks::input_type_changed,
@@ -4706,6 +4700,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .form_step = RustDOMHooks::form_step,
         .form_string = RustDOMHooks::form_string,
         .fire_formdata_event = RustDOMHooks::fire_formdata_event,
+        .selected_file_count = RustDOMHooks::selected_file_count,
         .selected_files = RustDOMHooks::selected_files,
         .face_submission_value = RustDOMHooks::face_submission_value,
         .choose_a_navigable_for_form = RustDOMHooks::choose_a_navigable_for_form,
@@ -4798,7 +4793,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .hosted_focused_navigable_event_handler = Web::EventHandler::hosted_focused_navigable_event_handler,
         .keyboard_activation_target = Web::EventHandler::keyboard_activation_target,
         .fire_a_trusted_synthetic_click_event = Web::EventHandler::fire_a_trusted_synthetic_click_event,
-        .show_the_picker_if_applicable = Web::EventHandler::show_the_picker_if_applicable,
         .scroll_for_key = Web::EventHandler::scroll_for_key,
         .script_may_access_clipboard = Web::EventHandler::script_may_access_clipboard,
         .fire_clipboard_event = Web::EventHandler::fire_clipboard_event,

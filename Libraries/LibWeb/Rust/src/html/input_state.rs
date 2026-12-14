@@ -17,6 +17,7 @@ use crate::dom::clone::Cloning;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
+use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
 use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
@@ -32,6 +33,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
+use crate::html::color_well;
 use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
 use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
@@ -43,6 +45,7 @@ use crate::html::input;
 use crate::html::input::InputException;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
+use crate::html::input_shadow_tree;
 use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
@@ -302,7 +305,7 @@ pub(crate) fn value(main_thread: &mut MainThread<'_>, input: NodeRef) -> ak::Utf
     if facts & INPUT_FACT_VALUE_MODE_FILENAME != 0 {
         // On getting, return the string "C:\fakepath\" followed by the name of the first file in the list of selected
         // files, if any, or the empty string if the list is empty.
-        return hooks::input_string(main_thread, input, InputString::Filename, ak::Utf16String::default());
+        return hooks::input_string(main_thread, input, InputString::Filename);
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#dom-input-value-default
@@ -344,7 +347,7 @@ pub(crate) fn sanitize_value(
     // https://html.spec.whatwg.org/multipage/input.html#color-state-(type=color):value-sanitization-algorithm
     if type_state == INPUT_TYPE_STATE_COLOR {
         // Run update a color well control color for the element.
-        return hooks::input_string(main_thread, input, InputString::UpdateColorWellControlColor, value);
+        return color_well::update_a_color_well_control_color(main_thread, input, value);
     }
 
     let dirty_value = text_control_core(&input).has(TEXT_CONTROL_DIRTY_VALUE);
@@ -382,7 +385,7 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
     // NB: An input makes the text node of its editor only once it has text to show. The node holds the raw text, which
     //     sanitization below may change, so it is made before that text is written.
     if text_node(&input).is_none() && !value.is_empty() {
-        hooks::input_step(main_thread, input, InputStep::EnsureTextNode, false);
+        input_shadow_tree::ensure_text_node(main_thread, input);
     }
     if let Some(text_node) = text_node(&input) {
         set_text_node_data(main_thread, text_node, &value);
@@ -411,7 +414,7 @@ pub(crate) fn set_relevant_value(main_thread: &mut MainThread<'_>, input: NodeRe
         hooks::invalidate_style_after_validity_change(main_thread, input);
     }
 
-    hooks::input_step(main_thread, input, InputStep::UpdateTextInputDecorations, false);
+    input_shadow_tree::update_text_input_decorations(main_thread, input);
 }
 
 /// Sets the value of `input` to `value`, as the setter of its value IDL attribute does.
@@ -442,18 +445,18 @@ pub(crate) fn set_value(
         // 5. If the element's value (after applying the value sanitization algorithm) is different from oldValue, and
         //    the element has a text entry cursor position, move the text entry cursor position to the end of the text
         //    control, unselecting any selected text and resetting the selection direction to "none".
-        // NB: C++ moves the cursor as it shows the new value.
+        // NB: The cursor moves as the new value shows, see html/input_shadow_tree.rs.
         let changed = core.value() != old_value;
         drop(old_value);
         if !changed && date_time_fields::has_fields(input) {
             // NB: Setting the value replaces what the user typed into the date and time fields, even when the value
             //     stays the same, as it does for fields that do not yet make a value.
             date_time_fields::forget_shown_value(input);
-            hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
+            input_shadow_tree::update_shadow_tree(main_thread, input);
             hooks::invalidate_style_after_validity_change(main_thread, input);
             return Ok(());
         }
-        hooks::input_step(main_thread, input, InputStep::ShowValueSetByScript, changed);
+        input_shadow_tree::show_value_set_by_script(main_thread, input, changed);
         return Ok(());
     }
 
@@ -467,6 +470,7 @@ pub(crate) fn set_value(
             ));
         }
         hooks::input_step(main_thread, input, InputStep::ClearSelectedFiles, false);
+        input_shadow_tree::update_file_input_shadow_tree(main_thread, input);
         return Ok(());
     }
 
@@ -602,7 +606,7 @@ fn reset_algorithm_of(main_thread: &mut MainThread<'_>, input: NodeRef, reset_in
     if !without_user_interface {
         // NB: Resetting the value also forgets what the user typed into the date and time fields.
         date_time_fields::forget_shown_value(input);
-        hooks::input_step(main_thread, input, InputStep::ShowResetValue, changed);
+        input_shadow_tree::show_reset_value(main_thread, input, changed);
     } else if changed {
         relevant_value_was_changed(main_thread, input);
     }
@@ -646,7 +650,7 @@ pub(crate) fn clear_algorithm(main_thread: &mut MainThread<'_>, input: NodeRef) 
     let changed = core.value() != old_value;
     // NB: Clearing the value also forgets what the user typed into the date and time fields.
     date_time_fields::forget_shown_value(input);
-    hooks::input_step(main_thread, input, InputStep::ShowResetValue, changed);
+    input_shadow_tree::show_reset_value(main_thread, input, changed);
 }
 
 /// The cloning steps of an input element.
@@ -719,9 +723,19 @@ pub(crate) fn is_mutable(main_thread: &MainThread<'_>, input: NodeRef, facts: u3
         && !(facts & INPUT_FACT_READONLY_APPLIES != 0 && has_attribute(as_element(main_thread, input), "readonly"))
 }
 
+/// https://html.spec.whatwg.org/multipage/input.html#file-upload-state-(type%3Dfile)%3Asuffering-from-being-missing
+/// Whether `input`, in the File Upload state, is suffering from being missing.
+pub(crate) fn file_upload_suffering_from_being_missing(main_thread: &mut MainThread<'_>, input: NodeRef) -> bool {
+    // If the element is required and the list of selected files is empty, then the element is suffering from being
+    // missing.
+    type_state(input) == INPUT_TYPE_STATE_FILE_UPLOAD
+        && has_attribute(as_element(main_thread, input), "required")
+        && hooks::selected_file_count(main_thread, input) == 0
+}
+
 /// What `input` is suffering from among being missing, being too long and being too short, as the VALIDITY_* bits of
-/// html/constraint_validation.rs, but for being missing in the File Upload state, which C++ works out from the selected
-/// files it keeps.
+/// html/constraint_validation.rs, but for being missing in the File Upload state, see
+/// [`file_upload_suffering_from_being_missing`].
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
 pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wanted: u16) -> u16 {
     let type_state = type_state(input);
@@ -816,19 +830,4 @@ pub unsafe extern "C" fn rust_html_input_set_value(input: &NodeCell, value: usiz
     // SAFETY: The caller passes one reference to the string.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     set_value(&mut main_thread, input, value).is_ok()
-}
-
-/// The result of invoking the value sanitization algorithm of `input`, an input element, on the string whose raw
-/// reference `value` passes in, which passes to the caller as a raw reference, for C++.
-///
-/// # Safety
-///
-/// The element must be live, `value` must be a raw reference to a string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_value_sanitization_algorithm(input: &NodeCell, value: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
-    // SAFETY: The caller passes one reference to the string.
-    let value = unsafe { ak::Utf16String::from_raw_owned(value) };
-    sanitize_value(&mut main_thread, input, value).into_raw()
 }
