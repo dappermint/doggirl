@@ -619,8 +619,7 @@ impl Live {
         }
         if transaction.restyles_everything
             || !transaction.environment.is_empty()
-            || !transaction.rule_changes.registrations.is_empty()
-            || !transaction.rule_changes.rules_with_moved_contents.is_empty()
+            || !transaction.rule_changes.is_empty()
         {
             self.scratch.matched_declarations.forget();
         }
@@ -878,8 +877,7 @@ impl Live {
     /// A record computed while its scope had no registry names none, though its style reads one,
     /// so what a record names is compared with what it would name now.
     fn note_counter_style_environment_moved(&mut self, state: &RetainedState) {
-        // MatchedContext keys on `counter_style_environment`, so existing cached entries remain valid
-        // across identity mints for new or updated shadow scopes.
+        self.scratch.matched_declarations.forget();
         self.kept_hidden_records.forget();
         self.restyle_records_where(state, |_, target, record| {
             record.rare().counter_style_environment_identity
