@@ -20,7 +20,6 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/RustFFI.h>
@@ -257,18 +256,13 @@ WebIDL::ExceptionOr<unsigned> StyleSheetState::insert_rule(Utf16View rule, unsig
     if (!parsed_rule.has_value())
         return WebIDL::SyntaxError::create("Unable to parse CSS rule."_utf16);
     auto result = TRY(CSSRuleList::insert_a_css_rule(m_native_sheet.rules(), *parsed_rule, index, CSSRuleList::Nested::No));
-    rule_inserted(*parsed_rule);
+    StyleEngineFFI::rust_sheet_rule_inserted(m_native_sheet.handle(), parsed_rule->handle());
     return result;
 }
 
 Optional<RustRule> StyleSheetState::parse_rule(Utf16View rule) const
 {
     return parse_css_rule(make_parsing_params(), rule);
-}
-
-void StyleSheetState::rule_inserted(RustRule const& rule)
-{
-    StyleEngineFFI::rust_sheet_rule_inserted(m_native_sheet.handle(), rule.handle());
 }
 
 void StyleSheetState::remove_rule(u32 index)
@@ -359,26 +353,15 @@ void StyleSheetState::synchronize_fonts_after_disabled_change(GC::Ptr<DOM::Docum
     forget_font_feature_values();
 }
 
-void StyleSheetState::for_each_owning_style_scope(Function<void(StyleScope&)> const& callback) const
+void StyleSheetState::for_each_owning_style_scope(Function<void(StyleScope const&)> const& callback) const
 {
     for (auto& document_or_shadow_root : owning_documents_or_shadow_roots()) {
-        auto& style_scope = document_or_shadow_root->is_shadow_root()
+        auto style_scope = document_or_shadow_root->is_shadow_root()
             ? as<DOM::ShadowRoot>(*document_or_shadow_root).style_scope()
             : document_or_shadow_root->document().style_scope();
 
         callback(style_scope);
     }
-}
-
-StyleEngineFFI::StyleRuleCache const* StyleSheetState::rule_cache()
-{
-    auto& cache = m_native_sheet.engine().rule_cache;
-    if (!cache) {
-        cache = StyleEngineFFI::style_engine_rule_cache_create();
-        // NB: Only a constructed sheet and a user-agent sheet are asked for this.
-        StyleRuleCache::add_rules_from_sheet(*cache, *this, constructed() ? CascadeOrigin::Author : CascadeOrigin::UserAgent);
-    }
-    return cache;
 }
 
 void StyleSheetState::invalidate_owners()
@@ -452,16 +435,6 @@ Optional<::URL::URL> StyleSheetState::style_resource_base_url() const
     if (auto document = owning_document())
         return HTML::relevant_settings_object(*document).api_base_url();
     return {};
-}
-
-// A sheet whose media stopped matching contributes nothing, so its declarations have to be taken
-// back wherever they were winning, and given back when it matches again. Publishing the activation
-// is separate from noticing the transition, because the two routes into a media change notice it in
-// different places: an ordinary re-evaluation compares against the baseline it holds, while
-// `invalidate_owners` resets that baseline first and compares for itself.
-void StyleSheetState::record_conditions_for_owners()
-{
-    record_stylesheet_conditions_for_owners(*this);
 }
 
 bool StyleSheetState::evaluate_media_queries(DOM::Document const& document)
@@ -709,24 +682,9 @@ void StyleSheetState::set_constructor_document(GC::Ptr<DOM::Document const> docu
     m_native_sheet.engine().constructor_document = const_cast<DOM::Document*>(document.ptr());
 }
 
-u64 StyleSheetState::style_engine_occurrence_id() const
-{
-    return m_native_sheet.engine().occurrence_id;
-}
-
-void StyleSheetState::set_style_engine_occurrence_id(u64 identity)
-{
-    m_native_sheet.engine().occurrence_id = identity;
-}
-
 SheetID StyleSheetState::style_engine_sheet_id() const
 {
     return m_native_sheet.engine().engine_sheet_id;
-}
-
-void StyleSheetState::set_style_engine_sheet_id(SheetID sheet_id)
-{
-    m_native_sheet.engine().engine_sheet_id = sheet_id.value();
 }
 
 bool StyleSheetState::shares_compiled_style_sheet() const

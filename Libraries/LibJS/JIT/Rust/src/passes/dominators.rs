@@ -96,6 +96,14 @@ impl<'w> Dominators<'w> {
             self.reachable[entry.index()] = true;
         }
         for (index, block) in graph.blocks.iter().enumerate() {
+            // The common case is a single edge from an earlier, reachable block.
+            if let [predecessor] = block.predecessors.as_slice() {
+                if self.reachable[predecessor.index()] {
+                    self.reachable[index] = true;
+                    self.idom[index] = Some(*predecessor);
+                }
+                continue;
+            }
             let mut predecessors = block.predecessors.iter().filter(|block| self.reachable[block.index()]);
             let Some(first) = predecessors.next() else {
                 continue;

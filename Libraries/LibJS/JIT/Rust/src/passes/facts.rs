@@ -493,6 +493,13 @@ impl Kinds {
 pub(super) enum Location {
     /// The named property at `offset` of `object`.
     Named { object: NodeId, offset: u32 },
+    /// Two accesses to the same getter may use different snapshot lists. Use the checked function as the
+    /// key, since different getters can interpret the same bytes differently (e.g. two flags in a byte).
+    DirectGetter {
+        object: NodeId,
+        getter: CellId,
+        immutable: bool,
+    },
     /// Binding `index` of the global declarative environment `environment`.
     GlobalBinding { environment: CellId, index: u32 },
     /// Binding `index` of the declarative environment at `environment`, a
@@ -517,6 +524,17 @@ impl Location {
     fn sort_key(self) -> (u64, u64) {
         match self {
             Location::Named { object, offset } => (u64::from(object.0), u64::from(offset)),
+            Location::DirectGetter {
+                object,
+                getter,
+                immutable,
+            } => {
+                // SAFETY: Used only as an internal ordering key during pass execution; never emitted into code or tables.
+                (
+                    ((64u64 + u64::from(immutable)) << 32) | u64::from(object.0),
+                    unsafe { getter.address() },
+                )
+            }
             Location::GlobalBinding { environment, index } => {
                 // SAFETY: Used only as an internal ordering key during pass execution; never emitted into code or tables.
                 ((1u64 << 32) | u64::from(index), unsafe { environment.address() })
@@ -578,6 +596,8 @@ impl Location {
     fn locations(self) -> Locations {
         match self {
             Location::Named { .. } => Locations::NAMED_SLOTS,
+            Location::DirectGetter { immutable: true, .. } => Locations::NONE,
+            Location::DirectGetter { .. } => Locations::HOST_FIELDS,
             Location::GlobalBinding { .. } => Locations::GLOBAL_BINDINGS,
             Location::Binding { .. } => Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS),
             Location::ElementCount { .. } | Location::TypedArrayDataOffset { .. } => Locations::ELEMENT_COUNTS,
@@ -591,9 +611,12 @@ impl Location {
             Location::Named { object, .. }
             | Location::ElementCount { object, .. }
             | Location::TypedArrayDataOffset { object } => Some(object),
-            // NB: Typed arrays may share their buffers, so every write of
-            //     elements may change the elements of any storage.
-            Location::GlobalBinding { .. } | Location::Binding { .. } | Location::Element { .. } => None,
+            // NB: Typed arrays may share their buffers. Likewise a call may change a host field through
+            //     another object, e.g. removing a node changes its siblings.
+            Location::GlobalBinding { .. }
+            | Location::Binding { .. }
+            | Location::Element { .. }
+            | Location::DirectGetter { .. } => None,
         }
     }
 }

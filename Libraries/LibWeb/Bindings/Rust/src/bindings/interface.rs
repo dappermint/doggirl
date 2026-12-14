@@ -22,12 +22,16 @@ use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
 use libjs_rust::api::{
-    Attribute, CellHeader, DeferGc, DirectGetterConfiguration, DirectGetterFunction, DirectGetterValueKind,
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc,
-    HostObject, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, Object, PrimitiveString, PropertyAttributes, PropertyKey,
-    RawNativeFunction, RawNativeFunctionPointer, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm,
-    get_function_realm, host_class_of, host_data_of, is_host_instance_of,
+    Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
+    EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
+    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, NativeAccessorFunctions, Object,
+    PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
+    ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets, get_function_realm, host_class_of,
+    host_data_of, is_host_instance_of,
 };
+
+use libweb_rust::dom::direct_getters::{self, Field, node_class_id_range};
+use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::CallContext;
 use crate::bindings::conversions::implements_cpp_interface;
@@ -935,77 +939,105 @@ pub(crate) fn define_attribute(
     );
 }
 
-/// Defines a regular attribute that is read only and [DirectGetter] on the interface prototype object of a node
-/// interface: the engine follows the compressed pointer to a node at `node_member_offset` in the node that the wrapper
-/// wraps, and returns that node's wrapper in the main world, calling the getter only where either is missing, as
-/// LibWeb's C++ bindings define such an attribute.
+const WRAPPERS: WrapperOffsets = WrapperOffsets {
+    main_world_wrapper: direct_getters::MAIN_WORLD_WRAPPER_OFFSET as u32,
+    weak_impl_value: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET as u32,
+};
+
+/// LiveNodeList and HTMLCollection have the same cache. Only StaticNodeList has the flag
+/// for a fixed array. Subclasses can override indexed lookup, so only register the exact classes.
+#[cfg(web_idl_bindings)]
+pub(crate) fn install_direct_indexed_getter(vm: &Vm) {
+    use super::generated::wrapper_classes::{HTML_COLLECTION_WRAPPER_HOST_CLASS, NODE_LIST_WRAPPER_HOST_CLASS};
+    use libjs_rust::api::{DirectIndexedGetter, FixedIndexedStorage};
+    use libweb_rust::dom::collection::{self, CollectionCore};
+    use std::sync::LazyLock;
+
+    static CLASSES: LazyLock<[u64; 2]> = LazyLock::new(|| {
+        [
+            core::ptr::from_ref(&NODE_LIST_WRAPPER_HOST_CLASS) as u64,
+            core::ptr::from_ref(&HTML_COLLECTION_WRAPPER_HOST_CLASS) as u64,
+        ]
+    });
+    static GETTER: LazyLock<DirectIndexedGetter> = LazyLock::new(|| DirectIndexedGetter {
+        classes: &*CLASSES,
+        wrapper_implementation: JS_HOST_OBJECT_WRAPPABLE_OFFSET as u32,
+        wrappers: WRAPPERS,
+        generation: CollectionCore::STAMP_OFFSET as u32,
+        current_generation: libweb_rust::dom::tree_version::last_stamp_address() as u64,
+        extra_state: CollectionCore::CPP_STATE_OFFSET as u32,
+        length: direct_getters::Fields::NODE_LIST_LENGTH.offset,
+        items: CollectionCore::ITEMS_OFFSET as u32,
+        cached_item: CollectionCore::CURSOR_OFFSET as u32,
+        cached_index: CollectionCore::CURSOR_INDEX_OFFSET as u32,
+        fixed: Some(FixedIndexedStorage {
+            flags: direct_getters::WRAPPABLE_FLAGS_OFFSET as u32,
+            mask: collection::WRAPPABLE_IS_STATIC_NODE_LIST,
+            // StaticNodeList::length returns the low 32 bits of the vector size.
+            length: collection::STATIC_NODE_LIST_LENGTH_OFFSET as u32 + if cfg!(target_endian = "big") { 4 } else { 0 },
+            items: collection::STATIC_NODE_LIST_ITEMS_OFFSET as u32,
+        }),
+    });
+    vm.host_classes().borrow_mut().set_direct_indexed_getter(&GETTER);
+}
+
+pub(crate) fn node_direct_getter(class: NodeClassId, field: Field) -> DirectGetter {
+    DirectGetter {
+        wrapper_implementation: JS_HOST_OBJECT_WRAPPABLE_OFFSET as u32,
+        class: DirectGetterClass {
+            ids: node_class_id_range(class),
+            ..Default::default()
+        },
+        field,
+        wrappers: WRAPPERS,
+    }
+}
+
+/// All derived classes keep the C++ base in the same place in the wrappable.
+pub(crate) fn wrappable_direct_getter(class: &'static JSHostClass, field: Field) -> DirectGetter {
+    DirectGetter {
+        wrapper_implementation: JS_HOST_OBJECT_WRAPPABLE_OFFSET as u32,
+        class: DirectGetterClass {
+            host: core::ptr::from_ref(class) as u64,
+            subclasses: true,
+            ..Default::default()
+        },
+        field,
+        wrappers: WRAPPERS,
+    }
+}
+
+/// A derived Rust interface can put its parent anywhere, so host data needs an exact class match.
+pub(crate) fn rust_direct_getter<T: Interface>(mut field: Field) -> DirectGetter {
+    assert!(!field.kind.is_wrapper());
+    let offset = Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL + field.offset as usize;
+    field.offset = u32::try_from(offset).expect("a field offset fits in u32");
+    DirectGetter {
+        wrapper_implementation: JS_HOST_OBJECT_HOST_DATA_OFFSET as u32,
+        class: DirectGetterClass {
+            host: core::ptr::from_ref(T::wrapper_class()) as u64,
+            ..Default::default()
+        },
+        field,
+        wrappers: WrapperOffsets::default(),
+    }
+}
+
+/// Defines a [DirectGetter] attribute on the prototype, retaining its ordinary setter if it has one.
 pub(crate) fn define_direct_getter_attribute(
     vm: &Vm,
     realm: Gc<Realm>,
     prototype: Gc<Object>,
     name: &'static str,
-    getter: RawNativeFunctionPointer,
-    node_member_offset: usize,
+    getter: fn() -> (RawNativeFunctionPointer, &'static DirectGetter),
+    setter: RawNativeFunctionPointer,
 ) {
-    let property_key = vm.static_property_key(name);
-    let getter = DirectGetterFunction::create(
+    prototype.define_native_accessor_with_functions(
         vm,
         realm,
-        getter,
-        0,
-        &property_key,
-        DirectGetterConfiguration {
-            wrapper_implementation_offset: JS_HOST_OBJECT_WRAPPABLE_OFFSET,
-            implementation_value_offset: node_member_offset,
-            main_world_wrapper_offset: libweb_rust::dom::bindings::MAIN_WORLD_WRAPPER_OFFSET,
-            weak_impl_value_offset: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET,
-            implementation_value_kind: DirectGetterValueKind::CompressedPointer,
-        },
-        Some("get"),
-    );
-    prototype.define_direct_accessor(
-        vm,
-        &property_key,
-        Some(getter.upcast()),
-        None,
+        &vm.static_property_key(name),
+        NativeAccessorFunctions::Direct { getter, setter },
         PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
-    );
-}
-
-/// Defines a regular attribute that is read only and [DirectGetter] on the interface prototype object of an interface
-/// implemented in C++ whose getter steps are C++: the engine reads the pointer to a cell at `field_offset` in the
-/// object that the wrapper wraps, and returns that cell's wrapper in the main world, calling the getter only where either
-/// is missing.
-pub(crate) fn define_direct_getter_attribute_of_cpp_field(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    prototype: Gc<Object>,
-    name: &'static str,
-    getter: RawNativeFunctionPointer,
-    field_offset: usize,
-) {
-    let property_key = vm.static_property_key(name);
-    let getter = DirectGetterFunction::create(
-        vm,
-        realm,
-        getter,
-        0,
-        &property_key,
-        DirectGetterConfiguration {
-            wrapper_implementation_offset: JS_HOST_OBJECT_WRAPPABLE_OFFSET,
-            implementation_value_offset: field_offset,
-            main_world_wrapper_offset: libweb_rust::dom::bindings::MAIN_WORLD_WRAPPER_OFFSET,
-            weak_impl_value_offset: libgc_api::layout::WEAK_IMPL_POINTER_OFFSET,
-            implementation_value_kind: DirectGetterValueKind::Pointer,
-        },
-        Some("get"),
-    );
-    prototype.define_direct_accessor(
-        vm,
-        &property_key,
-        Some(getter.upcast()),
-        None,
-        PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
 }
 
@@ -1028,6 +1060,25 @@ pub(crate) fn define_cached_attribute(
         None,
         PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
         true,
+    );
+}
+
+/// A zero-argument operation that reads a field like a direct getter.
+pub(crate) fn define_direct_getter_operation(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    name: &'static str,
+    behaviour: RawNativeFunctionPointer,
+    descriptor: &'static DirectGetter,
+) {
+    let key = vm.static_property_key(name);
+    let function = DirectGetterFunction::create(vm, realm, behaviour, 0, &key, descriptor, None);
+    prototype.define_direct_property(
+        vm,
+        &key,
+        Value::from_object(function),
+        PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
     );
 }
 

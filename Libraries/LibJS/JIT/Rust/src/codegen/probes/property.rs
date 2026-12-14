@@ -24,6 +24,8 @@ use crate::asm::Scale;
 use crate::ir::NodeId;
 use crate::ir::value;
 use crate::regalloc::Location;
+use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::PropertyCacheKind;
 
 /// A probe of all entries of a property lookup cache by the runtime.
@@ -70,9 +72,8 @@ pub(in crate::codegen) enum VmCacheProbe {
         cache: u32,
         name: u64,
         output: Gpr,
-        done: Label,
+        loaded: Label,
         miss: Label,
-        fail: Label,
     },
     Put {
         base: Gpr,
@@ -320,17 +321,17 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.bind(cacheable);
     }
 
-    /// A `ProbePropertyCache` node: the data property, or `undefined` for a
-    /// missing property, that the entry of the cache for the shape of the
-    /// object (or for strings, numbers and booleans, of their prototype)
-    /// has, like the interpreter's `GetById` handler finds it. The runtime
-    /// probes the entries out of line where the inline probe finds none.
+    /// A `ProbePropertyCache` node looks up the shape of the object (or the
+    /// prototype of a string, number or boolean) and returns a data property,
+    /// a direct getter result or `undefined` for an absent property. The
+    /// runtime probes the entries out of line if the inline probe misses.
     pub(in crate::codegen) fn emit_probe_property_cache(
         &mut self,
         node: NodeId,
         executable: u32,
         cache_index: u32,
         property: u32,
+        direct_getters: &[(CellId, &DirectGetter)],
     ) -> Result<(), CompileFailure> {
         let output = self.output(node);
         let scratch = self.pinned.scratch;
@@ -426,11 +427,32 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move64(object, scratch);
         self.masm.bind(own);
 
-        // NB: Accessors take the slow path, which calls them.
         let property = self.cached_property_address(&registers, object);
-        self.masm.load64(entry, &property);
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
-        self.masm.move64(output, entry);
+        self.masm.load64(output, &property);
+
+        // The VM probe rejoins here after teaching the site cache about the slot.
+        // Its holder may be a prototype, so check the getter on the original receiver.
+        let loaded = self.masm.new_label();
+        self.masm.bind(loaded);
+        if direct_getters.is_empty() {
+            self.branch_on_tag(Condition::Equal, output, value::ACCESSOR_TAG, fail);
+        } else {
+            self.branch_on_tag(Condition::NotEqual, output, value::ACCESSOR_TAG, done);
+            self.emit_unbox_cell(entry, output);
+            self.unbox_object_or_branch(object, base, fail);
+            let getter = Address::new(entry, self.runtime.offsets.accessor_getter as i32);
+            for (index, &(function, descriptor)) in direct_getters.iter().enumerate() {
+                let last = index + 1 == direct_getters.len();
+                let next = if last { fail } else { self.masm.new_label() };
+                self.masm
+                    .branch32_memory_cell(Condition::NotEqual, &getter, function.compressed(), next);
+                self.emit_boxed_getter(object, descriptor, shape, output, fail);
+                if !last {
+                    self.masm.jump(done);
+                    self.masm.bind(next);
+                }
+            }
+        }
         if let (Some(name), Some(vm_cache)) = (vm_cache_name, vm_cache) {
             self.deferred_vm_cache_probes.push(DeferredVmCacheProbe {
                 node,
@@ -440,9 +462,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     cache: cache_index,
                     name,
                     output,
-                    done,
+                    loaded,
                     miss: probe,
-                    fail,
                 },
             });
         }
@@ -470,12 +491,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// Looks up the property whose name has the identity `name` on the
     /// object in the object register in the VM's keyed property lookup
-    /// cache, like the runtime's keyed get does: puts the data property it
-    /// has (own, or of an unchanged prototype chain), or `undefined` where
-    /// the entry says the object and its prototype chain have no such
-    /// property, in `output` and jumps to `done`. Jumps to `fail` for
-    /// accessors, and to `miss` where the cache has no such entry. Clobbers
-    /// the cache registers and the scratch register.
+    /// cache. On a hit, puts the slot (which may hold an accessor) or
+    /// `undefined` for an absent property in `output` and jumps to `done`.
+    /// Otherwise jumps to `miss`. Clobbers the cache registers and scratch.
     fn emit_vm_named_cache_get(
         &mut self,
         registers: &CacheRegisters,
@@ -483,7 +501,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         output: Gpr,
         done: Label,
         miss: Label,
-        fail: Label,
     ) {
         let CacheRegisters { object, shape, entry } = *registers;
         let scratch = self.pinned.scratch;
@@ -555,7 +572,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(object, &Address::new(entry, layout.keyed_lookup_cache_prototype as i32));
 
-        // NB: Accessors take the slow path, which calls them.
         self.masm.bind(own);
         self.masm.load32(
             scratch,
@@ -566,9 +582,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             &Address::new(object, self.runtime.offsets.object_named_properties as i32),
         );
         self.masm
-            .load64(entry, &Address::indexed(shape, scratch, Scale::Eight, 0));
-        self.branch_on_tag(Condition::Equal, entry, value::ACCESSOR_TAG, fail);
-        self.masm.move64(output, entry);
+            .load64(output, &Address::indexed(shape, scratch, Scale::Eight, 0));
         self.masm.jump(done);
     }
 
@@ -801,15 +815,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     cache,
                     name,
                     output,
-                    done,
+                    loaded,
                     miss,
-                    fail,
                 } => {
                     let lesson = (self.runtime.remember_vm_cache_get != 0).then(|| self.masm.new_label());
-                    self.emit_vm_named_cache_get(&registers, name, output, lesson.unwrap_or(done), miss, fail);
+                    self.emit_vm_named_cache_get(&registers, name, output, lesson.unwrap_or(loaded), miss);
                     if let Some(lesson) = lesson {
                         self.masm.bind(lesson);
-                        self.emit_vm_cache_lesson(deferred.node, &registers, executable, cache, name, done)?;
+                        self.emit_vm_cache_lesson(deferred.node, &registers, executable, cache, name, loaded)?;
                     }
                 }
                 VmCacheProbe::Put {
@@ -828,13 +841,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         Ok(())
     }
 
-    /// After a megamorphic named get found its property in the VM's keyed
-    /// property lookup cache, having missed the tables of its cache, which
-    /// is property lookup cache `cache_index` of `executable`: copies that
-    /// entry into the tables (see `remember_vm_cache_get()` of the runtime)
-    /// while they take such lessons, so that the get finds the property
-    /// inline the next time, and continues at `done` with the value of the
-    /// property still in the node's output register, which the call saves.
+    /// Copies a hit in the VM's keyed lookup cache into the megamorphic
+    /// site's tables while they still take lessons. The call preserves the
+    /// slot in the output register so `done` can check for an accessor.
     /// Clobbers the cache registers and the scratch register.
     fn emit_vm_cache_lesson(
         &mut self,

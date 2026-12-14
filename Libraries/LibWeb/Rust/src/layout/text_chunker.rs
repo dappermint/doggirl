@@ -10,8 +10,7 @@ use std::borrow::Cow;
 
 use ak::character_types::is_ascii_space;
 use ak::unicode_utils::{
-    code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
-    previous_code_point_at,
+    code_point_at, code_unit_length_for_code_point, is_utf16_low_surrogate, previous_code_point_at,
 };
 
 use libgfx_rust::font::{EmojiPresentation, FontHandle, FrozenFontList, emoji_presentation_for_code_point};
@@ -808,7 +807,7 @@ struct LineSegmenter<'text> {
     mode: LineBreakMode,
     text_is_broken_with_ascii_rules: std::cell::OnceCell<bool>,
     handle: std::cell::OnceCell<IcuSegmenterHandle>,
-    /// Where the last search for a boundary started, and the boundary it found, so that no boundary lies before it.
+    /// An interval of offsets whose first boundary is the end of the interval.
     last_search: std::cell::Cell<Option<(usize, usize)>>,
 }
 
@@ -858,31 +857,31 @@ impl<'text> LineSegmenter<'text> {
             debug_assert_eq!(is_boundary, self.handle().next_boundary(index, true) == Some(index));
             return is_boundary;
         }
-        self.next_boundary(index, true) == Some(index)
-    }
-
-    fn next_boundary(&self, index: usize, inclusive: bool) -> Option<usize> {
-        // NB: The segmenter moves a search that starts inside a surrogate pair to the start of the pair, which can
-        //     find a boundary before where the search started.
-        let starts_inside_surrogate_pair = index > 0
-            && index < self.text.len()
-            && is_utf16_low_surrogate(self.text[index])
-            && is_utf16_high_surrogate(self.text[index - 1]);
-        if starts_inside_surrogate_pair {
-            return self.handle().next_boundary(index, inclusive);
-        }
-        // OPTIMIZATION: The chunker asks about every position from the start of the text to its end. A search finds
-        //               the first boundary at or after where it starts, so the boundary the last search found answers
-        //               every search that starts between the two.
-        let search_start = if inclusive { index } else { index + 1 };
-        if let Some((last_search_start, boundary)) = self.last_search.get()
-            && (last_search_start..=boundary).contains(&search_start)
+        // The chunker visits the text in order. Walk the breaks in order too, even
+        // when an ASCII fast path answers some of the queries in between. Asking ICU
+        // to seek to each new offset can make it rescan the start of the paragraph.
+        if let Some((start, mut boundary)) = self.last_search.get()
+            && index >= start
         {
-            return Some(boundary);
+            while boundary < index {
+                let Some(next) = self.handle().next_boundary(boundary, false) else {
+                    return false;
+                };
+                self.last_search.set(Some((boundary + 1, next)));
+                boundary = next;
+            }
+            return boundary == index;
         }
-        let boundary = self.handle().next_boundary(index, inclusive)?;
-        self.last_search.set(Some((search_start, boundary)));
-        Some(boundary)
+
+        // A search that starts inside a surrogate pair can find a boundary before
+        // the requested offset. Such a result doesn't give us an interval to reuse.
+        let boundary = self.handle().next_boundary(index, true);
+        if let Some(end) = boundary
+            && end >= index
+        {
+            self.last_search.set(Some((index, end)));
+        }
+        boundary == Some(index)
     }
 }
 
@@ -895,6 +894,22 @@ pub(crate) fn code_point_is_upright_in_mixed_orientation(code_point: u32) -> boo
     // LibUnicode's VerticalOrientation, in declaration order: Rotated comes first.
     const ROTATED: u8 = 0;
     unicode_layout_vertical_orientation(code_point) != ROTATED
+}
+
+const ASCII_ALPHANUMERIC: u128 = {
+    const LETTERS: u128 = (1 << 26) - 1;
+    const DIGITS: u128 = (1 << 10) - 1;
+    (LETTERS << b'a') | (LETTERS << b'A') | (DIGITS << b'0')
+};
+
+/// Between two ASCII letters or digits in the first font there's no font change, grapheme continuation
+/// or soft wrap opportunity (see ascii_line_break_at()). Visit the last character normally, since what
+/// follows it can select another font or extend its grapheme.
+fn ascii_word_prefix_to_skip(text: &[u16], word_characters: u128) -> usize {
+    text.iter()
+        .take_while(|&&unit| unit < 128 && word_characters & (1 << unit) != 0)
+        .count()
+        .saturating_sub(1)
 }
 
 fn is_interword_space(code_point: u32) -> bool {
@@ -1402,6 +1417,8 @@ struct TextChunker<'text> {
     fonts: Vec<FontHandle>,
     first_font_and_ascii_code_points_it_resolves: Option<(&'text FontHandle, u128)>,
     font_for_every_space: Option<&'text FontHandle>,
+    /// ASCII letters and digits that can stay in a single chunk in the first font.
+    word_characters: u128,
 }
 
 impl<'text> TextChunker<'text> {
@@ -1419,6 +1436,15 @@ impl<'text> TextChunker<'text> {
             (code_points & space != 0 && every_code_point_but_spaces_and_line_feeds_resolves_to_first_font)
                 .then_some(font)
         });
+        let word_characters = if inputs.bidi_levels.is_some()
+            || inputs.splits_at_orientation_changes
+            || (inputs.should_wrap_lines
+                && (inputs.line_break == line_break::ANYWHERE || inputs.word_break == word_break::BREAK_ALL))
+        {
+            0
+        } else {
+            first_font_and_ascii_code_points_it_resolves.map_or(0, |(_, covered)| covered & ASCII_ALPHANUMERIC)
+        };
         Self {
             text: inputs.text,
             frozen_font_list: inputs.frozen_font_list,
@@ -1448,6 +1474,7 @@ impl<'text> TextChunker<'text> {
             fonts: Vec::new(),
             first_font_and_ascii_code_points_it_resolves,
             font_for_every_space,
+            word_characters,
         }
     }
 
@@ -1697,6 +1724,7 @@ impl<'text> TextChunker<'text> {
                 grapheme_end_at_start: self.grapheme_end,
             };
 
+            self.current_index += ascii_word_prefix_to_skip(&self.text[self.current_index..], self.word_characters);
             while self.current_index < self.text.len() {
                 let code_point = self.current_code_point();
 
@@ -1948,7 +1976,10 @@ fn tab_chunk_end(text: &[u16], start: usize, break_after_each_tab: bool) -> usiz
 #[cfg(test)]
 mod tests {
     use super::cjk_script_class::{CJK, NEUTRAL, OTHER};
-    use super::{local_latin_line_break_at, resolve_cjk_script_runs, tab_chunk_end};
+    use super::{
+        ASCII_ALPHANUMERIC, ascii_word_prefix_to_skip, local_latin_line_break_at, resolve_cjk_script_runs,
+        tab_chunk_end,
+    };
 
     fn classes(classes: &[u8]) -> Vec<(u8, i32)> {
         classes.iter().map(|class| (*class, 0)).collect()
@@ -1991,6 +2022,18 @@ mod tests {
         );
         // A closing bracket with no opening bracket before it takes the script before it.
         assert_eq!(resolve_cjk_script_runs(&[(OTHER, 0), (NEUTRAL, close)]), [false, false]);
+    }
+
+    #[test]
+    fn ascii_words_leave_the_last_character_to_the_chunker() {
+        let skip = |text: &str, mask| ascii_word_prefix_to_skip(&text.encode_utf16().collect::<Vec<_>>(), mask);
+        assert_eq!(skip("Ab12 def", ASCII_ALPHANUMERIC), 3);
+        assert_eq!(skip("abc-def", ASCII_ALPHANUMERIC), 2);
+        assert_eq!(skip("abc\u{0301}d", ASCII_ALPHANUMERIC), 2);
+        assert_eq!(skip("ab1\u{fe0f}\u{20e3}", ASCII_ALPHANUMERIC), 2);
+        assert_eq!(skip("abcde", ASCII_ALPHANUMERIC & !(1 << b'c')), 1);
+        assert_eq!(skip("abcde", 0), 0);
+        assert_eq!(skip("école", ASCII_ALPHANUMERIC), 0);
     }
 
     #[test]

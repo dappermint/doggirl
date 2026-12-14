@@ -210,6 +210,8 @@ fn runtime_layout() -> RuntimeLayout {
         object_flag_is_typed_array: object_flag::IS_TYPED_ARRAY,
         object_flag_is_htmldda: object_flag::IS_HTMLDDA,
         object_flag_is_platform_object: object_flag::IS_PLATFORM_OBJECT,
+        host_object_host_class: offset(offset_of!(crate::layout::host_object::HostObject, host_class)),
+        host_class_parent: offset(offset_of!(crate::layout::host_class::JSHostClass, parent)),
         object_flag_is_global_object: object_flag::IS_GLOBAL_OBJECT,
         object_flag_requires_slow_add_own_property: object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY,
         // NB: Named properties beyond the inline storage live in storage with its capacity in front, like indexed
@@ -535,6 +537,7 @@ pub(crate) fn build_cached_runtime_info(vm: &Vm) -> RuntimeInfo {
     let mut info = RuntimeInfo {
         no_htmldda_objects: true,
         slow_paths: addresses.slow_paths,
+        direct_indexed_getter: vm.host_classes().borrow().direct_indexed_getter(),
         jit_call: jit_function_address!(super::calls::libjs_jit_call),
         call_forwarding_arguments: jit_function_address!(super::calls::libjs_jit_call_forwarding_arguments),
         finish_direct_call: jit_function_address!(super::calls::libjs_jit_finish_direct_call),

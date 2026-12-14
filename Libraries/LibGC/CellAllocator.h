@@ -183,12 +183,12 @@ public:
     size_t block_count() const;
     // How many bytes the blocks take, which a large cell counts all of its blocks for.
     size_t block_bytes() const;
+    bool has_blocks_pending_sweep() const;
     bool is_large() const { return m_descriptor.is_large(); }
     bool is_conditional_destructor() const { return m_descriptor.is_conditional_destructor(); }
     bool is_conditional_finalize() const { return m_descriptor.is_conditional_finalize(); }
     bool is_local_block(HeapBlock const&) const;
     bool has_local_block() const;
-    bool has_blocks_pending_sweep() const;
 
     IntrusiveListNode<CellAllocator> m_list_node;
     using List = IntrusiveList<&CellAllocator::m_list_node>;

@@ -258,7 +258,7 @@ fn run_passes(
             observe(graph, "exit unboxing");
 
             fits(graph)?;
-            let dce1_changed_cfg = work.scope(|work| dce::run_checked(graph, work));
+            let dce1_changed_cfg = work.scope(|work| dce::run(graph, work));
             if dce1_changed_cfg {
                 dominators.invalidate();
             }
@@ -274,7 +274,7 @@ fn run_passes(
 
             fits(graph)?;
             if ea_changed || dce1_changed_cfg {
-                let dce2_changed_cfg = work.scope(|work| dce::run_checked(graph, work));
+                let dce2_changed_cfg = work.scope(|work| dce::run(graph, work));
                 if dce2_changed_cfg {
                     dominators.invalidate();
                 }
@@ -323,7 +323,10 @@ fn run_passes(
 
     // NB: Checks that merged took their frame states along, which may have been the last uses of what those refer to.
     if run_final_dce {
-        run_pass(Run::Once(dce::run), graph, work, steps)?;
+        fits(graph)?;
+        work.scope(|work| {
+            dce::run(graph, work);
+        });
     }
     check(graph, layout, verify, work, "refinement removal");
     observe(graph, "refinement removal");

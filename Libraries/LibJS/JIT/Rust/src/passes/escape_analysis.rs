@@ -45,7 +45,6 @@
 //! of the callee, so closures that would be one escape at those too.
 
 use super::edit;
-use super::edit::Constants;
 use super::edit::Replacements;
 use crate::code::ExitKind;
 use crate::code::Repr;
@@ -483,7 +482,7 @@ fn shapes_before_uses<'w>(
 /// The value of each property of each replaced object at one point.
 type Properties<'w> = ZoneMap<'w, (NodeId, u32), NodeId>;
 
-/// Returns whether the graph was modified.
+/// Whether we replaced any objects or resolved any legacy arguments guards.
 pub fn run_checked(graph: &mut Graph, work: &Zone, step: &mut Zone) -> bool {
     let has_allocations = graph.blocks.iter().any(|block| {
         block.body.iter().any(|node| {
@@ -501,22 +500,28 @@ pub fn run_checked(graph: &mut Graph, work: &Zone, step: &mut Zone) -> bool {
             // NB: Each trial makes an analysis and a copy of the graph, which go when it ends.
             let done = step.scope(|step| {
                 let analysis = analyze(graph, step, &placed, &escaping);
+                if analysis
+                    .candidates
+                    .iter()
+                    .all(|candidate| analysis.escaped.contains(candidate))
+                {
+                    return true;
+                }
                 // NB: Only objects stored into others can be values of phis of
                 //     properties.
                 if !analysis.has_nested_objects {
-                    changed |= replace_objects(graph, &analysis, step)
+                    replace_objects(graph, &analysis, step)
                         .expect("objects not stored into others merge in no phi of properties");
+                    changed = true;
                     return true;
                 }
                 // NB: A trial leaves the graph half edited where it fails, so it edits a copy, and the graph gets the
                 //     same edits where it works.
                 let mut copy = graph.clone_in(step);
                 match replace_objects(&mut copy, &analysis, step) {
-                    Ok(replaced) => {
-                        if replaced {
-                            replace_objects(graph, &analysis, step).expect("the edits of a copy of the graph worked");
-                            changed = true;
-                        }
+                    Ok(()) => {
+                        replace_objects(graph, &analysis, step).expect("the edits of a copy of the graph worked");
+                        changed = true;
                         true
                     }
                     Err(objects) => {
@@ -578,22 +583,14 @@ struct Scratch<'w> {
 /// Replaces the objects of `analysis` that do not escape. Fails with the
 /// replaced objects that would be the values of phis of properties where
 /// paths merge, which must escape instead, leaving `graph` half edited.
-fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -> Result<bool, &'w [NodeId]> {
-    if analysis
-        .candidates
-        .iter()
-        .all(|candidate| analysis.escaped.contains(candidate))
-    {
-        return Ok(false);
-    }
+fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -> Result<(), &'w [NodeId]> {
     let is_replaced = |value: NodeId| {
         analysis
             .root(value)
             .is_some_and(|root| !analysis.escaped.contains(root.index()))
     };
 
-    let mut constants = Constants::new(graph, work);
-    let undefined = constants.get(graph, value::UNDEFINED);
+    let undefined = graph.constant(value::UNDEFINED);
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
     let block_count = graph.blocks.len();
@@ -794,7 +791,7 @@ fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -
     replacements.apply(graph);
     edit::remove_nodes(graph, &removed);
     edit::remove_trivial_phis(graph, work);
-    Ok(true)
+    Ok(())
 }
 
 /// A copy of the frame state chain `frame_state` with the objects that were

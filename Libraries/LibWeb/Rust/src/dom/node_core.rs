@@ -7,7 +7,7 @@
 //! The core of a DOM node: the tree state of a node, whose layout is defined here, and which C++ embeds in DOM::Node and
 //! reads and writes in place.
 
-use crate::css::style::scope_sheets::StyleScopeField;
+use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use core::cell::Cell;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
@@ -16,6 +16,7 @@ use libgc_api::Trace;
 use libgc_api::capi::GCHeap;
 use libgc_api::member::write_barrier;
 
+use super::direct_getters::Field;
 use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
@@ -379,6 +380,13 @@ pub struct DocumentFragmentCore {
     style_engine_tree_scope: TreeScopeField,
 }
 
+impl super::direct_getters::Fields {
+    pub const SHADOW_ROOT_HOST: Field = super::direct_getters::member(
+        core::mem::offset_of!(super::prefix::DocumentFragmentPrefix, core)
+            + core::mem::offset_of!(DocumentFragmentCore, host),
+    );
+}
+
 impl DocumentFragmentCore {
     /// The core of a new DocumentFragment, which has no host, and the tree scope number 0, as the constructor of
     /// DOM::DocumentFragment makes it.
@@ -643,6 +651,8 @@ pub struct DocumentCore {
     readiness: Cell<DocumentReadyState>,
     /// The flags of DocumentLoadingFlag.
     loading_flags: Cell<u8>,
+    /// The flags of the style scope of the document, see css/style/scope_sheets.rs.
+    style_scope_flags: Cell<u16>,
     /// The generation of the document's parser, which changes whenever a parser is associated with the document.
     parser_generation: Cell<u64>,
     /// The HTML parser associated with the document, or null.
@@ -715,6 +725,7 @@ impl DocumentCore {
             //            or Documents without a browsing context.
             readiness: Cell::new(DocumentReadyState::Complete),
             loading_flags: Cell::new(0),
+            style_scope_flags: Cell::new(STYLE_SCOPE_INITIAL_FLAGS),
             parser_generation: Cell::new(0),
             parser: HtmlParserMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
@@ -959,6 +970,10 @@ impl DocumentCore {
         &self.style_scope
     }
 
+    pub(crate) fn style_scope_flags(&self) -> &Cell<u16> {
+        &self.style_scope_flags
+    }
+
     pub fn style_engine_host(&self) -> Option<&DocumentHost> {
         // SAFETY: C++ points the field at the host of the document's style engine, which lives as long as the document.
         unsafe { self.style_engine_host.0.get().as_ref() }
@@ -1041,6 +1056,16 @@ impl DocumentCore {
     pub(crate) fn set_image_map_areas_need_publication(&self) {
         self.extra_flags
             .set(self.extra_flags.get() | DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
+    }
+
+    pub(crate) fn set_needs_registered_properties_cache_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE);
+    }
+
+    pub(crate) fn set_counter_style_scopes_need_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE);
     }
 
     /// Whether the document is to publish the areas of the image maps of its images again, which it then no longer is.
@@ -1328,8 +1353,10 @@ pub struct NodeCore {
 }
 
 impl NodeCore {
-    // The offsets of the compressed tree links in the core, which the engine follows itself for the direct getters of
-    // Node's attributes.
+    // The fields in the core that the engine reads for the direct getters of Node's attributes.
+    pub(super) const NODE_TYPE_OFFSET: usize = core::mem::offset_of!(NodeCore, node_type);
+    pub(super) const FLAGS_OFFSET: usize = core::mem::offset_of!(NodeCore, flags);
+    pub(super) const DOCUMENT_OFFSET: usize = core::mem::offset_of!(NodeCore, document);
     pub(super) const PARENT_OFFSET: usize = core::mem::offset_of!(NodeCore, parent);
     pub(super) const FIRST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, first_child);
     pub(super) const LAST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, last_child);

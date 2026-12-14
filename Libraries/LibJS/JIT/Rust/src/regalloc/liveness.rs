@@ -111,8 +111,7 @@ pub(super) struct ValueLiveness<'w> {
     use_counts: ZoneVec<'w, u32>,
     /// Seeds bucketed by value index, avoiding comparison sort on `seeds`.
     seed_lists: Lists<'w, u32>,
-    /// The values that were live at some place of the block that is walked.
-    touched: ZoneVec<'w, NodeId>,
+    /// The clobber counts where the backwards walk first found each live value.
     live_since: ZoneVec<'w, Clobbers>,
 }
 
@@ -226,7 +225,6 @@ impl<'w> ValueLiveness<'w> {
             node_mark: ZoneVec::from_elem_in(0, size.nodes, work),
             use_counts: ZoneVec::from_elem_in(0, size.nodes, work),
             seed_lists: Lists::new_in(work),
-            touched: ZoneVec::with_capacity_in(size.nodes.min(256), work),
             live_since: ZoneVec::from_elem_in(Clobbers::default(), size.nodes, work),
         };
         liveness.fill(graph, work)?;
@@ -606,12 +604,11 @@ impl<'w> ValueLiveness<'w> {
         //               which takes time quadratic in the size of code that keeps many values live past many of them
         //               (like a large array literal of arrays), the walk counts those nodes, notes the counts where
         //               each value becomes live, and compares them where the value is defined or the block starts.
-        let mut clobbers = Clobbers::default();
         let back_mark_base = block_count as u32;
         for (index, block) in graph.blocks.iter().enumerate() {
             let hot_block = !block.is_cold;
+            let mut clobbers = Clobbers::default();
             let block_id = BlockId::from_index(index);
-            let block_start = clobbers;
             let check_spill = |flags: &mut [u8], since: Clobbers, clobbers: Clobbers, value: usize| {
                 let is_float = flags[value] & IS_FLOAT64 != 0;
                 if clobbers.calls != since.calls {
@@ -621,15 +618,14 @@ impl<'w> ValueLiveness<'w> {
                     flags[value] |= CROSSES_FLOAT_CLOBBER | if hot_block { CROSSES_HOT_FLOAT_CLOBBER } else { 0 };
                 }
             };
-            // Walk the block backwards from the values live at its end. A value is live where the walk is if `node_mark`
-            // has the mark of the block for it.
+            // Walk the block backwards from the values live at its end. A mark means
+            // the value is live from its definition to the use we saw first. In SSA
+            // we can't see another use once we walk past its definition.
             let mark = index as u32 + 1;
             let parent_back_mark = back_mark_base + mark;
-            self.touched.clear();
             for value in self.live_out.get(index) {
                 self.node_mark[value.index()] = mark;
-                self.live_since[value.index()] = block_start;
-                self.touched.push(*value);
+                self.live_since[value.index()] = clobbers;
             }
             let mut prev_frame: Option<FrameStateId> = None;
             for node_id in block.body.iter().chain(&block.control).rev() {
@@ -694,25 +690,19 @@ impl<'w> ValueLiveness<'w> {
                         }
                     }
                 }
+                // A use makes the value live immediately, so another use at this node (including
+                // in its frame state) cannot record a second death. A frame state can use the
+                // output itself. In that case its last use may already be later in this block.
                 let deaths = self.dying.len();
                 self.node_mark[node_id.index()] = 0;
-                let mut self_used = false;
                 let mut mark_use = |value: NodeId| {
-                    if value == *node_id {
-                        if !self_used {
-                            self_used = true;
-                            if !node_was_live {
-                                self.dying.push(value);
-                                self.live_since[value.index()] = clobbers;
-                            }
-                        }
+                    if self.node_mark[value.index()] == mark {
                         return;
                     }
-                    if self.node_mark[value.index()] != mark {
-                        self.node_mark[value.index()] = mark;
+                    self.node_mark[value.index()] = mark;
+                    if value != *node_id || !node_was_live {
                         self.dying.push(value);
                         self.live_since[value.index()] = clobbers;
-                        self.touched.push(value);
                     }
                 };
                 for &input in &node.inputs {
@@ -751,23 +741,16 @@ impl<'w> ValueLiveness<'w> {
                     }
                 }
                 prev_frame = node.frame_state;
-                if self_used {
-                    self.node_mark[node_id.index()] = mark;
-                    self.touched.push(*node_id);
-                }
                 self.deaths[node_id.index()] = Run::new(deaths, self.dying.len());
             }
-            // NB: The phis of the block are live from its start if anything uses them.
-            for phi in &block.phis {
-                if self.node_mark[phi.index()] == mark {
-                    check_spill(&mut self.flags, self.live_since[phi.index()], clobbers, phi.index());
-                    self.node_mark[phi.index()] = 0;
-                }
-            }
-            // NB: `touched` may have a value more than one time, which does no harm here.
-            for value in &self.touched {
-                if self.node_mark[value.index()] == mark {
-                    check_spill(&mut self.flags, self.live_since[value.index()], clobbers, value.index());
+            // NB: Every call clobbers the floating-point registers too.
+            if clobbers.float_clobbers != 0 {
+                // The values live at the start of the block are its live-ins and the phis
+                // that have a use in this block or are live out of it.
+                for value in self.live_in.get(index).iter().chain(&block.phis) {
+                    if self.node_mark[value.index()] == mark {
+                        check_spill(&mut self.flags, self.live_since[value.index()], clobbers, value.index());
+                    }
                 }
             }
             // NB: Most merges start with the register state of one of their
@@ -827,6 +810,67 @@ mod tests {
         assert_eq!(liveness.dies_at(checks[1]), [value]);
         assert!(!liveness.is_dead_output(value));
         assert!(liveness.live_in.get(0).is_empty());
+    }
+
+    #[test]
+    fn frame_state_referencing_the_output_preserves_its_later_last_use() {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let value = graph.add(Op::LoadSlot { slot: 0 }, &[], Some(Repr::Tagged), 0);
+        graph.blocks[0].body.push(value);
+        let frame = graph.add_frame_state(FrameState {
+            executable: 0,
+            pc: 0,
+            mode: ResumeMode::ResumeAfter { dst: 0 },
+            values: ak::ZoneVec::from_slice_in(&[(0, value)], crate::test_zone()),
+            in_frame: ak::ZoneVec::new_in(crate::test_zone()),
+            parent: None,
+            passed_argument_count: None,
+            legacy_arguments: 0..0,
+        });
+        graph.nodes[value.index()].frame_state = Some(frame);
+        let returned = graph.add(Op::Return, &[value], None, 0);
+        graph.blocks[0].control = Some(returned);
+
+        let size = Size::of(&graph).unwrap();
+        let liveness = ValueLiveness::compute(&graph, &size, crate::test_zone()).unwrap();
+        assert!(liveness.dies_at(value).is_empty());
+        assert_eq!(liveness.dies_at(returned), [value]);
+    }
+
+    #[test]
+    fn a_phi_live_out_across_a_call_crosses_call() {
+        let mut graph = Graph::default();
+        for predecessors in [vec![], vec![BlockId(0)], vec![BlockId(1)]] {
+            graph.add_block(Block {
+                predecessors: graph.list(&predecessors),
+                ..Block::default()
+            });
+        }
+        let input = graph.add(Op::LoadSlot { slot: 0 }, &[], Some(Repr::Tagged), 0);
+        graph.blocks[0].body.push(input);
+        graph.blocks[0].control = Some(graph.add(Op::Jump { target: BlockId(1) }, &[], None, 0));
+        let phi = graph.add(Op::Phi, &[input], Some(Repr::Tagged), 0);
+        graph.blocks[1].phis.push(phi);
+        let call = graph.add(
+            Op::Generic {
+                opcode: crate::bytecode::OpCode::Call,
+                executable: 0,
+                pc: 0,
+            },
+            &[],
+            None,
+            0,
+        );
+        graph.blocks[1].body.push(call);
+        graph.blocks[1].control = Some(graph.add(Op::Jump { target: BlockId(2) }, &[], None, 0));
+        graph.blocks[2].control = Some(graph.add(Op::Return, &[phi], None, 0));
+        let size = Size::of(&graph).unwrap();
+        let liveness = ValueLiveness::compute(&graph, &size, crate::test_zone()).unwrap();
+        assert!(liveness.is_live_out(BlockId(1), phi));
+        assert!(liveness.crosses_call(phi));
+        assert!(liveness.crosses_hot_call(phi));
+        assert!(!liveness.crosses_call(input));
     }
 
     #[test]

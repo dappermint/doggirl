@@ -5718,38 +5718,12 @@ asm_handler_GetById:
     jz .Lasm_GetById.ssa_block_1
     and rdx, -4
     test rdx, rdx
-    jz .Lasm_GetById.assert_predicate_failure_337
+    jz .Lasm_GetById.assert_predicate_failure_345
     cmp QWORD PTR [rdx + 24], rax
-    jne .Lasm_GetById.ssa_block_15
-    mov ecx, DWORD PTR [rdx]
-    cmp ecx, 6
-    je .Lasm_GetById.ssa_block_1
-    mov rcx, QWORD PTR [rdx + 32]
-    test rcx, rcx
-    jnz .Lasm_GetById.ssa_block_18
-    mov rcx, rsi
-.Lasm_GetById.ssa_block_16:
-    mov edi, DWORD PTR [rdx + 4]
-    mov r8d, DWORD PTR [rdx + 8]
-    cmp DWORD PTR [rax + 40], r8d
-    jne .Lasm_GetById.ssa_block_1
-    mov rax, QWORD PTR [rcx + 24]
-    test rax, rax
-    jz .Lasm_GetById.assert_failure_2
-    mov rax, QWORD PTR [rax + rdi * 8]
-    mov r11, rax
-    shr r11, 48
-    cmp r11w, 65532
-    je .Lasm_GetById.ssa_block_17
-    movzx r11d, BYTE PTR [r14 + r13 + 1]
-    mov QWORD PTR [rbx + r11 * 8], rax
-    add r13d, 7
-    movzx eax, BYTE PTR [r14 + r13]
-    jmp [r12 + rax * 8]
-.Lasm_GetById.ssa_block_15:
+    je .Lasm_GetById.ssa_block_20
     mov rcx, QWORD PTR [rcx + 152]
     test rcx, rcx
-    jz .Lasm_GetById.assert_failure_3
+    jz .Lasm_GetById.assert_failure_2
     movzx edx, WORD PTR [r14 + r13 + 5]
     mov rcx, QWORD PTR [rcx + rdx * 8]
     mov rdx, rcx
@@ -5779,13 +5753,39 @@ asm_handler_GetById:
 .Lasm_GetById.ssa_block_13:
     mov rax, QWORD PTR [rsi + 24]
     test rax, rax
-    jz .Lasm_GetById.assert_failure_4
+    jz .Lasm_GetById.assert_failure_3
     mov ecx, DWORD PTR [rcx + 4]
     mov rax, QWORD PTR [rax + rcx * 8]
     mov r11, rax
     shr r11, 48
     cmp r11w, 65532
     je .Lasm_GetById.ssa_block_1
+    movzx r11d, BYTE PTR [r14 + r13 + 1]
+    mov QWORD PTR [rbx + r11 * 8], rax
+    add r13d, 7
+    movzx eax, BYTE PTR [r14 + r13]
+    jmp [r12 + rax * 8]
+.Lasm_GetById.ssa_block_20:
+    mov ecx, DWORD PTR [rdx]
+    cmp ecx, 6
+    je .Lasm_GetById.ssa_block_1
+    mov rcx, QWORD PTR [rdx + 32]
+    test rcx, rcx
+    jnz .Lasm_GetById.ssa_block_18
+    mov rcx, rsi
+.Lasm_GetById.ssa_block_16:
+    mov edi, DWORD PTR [rdx + 4]
+    mov r8d, DWORD PTR [rdx + 8]
+    cmp DWORD PTR [rax + 40], r8d
+    jne .Lasm_GetById.ssa_block_1
+    mov rax, QWORD PTR [rcx + 24]
+    test rax, rax
+    jz .Lasm_GetById.assert_failure_4
+    mov rax, QWORD PTR [rax + rdi * 8]
+    mov r11, rax
+    shr r11, 48
+    cmp r11w, 65532
+    je .Lasm_GetById.ssa_block_17
     movzx r11d, BYTE PTR [r14 + r13 + 1]
     mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 7
@@ -14477,56 +14477,10 @@ asm_handler_PutByValue_cold:
 asm_handler_PutByValue_cold_end:
 asm_handler_GetById_cold:
 # Cold paths for GetById
-.Lasm_GetById.ssa_block_24:
-    cmp QWORD PTR [rdx + 56], rcx
-    jne .Lasm_GetById.ssa_block_3
-    movzx eax, WORD PTR [rsi + 12]
-    test eax, 512
-    jz .Lasm_GetById.ssa_block_3
-    mov eax, DWORD PTR [rcx + 96]
-    mov rax, QWORD PTR [rsi + rax * 8]
-    test rax, rax
-    jz .Lasm_GetById.ssa_block_3
-    mov edx, DWORD PTR [rcx + 104]
-    mov r8, QWORD PTR [rax + rdx * 8]
-    test r8, r8
-    jz .Lasm_GetById.ssa_block_3
-    mov edi, DWORD PTR [rcx + 108]
-    mov r8, QWORD PTR [r8 + rdi * 8]
-    cmp r8, rsi
-    jne .Lasm_GetById.ssa_block_3
-    mov esi, DWORD PTR [rcx + 100]
-    mov ecx, DWORD PTR [rcx + 112]
-    add rax, rsi
-    test ecx, ecx
-    jz .Lasm_GetById.ssa_block_56
-    mov eax, DWORD PTR [rax]
-    lea r11, [r15 + rax * 8]
-    test eax, eax
-    cmovnz rax, r11
-    jmp .Lasm_GetById.ssa_block_57
-.Lasm_GetById.ssa_block_56:
-    mov rax, QWORD PTR [rax]
-.Lasm_GetById.ssa_block_57:
-    test rax, rax
-    jnz .Lasm_GetById.ssa_block_50
-    movabs rax, 9223090561878065152
-    jmp .Lasm_GetById.ssa_block_51
-.Lasm_GetById.ssa_block_50:
-    mov rax, QWORD PTR [rax + rdx * 8]
-    test rax, rax
-    jz .Lasm_GetById.ssa_block_3
-    mov rax, QWORD PTR [rax + rdi * 8]
-    test rax, rax
-    jz .Lasm_GetById.ssa_block_3
-    movzx ecx, WORD PTR [rax + 12]
-    test ecx, 2048
+.Lasm_GetById.ssa_block_5:
+    test BYTE PTR [rax + 11], 1
     jnz .Lasm_GetById.ssa_block_3
-    movabs rcx, 34359738367
-    and rax, rcx
-    movabs rcx, -1970324836974592
-    or rax, rcx
-.Lasm_GetById.ssa_block_51:
+    movabs rax, 9222809086901354496
     movzx r11d, BYTE PTR [r14 + r13 + 1]
     mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 7
@@ -14626,7 +14580,7 @@ asm_handler_GetById_cold:
     jnz .Lasm_GetById.ssa_block_6
     mov rcx, QWORD PTR [rbx - 40]
     test rcx, rcx
-    jz .Lasm_GetById.assert_predicate_failure_272
+    jz .Lasm_GetById.assert_predicate_failure_280
     mov rdx, QWORD PTR [rbp - 48]
     mov QWORD PTR [rdx], rcx
     mov rsi, QWORD PTR [rbx - 128]
@@ -14639,10 +14593,103 @@ asm_handler_GetById_cold:
     add r13d, 7
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.ssa_block_5:
-    test BYTE PTR [rax + 11], 1
+.Lasm_GetById.ssa_block_24:
+    mov rax, QWORD PTR [rdx + 32]
+    test rax, rax
+    jnz .Lasm_GetById.ssa_block_27
+    cmp QWORD PTR [rdx + 56], rcx
+    jne .Lasm_GetById.ssa_block_3
+.Lasm_GetById.ssa_block_27:
+    mov rax, QWORD PTR [rcx + 96]
+    test rax, rax
+    jz .Lasm_GetById.assert_failure_11
+    movzx ecx, WORD PTR [rsi + 12]
+    and ecx, 644
+    cmp rcx, 512
+    jne .Lasm_GetById.ssa_block_3
+    mov rcx, QWORD PTR [rsi + 72]
+    test rcx, rcx
+    jz .Lasm_GetById.ssa_block_3
+    movzx edx, WORD PTR [rax + 12]
+    test rdx, rdx
+    jnz .Lasm_GetById.ssa_block_46
+    mov rdi, QWORD PTR [rax + 16]
+    mov rdx, QWORD PTR [rsi + 64]
+.Lasm_GetById.ssa_block_53:
+    cmp rdx, rdi
+    je .Lasm_GetById.ssa_block_48
+    mov rdx, QWORD PTR [rdx + 24]
+    test rdx, rdx
+    jz .Lasm_GetById.ssa_block_3
+    jmp .Lasm_GetById.ssa_block_53
+.Lasm_GetById.ssa_block_46:
+    mov edi, DWORD PTR [rax + 8]
+    movzx edi, WORD PTR [rcx + rdi]
+    cmp rdi, rdx
+    jb .Lasm_GetById.ssa_block_3
+    movzx edx, WORD PTR [rax + 14]
+    cmp rdi, rdx
+    ja .Lasm_GetById.ssa_block_3
+.Lasm_GetById.ssa_block_48:
+    mov edx, DWORD PTR [rax + 32]
+    movzx edi, BYTE PTR [rax + 36]
+    cmp rdi, 9
+    je .Lasm_GetById.ssa_block_55
+    cmp rdi, 2
+    je .Lasm_GetById.ssa_block_58
+    mov r9d, DWORD PTR [rax + 56]
+    mov r8d, DWORD PTR [rax + 60]
+    mov rax, QWORD PTR [rcx + r9]
+    test rax, rax
+    jz .Lasm_GetById.ssa_block_3
+    mov rax, QWORD PTR [rax + r8]
+    cmp rax, rsi
+    jne .Lasm_GetById.ssa_block_3
+    cmp rdi, 1
+    je .Lasm_GetById.ssa_block_73
+    mov rax, QWORD PTR [rcx + rdx]
+    jmp .Lasm_GetById.ssa_block_75
+.Lasm_GetById.ssa_block_73:
+    mov eax, DWORD PTR [rcx + rdx]
+    lea r11, [r15 + rax * 8]
+    test eax, eax
+    cmovnz rax, r11
+.Lasm_GetById.ssa_block_75:
+    test rax, rax
+    jz .Lasm_GetById.ssa_block_66
+    mov rax, QWORD PTR [rax + r9]
+    test rax, rax
+    jz .Lasm_GetById.ssa_block_3
+    mov rax, QWORD PTR [rax + r8]
+    test rax, rax
+    jz .Lasm_GetById.ssa_block_3
+    movzx ecx, WORD PTR [rax + 12]
+    test ecx, 2048
     jnz .Lasm_GetById.ssa_block_3
-    movabs rax, 9222809086901354496
+    movabs rcx, 34359738367
+    and rax, rcx
+    movabs rcx, -1970324836974592
+    or rax, rcx
+    jmp .Lasm_GetById.ssa_block_57
+.Lasm_GetById.ssa_block_66:
+    movabs rax, 9223090561878065152
+    jmp .Lasm_GetById.ssa_block_57
+.Lasm_GetById.ssa_block_58:
+    movzx ecx, BYTE PTR [rcx + rdx]
+    movzx eax, BYTE PTR [rax + 37]
+    and ecx, eax
+    test ecx, ecx
+    jz .Lasm_GetById.ssa_block_61
+    movabs rax, 9221401712017801217
+    jmp .Lasm_GetById.ssa_block_57
+.Lasm_GetById.ssa_block_61:
+    movabs rax, 9221401712017801216
+    jmp .Lasm_GetById.ssa_block_57
+.Lasm_GetById.ssa_block_55:
+    movzx eax, WORD PTR [rcx + rdx]
+    movabs r11, 9221683186994511872
+    or rax, r11
+.Lasm_GetById.ssa_block_57:
     movzx r11d, BYTE PTR [r14 + r13 + 1]
     mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 7
@@ -14653,31 +14700,31 @@ asm_handler_GetById_cold:
     lea r11, [r14 + r13]
     movzx r10d, BYTE PTR [r11 + 2]
     mov rax, QWORD PTR [rbx + r10 * 8]
-.Lasm_GetById.scalar_value_ready_11:
+.Lasm_GetById.scalar_value_ready_12:
     mov rcx, rax
     mov rdi, QWORD PTR [rbp - 48]
     mov esi, r13d
     lea rdx, [r14 + r13]
     call CSYM(asm_slow_path_get_by_id_cached_accessor)
     test rax, rax
-    js .Lasm_GetById.scalar_result_done_12
+    js .Lasm_GetById.scalar_result_done_13
     bt rax, 32
-    jnc .Lasm_GetById.scalar_result_done_12
+    jnc .Lasm_GetById.scalar_result_done_13
     lea rcx, [r14 + r13]
     movzx r10d, BYTE PTR [rcx + 1]
     mov QWORD PTR [rbx + r10 * 8], rdx
     mov r13d, eax
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.scalar_result_done_12:
+.Lasm_GetById.scalar_result_done_13:
     test rax, rax
     js .Lexit
     bt rax, 32
-    jnc .Lasm_GetById.slow_path_transfer_13
+    jnc .Lasm_GetById.slow_path_transfer_14
     mov r13d, eax
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.slow_path_transfer_13:
+.Lasm_GetById.slow_path_transfer_14:
     mov rcx, QWORD PTR [rbp - 48]
     mov rbx, QWORD PTR [rcx]
     add rbx, 136
@@ -14686,13 +14733,76 @@ asm_handler_GetById_cold:
     mov r13d, eax
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
+.Lasm_GetById.ssa_block_14:
+    lea rcx, [r14 + r13]
+    sub rsp, 16
+    movzx r10d, BYTE PTR [rcx + 2]
+    mov rax, QWORD PTR [rbx + r10 * 8]
+.Lasm_GetById.value_ready_16:
+    mov QWORD PTR [rsp + 8], rax
+    mov rdi, QWORD PTR [rbp - 48]
+    mov esi, r13d
+    lea rdx, [r14 + r13]
+    lea rcx, [rsp]
+    call CSYM(asm_try_get_by_id_cache_on_primitive)
+    mov r10, QWORD PTR [rbp - 48]
+    mov r10, QWORD PTR [r10]
+    add r10, 136
+    cmp r10, rbx
+    jne .Lasm_GetById.values_restore_stack_17
+    test rax, rax
+    jne .Lasm_GetById.values_exceptional_outputs_18
+    lea rcx, [r14 + r13]
+    movzx r10d, BYTE PTR [rcx + 1]
+    mov r11, QWORD PTR [rsp]
+    mov QWORD PTR [rbx + r10 * 8], r11
+.Lasm_GetById.skip_output_value_19:
+    jmp .Lasm_GetById.values_restore_stack_17
+.Lasm_GetById.values_exceptional_outputs_18:
+.Lasm_GetById.values_restore_stack_17:
+    add rsp, 16
+.Lasm_GetById.values_call_done_15:
+    test eax, eax
+    jnz .Lasm_GetById.ssa_block_2
+    add r13d, 7
+    movzx eax, BYTE PTR [r14 + r13]
+    jmp [r12 + rax * 8]
+.Lasm_GetById.ssa_block_12:
+    mov rdx, QWORD PTR [rcx + 40]
+    test rdx, rdx
+    jz .Lasm_GetById.ssa_block_1
+    cmp BYTE PTR [rdx + 11], 0
+    jz .Lasm_GetById.ssa_block_1
+    mov rsi, rax
+    jmp .Lasm_GetById.ssa_block_13
 .Lasm_GetById.ssa_block_18:
     mov rdi, QWORD PTR [rdx + 40]
     test rdi, rdi
     jz .Lasm_GetById.ssa_block_1
     cmp BYTE PTR [rdi + 11], 0
-    jz .Lasm_GetById.ssa_block_1
-    jmp .Lasm_GetById.ssa_block_16
+    jnz .Lasm_GetById.ssa_block_16
+.Lasm_GetById.ssa_block_1:
+    mov rax, QWORD PTR [rbx - 48]
+    mov rdx, QWORD PTR [rax + 152]
+    test rdx, rdx
+    jz .Lasm_GetById.assert_failure_20
+    movzx eax, WORD PTR [r14 + r13 + 5]
+    movzx ecx, BYTE PTR [r14 + r13 + 2]
+    mov rcx, QWORD PTR [rbx + rcx * 8]
+    shl rax, 3
+    add rdx, rax
+    mov rdi, rcx
+    mov rsi, rdx
+    call CSYM(asm_try_get_by_id_cache)
+    mov r11, rax
+    shr r11, 48
+    cmp r11w, 32763
+    je .Lasm_GetById.ssa_block_2
+    movzx r11d, BYTE PTR [r14 + r13 + 1]
+    mov QWORD PTR [rbx + r11 * 8], rax
+    add r13d, 7
+    movzx eax, BYTE PTR [r14 + r13]
+    jmp [r12 + rax * 8]
 .Lasm_GetById.ssa_block_17:
     movabs r11, 34359738367
     and rax, r11
@@ -14709,51 +14819,6 @@ asm_handler_GetById_cold:
     test eax, 1024
     jz .Lasm_GetById.ssa_block_25
     jmp .Lasm_GetById.ssa_block_24
-.Lasm_GetById.ssa_block_3:
-    lea rcx, [r14 + r13]
-    sub rsp, 16
-    movzx r10d, BYTE PTR [rcx + 2]
-    mov rax, QWORD PTR [rbx + r10 * 8]
-.Lasm_GetById.value_ready_15:
-    mov QWORD PTR [rsp + 8], rax
-    mov rdi, QWORD PTR [rbp - 48]
-    mov esi, r13d
-    lea rdx, [r14 + r13]
-    lea rcx, [rsp]
-    call CSYM(asm_try_inline_get_by_id_accessor)
-    mov r10, QWORD PTR [rbp - 48]
-    mov r10, QWORD PTR [r10]
-    add r10, 136
-    cmp r10, rbx
-    jne .Lasm_GetById.values_restore_stack_16
-    test rax, rax
-    jne .Lasm_GetById.values_exceptional_outputs_17
-    lea rcx, [r14 + r13]
-    movzx r10d, BYTE PTR [rcx + 1]
-    mov r11, QWORD PTR [rsp]
-    mov QWORD PTR [rbx + r10 * 8], r11
-.Lasm_GetById.skip_output_value_18:
-    jmp .Lasm_GetById.values_restore_stack_16
-.Lasm_GetById.values_exceptional_outputs_17:
-.Lasm_GetById.values_restore_stack_16:
-    add rsp, 16
-.Lasm_GetById.values_call_done_14:
-    test eax, eax
-    jnz .Lasm_GetById.ssa_block_4
-    mov rax, QWORD PTR [rbp - 48]
-    mov rbx, QWORD PTR [rax]
-    add rbx, 136
-    test rbx, rbx
-    jz .Lasm_GetById.assert_predicate_failure_26
-    mov rax, QWORD PTR [rbx - 48]
-    test rax, rax
-    jz .Lasm_GetById.assert_predicate_failure_32
-    mov r14, QWORD PTR [rax + 40]
-    test r14, r14
-    jz .Lasm_GetById.assert_failure_19
-    mov r13d, 0
-    movzx eax, BYTE PTR [r14 + r13]
-    jmp [r12 + rax * 8]
 .Lasm_GetById.ssa_block_6:
     mov rdx, rax
     mov rcx, QWORD PTR [rbp - 48]
@@ -14772,41 +14837,11 @@ asm_handler_GetById_cold:
     jz .Lasm_GetById.assert_predicate_failure_60
     mov r14, QWORD PTR [rax + 40]
     test r14, r14
-    jz .Lasm_GetById.assert_failure_20
+    jz .Lasm_GetById.assert_failure_21
     mov r13d, DWORD PTR [rbx - 72]
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.ssa_block_12:
-    mov rdx, QWORD PTR [rcx + 40]
-    test rdx, rdx
-    jz .Lasm_GetById.ssa_block_1
-    cmp BYTE PTR [rdx + 11], 0
-    jz .Lasm_GetById.ssa_block_1
-    mov rsi, rax
-    jmp .Lasm_GetById.ssa_block_13
-.Lasm_GetById.ssa_block_1:
-    mov rax, QWORD PTR [rbx - 48]
-    mov rdx, QWORD PTR [rax + 152]
-    test rdx, rdx
-    jz .Lasm_GetById.assert_failure_21
-    movzx eax, WORD PTR [r14 + r13 + 5]
-    movzx ecx, BYTE PTR [r14 + r13 + 2]
-    mov rcx, QWORD PTR [rbx + rcx * 8]
-    shl rax, 3
-    add rdx, rax
-    mov rdi, rcx
-    mov rsi, rdx
-    call CSYM(asm_try_get_by_id_cache)
-    mov r11, rax
-    shr r11, 48
-    cmp r11w, 32763
-    je .Lasm_GetById.ssa_block_2
-    movzx r11d, BYTE PTR [r14 + r13 + 1]
-    mov QWORD PTR [rbx + r11 * 8], rax
-    add r13d, 7
-    movzx eax, BYTE PTR [r14 + r13]
-    jmp [r12 + rax * 8]
-.Lasm_GetById.ssa_block_14:
+.Lasm_GetById.ssa_block_3:
     lea rcx, [r14 + r13]
     sub rsp, 16
     movzx r10d, BYTE PTR [rcx + 2]
@@ -14817,7 +14852,7 @@ asm_handler_GetById_cold:
     mov esi, r13d
     lea rdx, [r14 + r13]
     lea rcx, [rsp]
-    call CSYM(asm_try_get_by_id_cache_on_primitive)
+    call CSYM(asm_try_inline_get_by_id_accessor)
     mov r10, QWORD PTR [rbp - 48]
     mov r10, QWORD PTR [r10]
     add r10, 136
@@ -14836,8 +14871,19 @@ asm_handler_GetById_cold:
     add rsp, 16
 .Lasm_GetById.values_call_done_22:
     test eax, eax
-    jnz .Lasm_GetById.ssa_block_2
-    add r13d, 7
+    jnz .Lasm_GetById.ssa_block_4
+    mov rax, QWORD PTR [rbp - 48]
+    mov rbx, QWORD PTR [rax]
+    add rbx, 136
+    test rbx, rbx
+    jz .Lasm_GetById.assert_predicate_failure_26
+    mov rax, QWORD PTR [rbx - 48]
+    test rax, rax
+    jz .Lasm_GetById.assert_predicate_failure_32
+    mov r14, QWORD PTR [rax + 40]
+    test r14, r14
+    jz .Lasm_GetById.assert_failure_27
+    mov r13d, 0
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_GetById.ssa_block_2:
@@ -14845,31 +14891,31 @@ asm_handler_GetById_cold:
     lea r11, [r14 + r13]
     movzx r10d, BYTE PTR [r11 + 2]
     mov rax, QWORD PTR [rbx + r10 * 8]
-.Lasm_GetById.scalar_value_ready_27:
+.Lasm_GetById.scalar_value_ready_28:
     mov rcx, rax
     mov rdi, QWORD PTR [rbp - 48]
     mov esi, r13d
     lea rdx, [r14 + r13]
     call CSYM(asm_slow_path_get_by_id)
     test rax, rax
-    js .Lasm_GetById.scalar_result_done_28
+    js .Lasm_GetById.scalar_result_done_29
     bt rax, 32
-    jnc .Lasm_GetById.scalar_result_done_28
+    jnc .Lasm_GetById.scalar_result_done_29
     lea rcx, [r14 + r13]
     movzx r10d, BYTE PTR [rcx + 1]
     mov QWORD PTR [rbx + r10 * 8], rdx
     mov r13d, eax
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.scalar_result_done_28:
+.Lasm_GetById.scalar_result_done_29:
     test rax, rax
     js .Lexit
     bt rax, 32
-    jnc .Lasm_GetById.slow_path_transfer_29
+    jnc .Lasm_GetById.slow_path_transfer_30
     mov r13d, eax
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
-.Lasm_GetById.slow_path_transfer_29:
+.Lasm_GetById.slow_path_transfer_30:
     mov rcx, QWORD PTR [rbp - 48]
     mov rbx, QWORD PTR [rcx]
     add rbx, 136
@@ -21174,7 +21220,7 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_GetById.assert_failure_1:
     ud2
-.Lasm_GetById.assert_predicate_failure_337:
+.Lasm_GetById.assert_predicate_failure_345:
     ud2
 .Lasm_GetById.assert_failure_2:
     ud2
@@ -21204,21 +21250,23 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_GetById.assert_predicate_failure_263:
     ud2
-.Lasm_GetById.assert_predicate_failure_272:
+.Lasm_GetById.assert_predicate_failure_280:
     ud2
-.Lasm_GetById.assert_predicate_failure_26:
+.Lasm_GetById.assert_failure_11:
     ud2
-.Lasm_GetById.assert_predicate_failure_32:
-    ud2
-.Lasm_GetById.assert_failure_19:
+.Lasm_GetById.assert_failure_20:
     ud2
 .Lasm_GetById.assert_predicate_failure_54:
     ud2
 .Lasm_GetById.assert_predicate_failure_60:
     ud2
-.Lasm_GetById.assert_failure_20:
-    ud2
 .Lasm_GetById.assert_failure_21:
+    ud2
+.Lasm_GetById.assert_predicate_failure_26:
+    ud2
+.Lasm_GetById.assert_predicate_failure_32:
+    ud2
+.Lasm_GetById.assert_failure_27:
     ud2
 .Lasm_GetByIdWithThis.assert_failure_0:
     ud2

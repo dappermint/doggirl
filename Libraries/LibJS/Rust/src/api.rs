@@ -74,7 +74,7 @@ pub use crate::layout::host_class::{
     JSHostObjectHooks, JSModule, JSObject, JSPromiseCapability, JSPropertyDescriptor, JSPropertyKey, JSResolvedBinding,
     JSSetCacheMetadata, JSStringSink, JSVM, JSValue, JSValueSink,
 };
-pub use crate::layout::host_object::JS_HOST_OBJECT_WRAPPABLE_OFFSET;
+pub use crate::layout::host_object::{JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET};
 pub use crate::layout::member::Member;
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
@@ -126,9 +126,7 @@ pub use crate::runtime::module::{Module, finish_loading_imported_module};
 pub use crate::runtime::module_environment::ModuleEnvironment;
 pub use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 pub use crate::runtime::module_request::ModuleRequest;
-pub use crate::runtime::native_function::{
-    DirectGetterConfiguration, DirectGetterFunction, DirectGetterValueKind, NativeFunction, RawNativeFunction,
-};
+pub use crate::runtime::native_function::{DirectGetterFunction, NativeFunction, RawNativeFunction};
 pub use crate::runtime::number_object::NumberObject;
 pub use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, IntegrityLevel, NativeIntrinsicAccessor, Object,
@@ -176,3 +174,6 @@ pub use crate::utf16::{
 };
 pub use crate::utilities::js::{error_code_to_string, system_error_string};
 pub use libgc_api::{Trace, Visitor};
+pub use libjs_abi::direct_getter::{
+    DirectGetter, DirectGetterClass, DirectIndexedGetter, FixedIndexedStorage, WrapperOffsets,
+};

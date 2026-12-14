@@ -206,6 +206,11 @@ size_t CellAllocator::block_count() const
     return FFI::rust_gc_allocator_block_count(m_allocator);
 }
 
+bool CellAllocator::has_blocks_pending_sweep() const
+{
+    return FFI::rust_gc_allocator_has_blocks_pending_sweep(m_allocator);
+}
+
 HeapBlock* CellAllocator::block_at(size_t index) const
 {
     return static_cast<HeapBlock*>(FFI::rust_gc_allocator_block_at(m_allocator, index));
@@ -219,11 +224,6 @@ bool CellAllocator::is_local_block(HeapBlock const& block) const
 bool CellAllocator::has_local_block() const
 {
     return FFI::rust_gc_allocator_local_block(m_allocator);
-}
-
-bool CellAllocator::has_blocks_pending_sweep() const
-{
-    return FFI::rust_gc_allocator_has_blocks_pending_sweep(m_allocator);
 }
 
 }

@@ -9,8 +9,7 @@
 //! `PutById` probe the cache of the instruction, `GetLength` branches on
 //! arrays, other objects (through the cache) and strings, and
 //! `IteratorClose` probes the cache for the return method of the iterator.
-//! What the probes do not handle, like accessors, takes the instruction's
-//! slow path.
+//! Accessors without a matching direct getter take the instruction's slow path.
 
 use super::Flow;
 use super::GraphBuilder;
@@ -24,6 +23,7 @@ use crate::ir::BranchCondition;
 use crate::ir::Comparison;
 use crate::ir::NodeId;
 use crate::ir::Op;
+use ak::ZoneVec;
 
 impl<'a> GraphBuilder<'a, '_> {
     /// Builds `GetById` (`Handling::Expanded`): the property the cache has
@@ -134,12 +134,31 @@ impl<'a> GraphBuilder<'a, '_> {
         for prototype in prototypes.into_iter().flatten() {
             self.embed(prototype);
         }
+        // OPTIMIZATION: Dispatch once per distinct getter, even when many shapes share one.
+        //               The receiver check also covers shapes the probe has yet to see.
+        let snapshot = self.snapshot;
+        let caches = &snapshot[self.function.executable.property_caches];
+        let mut direct_getters = ZoneVec::new_in(self.graph.zone);
+        if let Some(cache) = caches.get(cache as usize) {
+            for entry in &snapshot[cache.entries] {
+                let Some(target) = entry.accessor_function.and_then(|accessor| accessor.native) else {
+                    continue;
+                };
+                if let Some(descriptor) = target.direct_getter
+                    && !direct_getters.iter().any(|&(getter, _)| getter == target.function)
+                {
+                    self.embed(target.function);
+                    direct_getters.push((target.function, descriptor));
+                }
+            }
+        }
         let executable = self.function.index;
         let property = self.emit(
             Op::ProbePropertyCache {
                 executable,
                 cache,
                 property,
+                direct_getters: direct_getters.into_slice(),
             },
             &[object],
             Some(Repr::Tagged),

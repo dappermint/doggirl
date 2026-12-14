@@ -48,7 +48,6 @@ namespace Web::CSS {
 
 class StyleSheetImport;
 class StyleScope;
-class StyleRuleCache;
 
 // https://drafts.csswg.org/cssom/#dictdef-cssstylesheetinit
 struct CSSStyleSheetOptions {
@@ -98,7 +97,6 @@ public:
     // NB: For the rules that LibWeb writes itself, which skips what the CSSOM method checks about its caller.
     WebIDL::ExceptionOr<unsigned> insert_rule(Utf16View rule, unsigned index);
     Optional<RustRule> parse_rule(Utf16View rule) const;
-    void rule_inserted(RustRule const&);
     void remove_rule(u32 index);
 
     void replace(Utf16String text, GC::Ref<WebIDL::Promise>);
@@ -111,7 +109,6 @@ public:
     void reload_fonts_after_media_query_change();
     void synchronize_fonts_after_rule_change();
     void recalculate_rule_caches();
-    void record_conditions_for_owners();
 
     ReadonlySpan<GC::Member<DOM::Node>> owning_documents_or_shadow_roots() const;
     void invalidate_owners();
@@ -119,9 +116,7 @@ public:
     void set_disabled(bool);
     void synchronize_fonts_after_disabled_change(GC::Ptr<DOM::Document>);
     void forget_font_feature_values();
-    void for_each_owning_style_scope(Function<void(StyleScope&)> const&) const;
-    // What this constructed sheet's rules define, collected once for every scope that adopts it.
-    StyleEngineFFI::StyleRuleCache const* rule_cache();
+    void for_each_owning_style_scope(Function<void(StyleScope const&)> const&) const;
 
     Optional<Utf16FlyString> default_namespace() const;
     RustNamespaceContext declared_namespaces() const;
@@ -161,12 +156,8 @@ public:
     LoadingState loading_state() const;
     void check_if_loading_completed();
 
-    u64 style_engine_occurrence_id() const;
-    void set_style_engine_occurrence_id(u64);
-
     // The sheet's StyleEngine program handle, one-based, or 0 while it has none.
     [[nodiscard]] SheetID style_engine_sheet_id() const;
-    void set_style_engine_sheet_id(SheetID);
 
     // Whether the sheet's rules are compiled in a program the document's sheets with the same contents share.
     [[nodiscard]] bool shares_compiled_style_sheet() const;

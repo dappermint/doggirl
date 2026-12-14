@@ -301,6 +301,10 @@ pub fn lowering_clobbers(node: &Node) -> Clobbers {
 
 /// What the lowering of `node` needs. Nodes without code (constants, phis, virtual objects, refinements and legacy
 /// arguments guards, which are gone before register allocation) need nothing but what every node does.
+///
+/// OPTIMIZATION: Inline this match and the one for branches so callers that only need a field or two
+/// (e.g. the clobbers in the liveness walk) don't have to compute the others.
+#[inline(always)]
 pub fn lowering_info(node: &Node) -> LoweringInfo {
     let plain = LoweringInfo::plain(node);
     match &node.op {
@@ -469,7 +473,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         // The tag of an operand, with a bit that tells two of the tags apart set.
         Op::CheckIdentityComparable => plain.with_temps(1),
-        Op::CheckObject => plain,
+        Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
         Op::LoadFunctionEnvironment { .. } | Op::CheckValue { .. } => plain,
@@ -483,6 +487,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::StoreGlobalBinding { .. } => plain.with_temps(1),
         // The object's property storage, then the accessor.
         Op::CheckAccessorFunction { .. } => plain.with_object_address(1).with_temps(1),
+        Op::LoadDirectGetter { .. } => plain.with_temps(1),
+        Op::ProbeDirectIndexedGetter => plain.with_temps(2),
         Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain.with_object_address(1),
         // The object's property storage.
         Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_object_address(2).with_temps(1),
@@ -596,6 +602,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
 }
 
 /// What a branch on `condition` needs, beyond `plain`.
+#[inline(always)]
 fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> LoweringInfo {
     match condition {
         BranchCondition::Bool

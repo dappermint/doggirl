@@ -164,7 +164,16 @@ pub const WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE: u8 = 1 << 2;
 pub const WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED: u8 = 1 << 0;
 
 /// Sticky embedder flag set if a wrappable has ever been given a wrapper in a non-main wrapper world.
-pub const WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER: u8 = 1 << 3;
+/// Uses the top bit so it does not collide with upstream Wrappable embedder flags (bits 0..3).
+pub const WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER: u8 = 1 << 7;
+
+const _: () = assert!(
+    WRAPPABLE_HAS_NON_MAIN_WORLD_WRAPPER
+        & (WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED
+            | WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE
+            | super::collection::WRAPPABLE_IS_STATIC_NODE_LIST)
+        == 0
+);
 
 /// The state of an event target that dispatch reads, which C++ embeds in DOM::EventTarget as its only storage of it.
 ///

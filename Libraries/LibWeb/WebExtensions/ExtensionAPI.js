@@ -40,6 +40,8 @@
     const ObjectKeys = Object.keys;
     const PromiseConstructor = Promise;
     const PromisePrototypeThen = Promise.prototype.then;
+    const RegExpConstructor = RegExp;
+    const RegExpPrototypeExec = RegExp.prototype.exec;
     const ReflectApply = Reflect.apply;
     const StringConstructor = String;
     const StringPrototypeCharCodeAt = String.prototype.charCodeAt;
@@ -233,7 +235,7 @@
     // the event with the IDs of the listeners that see it, which are found in listenersById. argumentsOf() checks the
     // filter and the options that addListener() takes, and gives the arguments of the request to the Hub for the ID.
     let nextHubListenerId = 1;
-    function makeHubEvent(namespaceName, eventName, listenersById, argumentsOf) {
+    function makeHubEvent(namespaceName, eventName, listenersById, argumentsOf, forgetId = null) {
         const ids = new MapConstructor();
         return {
             addListener(listener, filter, options) {
@@ -247,6 +249,7 @@
                 try {
                     argumentsJSON = serialize(argumentsOfId(id));
                 } catch (error) {
+                    if (forgetId !== null) forgetId(id);
                     call(consoleError, console, `${namespaceName}.${eventName}.addListener(): ${errorMessage(error)}`);
                     return;
                 }
@@ -262,6 +265,7 @@
                         if (call(MapPrototypeGet, ids, listener) === id) {
                             call(MapPrototypeDelete, ids, listener);
                             call(MapPrototypeDelete, listenersById, id);
+                            if (forgetId !== null) forgetId(id);
                         }
                         call(
                             consoleError,
@@ -276,6 +280,7 @@
                 if (id === undefined) return;
                 call(MapPrototypeDelete, ids, listener);
                 call(MapPrototypeDelete, listenersById, id);
+                if (forgetId !== null) forgetId(id);
                 call(PromisePrototypeThen, request(namespaceName, "removeListener", [id]), undefined, () => {});
             },
             hasListener(listener) {
@@ -351,13 +356,82 @@
     ];
     const webNavigationListeners = new MapConstructor();
 
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/events/UrlFilter
+    // The regular expressions of urlMatches and originAndPathMatches of the URL filters of each listener, by its ID: a
+    // pair of them, or null, for each URL filter. They are unanchored, without flags. The Hub names the URL filters
+    // whose other conditions match by their index.
+    const webNavigationRegExps = new MapConstructor();
+
     function makeWebNavigationEvent(eventName) {
-        return makeHubEvent("webNavigation", eventName, webNavigationListeners, filter => {
-            if (filter !== undefined && (filter === null || typeof filter !== "object"))
-                throw new TypeErrorConstructor("The filter must be an object");
-            const urlFilter = filter === undefined ? null : filter;
-            return id => [eventName, id, urlFilter];
-        });
+        return makeHubEvent(
+            "webNavigation",
+            eventName,
+            webNavigationListeners,
+            filter => {
+                if (filter !== undefined && (filter === null || typeof filter !== "object"))
+                    throw new TypeErrorConstructor("The filter must be an object");
+                // NB: The URL filters are read once, into plain objects, so that the Hub gets the same patterns that
+                //     are compiled here. A regular expression that is not valid fails here, as the Hub cannot tell.
+                let urlFilter = null;
+                const regExps = [];
+                if (filter !== undefined) {
+                    urlFilter = ObjectCreate(null);
+                    const urls = filter.url;
+                    if (ArrayIsArray(urls)) {
+                        const entries = [];
+                        for (let i = 0; i < urls.length; ++i) {
+                            let entry = urls[i];
+                            let pair = null;
+                            if (entry !== null && typeof entry === "object") {
+                                const copy = ObjectCreate(null);
+                                const keys = ObjectKeys(entry);
+                                for (let k = 0; k < keys.length; ++k) {
+                                    // NB: A toJSON() would change what the Hub gets.
+                                    if (keys[k] !== "toJSON") copy[keys[k]] = entry[keys[k]];
+                                }
+                                entry = copy;
+                                pair = [
+                                    typeof entry.urlMatches === "string"
+                                        ? new RegExpConstructor(entry.urlMatches)
+                                        : null,
+                                    typeof entry.originAndPathMatches === "string"
+                                        ? new RegExpConstructor(entry.originAndPathMatches)
+                                        : null,
+                                ];
+                            }
+                            call(ArrayPrototypePush, entries, entry);
+                            call(ArrayPrototypePush, regExps, pair);
+                        }
+                        urlFilter.url = entries;
+                    } else if (urls !== undefined) {
+                        urlFilter.url = urls;
+                    }
+                }
+                return id => {
+                    call(MapPrototypeSet, webNavigationRegExps, id, regExps);
+                    return [eventName, id, urlFilter];
+                };
+            },
+            id => call(MapPrototypeDelete, webNavigationRegExps, id)
+        );
+    }
+
+    // Whether the regular expressions of one of the URL filters of the listener with the ID, by their indexes, match the
+    // URL without its fragment and the URL without its query and fragment.
+    function webNavigationRegExpsMatch(id, indexes, strings) {
+        const regExps = call(MapPrototypeGet, webNavigationRegExps, id);
+        if (regExps === undefined) return false;
+        for (let i = 0; i < indexes.length; ++i) {
+            // NB: A URL filter that the Hub names must have regular expressions here, or it does not match.
+            const pair = regExps[indexes[i]];
+            if (pair === undefined || pair === null || (pair[0] === null && pair[1] === null)) continue;
+            let matched = true;
+            for (let j = 0; j < 2 && matched; ++j) {
+                if (pair[j] !== null) matched = call(RegExpPrototypeExec, pair[j], strings[j]) !== null;
+            }
+            if (matched) return true;
+        }
+        return false;
     }
 
     // NB: The browser and chrome namespaces share the events, as they do those of webRequest, so that a listener is
@@ -366,10 +440,29 @@
     for (let i = 0; i < webNavigationEventNames.length; ++i)
         webNavigationEvents[webNavigationEventNames[i]] = makeWebNavigationEvent(webNavigationEventNames[i]);
 
-    // Calls each listener with the ID, of those that see the event, with its details.
-    function dispatchWebNavigationEvent(ids, details) {
-        for (let i = 0; i < ids.length; ++i) {
-            const listener = call(MapPrototypeGet, webNavigationListeners, ids[i]);
+    // Calls each listener with the ID, of those that see the event, with its details. The listeners whose URL filters
+    // have regular expressions see it if they match one of the strings.
+    function dispatchWebNavigationEvent(ids, details, idsWithRegExps, strings) {
+        const idsToCall = [];
+        for (let i = 0, j = 0; i < ids.length || (idsWithRegExps !== undefined && j < idsWithRegExps.length); ) {
+            if (
+                idsWithRegExps === undefined ||
+                j >= idsWithRegExps.length ||
+                (i < ids.length && ids[i] < idsWithRegExps[j][0])
+            ) {
+                call(ArrayPrototypePush, idsToCall, ids[i++]);
+                continue;
+            }
+            const idAndIndexes = idsWithRegExps[j++];
+            try {
+                if (webNavigationRegExpsMatch(idAndIndexes[0], idAndIndexes[1], strings))
+                    call(ArrayPrototypePush, idsToCall, idAndIndexes[0]);
+            } catch (exception) {
+                report(exception);
+            }
+        }
+        for (let i = 0; i < idsToCall.length; ++i) {
+            const listener = call(MapPrototypeGet, webNavigationListeners, idsToCall[i]);
             if (listener === undefined) continue;
             try {
                 call(listener, undefined, details);
@@ -811,7 +904,7 @@
         }
         if (call(StringPrototypeStartsWith, text, "webNavigation.")) {
             const idsAndDetails = JSONParse(json);
-            dispatchWebNavigationEvent(idsAndDetails[0], idsAndDetails[1]);
+            dispatchWebNavigationEvent(idsAndDetails[0], idsAndDetails[1], idsAndDetails[2], idsAndDetails[3]);
             return;
         }
         if (text === "runtime.onConnect") {
@@ -1641,24 +1734,10 @@
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/management
-        // NB: A stub. The extension sees itself, and nothing else of the extensions.
-        const describeSelf = () => ({
-            id: bootstrap.id,
-            name: localizedManifestString(manifest.name),
-            shortName: localizedManifestString(manifest.short_name),
-            description: localizedManifestString(manifest.description),
-            version: typeof manifest.version === "string" ? manifest.version : "",
-            homepageUrl: typeof manifest.homepage_url === "string" ? manifest.homepage_url : "",
-            optionsUrl: "",
-            enabled: true,
-            mayDisable: true,
-            type: "extension",
-            installType: "development",
-            permissions: JSONParse(JSONStringify(bootstrap.permissions.api)),
-            hostPermissions: JSONParse(JSONStringify(bootstrap.permissions.hosts)),
-        });
+        // NB: The Hub tells of the extensions that the browser has.
+        const managementFunction = hubFunctions("management", takesCallbacks);
         api.management = {
-            getSelf: stubFunction(takesCallbacks, describeSelf),
+            getSelf: managementFunction("getSelf", () => []),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/management/uninstallSelf
             // NB: The browser lets no extension remove itself, and answers as the other browser does for an extension
             //     that it may not remove.
@@ -1667,11 +1746,9 @@
             }),
         };
         if (hasPermission("management")) {
-            api.management.getAll = stubFunction(takesCallbacks, () => [describeSelf()]);
-            api.management.get = stubFunction(takesCallbacks, args => {
-                if (args[0] !== bootstrap.id) throw new ErrorConstructor(`No such addon ${args[0]}`);
-                return describeSelf();
-            });
+            api.management.getAll = managementFunction("getAll", () => []);
+            api.management.get = managementFunction("get");
+            // NB: An extension cannot turn other extensions on or off.
             api.management.setEnabled = notSupported(takesCallbacks, "management.setEnabled");
             api.management.onInstalled = makeEvent().event;
             api.management.onUninstalled = makeEvent().event;
@@ -1862,18 +1939,15 @@
             for (let i = 0; i < inertRuntimeEvents.length; ++i) runtime[inertRuntimeEvents[i]] = makeEvent().event;
             runtime.reload = () => requestWithoutAnswer("reload", "[]");
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/setUninstallURL
-            // NB: A stub. The browser opens no page as it removes an extension, so the URL is checked, then forgotten.
-            runtime.setUninstallURL = stubFunction(takesCallbacks, args => {
-                const url = args[0];
-                if (url === undefined || url === null || url === "") return undefined;
-                if (typeof url !== "string" || url.length > 1023)
-                    throw new TypeErrorConstructor("The URL is not a string of at most 1023 characters");
-                let protocol = null;
-                try {
-                    protocol = new URLConstructor(url).protocol;
-                } catch {}
-                if (protocol !== "http:" && protocol !== "https:") throw new ErrorConstructor(`Invalid URL: "${url}".`);
-                return undefined;
+            // NB: The Hub checks the URL, and opens it once the user removes the extension.
+            // NB: The type is checked here, as serializing an object could turn it into a string.
+            runtime.setUninstallURL = promiseFunction(takesCallbacks, args => {
+                const url = args[0] ?? "";
+                if (typeof url !== "string")
+                    return new PromiseConstructor((_, reject) =>
+                        reject(new TypeErrorConstructor("The URL is not a string"))
+                    );
+                return call(PromisePrototypeThen, request("runtime", "setUninstallURL", [url]), nothing);
             });
             if (bootstrap.nativeMessaging === true) {
                 runtime.connectNative = name => connectNative(name, takesCallbacks);

@@ -853,7 +853,6 @@ Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relev
     , m_fonts(CSS::FontFaceSet::create(relevant_settings_object()))
     , m_temporary_document_for_fragment_parsing(temporary_document_for_fragment_parsing == TemporaryDocumentForFragmentParsing::Yes)
     , m_editing_host_manager(EditingHostManager::create(*this))
-    , m_style_scope(*this)
 {
     m_rust_custom_property_registry = CSS::ComputedValuesFFI::rust_custom_property_registry_create();
     m_animations = Animations::RustFFI::animations_document_animations_create();
@@ -1083,7 +1082,6 @@ void Document::populate_with_html_head_and_body()
 void Document::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    m_style_scope.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
     m_live_ranges.visit_edges(visitor);
     visitor.visit(m_web_extension_contexts);
@@ -1627,7 +1625,7 @@ void Document::set_origin(URL::Origin const& origin)
 {
     m_origin = origin;
     if (m_style_computer) {
-        m_style_scope.invalidate_user_style_sheet();
+        style_scope().invalidate_user_style_sheet();
         CSS::record_non_author_stylesheets(*this);
     }
 }
@@ -8607,7 +8605,7 @@ Optional<Utf16String> Document::get_style_sheet_source(CSS::StyleSheetIdentifier
         }
 
         Optional<Utf16String> result;
-        m_style_scope.for_each_css_and_adopted_style_sheet([&](auto& style_sheet) {
+        style_scope().for_each_css_and_adopted_style_sheet([&](auto& style_sheet) {
             if (result.has_value())
                 return;
             if (auto match = find_style_sheet_with_url(identifier.url.value(), style_sheet); match.has_value())
@@ -8692,8 +8690,9 @@ void Document::unregister_shadow_root(Badge<DOM::ShadowRoot>, DOM::ShadowRoot& s
     note_style_sheet_set_change();
     // The root may be leaving from a garbage collection's finalizer, which must not reach into the engine, so the rows
     // its scope published are given up before the next style update.
-    if (auto departed = shadow_root.style_scope().take_published_animation_keyframes(); departed.has_value())
-        m_departed_animation_keyframes.append(departed.release_value());
+    CSS::StyleEngineFFI::FfiDepartedAnimationKeyframes departed {};
+    if (CSS::StyleEngineFFI::rust_style_scope_take_published_animation_keyframes(&shadow_root, &departed))
+        m_departed_animation_keyframes.append(departed);
 }
 
 // Resolving an animation's `@keyframes` is a lookup in what each style scope published to the style engine, which a
@@ -8709,9 +8708,9 @@ void Document::publish_animation_keyframes_for_style_update()
     auto* host = style_computer().style_engine().host();
     for (auto const& departed : m_departed_animation_keyframes) {
         if (departed.has_animation_keyframes)
-            CSS::StyleEngineFFI::style_engine_give_up_animation_keyframes(host, departed.tree_scope.value());
+            CSS::StyleEngineFFI::style_engine_give_up_animation_keyframes(host, departed.tree_scope);
         if (departed.has_position_try_rules)
-            CSS::StyleEngineFFI::style_engine_give_up_position_try_rules(host, departed.tree_scope.value());
+            CSS::StyleEngineFFI::style_engine_give_up_position_try_rules(host, departed.tree_scope);
     }
     m_departed_animation_keyframes.clear();
     style_scope().build_rule_cache_if_needed();
@@ -10185,7 +10184,7 @@ void Document::build_registered_properties_cache()
     HTML::note_rendering_trace_event("registered properties cache rebuilt"sv);
 
     HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> cached_registered_properties_from_css_property_rules;
-    m_style_scope.for_each_active_css_style_sheet([&](CSS::StyleSheetState const& style_sheet) {
+    style_scope().for_each_active_css_style_sheet([&](CSS::StyleSheetState const& style_sheet) {
         style_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](CSS::RustRuleView const& rule, Utf16View) {
             if (rule.type() != CSS::RustRule::Type::Property)
                 return;

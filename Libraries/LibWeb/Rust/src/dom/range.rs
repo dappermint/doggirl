@@ -20,6 +20,7 @@ use libgc_api::Trace;
 use smallvec::SmallVec;
 
 use super::character_data::substring_of_data;
+use super::direct_getters::{Field, FieldKind};
 use super::hooks;
 use super::node::Node;
 use super::node::NodeCell;
@@ -68,6 +69,15 @@ pub struct RangeCore {
     end_offset: Cell<u32>,
     /// The RANGE_* flags.
     flags: Cell<u8>,
+}
+
+impl super::direct_getters::Fields {
+    pub const ABSTRACT_RANGE_START_OFFSET: Field = Field::new(
+        RANGE_CORE_OFFSET + offset_of!(RangeCore, start_offset),
+        FieldKind::Uint32,
+    );
+    pub const ABSTRACT_RANGE_END_OFFSET: Field =
+        Field::new(RANGE_CORE_OFFSET + offset_of!(RangeCore, end_offset), FieldKind::Uint32);
 }
 
 impl RangeCore {

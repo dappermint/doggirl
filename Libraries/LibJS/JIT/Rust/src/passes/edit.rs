@@ -7,16 +7,16 @@
 //! Graph edits shared by the passes: replacing values, removing nodes, and
 //! cleaning up the control flow graph after control nodes lost successors.
 
-use crate::code::Repr;
+use crate::code::{ExitKind, Repr};
 use crate::ir::BlockId;
 use crate::ir::FrameState;
 use crate::ir::FrameStateId;
 use crate::ir::Graph;
+use crate::ir::Node;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use ak::Zone;
 use ak::ZoneBitSet;
-use ak::ZoneMap;
 use ak::ZoneVec;
 
 /// Values to replace by other values, as a pass decides them.
@@ -141,44 +141,6 @@ pub fn make_wrapping(graph: &mut Graph, node: NodeId) {
     data.frame_state = None;
 }
 
-/// The constant nodes of a graph by their bits and representation, for
-/// passes that need constants: `get()` and `get_typed()` add those the
-/// graph does not have yet.
-pub struct Constants<'w> {
-    nodes: ZoneMap<'w, (u64, Repr), NodeId>,
-}
-
-impl<'w> Constants<'w> {
-    /// The constants of `graph`, with their table in `work`.
-    pub fn new(graph: &Graph, work: &'w Zone) -> Self {
-        let nodes = ZoneMap::from_iter_in(
-            graph
-                .nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, node)| match (&node.op, node.repr) {
-                    (Op::Constant(bits), Some(repr)) => Some(((*bits, repr), NodeId::from_index(index))),
-                    _ => None,
-                }),
-            work,
-        );
-        Self { nodes }
-    }
-
-    /// The tagged constant node with `bits`.
-    pub fn get(&mut self, graph: &mut Graph, bits: u64) -> NodeId {
-        self.get_typed(graph, bits, Repr::Tagged)
-    }
-
-    /// The constant node with `bits` in representation `repr`.
-    pub fn get_typed(&mut self, graph: &mut Graph, bits: u64, repr: Repr) -> NodeId {
-        *self
-            .nodes
-            .entry((bits, repr))
-            .or_insert_with(|| graph.add(Op::Constant(bits), &[], Some(repr), 0))
-    }
-}
-
 /// The number of incoming edges of each block reachable from an entry.
 /// An entry may have none, so only unreached blocks have no count.
 fn incoming_edges<'w>(graph: &Graph, work: &'w Zone) -> &'w [Option<usize>] {
@@ -203,6 +165,17 @@ fn incoming_edges<'w>(graph: &Graph, work: &'w Zone) -> &'w [Option<usize>] {
 
 /// Drops the blocks no entry reaches, if there are any.
 pub fn remove_unreachable_blocks(graph: &mut Graph, work: &Zone) {
+    // Block zero is an entry. If every later block lists an earlier one as its first predecessor,
+    // they're all reachable. This suffices for most graphs in the order the builder makes them.
+    if graph.blocks.iter().enumerate().skip(1).all(|(index, block)| {
+        block
+            .predecessors
+            .first()
+            .is_some_and(|predecessor| predecessor.index() < index)
+    }) {
+        return;
+    }
+
     let incoming = incoming_edges(graph, work);
     if incoming.iter().any(Option::is_none) {
         remove_edges_and_blocks(graph, incoming, work);
@@ -335,6 +308,36 @@ pub fn fold_branches_to_one_target(graph: &mut Graph, work: &Zone) -> bool {
         clean_up_control_flow(graph, work);
     }
     changed
+}
+
+/// Only speculate on a phi input if we can resume at the block and the check never exited there.
+pub fn can_check_at_entry(graph: &Graph, block: BlockId, kind: ExitKind) -> bool {
+    let Some(state) = graph.block(block).start_frame_state else {
+        return false;
+    };
+    let state = graph.frame_state(state);
+    !graph.exit_sites.contains(&(state.executable, state.pc, kind))
+}
+
+/// Checks a phi input on the incoming edge, before the jump to the phi's block.
+pub fn check_at_end<'z>(
+    graph: &mut Graph<'z>,
+    predecessor: BlockId,
+    value: NodeId,
+    op: Op<'z>,
+    repr: Repr,
+    state: FrameState<'z>,
+) -> NodeId {
+    let check = Node {
+        op,
+        inputs: graph.list(&[value]),
+        repr: Some(repr),
+        pc: state.pc,
+        frame_state: Some(graph.add_frame_state(state)),
+    };
+    let id = graph.add_node(check);
+    graph.blocks[predecessor.index()].body.push(id);
+    id
 }
 
 /// A frame state for exits at the end of `predecessor`, resuming at the
@@ -506,6 +509,7 @@ pub fn remove_unused_frame_states(graph: &mut Graph, work: &Zone) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code::Repr;
 
     #[test]
     fn replacements_allocate_lazily_and_follow_updated_chains() {

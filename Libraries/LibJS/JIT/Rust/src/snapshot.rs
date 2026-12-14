@@ -481,6 +481,7 @@ pub mod keyed_feedback_bits {
     pub const TYPED_ARRAY_MASK: u32 = MAGICAL_LENGTH - (1 << TYPED_ARRAY_SHIFT);
     /// GetLength receivers with the array's magical length property.
     pub const MAGICAL_LENGTH: u32 = 1 << 24;
+    pub const DIRECT_INDEXED_GETTER: u32 = 1 << 25;
 }
 
 impl CallFeedbackSnapshot {
@@ -781,37 +782,27 @@ pub struct NativeCallTarget {
     /// where native functions do not return their completion in two
     /// registers, and JIT code leaves calls of them to the runtime.
     pub entry: Option<core::num::NonZeroU64>,
-    /// Where the function, a getter of a platform object attribute backed by
-    /// a field, finds the wrapper it would return, if it is one and the
-    /// interpreter validated the cache entry for it (see
-    /// `PropertyLookupCacheEntry::getter`).
-    pub direct_getter: Option<DirectGetterFields>,
+    /// A field the embedder can read without running the native function.
+    pub direct_getter: Option<&'static DirectGetter>,
 }
 
-/// How a `DirectGetterFunction` loads and boxes the field of its implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirectGetterValueKind {
-    /// Full pointer to a `Wrappable` (or null), returned as its main-world wrapper or `null`.
-    Pointer,
-    /// Compressed `GC::Member` pointer to a `Wrappable` (or 0), returned as its main-world wrapper or `null`.
-    CompressedPointer,
-    /// Unsigned 16-bit integer (`u16`), returned boxed as `Int32`.
-    UnsignedShort,
-    /// Plain `bool` byte (`u8 != 0`), returned boxed as `Bool`.
-    Boolean,
-}
+pub use libjs_abi::direct_getter::{
+    ClassIdRange, DirectGetter, DirectGetterClass, DirectGetterField, FieldKind, WrapperLink, WrapperOffsets,
+};
 
-/// The byte offsets a `DirectGetterFunction` reads: the implementation of a
-/// wrapper, the field of the implementation the attribute returns, and for
-/// wrapper-valued fields the weak reference of an implementation to its main
-/// world wrapper and the cell of that weak reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectGetterFields {
-    pub wrapper_implementation: u32,
-    pub implementation_value: u32,
-    pub value_kind: DirectGetterValueKind,
-    pub main_world_wrapper: u32,
-    pub weak_impl_value: u32,
+pub fn direct_getter_repr(value: FieldKind) -> crate::code::Repr {
+    use crate::code::Repr;
+    match value {
+        FieldKind::Pointer | FieldKind::CompressedPointer => Repr::Tagged,
+        FieldKind::Float32 | FieldKind::Float64 => Repr::Float64,
+        FieldKind::Flag | FieldKind::HasCompressedPointer => Repr::Bool,
+        FieldKind::Int16
+        | FieldKind::Int32
+        | FieldKind::Uint8
+        | FieldKind::Uint16
+        | FieldKind::Uint32
+        | FieldKind::IndexedLength => Repr::Int32,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1422,6 +1413,7 @@ pub struct RuntimeInfo {
     /// opcode, or 0 if there is none. `codegen::slow_path_symbol()` names the
     /// function for each opcode and the calling convention it is called with.
     pub slow_paths: &'static [u64],
+    pub direct_indexed_getter: Option<&'static libjs_abi::direct_getter::DirectIndexedGetter>,
     /// `i64 libjs_jit_call(VM*, ExecutionContext*, u32 pc)`: runs the call
     /// instruction at `pc` to completion, writes its result into its
     /// destination slot, and returns a slow path control word.
@@ -2509,6 +2501,8 @@ pub struct RuntimeLayout {
     pub object_flag_is_htmldda: u16,
     /// `Object::Flag::IsPlatformObject` and `Object::Flag::IsGlobalObject`.
     pub object_flag_is_platform_object: u16,
+    pub host_object_host_class: u32,
+    pub host_class_parent: u32,
     pub object_flag_is_global_object: u16,
     /// `Object::Flag::RequiresSlowAddOwnProperty`.
     pub object_flag_requires_slow_add_own_property: u16,

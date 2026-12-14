@@ -1031,7 +1031,7 @@ struct GridItemInputs<'pass> {
     column_alignment: SelfAlignment,
     row_alignment: SelfAlignment,
     is_replaced_box: bool,
-    is_replaced_box_with_children: bool,
+    keeps_replaced_size_under_normal_alignment: bool,
     is_table_wrapper: bool,
     is_scroll_container: bool,
     children_are_inline: bool,
@@ -1049,8 +1049,8 @@ impl GridItemInputs<'_> {
         self.is_replaced_box
     }
 
-    fn is_replaced_box_with_children(&self) -> bool {
-        self.is_replaced_box_with_children
+    fn keeps_replaced_size_under_normal_alignment(&self) -> bool {
+        self.keeps_replaced_size_under_normal_alignment
     }
 
     fn is_table_wrapper(&self) -> bool {
@@ -1649,7 +1649,12 @@ impl<'pass> GridFormattingContext<'pass> {
             column_alignment: self.item_alignment_of(node, Axis::Column),
             row_alignment: self.item_alignment_of(node, Axis::Row),
             is_replaced_box: facts.is_replaced_box(),
-            is_replaced_box_with_children: facts.is_replaced_box_with_children(),
+            // https://drafts.csswg.org/css-grid-1/#grid-item-sizing
+            // INTEROP: Other engines use replaced sizing for normal-aligned replaced items, even without a natural size
+            //          or a preferred aspect ratio, rather than stretching them. Match that for leaf replaced boxes and
+            //          SVG roots, while retaining our existing behavior for controls with children.
+            keeps_replaced_size_under_normal_alignment: facts.is_replaced_box()
+                && (!facts.is_replaced_box_with_children() || facts.is_svg_svg_box()),
             is_table_wrapper,
             is_scroll_container: facts.is_scroll_container(),
             children_are_inline: facts.children_are_inline(),
@@ -2001,6 +2006,31 @@ impl<'pass> GridFormattingContext<'pass> {
         let minimum_size = || {
             let style = self.container_style;
             let minimum = axis.select(style.min_width(), style.min_height());
+            // https://drafts.csswg.org/css-sizing-4/#aspect-ratio-size-transfers
+            // NB: A definite minimum block size transfers through a preferred aspect ratio to the inline axis.
+            if axis.is_column() && crate::layout::sizing_context::is_plain_auto(minimum) {
+                // NB: Only a definite minimum block size transfers. The padding of the box is no minimum of its own.
+                let constraints = self.layout_input.as_ref().unwrap().containing_block_constraints;
+                let min_height = style.min_height();
+                if !min_height.is_length_percentage()
+                    || (min_height.contains_percentage() && constraints.percentage_basis_block_size.is_none())
+                {
+                    return None;
+                }
+                return self
+                    .sizing()
+                    .transferred_inline_size_limits(
+                        sizing_context::SizedBox::of_own_metrics(
+                            self.run.box_,
+                            &self.container_cells,
+                            self.run.pass.frame,
+                        ),
+                        self.container_available_space(),
+                        self.layout_input.as_ref().unwrap().containing_block_constraints,
+                    )
+                    .map(|limits| limits.minimum)
+                    .filter(|&minimum| minimum > CssPixels::default());
+            }
             if crate::layout::sizing_context::is_plain_auto(minimum) || minimum.is_intrinsic_sizing_constraint() {
                 return None;
             }
@@ -2516,29 +2546,30 @@ impl<'pass> GridFormattingContext<'pass> {
             return tracks;
         }
 
+        // https://drafts.csswg.org/css-grid-2/#auto-tracks
+        // If multiple track sizes are given, the pattern is repeated as necessary to find the size of the implicit
+        // tracks. The first implicit grid track after the explicit grid receives the first specified size, and so on
+        // forwards; and the last implicit grid track before the explicit grid receives the last specified size, and so
+        // on backwards.
         let automatic = self.expanded_auto_tracks(grid_style, axis);
-        let mut automatic_index = 0usize;
-        let mut tracks = Vec::with_capacity(total_count);
-        // NOTE: If there are implicit tracks created by items with negative indexes they should prepend explicitly defined tracks
-        for _ in 0..explicit_start {
-            tracks.push(if automatic.is_empty() {
+        let automatic_track = |index: usize| {
+            if automatic.is_empty() {
                 Track::auto()
             } else {
-                let definition = automatic[automatic_index % automatic.len()];
-                automatic_index += 1;
-                Track::from_definition(definition)
-            });
+                Track::from_definition(automatic[index % automatic.len()])
+            }
+        };
+        let mut tracks = Vec::with_capacity(total_count);
+        // NB: The implicit tracks before the explicit grid are those that items with negative line numbers created.
+        let count = automatic.len().max(1);
+        for before_explicit in (1..=explicit_start).rev() {
+            tracks.push(automatic_track(count - 1 - (before_explicit - 1) % count));
         }
         tracks.extend(explicit.iter().copied().map(Track::from_definition));
-        // NOTE: If there are implicit tracks created by items with negative indexes they should prepend explicitly defined tracks
+        let mut after_explicit = 0;
         while tracks.len() < total_count {
-            tracks.push(if automatic.is_empty() {
-                Track::auto()
-            } else {
-                let definition = automatic[automatic_index % automatic.len()];
-                automatic_index += 1;
-                Track::from_definition(definition)
-            });
+            tracks.push(automatic_track(after_explicit));
+            after_explicit += 1;
         }
         tracks
     }
@@ -4883,7 +4914,11 @@ impl<'pass> GridFormattingContext<'pass> {
         // the corresponding axis.
         // NB: The automatic inline size of a block-level element is its stretch-fit size, unless it has an aspect ratio
         //     and a definite block size to transfer through it. A percentage block size becomes definite with its row.
-        if !self.item_facts(item).has_preferred_aspect_ratio() {
+        let facts = self.item_facts(item);
+        if facts.keeps_replaced_size_under_normal_alignment() {
+            return false;
+        }
+        if !facts.has_preferred_aspect_ratio() {
             return true;
         }
         if !axis.is_column() {
@@ -5217,10 +5252,9 @@ impl<'pass> GridFormattingContext<'pass> {
         // https://drafts.csswg.org/css-grid-1/#grid-item-sizing
         // If the grid item has no preferred aspect ratio, and no natural size in the relevant axis (if it is a replaced
         // element), the grid item is sized as for 'align-self: stretch'.
-        // INTEROP: Blink, WebKit, and Gecko instead use replaced sizing for normal-aligned replaced items. Match that
-        //          behavior for leaf replaced boxes, while retaining our existing behavior for controls with children.
         let use_replaced = facts.is_replaced_box()
-            && (has_natural || (alignment.position == SelfPosition::Normal && !facts.is_replaced_box_with_children()));
+            && (has_natural
+                || (alignment.position == SelfPosition::Normal && facts.keeps_replaced_size_under_normal_alignment()));
 
         if facts.is_table_wrapper() && axis.is_column() {
             // CSS Grid lays out each grid item into its grid-area containing block before alignment. For
@@ -5248,6 +5282,8 @@ impl<'pass> GridFormattingContext<'pass> {
             ..available
         };
         let mut transferred_block_size = None;
+        // NB: The sizing of a replaced element resolves a calc-size() with an auto basis itself.
+        let mut size_resolved_calc_size = false;
         let size = if self.replaced_item_is_explicitly_stretched(item, axis) {
             containing - self.item_margin_box_start(item, axis) - self.item_margin_box_end(item, axis)
         } else if self.size_transfers_from_stretched_size(item, axis)
@@ -5268,6 +5304,7 @@ impl<'pass> GridFormattingContext<'pass> {
                 )
             }
         } else if use_replaced {
+            size_resolved_calc_size = true;
             if axis.is_column() {
                 self.sizing().compute_inline_size_for_replaced_element(
                     sizing_context::SizedBox::new(item.box_, &self.cells_of(item)),
@@ -5403,7 +5440,7 @@ impl<'pass> GridFormattingContext<'pass> {
         let mut resolved = resolve_alignment(size, preferred.is_auto() && size_stretches);
         // https://drafts.csswg.org/css-values-5/#resolving-calc-size
         // NB: A calc-size() with an auto basis resolves against the size auto gives the item, stretched or not.
-        if preferred.is_auto() && preferred.calc_size().is_some() {
+        if preferred.is_auto() && preferred.calc_size().is_some() && !size_resolved_calc_size {
             let size = self.sizing().resolve_calc_size(
                 sizing_context::SizedBox::new(item.box_, &self.cells_of(item)),
                 axis.sizing_axis(),
@@ -6998,6 +7035,10 @@ impl<'pass> GridFormattingContext<'pass> {
         let (block_offset, block_size) = self.absolute_axis_grid_area(Axis::Row, row_start, row_end, name_raws);
         let (inline_offset, inline_size) =
             self.absolute_axis_grid_area(Axis::Column, column_start, column_end, name_raws);
+        // NB: The original containing block is the one auto lines on both sides give: the padding box of the grid
+        //     container.
+        let (original_block_offset, original_block_size) = self.axis_grid_area(Axis::Row, None);
+        let (original_inline_offset, original_inline_size) = self.axis_grid_area(Axis::Column, None);
         abspos_inputs::AbsposContainingBlockInfo {
             rect: geometry::LogicalRect {
                 offset: geometry::LogicalOffset {
@@ -7012,6 +7053,16 @@ impl<'pass> GridFormattingContext<'pass> {
             inline_placement: self.abspos_item_placement(node, Axis::Column),
             block_placement: self.abspos_item_placement(node, Axis::Row),
             position_area_original_rect: None,
+            grid_area_original_rect: Some(geometry::LogicalRect {
+                offset: geometry::LogicalOffset {
+                    inline_offset: self.physical_offset(Axis::Column, original_inline_offset, original_inline_size),
+                    block_offset: self.physical_offset(Axis::Row, original_block_offset, original_block_size),
+                },
+                size: geometry::LogicalSize {
+                    inline_size: original_inline_size,
+                    block_size: original_block_size,
+                },
+            }),
         }
     }
 }

@@ -22,6 +22,7 @@ use ak::{Utf16FlyString, Utf16StringUnits};
 use foldhash::fast::RandomState;
 use hashbrown::HashMap;
 use libjs_abi::Builtin;
+use libjs_abi::direct_getter::DirectGetter;
 use libjs_jit::artifact::{Artifact, Layout};
 use libjs_jit::bytecode::EnvironmentCoordinate;
 use libjs_jit::code::{Dependency, non_relinkable};
@@ -256,20 +257,11 @@ impl RecipePropertyKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct DirectGetterSignature {
-    wrapper_implementation_word_offset: u32,
-    implementation_value_offset: u32,
-    implementation_value_is_compressed: u32,
-    main_world_wrapper_word_offset: u32,
-    weak_impl_value_word_offset: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct NativeSignature {
     is_raw_native: bool,
     entry_addr: usize,
     builtin: Option<Builtin>,
-    direct_getter: Option<DirectGetterSignature>,
+    direct_getter: Option<&'static DirectGetter>,
     is_array_iterator_next: bool,
 }
 
@@ -281,13 +273,7 @@ impl NativeSignature {
         }
         if let Some(raw) = native.downcast::<RawNativeFunction>() {
             let entry_addr = raw.native_function(vm).map_or(0, |f| f as usize);
-            let direct_getter = raw.downcast::<DirectGetterFunction>().map(|getter| DirectGetterSignature {
-                wrapper_implementation_word_offset: getter.wrapper_implementation_word_offset.get(),
-                implementation_value_offset: getter.implementation_value_offset.get(),
-                implementation_value_is_compressed: getter.implementation_value_is_compressed.get(),
-                main_world_wrapper_word_offset: getter.main_world_wrapper_word_offset.get(),
-                weak_impl_value_word_offset: getter.weak_impl_value_word_offset.get(),
-            });
+            let direct_getter = raw.downcast::<DirectGetterFunction>().map(|getter| getter.descriptor);
             Some(Self {
                 is_raw_native: true,
                 entry_addr,

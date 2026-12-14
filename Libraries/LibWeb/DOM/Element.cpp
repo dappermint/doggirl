@@ -47,7 +47,6 @@
 #include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/CSS/StylePropertyMap.h>
 #include <LibWeb/CSS/StylePropertyMapReadOnly.h>
-#include <LibWeb/CSS/StyleSheetInvalidation.h>
 #include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
@@ -4574,15 +4573,6 @@ Optional<Utf16FlyString> Element::is_value() const
 {
     auto is = RustFFI::rust_html_is_value(this);
     return is ? Optional<Utf16FlyString> { Utf16FlyString::from_raw(is) } : OptionalNone {};
-}
-
-CSS::StyleScope& Element::document_or_shadow_root_style_scope()
-{
-    auto& root_node = root();
-    if (is<DOM::ShadowRoot>(root_node))
-        return static_cast<DOM::ShadowRoot&>(root_node).style_scope();
-
-    return document().style_scope();
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#advisory-information

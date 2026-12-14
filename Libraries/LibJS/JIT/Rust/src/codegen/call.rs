@@ -54,8 +54,6 @@ use crate::relocation::CellEncoding;
 use crate::relocation::CompressedCell;
 use crate::snapshot::CellId;
 use crate::snapshot::DirectCallTarget;
-use crate::snapshot::DirectGetterFields;
-use crate::snapshot::DirectGetterValueKind;
 use crate::snapshot::EnvironmentTemplateSnapshot;
 use crate::snapshot::InlinedFunctionSnapshot;
 use crate::snapshot::NativeCallTarget;
@@ -1546,8 +1544,15 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let check = self.masm.new_label();
         let done = self.masm.new_label();
 
-        if let (AccessorPart::Getter, Some(fields)) = (part, target.direct_getter) {
-            self.emit_direct_getter_load(self.input(node, 0), fields, temps, done);
+        if let (AccessorPart::Getter, Some(descriptor)) = (part, target.direct_getter) {
+            let call = self.masm.new_label();
+            let [receiver, implementation, temp] = temps;
+            self.emit_unbox_cell(receiver, self.input(node, 0));
+            // The return register may still hold an input of the fallback call.
+            self.emit_boxed_getter(receiver, descriptor, implementation, temp, call);
+            self.masm.move64(M::RETURN_GPRS[0], temp);
+            self.masm.jump(done);
+            self.masm.bind(call);
         }
 
         // Stack traces show the caller at its access, which is the call of
@@ -1587,93 +1592,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
         self.masm.bind(done);
         Ok(())
-    }
-
-    /// The getter of a platform object attribute backed by a field, without
-    /// calling it, as the interpreter reads it: the main world wrapper of the
-    /// field's implementation (or null), into the return register, jumping to
-    /// `done`. Falls through, with `object` intact, where the getter must run:
-    /// for a receiver that is not the main world wrapper of its implementation,
-    /// a field whose implementation has no main world wrapper yet, or a global
-    /// object (which the getter returns as its window proxy).
-    fn emit_direct_getter_load(
-        &mut self,
-        object: Gpr,
-        fields: DirectGetterFields,
-        [receiver, implementation, temp]: [Gpr; 3],
-        done: Label,
-    ) {
-        let offsets = self.runtime.offsets;
-        let layout = self.runtime.layout;
-        let scratch = self.pinned.scratch;
-        let call = self.masm.new_label();
-        let field = |base: Gpr, offset: u32| Address::new(base, offset as i32);
-
-        // NB: An ordinary object made from a wrapper's prototype has the wrapper's shape, but no implementation.
-        self.emit_unbox_cell(receiver, object);
-        self.masm.load16(scratch, &field(receiver, offsets.object_flags));
-        self.masm.branch_test32(
-            Condition::Zero,
-            scratch,
-            u32::from(layout.object_flag_is_platform_object),
-            call,
-        );
-        self.masm
-            .load64(implementation, &field(receiver, fields.wrapper_implementation));
-        self.masm.branch64_imm(Condition::Equal, implementation, 0, call);
-
-        let value = field(implementation, fields.implementation_value);
-        match fields.value_kind {
-            DirectGetterValueKind::UnsignedShort => {
-                self.masm.load16(temp, &value);
-                self.emit_box_int32(M::RETURN_GPRS[0], temp);
-                self.masm.jump(done);
-                self.masm.bind(call);
-                return;
-            }
-            DirectGetterValueKind::Boolean => {
-                self.masm.load8(temp, &value);
-                self.masm.compare32_imm_set(Condition::NotEqual, temp, temp, 0);
-                self.emit_box_bool(M::RETURN_GPRS[0], temp);
-                self.masm.jump(done);
-                self.masm.bind(call);
-                return;
-            }
-            DirectGetterValueKind::Pointer | DirectGetterValueKind::CompressedPointer => {}
-        }
-
-        self.masm
-            .load64(temp, &field(implementation, fields.main_world_wrapper));
-        self.masm.branch64_imm(Condition::Equal, temp, 0, call);
-        self.masm.load64(temp, &field(temp, fields.weak_impl_value));
-        self.masm.branch64(Condition::NotEqual, temp, receiver, call);
-
-        let null = self.masm.new_label();
-        if fields.value_kind == DirectGetterValueKind::CompressedPointer {
-            self.emit_load_compressed_cell_or_branch(implementation, &value, null);
-        } else {
-            self.masm.load64(implementation, &value);
-            self.masm.branch64_imm(Condition::Equal, implementation, 0, null);
-        }
-        self.masm
-            .load64(temp, &field(implementation, fields.main_world_wrapper));
-        self.masm.branch64_imm(Condition::Equal, temp, 0, call);
-        self.masm.load64(temp, &field(temp, fields.weak_impl_value));
-        self.masm.branch64_imm(Condition::Equal, temp, 0, call);
-        self.masm.load16(scratch, &field(temp, offsets.object_flags));
-        self.masm.branch_test32(
-            Condition::NonZero,
-            scratch,
-            u32::from(layout.object_flag_is_global_object),
-            call,
-        );
-        self.box_cell_with_tag(M::RETURN_GPRS[0], temp, value::OBJECT_TAG);
-        self.masm.jump(done);
-
-        self.masm.bind(null);
-        self.masm.move_imm64(M::RETURN_GPRS[0], value::NULL);
-        self.masm.jump(done);
-        self.masm.bind(call);
     }
 
     /// Calls a raw native function the way the interpreter's `Call` fast

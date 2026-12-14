@@ -8,7 +8,6 @@
 
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
-#include <AK/Noncopyable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
@@ -24,17 +23,10 @@
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/Forward.h>
 
-namespace Web::CSS::Parser::ValueParserFFI {
-
-struct RegisteredCounterStyles;
-
-}
-
 namespace Web::CSS::StyleEngineFFI {
 
-enum class RecordInEngine : u8;
-struct PublishedPositionTryRules;
 struct StyleRuleCache;
+struct StyleScopeFields;
 
 }
 
@@ -60,42 +52,14 @@ struct StyleEngineRuleTarget {
     CascadeOrigin cascade_origin { CascadeOrigin::Author };
 };
 
-// The precedence of a cascade origin among rules that are not cascaded: user agent, then user, then author.
-u8 cascade_origin_precedence(CascadeOrigin);
-
-// What one style scope holds that is about the program rather than about any element, which Rust collects and keeps.
-class StyleRuleCache {
-    AK_MAKE_NONCOPYABLE(StyleRuleCache);
-    AK_MAKE_NONMOVABLE(StyleRuleCache);
-
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    StyleRuleCache();
-    ~StyleRuleCache();
-
-    // Take in what the effective rules of a later sheet define.
-    void add_rules_from_sheet(StyleSheetState& sheet, CascadeOrigin cascade_origin) { add_rules_from_sheet(*m_cache, sheet, cascade_origin); }
-    static void add_rules_from_sheet(StyleEngineFFI::StyleRuleCache&, StyleSheetState&, CascadeOrigin);
-    // Take in what another cache collected, as if from a later sheet.
-    void add_rules_from_cache(StyleEngineFFI::StyleRuleCache const&);
-
-    bool has_functions() const;
-    bool has_starting_style_rules() const;
-
-    StyleEngineFFI::StyleRuleCache const* handle() const { return m_cache; }
-
-private:
-    StyleEngineFFI::StyleRuleCache* m_cache;
-};
-
+// The style sheets and what is collected from them of a document or shadow root, which the node keeps in Rust. This is
+// a handle to that state, made on demand.
 class StyleScope {
-    AK_MAKE_NONCOPYABLE(StyleScope);
-    AK_MAKE_NONMOVABLE(StyleScope);
-
 public:
-    explicit StyleScope(GC::Ref<DOM::Node>);
-    ~StyleScope();
+    explicit StyleScope(GC::Ref<DOM::Node> node)
+        : m_node(node)
+    {
+    }
 
     DOM::Node& node() const { return m_node; }
     DOM::Document& document() const;
@@ -105,23 +69,19 @@ public:
     // Calls the callback with each of those sheets, then with each adopted sheet.
     WEB_API void for_each_css_and_adopted_style_sheet(Function<void(StyleSheetState&)> const&) const;
 
-    enum class Alternate : u8 {
-        No,
-        Yes,
-    };
     enum class OriginClean : u8 {
         No,
         Yes,
     };
-    // https://www.w3.org/TR/cssom/#create-a-css-style-sheet
-    void initialize_a_css_style_sheet(StyleSheetState&, DOM::Element& owner_node, Utf16View media, Utf16String title, Alternate, OriginClean, StyleEngineFFI::RecordInEngine);
 
-    [[nodiscard]] StyleRuleCache const& rule_cache() const;
-    void invalidate_style_cache();
-    void publish_cascade_layer_order();
-    void publish_animation_keyframes();
-    void publish_position_try_rules();
-    void invalidate_user_style_sheet();
+    // What the scope holds that is about the program rather than about any element, which Rust collects and keeps, or
+    // null for nothing.
+    [[nodiscard]] StyleEngineFFI::StyleRuleCache const* rule_cache() const;
+
+    void invalidate_style_cache() const;
+
+    void invalidate_user_style_sheet() const;
+    [[nodiscard]] StyleSheetState* user_style_sheet() const;
 
     // Style sheets that are added to a document from outside of it, such as by a WebExtension. They take part in the
     // cascade with their origin, but are not in any StyleSheetList and no script of the document can reach them. Those
@@ -129,26 +89,16 @@ public:
     // follow every author style sheet of the document, the adopted ones included, and apply to the document tree only.
     // Only a document's scope holds them, in Rust.
     // Parses and adds a sheet, and returns the handle that removes it, which no other sheet of the process has.
-    u64 add_injected_style_sheet(Utf16String text, CascadeOrigin);
+    u64 add_injected_style_sheet(Utf16String text, CascadeOrigin) const;
     // Removes the sheet with the handle, and returns whether there was one.
-    bool remove_injected_style_sheet(u64 handle);
+    bool remove_injected_style_sheet(u64 handle) const;
     // Removes every sheet added with the text and origin, and returns whether there was one.
-    bool remove_injected_style_sheets(Utf16View text, CascadeOrigin);
+    bool remove_injected_style_sheets(Utf16View text, CascadeOrigin) const;
     // Changes whenever the injected sheets of the user origin do.
-    [[nodiscard]] u64 injected_user_style_sheets_version() const { return m_injected_user_style_sheets_version; }
-
-    // The rows a shadow root's scope published to the style engine, taken from the scope as the root leaves its
-    // document, to be given up before the next style update.
-    struct DepartedAnimationKeyframes {
-        TreeScopeID tree_scope;
-        // NB: Whether the scope published a `@keyframes` row.
-        bool has_animation_keyframes { false };
-        // NB: Whether the scope published a `@position-try` row too, which is given up along with this one.
-        bool has_position_try_rules { false };
-    };
-    [[nodiscard]] Optional<DepartedAnimationKeyframes> take_published_animation_keyframes();
+    [[nodiscard]] u64 injected_user_style_sheets_version() const;
 
     void for_each_stylesheet(CascadeOrigin, Function<void(CSS::StyleSheetState&)> const&) const;
+
     // Has the process keep the rules of the default user agent sheet and index them on a thread of their own, before the
     // first document needing them does, once a task after this one runs.
     static void prepare_user_agent_rules(DOM::Document&);
@@ -157,67 +107,31 @@ public:
     // Lets go of the shaped texts that this thread and the style and layout threads keep, for a process short of memory.
     static WEB_API void release_shaped_texts();
     static WEB_API void for_each_user_agent_stylesheet(bool include_quirks_mode_stylesheet, bool include_mathml_and_svg_stylesheets, Function<void(CSS::StyleSheetState&, StyleSheetIdentifier const&)> const&);
-    void build_user_style_sheet_if_needed();
 
+    void build_user_style_sheet_if_needed() const;
     void build_rule_cache_if_needed() const;
 
     [[nodiscard]] TreeScopeID style_engine_tree_scope() const;
 
     void for_each_active_css_style_sheet(Function<void(CSS::StyleSheetState&)> const& callback) const;
 
-    void invalidate_counter_style_cache();
-    [[nodiscard]] bool sheets_define_counter_styles() const { return m_sheets_define_counter_styles; }
-    void build_counter_style_cache(Layout::BegunRead const& read);
+    void invalidate_counter_style_cache() const;
     u64 counter_style_environment_identity(Layout::BegunRead const& read) const;
-    void publish_counter_style_lookup_chain(Layout::BegunRead const& read) const;
     // Whether the marker text of a list item with this `list-style-type` value differs between counter values.
     bool list_style_type_depends_on_counter_value(StyleValueFFI::StyleValueData const* list_style_type) const;
 
-    // https://drafts.csswg.org/css-shadow-1/#tree-scoped-name-global
-    // The scope a global tree-scoped name this scope does not define is looked up in next, if any.
-    [[nodiscard]] StyleScope* parent_style_scope() const;
+private:
+    void injected_user_style_sheets_did_change() const;
 
-    void visit_edges(GC::Cell::Visitor&);
-
-    // Whether the style engine holds a `@keyframes` row this scope published.
-    bool m_has_published_animation_keyframes { false };
-
-    // The @position-try rules the style engine holds of this scope; null when it holds none.
-    StyleEngineFFI::PublishedPositionTryRules* m_published_position_try_rules { nullptr };
-
-    RefPtr<StyleSheetState> m_user_style_sheet;
-    bool m_user_style_sheet_needs_update { true };
-
-    bool m_needs_counter_style_cache_update : 1 { true };
-    bool m_is_doing_counter_style_cache_update : 1 { false };
-    bool m_sheets_define_counter_styles : 1 { false };
-    bool m_has_built_counter_style_cache : 1 { false };
-    // Whether the style engine holds this scope's layer order and keyframes as the rule cache resolved them.
-    bool m_has_published_rule_cache : 1 { false };
-    u64 m_counter_style_environment_identity { 0 };
-    // What the layout node arena last received from this scope: the counter style environment it registered, and the
-    // scope a name it does not register is looked for in next.
-    mutable Optional<u64> m_published_counter_style_environment_identity;
-    mutable Optional<TreeScopeID> m_published_parent_counter_style_scope;
-    // The counter styles this scope registers, which Rust holds; null when it registers none.
-    Parser::ValueParserFFI::RegisteredCounterStyles const* m_counter_styles { nullptr };
+    // The STYLE_SCOPE_* flags of the scope, which every scope has.
+    [[nodiscard]] u16& flags() const;
+    [[nodiscard]] bool has_flag(u16) const;
+    void set_flag(u16, bool) const;
+    // The rest of what the scope keeps, which it makes on first write; null for a scope that has not made it yet.
+    [[nodiscard]] StyleEngineFFI::StyleScopeFields const* fields_if_any() const;
+    [[nodiscard]] StyleEngineFFI::StyleScopeFields& fields() const;
 
     GC::Ref<DOM::Node> m_node;
-
-private:
-    void build_rule_cache();
-    [[nodiscard]] bool has_active_author_sheets() const;
-    void add_rules_to_rule_cache(CascadeOrigin);
-
-    Optional<StyleRuleCache> m_rule_cache;
-
-    using CounterStyleLookupChain = Vector<Parser::ValueParserFFI::RegisteredCounterStyles const*, 4>;
-    [[nodiscard]] CounterStyleLookupChain counter_style_lookup_chain(Layout::BegunRead const& read) const;
-    void publish_counter_styles_if_changed() const;
-
-    void injected_user_style_sheets_did_change();
-
-    u64 m_injected_user_style_sheets_version { 0 };
 };
 
 }

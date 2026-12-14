@@ -97,7 +97,6 @@ set(SOURCES
     CSS/StyleScope.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/StyleSheetImport.cpp
-    CSS/StyleSheetInvalidation.cpp
     CSS/StyleSheetState.cpp
     CSS/StyleValues/CalculatedStyleValue.cpp
     CSS/StyleValues/ColorStyleValue.cpp
@@ -381,7 +380,6 @@ set(SOURCES
     IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
-    Infra/ByteSequences.cpp
     Infra/JSON.cpp
     Internals/InternalGamepad.cpp
     Internals/Internals.cpp

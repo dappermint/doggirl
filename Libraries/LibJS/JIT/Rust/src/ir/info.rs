@@ -423,6 +423,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
             .never_empty(),
         OpKind::CheckIdentityComparable => OpMeta::check(ExitKind::BadType),
         OpKind::CheckObject => OpMeta::check(ExitKind::NotObject),
+        OpKind::CheckObjectOrNull => OpMeta::check(ExitKind::BadType),
         OpKind::CheckClosure => OpMeta::check(ExitKind::BadCallTarget),
         OpKind::LoadFunctionEnvironment => OpMeta::PURE,
         OpKind::EmptyToUndefined | OpKind::Typeof => OpMeta::PURE.never_empty(),
@@ -532,9 +533,8 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         OpKind::StoreArrayIteratorIndex | OpKind::FinishArrayIterator => {
             OpMeta::PURE.with_properties(P::writing(Locations::ITERATORS))
         }
-        OpKind::ProbePropertyCache | OpKind::ProbeKeyedCache => {
-            OpMeta::PURE.with_properties(P::reading(Locations::NAMED))
-        }
+        OpKind::ProbeKeyedCache => OpMeta::PURE.with_properties(P::reading(Locations::NAMED)),
+        OpKind::ProbeDirectIndexedGetter => OpMeta::PURE.with_properties(P::reading(Locations::HOST_FIELDS)),
         OpKind::ProbePropertyStore | OpKind::ProbeKeyedStore => OpMeta::PURE.with_properties(P::STORE_PROBE),
         OpKind::ProbeGlobalCache | OpKind::ProbeHasProperty => OpMeta::PURE.with_properties(P::reading(Locations::ALL)),
         OpKind::ProbeGlobalStore => OpMeta::PURE.with_properties(P {
@@ -548,11 +548,13 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         | OpKind::Int32Binary
         | OpKind::CheckElements
         | OpKind::CheckValue
+        | OpKind::LoadDirectGetter
         | OpKind::LoadNamed
         | OpKind::StoreNamed
         | OpKind::Exit
         | OpKind::CallSlowPath
-        | OpKind::CallFloat64Function => OpMeta::DYNAMIC,
+        | OpKind::CallFloat64Function
+        | OpKind::ProbePropertyCache => OpMeta::DYNAMIC,
     }
 }
 
@@ -609,6 +611,14 @@ impl Op<'_> {
             Op::CheckElements { .. } => {
                 OpMeta::check(ExitKind::BadElements).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
+            Op::LoadDirectGetter { descriptor, .. } => OpMeta::PURE
+                .with_properties(if descriptor.field.immutable {
+                    P::PURE
+                } else {
+                    P::reading(Locations::HOST_FIELDS)
+                })
+                .exiting(ExitKind::SlowPath)
+                .never_empty(),
             Op::CheckValue { kind, .. } => OpMeta::check(*kind),
             Op::CallFloat64Function { function } => {
                 let properties = match function {
@@ -654,6 +664,13 @@ impl Op<'_> {
                 allocates: true,
                 ..P::PURE
             }),
+            Op::ProbePropertyCache { direct_getters, .. } => {
+                let mut reads = Locations::NAMED;
+                if !direct_getters.is_empty() {
+                    reads = reads.union(Locations::HOST_FIELDS);
+                }
+                OpMeta::PURE.with_properties(P::reading(reads))
+            }
             _ => unreachable!("only dynamic ops reach dynamic_meta()"),
         }
     }
@@ -692,6 +709,7 @@ impl Op<'_> {
             | Op::TypedArrayDataAddress
             | Op::CheckTypedArrayStorage
             | Op::LoadFunctionEnvironment { .. }
+            | Op::LoadDirectGetter { .. }
             | Op::StringLength
             | Op::LoadElementsLength
             | Op::LoadElementsCapacity
@@ -723,6 +741,7 @@ impl Op<'_> {
             | Op::AllocateEnvironment { .. }
             | Op::SliceArguments
             | Op::CheckObject
+            | Op::CheckObjectOrNull
             | Op::CheckClosure { .. }
             | Op::CheckValue { .. }
             | Op::EmptyToUndefined
@@ -810,6 +829,7 @@ impl Op<'_> {
             Op::LoadPropertyIteratorKeyCount => I::POINTER,
             Op::LoadPropertyIteratorKey => I::POINTER_INT32,
             Op::ProbeKeyedCache { .. } | Op::ProbeHasProperty { .. } => I::OBJECT_KEY,
+            Op::ProbeDirectIndexedGetter => I::Exactly(&[Repr::Tagged, Repr::Int32]),
             Op::ProbeGlobalStore { .. } => I::Exactly(&[Repr::Tagged, Repr::Pointer, Repr::Pointer]),
         }
     }

@@ -371,6 +371,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         ),
         Op::InitializeElement { index } => inputs.after(f, format_args!("InitializeElement [{index}]")),
         Op::CheckObject => inputs.after(f, format_args!("CheckObject")),
+        Op::CheckObjectOrNull => inputs.after(f, format_args!("CheckObjectOrNull")),
         Op::CheckValue { expected, .. } => inputs.after(f, format_args!("CheckValue {expected:#x}")),
         Op::CheckClosure { shared_data } => inputs.after(f, format_args!("CheckClosure {shared_data:#x}")),
         Op::LoadFunctionEnvironment { private: true } => {
@@ -402,6 +403,10 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::LoadAccessorFunction { offset, part } => {
             inputs.after(f, format_args!("LoadAccessorFunction +{offset} {part:?}"))
         }
+        Op::LoadDirectGetter { descriptor, .. } => {
+            inputs.after(f, format_args!("LoadDirectGetter +{}", descriptor.field.offset))
+        }
+        Op::ProbeDirectIndexedGetter => inputs.after(f, format_args!("ProbeDirectIndexedGetter")),
         Op::CheckAccessorFunction { offset, part, function } => inputs.after(
             f,
             format_args!("CheckAccessorFunction +{offset} {part:?} {function:#x}"),
@@ -501,6 +506,18 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::ProbeGlobalCache { cache } | Op::ProbeGlobalStore { cache } => {
             inputs.after(f, format_args!("{name} cache {cache}"))
         }
+        Op::ProbePropertyCache {
+            executable,
+            cache,
+            direct_getters,
+            ..
+        } if !direct_getters.is_empty() => inputs.after(
+            f,
+            format_args!(
+                "{name} cache e{executable}:{cache} direct getters {}",
+                direct_getters.len()
+            ),
+        ),
         Op::ProbePropertyCache { executable, cache, .. }
         | Op::ProbeKeyedCache { executable, cache }
         | Op::ProbeKeyedStore { executable, cache }

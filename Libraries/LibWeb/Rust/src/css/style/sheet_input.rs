@@ -12,6 +12,7 @@ use super::bridge::FfiCascadeOrigin;
 use super::index::StyleAtomID;
 use super::non_author_sheets::{FfiNonAuthorSheetsKey, FfiPrepareNonAuthorSheets};
 use super::pipeline::rule_store::SheetID;
+use super::scope_sheets::ScopeSheet;
 use super::sheet_owners::SHEET_ENGINE_COMPILED_STYLE_SHEET_IS_UNSHAREABLE;
 use super::tree::TreeScopeID;
 use crate::css::parser::query_parser::FfiMediaEnvironment;
@@ -52,11 +53,11 @@ unsafe extern "C" {
     /// Whether the render owner takes the rules of a sheet in beside the host as `document` parses: until its first
     /// style update, while it has a navigable.
     fn web_css_streams_rule_writes(document: &NodeCell) -> bool;
-    /// Lends the base URL the shared program of the sheet whose state is `companion` compiles with in `document`, as
-    /// UTF-8, to `call`, which it makes with `context`.
-    fn web_css_sheet_lend_share_base_url(
+    /// Lends the base URL the resources of the sheet whose state is `companion` resolve against, as UTF-8, to `call`,
+    /// which it makes with `context`. That of a sheet with none is the base URL of `document`, or empty where null.
+    fn web_css_sheet_lend_base_url(
         companion: *const c_void,
-        document: &NodeCell,
+        document: Option<&NodeCell>,
         context: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
     );
@@ -64,13 +65,6 @@ unsafe extern "C" {
     /// change of the sheet.
     fn web_css_sheet_fonts(companion: *const c_void, document: Option<&NodeCell>, change: FfiSheetFontsChange);
     fn web_css_sheet_recalculate_rule_caches(companion: *const c_void);
-    /// Drops, or builds if it is missing, what the style scopes that own the sheet whose state is `companion` collected
-    /// from their sheets.
-    fn web_css_sheet_rule_caches_of_owners(companion: *const c_void, action: FfiOwnerRuleCaches);
-    fn web_css_sheet_state_ref(companion: *const c_void);
-    fn web_css_sheet_state_unref(companion: *const c_void);
-    fn web_css_sheet_state_visit_edges(companion: *const c_void, visitor: *mut c_void);
-    fn web_css_scope_invalidate_counter_style_cache(scope: &NodeCell);
 }
 
 /// What the host keeps of the sheets of its document beside their own state.
@@ -83,11 +77,21 @@ pub(crate) struct SheetInputs {
     /// The sheet number of each constructed sheet attached in the document, by its native identity. A constructed
     /// sheet compiles once in each document that adopts it, so the number is the document's. The document keeps each
     /// such sheet, and its state, alive.
-    constructed: RefCell<FastMap<u64, (Rc<NativeStyleSheet>, u32)>>,
+    constructed: RefCell<FastMap<u64, (ScopeSheet, u32)>>,
     /// The atom of the HTML namespace if the document is an HTML document, or 0, as the engine last heard it.
     html_element_namespace: Cell<u32>,
     /// Lives as long as the document, which the sheets that keep what their media queries held in it tell by.
     media_states_token: Rc<()>,
+    /// The identity the last counter style registry of a style scope of the document took.
+    counter_style_environment_identity: Cell<u64>,
+}
+
+impl SheetInputs {
+    pub(super) fn next_counter_style_environment_identity(&self) -> u64 {
+        let identity = self.counter_style_environment_identity.get() + 1;
+        self.counter_style_environment_identity.set(identity);
+        identity
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,25 +116,6 @@ pub enum RecordInEngine {
     Yes,
 }
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub enum FfiOwnerRuleCaches {
-    Invalidate,
-    Build,
-}
-
-impl Drop for SheetInputs {
-    fn drop(&mut self) {
-        for (_, (sheet, _)) in self.constructed.take() {
-            let companion = sheet.companion();
-            if !companion.is_null() {
-                // SAFETY: The document held a reference to the state, which lives while it does.
-                unsafe { web_css_sheet_state_unref(companion) };
-            }
-        }
-    }
-}
-
 /// The host of the style engine of `document`, which the document makes where it has none yet. The core of a document
 /// names the host only once the engine tracks its tree.
 pub(super) fn host_of(document: NodeRef) -> &'static DocumentHost {
@@ -146,7 +131,7 @@ pub(super) fn host_of(document: NodeRef) -> &'static DocumentHost {
 /// # Safety
 ///
 /// `cell` must be a live node, and the call made on the main thread.
-unsafe fn node(cell: &NodeCell) -> NodeRef {
+pub(super) unsafe fn node(cell: &NodeCell) -> NodeRef {
     // SAFETY: Guaranteed by the caller.
     unsafe { NodeRef::from_cell(cell, &main_thread()) }
 }
@@ -215,16 +200,12 @@ fn set_sheet_id_for(host: &DocumentHost, sheet: &NativeStyleSheet, sheet_id: u32
         sheet.engine.engine_sheet_id.set(sheet_id);
         return;
     }
-    let retained = sheet.retained();
-    let previous = host
-        .sheet_inputs()
+    host.sheet_inputs()
         .constructed
         .borrow_mut()
-        .insert(sheet.identity(), (retained, sheet_id));
-    if previous.is_none() {
-        // SAFETY: The state of a sheet that attaches is live.
-        unsafe { web_css_sheet_state_ref(sheet.companion()) };
-    }
+        .entry(sheet.identity())
+        .and_modify(|entry| entry.1 = sheet_id)
+        .or_insert_with(|| (ScopeSheet::new(sheet), sheet_id));
 }
 
 fn register_sheet_source(host: &DocumentHost, sheet: &NativeStyleSheet) {
@@ -268,6 +249,7 @@ fn implicit_scope_root(sheet: &NativeStyleSheet) -> u32 {
     // If no <scope-start> is specified, the scoping root is the parent element of the owner node of the stylesheet
     // where the @scope rule is defined.
     if let Some(parent) = sheet
+        .engine
         .owner_node()
         .and_then(NodeRef::parent)
         .filter(|parent| parent.is_element())
@@ -284,8 +266,8 @@ fn implicit_scope_root(sheet: &NativeStyleSheet) -> u32 {
 /// Has the style scope of each owner of `sheet` in `document` publish its cascade layer order.
 fn publish_layer_order_for_sheet(sheet: &NativeStyleSheet, document: NodeRef) {
     let mut index = 0;
-    while index < sheet.engine.owner_count() {
-        let owner = sheet.engine.owner(index);
+    while index < sheet.engine.owners.len() {
+        let owner = sheet.engine.owners.get(index);
         if owner.document() == document {
             super::scope_sheets::publish_cascade_layer_order(owner, None);
         }
@@ -295,11 +277,10 @@ fn publish_layer_order_for_sheet(sheet: &NativeStyleSheet, document: NodeRef) {
 
 fn invalidate_counter_style_caches(sheet: &NativeStyleSheet, document: Option<NodeRef>) {
     let mut index = 0;
-    while index < sheet.engine.owner_count() {
-        let owner = sheet.engine.owner(index);
+    while index < sheet.engine.owners.len() {
+        let owner = sheet.engine.owners.get(index);
         if document.is_none_or(|document| owner.document() == document) {
-            // SAFETY: The owner is live.
-            unsafe { web_css_scope_invalidate_counter_style_cache(owner.cell()) };
+            super::scope_sheets::invalidate_counter_style_cache(owner);
         }
         index += 1;
     }
@@ -374,7 +355,7 @@ fn for_each_document_with_engine_copy(sheet: &NativeStyleSheet, mut callback: im
         }
         return;
     }
-    let owner_count = sheet.engine.owner_count();
+    let owner_count = sheet.engine.owners.len();
     if owner_count == 0 {
         // A constructed sheet remains bound to its constructor document while it is not adopted. Keep that document's
         // compiled copy synchronized so reattachment can reuse it.
@@ -383,8 +364,8 @@ fn for_each_document_with_engine_copy(sheet: &NativeStyleSheet, mut callback: im
         }
         return;
     }
-    let first_document = sheet.engine.owner(0).document();
-    if (1..owner_count).all(|index| sheet.engine.owner(index).document() == first_document) {
+    let first_document = sheet.engine.owners.get(0).document();
+    if (1..owner_count).all(|index| sheet.engine.owners.get(index).document() == first_document) {
         callback(first_document);
         return;
     }
@@ -393,7 +374,7 @@ fn for_each_document_with_engine_copy(sheet: &NativeStyleSheet, mut callback: im
         crate::dom::rooted_nodes::with_rooted_node_list(|documents| {
             let mut seen = FastSet::default();
             for index in 0..owner_count {
-                let document = sheet.engine.owner(index).document();
+                let document = sheet.engine.owners.get(index).document();
                 if seen.insert(document.pointer().compressed()) {
                     documents.push(document);
                 }
@@ -409,11 +390,11 @@ fn flush_deferred_style_change_events_for_sheet(sheet: &NativeStyleSheet) {
     for_each_document_with_engine_copy(sheet, flush_deferred_style_change_event);
 }
 
-fn sheet_can_share_compiled_style_sheet(sheet: &NativeStyleSheet, is_in_import_graph: bool) -> bool {
+fn sheet_can_share_compiled_style_sheet(sheet: &NativeStyleSheet) -> bool {
     if sheet.constructed() || sheet.engine.flag(SHEET_ENGINE_COMPILED_STYLE_SHEET_IS_UNSHAREABLE) {
         return false;
     }
-    if is_in_import_graph {
+    if sheet.is_in_import_graph() {
         return false;
     }
     if !sheet.engine.title.is_empty() || sheet.rules().shared_contents().is_none() {
@@ -422,7 +403,7 @@ fn sheet_can_share_compiled_style_sheet(sheet: &NativeStyleSheet, is_in_import_g
     // NB: A link loads a sheet of its own, but the parse cache answers the same text with the same contents, as it does
     //     for style elements: components commonly link each shadow tree to one sheet.
     use crate::dom::node_class::NodeClassId;
-    let Some(owner_node) = sheet.owner_node() else {
+    let Some(owner_node) = sheet.engine.owner_node() else {
         return false;
     };
     let class_id = owner_node.class_id();
@@ -440,9 +421,8 @@ fn share_compiled_style_sheet(
     sheet: &NativeStyleSheet,
     tree_scope: TreeScopeID,
     document: NodeRef,
-    is_in_import_graph: bool,
 ) -> u32 {
-    if !sheet_can_share_compiled_style_sheet(sheet, is_in_import_graph) {
+    if !sheet_can_share_compiled_style_sheet(sheet) {
         return 0;
     }
     let mut declares_transitions = false;
@@ -457,18 +437,30 @@ fn share_compiled_style_sheet(
             &mut declares_transitions,
         );
     };
-    let mut share: &mut dyn FnMut(&[u8]) = &mut share;
-    unsafe extern "C" fn call(share: *mut c_void, base_url: ak::Span<'_, u8>) {
-        // SAFETY: The context is the share below, for the duration of the call.
-        let share = unsafe { &mut *share.cast::<&mut dyn FnMut(&[u8])>() };
-        share(base_url.as_slice());
-    }
-    // SAFETY: The state of an attaching sheet is live, as is the document.
-    unsafe { web_css_sheet_lend_share_base_url(sheet.companion(), document.cell(), (&raw mut share).cast(), call) };
+    with_base_url(sheet, Some(document), &mut share);
     if declares_transitions {
         note_css_transitions_may_observe_style_changes(document);
     }
     sheet_id
+}
+
+/// Lends the base URL the resources of `sheet` resolve against to `visit`, see web_css_sheet_lend_base_url().
+pub(super) fn with_base_url(sheet: &NativeStyleSheet, document: Option<NodeRef>, visit: &mut dyn FnMut(&[u8])) {
+    unsafe extern "C" fn call(visit: *mut c_void, base_url: ak::Span<'_, u8>) {
+        // SAFETY: The context is the visit below, for the duration of the call.
+        let visit = unsafe { &mut *visit.cast::<&mut dyn FnMut(&[u8])>() };
+        visit(base_url.as_slice());
+    }
+    let mut visit = visit;
+    // SAFETY: The state of the sheet is live, as is the document.
+    unsafe {
+        web_css_sheet_lend_base_url(
+            sheet.companion(),
+            document.as_ref().map(|document| document.cell()),
+            (&raw mut visit).cast(),
+            call,
+        );
+    }
 }
 
 fn stop_sharing_compiled_style_sheet(main_thread: &mut crate::stage::MainThread<'_>, sheet: &NativeStyleSheet) -> bool {
@@ -484,9 +476,9 @@ fn stop_sharing_compiled_style_sheet(main_thread: &mut crate::stage::MainThread<
         .engine
         .set_flag(SHEET_ENGINE_COMPILED_STYLE_SHEET_IS_UNSHAREABLE, true);
     crate::dom::rooted_nodes::with_rooted_nodes(main_thread, |_, owners| {
-        let mut tree_scopes = Vec::with_capacity(sheet.engine.owner_count());
-        for index in 0..sheet.engine.owner_count() {
-            let owner = sheet.engine.owner(index);
+        let mut tree_scopes = Vec::with_capacity(sheet.engine.owners.len());
+        for index in 0..sheet.engine.owners.len() {
+            let owner = sheet.engine.owners.get(index);
             owners.push(owner);
             tree_scopes.push(tree_scope_of(host_of(owner.document()), owner).0);
         }
@@ -498,7 +490,7 @@ fn stop_sharing_compiled_style_sheet(main_thread: &mut crate::stage::MainThread<
         for index in 0..owners.len() {
             let owner = owners.get(index);
             let following = super::scope_sheets::following_sheet(owner, sheet);
-            record_stylesheet_attached(sheet, owner, following.as_deref(), true);
+            record_stylesheet_attached(sheet, owner, following.as_deref());
             // NB: The sheet shares no program, so it is no imported sheet: its rules are its own.
             record_stylesheet_conditions(sheet.compiled_sheet().as_deref(), sheet, owner, sheet.conditions_hold());
         }
@@ -527,7 +519,6 @@ pub(super) fn record_stylesheet_attached(
     sheet: &NativeStyleSheet,
     document_or_shadow_root: NodeRef,
     before: Option<&NativeStyleSheet>,
-    is_in_import_graph: bool,
 ) {
     let document = document_or_shadow_root.document();
     flush_deferred_style_change_event(document);
@@ -539,7 +530,7 @@ pub(super) fn record_stylesheet_attached(
     let first_attachment = sheet_id == 0;
     let tree_scope = tree_scope_of(host, document_or_shadow_root);
     if first_attachment {
-        sheet_id = share_compiled_style_sheet(host, sheet, tree_scope, document, is_in_import_graph);
+        sheet_id = share_compiled_style_sheet(host, sheet, tree_scope, document);
         if sheet_id != 0 {
             sheet.set_shares_compiled_style_sheet(true);
         } else {
@@ -671,7 +662,7 @@ pub(super) fn add_owner(sheet: &NativeStyleSheet, owner: NodeRef) {
     // make a disabled sheet observable in the destination document. Delay its media-query evaluation and
     // CSS-connected font activation until the sheet actually becomes enabled.
     if !sheet.flag(NativeStyleSheetFlag::Disabled) {
-        if sheet.engine.owner_count() == 1 {
+        if sheet.engine.owners.len() == 1 {
             evaluate_media_queries(sheet, document);
         }
         let change = if owner.is_document() && !had_document_owner {
@@ -688,8 +679,8 @@ pub(super) fn add_owner(sheet: &NativeStyleSheet, owner: NodeRef) {
 pub(super) fn remove_owner(sheet: &NativeStyleSheet, owner: NodeRef) {
     let is_removing_last_document_owner = owner.is_document()
         && sheet.position_of_owner(owner).is_some()
-        && !(0..sheet.engine.owner_count()).any(|index| {
-            let other = sheet.engine.owner(index);
+        && !(0..sheet.engine.owners.len()).any(|index| {
+            let other = sheet.engine.owners.get(index);
             other != owner && other.is_document()
         });
 
@@ -753,23 +744,12 @@ pub(super) fn record_stylesheet_detached(sheet: &NativeStyleSheet, node: NodeRef
         return;
     }
     let tree_scope = tree_scope_of(host, node).0;
-    let keeps_sharing = sheet.engine.owner_count() != 0;
+    let keeps_sharing = !sheet.engine.owners.is_empty();
     super::shared_sheets::detach_occurrences(Some(host), sheet, &[tree_scope], sheet.occurrence_id(), keeps_sharing);
     if sheet.shares_compiled_style_sheet() && !keeps_sharing {
         sheet.set_shares_compiled_style_sheet(false);
         sheet.engine.engine_sheet_id.set(0);
     }
-}
-
-/// Records whether the conditions of `sheet` hold in `document_or_shadow_root`.
-///
-/// # Safety
-///
-/// As for [`rust_sheet_record_detached`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_sheet_record_conditions(sheet: &NativeStyleSheet, document_or_shadow_root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    record_stylesheet_conditions_in_scope(sheet, unsafe { node(document_or_shadow_root) });
 }
 
 pub(super) fn record_stylesheet_conditions_in_scope(sheet: &NativeStyleSheet, node: NodeRef) {
@@ -787,8 +767,8 @@ fn record_conditions_for_owners(sheet: &NativeStyleSheet) {
     let conditions_hold = sheet.conditions_hold();
     // SAFETY: Sheets are recorded on the main thread.
     crate::dom::rooted_nodes::with_rooted_nodes(&mut unsafe { main_thread() }, |_, owners| {
-        for index in 0..sheet.engine.owner_count() {
-            owners.push(sheet.engine.owner(index));
+        for index in 0..sheet.engine.owners.len() {
+            owners.push(sheet.engine.owners.get(index));
         }
         for index in 0..owners.len() {
             let owner = owners.get(index);
@@ -861,8 +841,7 @@ pub(crate) fn invalidate_owners(sheet: &NativeStyleSheet) {
             record_conditions_for_owners(sheet);
         }
     }
-    // SAFETY: The state of a sheet that changes is live.
-    unsafe { web_css_sheet_rule_caches_of_owners(sheet.companion(), FfiOwnerRuleCaches::Invalidate) };
+    super::scope_sheets::invalidate_rule_caches_of_owners(sheet);
 }
 
 /// Sets the disabled flag of `sheet`.
@@ -932,17 +911,6 @@ pub unsafe extern "C" fn rust_sheet_set_disabled(sheet: &NativeStyleSheet, disab
 pub unsafe extern "C" fn rust_sheet_record_rule_conditions(sheet: &NativeStyleSheet, document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
     record_stylesheet_rule_conditions(sheet, unsafe { node(document) }, true);
-}
-
-// Records the conditions of the rules of the sheet whose program the rules of `sheet` are in, in each document whose
-// engine holds a copy of it.
-fn record_rule_conditions_in_engine_copies(sheet: &NativeStyleSheet) {
-    let Some(engine_sheet) = sheet.compiled_sheet() else {
-        return;
-    };
-    for_each_document_with_engine_copy(&engine_sheet, |document| {
-        record_stylesheet_rule_conditions(&engine_sheet, document, false);
-    });
 }
 
 // A rule arrived in `sheet`: `rule`, or the rules of the sheet the import rule `identity` names loaded. Compile it, and
@@ -1129,8 +1097,11 @@ pub unsafe extern "C" fn rust_sheet_rule_declarations_changed(sheet: &NativeStyl
     // NB: The position options of boxes are made from the @position-try rules a scope publishes as it builds its rule
     //     cache, and a change to a rule's declarations leaves no other style work that would build it.
     if rule_type == NativeRuleType::PositionTry {
-        // SAFETY: The state of a sheet that changes is live.
-        unsafe { web_css_sheet_rule_caches_of_owners(sheet.companion(), FfiOwnerRuleCaches::Build) };
+        let mut index = 0;
+        while index < sheet.engine.owners.len() {
+            super::scope_sheets::build_rule_cache_if_needed(sheet.engine.owners.get(index));
+            index += 1;
+        }
     }
 }
 
@@ -1160,7 +1131,11 @@ pub fn media_changed(_: impl OnMainThread, sheet: &NativeStyleSheet, rule_media:
     // `evaluate_media_queries` reports, because a list that has just been reparsed has evaluated nothing: a freshly
     // parsed query reads as not matching, so turning a condition off looks like no change at all. Saying the state
     // outright leaves it to the engine to reject what did not move, which it does.
-    record_rule_conditions_in_engine_copies(sheet);
+    if let Some(engine_sheet) = sheet.compiled_sheet() {
+        for_each_document_with_engine_copy(&engine_sheet, |document| {
+            record_stylesheet_rule_conditions(&engine_sheet, document, false);
+        });
+    }
 }
 
 /// # Safety
@@ -1215,7 +1190,7 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
     // OPTIMIZATION: A style rule that holds no rule defines nothing the rule cache of a scope collects, so the cache
     //               stands. A page that makes its style rules as it runs inserts one such rule after another.
     let style_element_sheet = !sheet.constructed()
-        && sheet.owner_node().is_some_and(|node| {
+        && sheet.engine.owner_node().is_some_and(|node| {
             node.class_id()
                 .is_a(crate::dom::node_class::NodeClassId::HTMLStyleElement)
         });
@@ -1227,8 +1202,7 @@ pub fn rule_inserted(_: impl OnMainThread, sheet: &NativeStyleSheet, rule: &Nati
     {
         invalidate_owners(sheet);
     } else if !crate::css::rule::is_style_rule_without_child_rules(rule) {
-        // SAFETY: The state of a sheet that changes is live.
-        unsafe { web_css_sheet_rule_caches_of_owners(sheet.companion(), FfiOwnerRuleCaches::Invalidate) };
+        super::scope_sheets::invalidate_rule_caches_of_owners(sheet);
     }
     sheet_fonts(sheet, None, FfiSheetFontsChange::Rules);
 }
@@ -1292,17 +1266,7 @@ pub fn counter_style_rule_changed(_: impl OnMainThread, sheet: &NativeStyleSheet
     record_rule_declarations_changed(sheet, rule);
 }
 
-/// `replace()` swaps a sheet's whole rule list, so there is nothing of the old one to keep.
-///
-/// # Safety
-///
-/// As for [`rust_sheet_record_detached`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_sheet_record_rules_replaced(sheet: &NativeStyleSheet) {
-    record_rules_replaced(sheet);
-}
-
-fn record_rules_replaced(sheet: &NativeStyleSheet) {
+pub(super) fn record_rules_replaced(sheet: &NativeStyleSheet) {
     for_each_engine_copy(sheet, |host, document, sheet_id| {
         super::rule_writes::begin_sheet_rules_replacement(host, sheet_id);
         compile_rules_into(
@@ -1435,18 +1399,11 @@ pub extern "C" fn style_engine_sheet_source(host: &DocumentHost, identity: u64) 
 /// `visitor` must be a live GC::Cell::Visitor.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn style_engine_visit_constructed_sheets(host: &DocumentHost, visitor: *mut c_void) {
-    let companions: Vec<*const c_void> = host
-        .sheet_inputs()
-        .constructed
-        .borrow()
-        .values()
-        .map(|(sheet, _)| sheet.companion())
-        .collect();
-    for companion in companions {
-        if !companion.is_null() {
-            // SAFETY: The document keeps the state alive, and the caller vouches for the visitor.
-            unsafe { web_css_sheet_state_visit_edges(companion, visitor) };
-        }
+    let Some(visitor) = std::ptr::NonNull::new(visitor.cast()) else {
+        return;
+    };
+    for (sheet, _) in host.sheet_inputs().constructed.borrow().values() {
+        super::scope_sheets::visit(sheet, visitor);
     }
 }
 
@@ -1476,17 +1433,15 @@ mod ffi_test_stubs {
         false
     }
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_sheet_lend_share_base_url(
+    extern "C" fn web_css_sheet_lend_base_url(
         _: *const c_void,
-        _: &NodeCell,
+        _: Option<&NodeCell>,
         _: *mut c_void,
         _: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
     ) {
     }
     #[unsafe(no_mangle)]
     extern "C" fn web_css_sheet_fonts(_: *const c_void, _: Option<&NodeCell>, _: FfiSheetFontsChange) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_sheet_rule_caches_of_owners(_: *const c_void, _: super::FfiOwnerRuleCaches) {}
     #[unsafe(no_mangle)]
     extern "C" fn web_css_sheet_recalculate_rule_caches(_: *const c_void) {}
     #[unsafe(no_mangle)]
@@ -1496,7 +1451,31 @@ mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_css_sheet_state_visit_edges(_: *const c_void, _: *mut c_void) {}
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_scope_invalidate_counter_style_cache(_: &NodeCell) {}
+    extern "C" fn web_css_document_non_author_sheets(
+        _: &NodeCell,
+        _: super::super::scope_sheets::FfiNonAuthorSheets,
+        _: *mut c_void,
+        _: unsafe extern "C" fn(*mut c_void, &NativeStyleSheet),
+    ) {
+    }
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_scope_sheet_changed(_: &NodeCell, _: bool) {}
+    extern "C" fn web_css_layout_node_arena_host(_: &NodeCell, _: bool) -> *const c_void {
+        std::ptr::null()
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn web_css_note_counter_style_scope_to_settle(_: &NodeCell) {}
+    #[unsafe(no_mangle)]
+    extern "C" fn web_css_lend_document_length_resolution_context(
+        _: &NodeCell,
+        _: *mut c_void,
+        _: unsafe extern "C" fn(*mut c_void, *const c_void),
+    ) {
+    }
+    #[unsafe(no_mangle)]
+    extern "C" fn web_css_for_each_shadow_root(
+        _: &NodeCell,
+        _: *mut c_void,
+        _: unsafe extern "C" fn(*mut c_void, &NodeCell),
+    ) {
+    }
 }

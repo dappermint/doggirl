@@ -33,6 +33,8 @@
 #if defined(AK_OS_MACOS)
 #    include <LibWebView/QuarantineMacOS.h>
 #    include <sys/xattr.h>
+#elif defined(AK_OS_WINDOWS)
+#    include <LibWebView/ZoneIdentifierWindows.h>
 #endif
 
 namespace WebView {
@@ -112,7 +114,6 @@ struct FileDownloader::ActiveDownload {
     }
 
     Vector<Segment> segments;
-    Function<void()> on_cancel;
     RefPtr<AdoptedResponseObserver> response_observer;
     OwnPtr<Core::File> file;
     RefPtr<Core::Timer> stall_timer;
@@ -182,6 +183,9 @@ static void mark_as_downloaded([[maybe_unused]] Core::File& file, [[maybe_unused
     auto quarantine = ByteString::formatted("0083;{:08x};Doggirl;", UnixDateTime::now().seconds_since_epoch());
     if (::fsetxattr(file.fd(), "com.apple.quarantine", quarantine.characters(), quarantine.length(), 0, 0) < 0)
         dbgln("Unable to quarantine a download: {}", Error::from_errno(errno));
+#elif defined(AK_OS_WINDOWS)
+    if (auto result = mark_as_from_internet_zone(file); result.is_error())
+        dbgln("Unable to mark a download as coming from the internet zone: {}", result.error());
 #endif
 }
 
@@ -1597,12 +1601,6 @@ FileDownloader::ActiveDownload* FileDownloader::active_download(u64 id)
     return nullptr;
 }
 
-void FileDownloader::set_cancel_callback(u64 id, Function<void()> on_cancel)
-{
-    if (auto* active = active_download(id))
-        active->on_cancel = move(on_cancel);
-}
-
 void FileDownloader::discard_active_download(u64 id)
 {
     auto* active = active_download(id);
@@ -1612,8 +1610,6 @@ void FileDownloader::discard_active_download(u64 id)
     active->stopped = true;
     for (size_t segment_index = 0; segment_index < active->segments.size(); ++segment_index)
         stop_segment_request(*active, segment_index);
-    if (active->on_cancel)
-        active->on_cancel();
 
     active->file = nullptr;
     (void)FileSystem::remove(active->temporary_destination.string(), FileSystem::RecursionMode::Disallowed);

@@ -11,6 +11,7 @@
 //! chain of tables. Its name is the table's, and its internal methods come from the table's hooks.
 
 use core::cell::Cell;
+use libjs_abi::direct_getter::DirectIndexedGetter;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -106,6 +107,19 @@ impl HostClassFastCache {
 #[derive(Default)]
 pub struct HostClassRegistry {
     classes: HashMap<usize, RegisteredHostClass, foldhash::fast::RandomState>,
+    direct_indexed_getter: Option<&'static DirectIndexedGetter>,
+}
+
+impl HostClassRegistry {
+    /// The embedder registers the layout before the VM runs script.
+    pub fn set_direct_indexed_getter(&mut self, getter: &'static DirectIndexedGetter) {
+        assert!(self.direct_indexed_getter.is_none() && !getter.classes.is_empty());
+        self.direct_indexed_getter = Some(getter);
+    }
+
+    pub(crate) fn direct_indexed_getter(&self) -> Option<&'static DirectIndexedGetter> {
+        self.direct_indexed_getter
+    }
 }
 
 /// The classes derived for host class tables so far, by the address of their JSHostClass. A class lives as long as the

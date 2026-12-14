@@ -9,6 +9,7 @@
 
 use core::ptr::NonNull;
 
+use libjs_abi::direct_getter::{FieldKind, WrapperLink};
 use libjs_abi::register;
 use libjs_jit::ir::Float64Function;
 use libjs_runtime_macros::{jit_abi, jit_function_address};
@@ -22,8 +23,7 @@ use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::bytecode::property_access::{
-    cached_property_slot_and_getter_validated, get_cached_property_value, lookup_vm_keyed_cache_and_remember,
-    record_validated_direct_getter, remember_vm_cache_get,
+    cached_property_slot, call_cached_getter, lookup_vm_keyed_cache_and_remember, remember_vm_cache_get,
 };
 use crate::gc::class::cast_ref;
 use crate::gc::root::MarkedVec;
@@ -41,7 +41,9 @@ use crate::layout::feedback::CallFeedbackForwarding;
 use crate::layout::function_object::{
     DirectGetterFunction, EcmascriptFunctionObject, FunctionObject, NativeFunction, RawNativeFunction,
 };
-use crate::layout::object::{IndexedStorageKind, Object};
+use crate::layout::host_class::JSHostClass;
+use crate::layout::host_object::JS_HOST_OBJECT_HOST_CLASS_OFFSET;
+use crate::layout::object::{IndexedStorageKind, Object, object_flag};
 use crate::layout::value::Value;
 use crate::layout_forward::heap_region_base;
 use crate::runtime::abstract_operations::{
@@ -1770,70 +1772,159 @@ pub extern "C" fn libjs_jit_slice_arguments(vm: &Vm, frame: &ExecutionContext, s
     Value::from_object(Array::create_from(vm, realm, &arguments.values())).0
 }
 
-/// Reads a validated `DirectGetterFunction` directly out of `receiver`, mirroring JIT's `emit_direct_getter_load`.
-/// Returns `None` if the fallback native getter must run (non-platform object, missing/non-main-world wrapper, or
-/// global object).
+/// Reads a `DirectGetterFunction` directly out of `receiver`, mirroring JIT's `codegen::direct_getter`.
+/// Returns `None` if the fallback native getter must run (wrong receiver class, missing/non-main-world wrapper,
+/// global object, or indexed length).
 #[inline]
 fn try_read_direct_getter_inline(getter: &DirectGetterFunction, receiver: Gc<Object>) -> Option<Value> {
-    if !receiver.is_platform_object() {
+    let receiver_mask =
+        object_flag::IS_PLATFORM_OBJECT | object_flag::IS_FUNCTION | object_flag::HAS_MAGICAL_LENGTH_PROPERTY;
+    if (receiver.flags.get() & receiver_mask) != object_flag::IS_PLATFORM_OBJECT {
         return None;
     }
+    let descriptor = getter.descriptor;
     let receiver_ptr = receiver.as_ptr().cast::<u8>();
-    let word_size = size_of::<usize>();
-    let wrapper_impl_offset = getter.wrapper_implementation_word_offset.get() as usize * word_size;
-    let main_world_offset = getter.main_world_wrapper_word_offset.get() as usize * word_size;
-    let weak_val_offset = getter.weak_impl_value_word_offset.get() as usize * word_size;
-    // SAFETY: `getter` was validated on an object of `receiver`'s shape, and `receiver` is a platform object.
-    //         No allocation occurs in this function, so no GC cell can move.
+    // SAFETY: `receiver` is an ordinary platform `HostObject`, so it has `host_class` and the implementation slot
+    //         described by `descriptor`. No allocation occurs in this function, so no GC cell can move.
     unsafe {
-        let implementation = *receiver_ptr.add(wrapper_impl_offset).cast::<*const u8>();
+        let implementation = *receiver_ptr
+            .add(descriptor.wrapper_implementation as usize)
+            .cast::<*const u8>();
         if implementation.is_null() {
             return None;
         }
-        let value_ptr = implementation.add(getter.implementation_value_offset.get() as usize);
-        let value_kind = getter.implementation_value_is_compressed.get();
-        if value_kind >= 2 {
-            return if value_kind == 2 {
-                Some(Value::from_i32(i32::from(*value_ptr.cast::<u16>())))
-            } else {
-                Some(Value::from_bool(*value_ptr != 0))
-            };
-        }
-        let weak_impl = *implementation.add(main_world_offset).cast::<*const u8>();
-        if weak_impl.is_null() {
-            return None;
-        }
-        let weak_wrapper = *weak_impl.add(weak_val_offset).cast::<*const u8>();
-        if weak_wrapper != receiver_ptr {
-            return None;
-        }
-        let target_impl: *const u8 = if value_kind != 0 {
-            let compressed = *value_ptr.cast::<u32>();
-            if compressed == 0 {
-                return Some(Value::NULL);
+        let class = descriptor.class;
+        if class.ids.first != 0 {
+            let class_id = *implementation.add(class.ids.offset as usize).cast::<u16>();
+            if class_id < class.ids.first || class_id > class.ids.last {
+                return None;
             }
-            core::ptr::without_provenance(heap_region_base() + ((compressed as usize) << COMPRESSED_POINTER_SHIFT))
         } else {
-            let raw = *value_ptr.cast::<*const u8>();
-            if raw.is_null() {
-                return Some(Value::NULL);
+            let mut host_class = *receiver_ptr
+                .add(JS_HOST_OBJECT_HOST_CLASS_OFFSET)
+                .cast::<*const JSHostClass>();
+            if !class.subclasses {
+                if host_class as usize as u64 != class.host {
+                    return None;
+                }
+            } else {
+                loop {
+                    if host_class as usize as u64 == class.host {
+                        break;
+                    }
+                    host_class = (*host_class).parent;
+                    if host_class.is_null() {
+                        return None;
+                    }
+                }
             }
-            raw
-        };
-        let result_weak = *target_impl.add(main_world_offset).cast::<*const u8>();
-        if result_weak.is_null() {
-            return None;
         }
-        let result_wrapper = *result_weak.add(weak_val_offset).cast::<*const Object>();
-        if result_wrapper.is_null() {
-            return None;
+
+        let value_ptr = implementation.add(descriptor.field.offset as usize);
+        match descriptor.field.kind {
+            FieldKind::Flag => Some(Value::from_bool((*value_ptr & descriptor.field.mask) != 0)),
+            FieldKind::HasCompressedPointer => Some(Value::from_bool(value_ptr.cast::<u32>().read_unaligned() != 0)),
+            FieldKind::Float32 => Some(Value::from_f64(f64::from(value_ptr.cast::<f32>().read_unaligned()))),
+            FieldKind::Float64 => Some(Value::from_f64(value_ptr.cast::<f64>().read_unaligned())),
+            FieldKind::Int16 => Some(Value::from_i32(i32::from(value_ptr.cast::<i16>().read_unaligned()))),
+            FieldKind::Int32 => Some(Value::from_i32(value_ptr.cast::<i32>().read_unaligned())),
+            FieldKind::Uint8 => Some(Value::from_i32(i32::from(*value_ptr))),
+            FieldKind::Uint16 => Some(Value::from_i32(i32::from(value_ptr.cast::<u16>().read_unaligned()))),
+            FieldKind::Uint32 => {
+                let value = value_ptr.cast::<u32>().read_unaligned();
+                Some(if let Ok(int32) = i32::try_from(value) {
+                    Value::from_i32(int32)
+                } else {
+                    Value::from_f64(f64::from(value))
+                })
+            }
+            FieldKind::IndexedLength => None,
+            FieldKind::Pointer | FieldKind::CompressedPointer => {
+                let main_world_offset = descriptor.wrappers.main_world_wrapper as usize;
+                let weak_val_offset = descriptor.wrappers.weak_impl_value as usize;
+                let weak_impl = *implementation.add(main_world_offset).cast::<*const u8>();
+                if weak_impl.is_null() {
+                    return None;
+                }
+                let weak_wrapper = *weak_impl.add(weak_val_offset).cast::<*const u8>();
+                if weak_wrapper != receiver_ptr {
+                    return None;
+                }
+                let decompress = |compressed: u32| -> *const u8 {
+                    core::ptr::without_provenance(
+                        heap_region_base() + ((compressed as usize) << COMPRESSED_POINTER_SHIFT),
+                    )
+                };
+                let target_impl: *const u8 = if descriptor.field.kind == FieldKind::Pointer {
+                    let raw = *value_ptr.cast::<*const u8>();
+                    if let WrapperLink::Lazy { offset } = descriptor.field.link {
+                        if raw.is_null() {
+                            return None;
+                        }
+                        let compressed = *raw.add(offset as usize).cast::<u32>();
+                        if compressed == 0 {
+                            return None;
+                        }
+                        decompress(compressed)
+                    } else {
+                        if raw.is_null() {
+                            return Some(Value::NULL);
+                        }
+                        raw
+                    }
+                } else {
+                    let compressed = *value_ptr.cast::<u32>();
+                    if compressed == 0 {
+                        return Some(Value::NULL);
+                    }
+                    let mut target = decompress(compressed);
+                    match descriptor.field.link {
+                        WrapperLink::Plain => {}
+                        WrapperLink::Lazy { .. } => return None,
+                        WrapperLink::OtherThanSelf => {
+                            if target == implementation {
+                                return Some(Value::NULL);
+                            }
+                        }
+                        WrapperLink::OfClass { class, next } => {
+                            if let Some(next_offset) = next {
+                                loop {
+                                    let class_id = *target.add(class.offset as usize).cast::<u16>();
+                                    if class_id >= class.first && class_id <= class.last {
+                                        break;
+                                    }
+                                    let next_compressed = *target.add(next_offset as usize).cast::<u32>();
+                                    if next_compressed == 0 {
+                                        return Some(Value::NULL);
+                                    }
+                                    target = decompress(next_compressed);
+                                }
+                            } else {
+                                let class_id = *target.add(class.offset as usize).cast::<u16>();
+                                if class_id < class.first || class_id > class.last {
+                                    return Some(Value::NULL);
+                                }
+                            }
+                        }
+                    }
+                    target
+                };
+                let result_weak = *target_impl.add(main_world_offset).cast::<*const u8>();
+                if result_weak.is_null() {
+                    return None;
+                }
+                let result_wrapper = *result_weak.add(weak_val_offset).cast::<*const Object>();
+                if result_wrapper.is_null() {
+                    return None;
+                }
+                if (&*result_wrapper).has_global_object_flag() {
+                    return None;
+                }
+                Some(Value::from_object(Gc::from_non_null(NonNull::new_unchecked(
+                    result_wrapper.cast_mut(),
+                ))))
+            }
         }
-        if (&*result_wrapper).has_global_object_flag() {
-            return None;
-        }
-        Some(Value::from_object(Gc::from_non_null(NonNull::new_unchecked(
-            result_wrapper.cast_mut(),
-        ))))
     }
 }
 
@@ -1986,14 +2077,17 @@ pub fn get_by_id_from_jit(
     }
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let (value, direct_getter_validated) = match cached_property_slot_and_getter_validated(object, cache, 0) {
-        Some(hit) => hit,
+    let value = match cached_property_slot(object, cache, 0) {
+        Some(value) => value,
         None if cache.is_megamorphic() => {
             let property_key = executable.get_property_key(&instruction.property);
-            lookup_vm_keyed_cache_and_remember(vm, object, property_key, cache)?
+            lookup_vm_keyed_cache_and_remember(vm, object, property_key, cache)?.0
         }
         None => return None,
     };
+    if value == Value::EMPTY {
+        return None;
+    }
     if !value.is_accessor() {
         values.dst = value;
         return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
@@ -2004,11 +2098,8 @@ pub fn get_by_id_from_jit(
     };
     let getter_object = getter.upcast::<Object>();
     if getter_object.is_raw_native_function() {
-        let is_direct_getter = getter_object.is_direct_getter_function();
-        if is_direct_getter
-            && direct_getter_validated
-            && let Some(result) =
-                try_read_direct_getter_inline(cast_ref::<Object, DirectGetterFunction>(&getter_object), object)
+        if let Some(direct_getter) = getter_object.downcast::<DirectGetterFunction>()
+            && let Some(result) = try_read_direct_getter_inline(&direct_getter, object)
         {
             values.dst = result;
             return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
@@ -2016,12 +2107,6 @@ pub fn get_by_id_from_jit(
         let raw_native = Gc::from_ref(cast_ref::<Object, RawNativeFunction>(&getter_object));
         return Some(match call_raw_native_function_fast(vm, raw_native, values.base, &[]) {
             Ok(result) => {
-                if is_direct_getter && !direct_getter_validated {
-                    let executable = vm.current_executable();
-                    let cache = executable.property_lookup_cache(instruction.cache as usize);
-                    let property_key = executable.get_property_key(&instruction.property);
-                    record_validated_direct_getter(vm, object, property_key, cache, getter);
-                }
                 values.dst = result;
                 SlowPathControl::continue_at(pc + op::GetById::LENGTH)
             }
@@ -2033,7 +2118,7 @@ pub fn get_by_id_from_jit(
     else {
         // OPTIMIZATION: Other getters, like capturing native or cross-realm ones, are called here as well, rather than
         //               by the full slow path after it has found the same accessor through the same cache again.
-        return Some(match get_cached_property_value(vm, value, values.base) {
+        return Some(match call_cached_getter(vm, Some(getter), values.base) {
             Ok(result) => {
                 values.dst = result;
                 SlowPathControl::continue_at(pc + op::GetById::LENGTH)

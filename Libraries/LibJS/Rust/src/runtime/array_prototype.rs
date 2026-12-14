@@ -269,7 +269,8 @@ impl ArrayPrototype {
     fn concat(vm: &Vm) -> ThrowCompletionOr<Value> {
         let this_object = vm.this_value().to_object(vm)?;
 
-        let new_array = array_species_create(vm, &this_object, 0)?;
+        let result = array_species_create_result(vm, &this_object, 0)?;
+        let new_array = result.object();
         let concat_spreadable_key = PropertyKey::from(vm.well_known_symbols().is_concat_spreadable);
 
         // OPTIMIZATION: Fast path for packed or empty arrays when ArraySpeciesCreate produced an empty default Array and
@@ -277,9 +278,8 @@ impl ArrayPrototype {
         //               so every Array is spread and every other value is appended as a single element.
         //               The result must not be one of the inputs, since we copy input storage into it.
         if let Some(array) = this_object.downcast::<Array>()
-            && can_use_packed_or_empty_array_fast_path(&array)
-            && !has_is_concat_spreadable(vm, &array, &concat_spreadable_key)?
-            && let Some(result_array) = fast_array_species_result(new_array)
+            && can_spread_in_concat(vm, &array, &concat_spreadable_key)
+            && let Some(result_array) = result.as_fast_array()
             && result_array != array
             && result_array.indexed_array_like_size() == 0
             && matches!(
@@ -296,17 +296,12 @@ impl ArrayPrototype {
                     continue;
                 }
 
-                let argument_array = arg.as_object().downcast::<Array>();
-                let Some(argument_array) = argument_array.filter(|argument_array| {
-                    *argument_array != result_array && can_use_packed_or_empty_array_fast_path(argument_array)
+                let Some(argument_array) = arg.as_object().downcast::<Array>().filter(|argument_array| {
+                    *argument_array != result_array && can_spread_in_concat(vm, argument_array, &concat_spreadable_key)
                 }) else {
                     all_fast_path_arguments = false;
                     break;
                 };
-                if has_is_concat_spreadable(vm, &argument_array, &concat_spreadable_key)? {
-                    all_fast_path_arguments = false;
-                    break;
-                }
                 total_length += u64::from(argument_array.indexed_array_like_size());
             }
 
@@ -1084,14 +1079,15 @@ impl ArrayPrototype {
             return Ok(Value::from_object(result_array));
         }
 
-        let new_array = array_species_create(vm, &this_object, count as u64)?;
+        let result = array_species_create_result(vm, &this_object, count as u64)?;
+        let new_array = result.object();
 
         // OPTIMIZATION: Fast path for packed arrays when ArraySpeciesCreate
         // produced a default Array result.
         if let Some(array) = this_object.downcast::<Array>()
             && can_use_packed_array_fast_path(&array)
             && u64::from(array.indexed_array_like_size()) == initial_length
-            && let Some(result_array) = fast_array_species_result(new_array)
+            && let Some(result_array) = result.as_fast_array()
             && result_array != array
         {
             let start = actual_start as u32;
@@ -1247,7 +1243,8 @@ impl ArrayPrototype {
         }
 
         // 12. Let A be ? ArraySpeciesCreate(O, actualDeleteCount).
-        let removed_elements = array_species_create(vm, &this_object, actual_delete_count)?;
+        let result = array_species_create_result(vm, &this_object, actual_delete_count)?;
+        let removed_elements = result.object();
 
         // OPTIMIZATION: Fast path for packed arrays when ArraySpeciesCreate
         // produced a default Array result and the splice can mutate indexed
@@ -1261,7 +1258,7 @@ impl ArrayPrototype {
             && actual_delete_count <= u64::from(u32::MAX)
             && item_count <= u64::from(u32::MAX)
             // NB: The removed elements array must not be this array, since we copy from it while shifting its elements.
-            && let Some(removed_array) = fast_array_species_result(removed_elements)
+            && let Some(removed_array) = result.as_fast_array()
             && removed_array != array
         {
             let element = |index: u32| {
@@ -1855,8 +1852,37 @@ impl ArrayPrototype {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ArraySpeciesResult {
+    Fresh(Gc<Array>),
+    Constructed(Gc<Object>),
+}
+
+impl ArraySpeciesResult {
+    fn object(self) -> Gc<Object> {
+        match self {
+            Self::Fresh(array) => array.upcast(),
+            Self::Constructed(object) => object,
+        }
+    }
+
+    /// Whether we can fill the result directly. Only use this before giving user code a chance
+    /// to change the result.
+    fn as_fast_array(self) -> Option<Gc<Array>> {
+        match self {
+            // ArrayCreate makes an extensible Array with a writable length and no indexed properties.
+            Self::Fresh(array) => Some(array),
+            Self::Constructed(object) => fast_array_species_result(object),
+        }
+    }
+}
+
 // 10.4.2.3 ArraySpeciesCreate ( originalArray, length ), https://tc39.es/ecma262/#sec-arrayspeciescreate
 pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64) -> ThrowCompletionOr<Gc<Object>> {
+    Ok(array_species_create_result(vm, original_array, length)?.object())
+}
+
+fn array_species_create_result(vm: &Vm, original_array: &Object, length: u64) -> ThrowCompletionOr<ArraySpeciesResult> {
     let realm = vm.current_realm().expect("a builtin runs in a realm");
 
     // OPTIMIZATION: For an array of this realm without an own constructor, the steps below Get %Array% as the
@@ -1867,13 +1893,13 @@ pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64
         && original_array.shape().lookup(&vm.names.constructor).is_none()
         && realm_watchpoints::array_species_is_unchanged(vm, realm)
     {
-        return Ok(Array::create(vm, realm, length, None)?.upcast());
+        return Ok(ArraySpeciesResult::Fresh(Array::create(vm, realm, length, None)?));
     }
 
     let is_array = Value::from_object(original_array.as_gc()).is_array(vm)?;
 
     if !is_array {
-        return Ok(Array::create(vm, realm, length, None)?.upcast());
+        return Ok(ArraySpeciesResult::Fresh(Array::create(vm, realm, length, None)?));
     }
 
     let mut constructor = original_array.get_with_cache(
@@ -1906,7 +1932,7 @@ pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64
             .array_constructor(vm)
             .has_intrinsic_symbol_species_getter(vm)
     {
-        return Ok(Array::create(vm, realm, length, None)?.upcast());
+        return Ok(ArraySpeciesResult::Fresh(Array::create(vm, realm, length, None)?));
     }
 
     if constructor.is_object() {
@@ -1921,32 +1947,37 @@ pub(crate) fn array_species_create(vm: &Vm, original_array: &Object, length: u64
     }
 
     if constructor.is_undefined() {
-        return Ok(Array::create(vm, realm, length, None)?.upcast());
+        return Ok(ArraySpeciesResult::Fresh(Array::create(vm, realm, length, None)?));
     }
 
     if !constructor.is_constructor() {
         return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAConstructor, &[&constructor]);
     }
 
-    construct(vm, constructor.as_function(), &[number(length)], None)
+    construct(vm, constructor.as_function(), &[number(length)], None).map(ArraySpeciesResult::Constructed)
 }
 
 fn can_use_packed_array_fast_path(array: &Array) -> bool {
     array.is_simple_packed_array() && array.default_prototype_chain_intact()
 }
 
-/// Whether `array`, which the fast paths of concat take, has an own or inherited @@isConcatSpreadable.
-fn has_is_concat_spreadable(vm: &Vm, array: &Array, concat_spreadable_key: &PropertyKey) -> ThrowCompletionOr<bool> {
-    // OPTIMIZATION: An array whose prototype is %Array.prototype% inherits none while the realm watches its prototypes
-    //               have none, so only its own properties need asking.
-    let realm = array.realm();
-    if array.prototype() == Some(realm.array_prototype())
-        && realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
-    {
-        let shape = array.shape();
-        return Ok(shape.property_count() != 0 && shape.lookup(concat_spreadable_key).is_some());
+/// Whether concat can copy the elements of `array` directly into its result.
+fn can_spread_in_concat(vm: &Vm, array: &Array, concat_spreadable_key: &PropertyKey) -> bool {
+    if array.is_proxy_target() || array.may_interfere_with_indexed_property_access() {
+        return false;
     }
-    array.has_property(vm, concat_spreadable_key)
+    // A packed array supplies all its own elements, and an empty array has none to read.
+    // The only property we need to rule out on the prototype chain is @@isConcatSpreadable.
+    match array.indexed_storage_kind() {
+        IndexedStorageKind::Packed => {}
+        IndexedStorageKind::None if array.indexed_array_like_size() == 0 => {}
+        _ => return false,
+    }
+    let realm = array.realm();
+    let shape = array.shape();
+    shape.prototype() == Some(realm.array_prototype())
+        && realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
+        && (shape.property_count() == 0 || shape.lookup(concat_spreadable_key).is_none())
 }
 
 pub(crate) fn can_use_packed_or_empty_array_fast_path(array: &Array) -> bool {

@@ -13,12 +13,14 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::dom::bindings::{InputType, PlatformKeyboardEvent, UserInputEventType, produces_keypress};
+use libweb_rust::dom::direct_getters::{Field, FieldKind};
 use libweb_rust::dom::node::NodeCell;
 
 use super::event_modifier::EventModifierInit;
@@ -587,6 +589,16 @@ unsafe extern "C" fn keyboard_event_which(owner: &InterfaceCell) -> u32 {
 }
 
 impl KeyboardEvent {
+    pub(crate) const LOCATION_GETTER: Field = Field::new(offset_of!(Self, location), FieldKind::Uint32);
+    pub(crate) const CTRL_KEY_GETTER: Field = Field::flag(offset_of!(Self, ctrl_key), 1);
+    pub(crate) const SHIFT_KEY_GETTER: Field = Field::flag(offset_of!(Self, shift_key), 1);
+    pub(crate) const ALT_KEY_GETTER: Field = Field::flag(offset_of!(Self, alt_key), 1);
+    pub(crate) const META_KEY_GETTER: Field = Field::flag(offset_of!(Self, meta_key), 1);
+    pub(crate) const REPEAT_GETTER: Field = Field::flag(offset_of!(Self, repeat), 1);
+    pub(crate) const IS_COMPOSING_GETTER: Field = Field::flag(offset_of!(Self, is_composing), 1);
+    pub(crate) const CHAR_CODE_GETTER: Field = Field::new(offset_of!(Self, char_code), FieldKind::Uint32);
+    pub(crate) const KEY_CODE_GETTER: Field = Field::new(offset_of!(Self, key_code), FieldKind::Uint32);
+
     /// Makes the object of `event`, a RustUIEvent, the KeyboardEvent that `init` describes, with `code` as its code
     /// in place of the one of `init`.
     fn create(vm: &Vm, event: CppEvent, init: KeyboardEventInit, code: Utf16FlyString) -> Ref<Self> {

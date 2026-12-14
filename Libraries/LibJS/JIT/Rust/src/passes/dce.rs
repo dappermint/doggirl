@@ -23,12 +23,8 @@ fn is_removable(op: &Op) -> bool {
     matches!(op, Op::Phi | Op::Int32Binary { .. }) || op.meta().is_dce_removable()
 }
 
-pub fn run(graph: &mut Graph, work: &Zone) {
-    run_checked(graph, work);
-}
-
-/// Returns whether control flow changed (branches folded to one target).
-pub fn run_checked(graph: &mut Graph, work: &Zone) -> bool {
+/// Returns whether control flow changed (folding branches may have exposed more branches to fold).
+pub fn run(graph: &mut Graph, work: &Zone) -> bool {
     remove_dead_nodes(graph, work);
     // NB: Branches whose edges did the same are left jumping where they go,
     //     which leaves what only they used dead.
@@ -43,58 +39,42 @@ fn remove_dead_nodes(graph: &mut Graph, work: &Zone) {
     let count = graph.nodes.len();
     let mut live = ZoneBitSet::new_in(count, work);
     let mut live_frames = ZoneBitSet::new_in(graph.frame_states.len(), work);
-    let mut pending = ZoneVec::with_capacity_in(count, work);
-    let mut block_node_count = 0usize;
-    for block in &graph.blocks {
-        block_node_count += block.phis.len() + block.body.len() + usize::from(block.control.is_some());
-        for node in block.nodes() {
-            let data = graph.node(node);
-            if (data.repr.is_none() || !is_removable(&data.op)) && !live.contains(node.index()) {
-                live.insert(node.index());
-                pending.push(node);
-            }
+    let mut pending = ZoneVec::with_capacity_in(count.min(256), work);
+    // Visit users before their inputs where possible. By the time we reach
+    // a live input we've already marked it and needn't look at its effects.
+    for root in graph.blocks.iter().flat_map(|block| block.nodes()).rev() {
+        if live.contains(root.index()) {
+            continue;
         }
-    }
-    let mut live_block_nodes = 0usize;
-    while let Some(node) = pending.pop() {
-        let data = graph.node(node);
-        if !matches!(data.op, Op::Constant(_) | Op::VirtualObject { .. }) {
-            live_block_nodes += 1;
+        let data = graph.node(root);
+        if data.repr.is_some() && is_removable(&data.op) {
+            continue;
         }
-        for &input in &data.inputs {
-            if !live.contains(input.index()) {
-                live.insert(input.index());
-                pending.push(input);
-            }
-        }
-        let mut frame = data.frame_state;
-        while let Some(id) = frame {
-            if live_frames.contains(id.index()) {
-                break;
-            }
-            live_frames.insert(id.index());
-            let state = graph.frame_state(id);
-            for &(_, value) in &state.values {
-                if !live.contains(value.index()) {
-                    live.insert(value.index());
-                    pending.push(value);
+        live.insert(root.index());
+        let mut current = Some(data);
+        while let Some(data) = current {
+            for &input in &data.inputs {
+                if !live.contains(input.index()) {
+                    live.insert(input.index());
+                    pending.push(input);
                 }
             }
-            frame = state.parent;
-        }
-    }
-    if live_block_nodes >= block_node_count {
-        let mut any_dead = false;
-        'scan: for block in &graph.blocks {
-            for node in block.nodes() {
-                if !live.contains(node.index()) {
-                    any_dead = true;
-                    break 'scan;
+            let mut frame = data.frame_state;
+            while let Some(id) = frame {
+                if live_frames.contains(id.index()) {
+                    break;
                 }
+                live_frames.insert(id.index());
+                let state = graph.frame_state(id);
+                for &(_, value) in &state.values {
+                    if !live.contains(value.index()) {
+                        live.insert(value.index());
+                        pending.push(value);
+                    }
+                }
+                frame = state.parent;
             }
-        }
-        if !any_dead {
-            return;
+            current = pending.pop().map(|next| graph.node(next));
         }
     }
     for block in &mut graph.blocks {
