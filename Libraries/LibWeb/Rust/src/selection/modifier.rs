@@ -6,18 +6,25 @@
 
 //! Moving and extending the selection of a document as the user asks for it, by a character, a word, a line and so on.
 
+use crate::css::css_enums::keyword;
 use crate::css::css_pixels::CssPixels;
-use crate::dom::editability::editing_host;
+use crate::css::property_metadata::property_id;
+use crate::dom::editability::{editing_host, is_editable_or_editing_host};
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
+use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RelativeBoundaryPointPosition, position_of_boundary_point};
-use crate::editing::algorithms::{BoundaryPoint, EditingBoundaryPoint};
+use crate::editing::algorithms::{BoundaryPoint, resolved_keyword};
 use crate::editing::deletion::backspace_start_point;
 use crate::editing::visible_position::VisiblePosition;
-use crate::selection::caret_navigation::{SelectionAlteration, SelectionDirection, SelectionGranularity};
-use crate::selection::core::selection_object_of;
-use crate::stage::MainThread;
+use crate::html::key_input::InputEventsTargetMovement;
+use crate::selection::caret_navigation::{
+    CharacterArrowStep, SelectionAlteration, SelectionDirection, SelectionGranularity, character_arrow_origin,
+    character_arrow_step, selection_runs_opposite,
+};
+use crate::selection::core::{SelectionCore, get_selection, selection_focus_is_downstream, selection_object_of};
+use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -30,6 +37,64 @@ fn affinity_of(position: &VisiblePosition) -> u8 {
 
 fn offset_usize(offset: u32) -> usize {
     offset as usize
+}
+
+pub fn modify_character_visually(
+    cx: impl OnMainThread,
+    selection: &SelectionCore,
+    alteration: SelectionAlteration,
+    left: bool,
+) {
+    let mut main_thread = MainThread::of(cx);
+    let Some((focus, offset)) = selection.focus_point(&main_thread) else {
+        return;
+    };
+    let downstream = selection.focus_affinity() == DOWNSTREAM;
+    let mut caret = (focus, offset_usize(offset), downstream);
+    let move_caret = alteration == SelectionAlteration::Move && selection.is_collapsed_steps(&main_thread);
+    if move_caret {
+        caret = character_arrow_origin(&mut main_thread, caret);
+    }
+    let base = if caret.0.is_element() {
+        focus
+    } else {
+        editing_host(&main_thread, caret.0).unwrap_or(caret.0)
+    };
+    let rtl = resolved_keyword(&mut main_thread, base, property_id::DIRECTION) == Some(keyword::RTL);
+    let forward = left == rtl;
+    let step = if move_caret {
+        character_arrow_step(&mut main_thread, caret, rtl, forward)
+    } else if alteration == SelectionAlteration::Move
+        && let Some((start, end)) = selection.points(&main_thread)
+        && selection_runs_opposite(&mut main_thread, start, end, rtl, false)
+    {
+        Some(CharacterArrowStep::Reverse)
+    } else {
+        None
+    };
+    let forward = match step {
+        Some(CharacterArrowStep::Position { node, offset, upstream }) => {
+            if selection.collapse(&mut main_thread, Some(node), offset).is_ok() {
+                selection.set_focus_affinity(if upstream { UPSTREAM } else { DOWNSTREAM });
+                hooks::selection_moved_by_user(&mut main_thread, selection.document(), true);
+            }
+            return;
+        }
+        Some(CharacterArrowStep::Reverse) => !forward,
+        None => forward,
+    };
+    let direction = if forward {
+        SelectionDirection::Forward
+    } else {
+        SelectionDirection::Backward
+    };
+    modify(
+        &mut main_thread,
+        selection.document(),
+        alteration,
+        direction,
+        SelectionGranularity::Character,
+    );
 }
 
 // INTEROP: The web editing specifications do not define caret navigation in enough detail to implement it directly.
@@ -136,6 +201,73 @@ pub(crate) fn modify(
     hooks::selection_moved_by_user(main_thread, document, alteration == SelectionAlteration::Move);
 }
 
+/// Whether the selection of `document` lets the user move its cursor in an editing host, collapsing it where `collapse`
+/// says so.
+fn selection_allows_navigation(main_thread: &MainThread<'_>, document: NodeRef, collapse: bool) -> bool {
+    // In order for navigation to happen inside an editing host, the document must have a selection,
+    let Some(selection) = get_selection(document) else {
+        return false;
+    };
+
+    // and the focus node must be a text node or an element directly housing the caret (e.g. an empty line),
+    let Some((focus, _)) = selection.focus_point(main_thread) else {
+        return false;
+    };
+    if !focus.class_id().is_a(NodeClassId::Text) && !focus.is_element() {
+        return false;
+    }
+
+    // and if we're performing collapsed navigation (i.e. moving the caret), the focus node must be editable.
+    !collapse || is_editable_or_editing_host(main_thread, focus)
+}
+
+/// Moves the selection of `document` as the user moves the cursor of its editing host with `movement`, collapsing it
+/// or extending it as `collapse` says.
+///
+/// Allocates, and can run script, as a selection that moves into another editing host focuses it.
+pub(crate) fn move_editing_host_cursor(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    movement: InputEventsTargetMovement,
+    collapse: bool,
+) {
+    use InputEventsTargetMovement as Movement;
+    use SelectionDirection::{Backward, Forward};
+    use SelectionGranularity as Granularity;
+    let (direction, granularity) = match movement {
+        Movement::Start | Movement::StartOfCurrentLine => (Backward, Granularity::LineBoundary),
+        Movement::End | Movement::EndOfCurrentLine => (Forward, Granularity::LineBoundary),
+        Movement::StartOfParagraph => (Backward, Granularity::ParagraphBoundary),
+        Movement::EndOfParagraph => (Forward, Granularity::ParagraphBoundary),
+        Movement::LeftEndOfLine => (Backward, Granularity::PhysicalLineBoundary),
+        Movement::RightEndOfLine => (Forward, Granularity::PhysicalLineBoundary),
+        Movement::StartOfDocument => (Backward, Granularity::DocumentBoundary),
+        Movement::EndOfDocument => (Forward, Granularity::DocumentBoundary),
+        Movement::PreviousPage => (Backward, Granularity::Page),
+        Movement::NextPage => (Forward, Granularity::Page),
+        Movement::NextCharacter => (Forward, Granularity::Character),
+        Movement::PreviousCharacter => (Backward, Granularity::Character),
+        Movement::NextWord => (Forward, Granularity::Word),
+        Movement::PreviousWord => (Backward, Granularity::Word),
+        Movement::NextLine => (Forward, Granularity::Line),
+        Movement::PreviousLine => (Backward, Granularity::Line),
+    };
+    let allowed = if granularity == Granularity::Line {
+        get_selection(document).is_some()
+    } else {
+        selection_allows_navigation(main_thread, document, collapse)
+    };
+    if !allowed {
+        return;
+    }
+    let alteration = if collapse {
+        SelectionAlteration::Move
+    } else {
+        SelectionAlteration::Extend
+    };
+    modify(main_thread, document, alteration, direction, granularity);
+}
+
 /// Selects the contents of the editing host of the selection of `document`, as the Select All user action does.
 ///
 /// Allocates, and can run script, as a selection that moves into another editing host focuses it.
@@ -186,7 +318,7 @@ pub(crate) fn select_all(main_thread: &mut MainThread<'_>, document: NodeRef) {
 /// The range that deleting from the collapsed selection at `start` in `document`, in `direction` by `granularity`,
 /// would delete, which the input events of the deletion target, if it stays within `host`, the editing host of
 /// `start`.
-fn collapsed_deletion_target(
+pub(crate) fn collapsed_deletion_target(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
     host: NodeRef,
@@ -194,7 +326,9 @@ fn collapsed_deletion_target(
     direction: SelectionDirection,
     granularity: SelectionGranularity,
 ) -> Option<(BoundaryPoint, BoundaryPoint)> {
-    let origin = VisiblePosition::create_in_document(main_thread, document, (start.0, offset_usize(start.1), true));
+    let downstream = granularity != SelectionGranularity::LineBoundary || selection_focus_is_downstream(document);
+    let origin =
+        VisiblePosition::create_in_document(main_thread, document, (start.0, offset_usize(start.1), downstream));
     let is_equal_to_origin = |main_thread: &MainThread<'_>, destination: &VisiblePosition| {
         let (node, offset) = destination.deep_equivalent();
         let (origin_node, origin_offset) = origin.deep_equivalent();
@@ -204,11 +338,12 @@ fn collapsed_deletion_target(
         ) == RelativeBoundaryPointPosition::Equal
     };
     let mut destination = origin.move_(main_thread, SelectionAlteration::Extend, direction, granularity, None);
-    // NB: Only deleting a hard line forward deletes by a paragraph boundary.
-    if granularity == SelectionGranularity::ParagraphBoundary
-        && destination
-            .as_ref()
-            .is_none_or(|destination| is_equal_to_origin(main_thread, destination))
+    if matches!(
+        granularity,
+        SelectionGranularity::ParagraphBoundary | SelectionGranularity::LineBoundary
+    ) && destination
+        .as_ref()
+        .is_none_or(|destination| is_equal_to_origin(main_thread, destination))
     {
         destination = origin.move_(
             main_thread,
@@ -217,6 +352,12 @@ fn collapsed_deletion_target(
             SelectionGranularity::Character,
             None,
         );
+        if let Some(step) = &destination
+            && step.boundary() == start
+            && step.is_downstream() != origin.is_downstream()
+        {
+            destination = step.move_by_character(main_thread, direction);
+        }
     }
     let destination = destination?;
     if is_equal_to_origin(main_thread, &destination) {
@@ -255,67 +396,4 @@ pub unsafe extern "C" fn rust_selection_modify(
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     modify(&mut main_thread, document, alteration, direction, granularity);
-}
-
-/// Selects the contents of the editing host of the selection of `document`, as the Select All user action does.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_selection_select_all(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    select_all(&mut main_thread, document);
-}
-
-/// The start and the end of the range a deletion targets, as C++ receives them, only by pointer.
-#[repr(C)]
-pub struct DeletionTargetRange {
-    pub start: EditingBoundaryPoint,
-    pub end: EditingBoundaryPoint,
-}
-
-/// Writes the range that deleting from the collapsed selection at (`start`, `start_offset`) in `document`, in
-/// `direction` by `granularity`, would delete to `out`, and answers whether there is one that stays within `host`, the
-/// editing host of `start`. Runs no script.
-///
-/// # Safety
-///
-/// The document and the nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_collapsed_deletion_target_range(
-    document: &NodeCell,
-    host: &NodeCell,
-    start: &NodeCell,
-    start_offset: u32,
-    direction: SelectionDirection,
-    granularity: SelectionGranularity,
-    out: &mut DeletionTargetRange,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document and the nodes are live.
-    let (document, host, start) = unsafe {
-        (
-            NodeRef::from_cell(document, &main_thread),
-            NodeRef::from_cell(host, &main_thread),
-            NodeRef::from_cell(start, &main_thread),
-        )
-    };
-    let Some((target_start, target_end)) = collapsed_deletion_target(
-        &mut main_thread,
-        document,
-        host,
-        (start, start_offset),
-        direction,
-        granularity,
-    ) else {
-        return false;
-    };
-    *out = DeletionTargetRange {
-        start: EditingBoundaryPoint::of(target_start),
-        end: EditingBoundaryPoint::of(target_end),
-    };
-    true
 }

@@ -579,7 +579,9 @@ unsafe extern "C" {
         point_size: f32,
         features: *const FfiShapeFeature,
         feature_count: usize,
-        allows_small_caps_synthesis: bool,
+        variations: *const FfiVariationAxis,
+        variation_count: usize,
+        synthesis: FfiFallbackSynthesis,
     ) -> *const c_void;
     fn ladybird_gfx_font_invisible_variant(font: *const c_void) -> *const c_void;
     fn ladybird_gfx_font_synthetic_small_caps_variant(font: *const c_void, case_language: u8) -> *const c_void;
@@ -613,8 +615,26 @@ pub struct FfiCascadeSnapshot {
     pub system_fallback_weight: u16,
     pub system_fallback_width: u16,
     pub system_fallback_slope: u8,
-    pub system_fallback_allows_small_caps_synthesis: bool,
+    pub system_fallback_variations: *const FfiVariationAxis,
+    pub system_fallback_variation_count: usize,
+    pub system_fallback_synthesis: FfiFallbackSynthesis,
     pub has_system_fallback: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FfiVariationAxis {
+    pub tag: u32,
+    pub value: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FfiFallbackSynthesis {
+    pub oblique_angle: f32,
+    pub allows_weight: bool,
+    pub allows_style: bool,
+    pub allows_small_caps: bool,
 }
 
 /// A `Gfx::ShapeFeature`: an OpenType feature tag, its value, whether font-feature-settings set it, and whether
@@ -639,6 +659,7 @@ pub struct FfiCascadeSnapshotEntry {
     /// Zero unless the entry is a face that waits on its load: the number the document knows the face by.
     pub face_id: u64,
     pub pending_state: u8,
+    pub is_generic: bool,
     /// What makes the font of such a face once it has loaded, or null. The list takes it over.
     pub pending_font: *mut c_void,
 }
@@ -680,6 +701,7 @@ struct UnicodeRange {
 
 /// One entry of a frozen cascade, in the order the lookup visits it.
 struct FrozenEntry {
+    is_generic: bool,
     /// The font this entry contributes, or `None` for a face still waiting on its load.
     font: Option<FontHandle>,
     /// The entry's `unicode-range` as an index range into [`FrozenFontList::ranges`]. An empty
@@ -729,6 +751,7 @@ impl Drop for PendingFaceFont {
 /// waits on a load.
 #[derive(Clone, Copy)]
 struct EntrySelection<'a> {
+    is_generic: bool,
     font: Option<&'a FontHandle>,
     pending: Option<(u64, PendingFontState)>,
     ranges: &'a [UnicodeRange],
@@ -743,7 +766,8 @@ struct SystemFallbackStyle {
     slope: u8,
     /// The features the cascade's request asks of every font, which the system fallback font applies as well.
     features: Box<[FfiShapeFeature]>,
-    allows_small_caps_synthesis: bool,
+    variations: Box<[FfiVariationAxis]>,
+    synthesis: FfiFallbackSynthesis,
 }
 
 /// The index of the first entry with a font and the ASCII code points it resolves, where one does.
@@ -1036,6 +1060,7 @@ impl FrozenEntry {
     fn selection<'a>(&'a self, ranges: &'a [UnicodeRange]) -> EntrySelection<'a> {
         EntrySelection {
             font: self.font(),
+            is_generic: self.is_generic,
             pending: self.pending(),
             ranges: &ranges[self.ranges.clone()],
         }
@@ -1050,7 +1075,10 @@ fn selections_resolve_alike<'a>(
     let mut has_earlier_pending_selection = false;
     entries.len() == other_entries.len()
         && entries.zip(other_entries).all(|(entry, other_entry)| {
-            if entry.font != other_entry.font || entry.ranges != other_entry.ranges {
+            if entry.font != other_entry.font
+                || entry.ranges != other_entry.ranges
+                || entry.is_generic != other_entry.is_generic
+            {
                 return false;
             }
             if entry.font.is_some() {
@@ -1166,7 +1194,7 @@ impl FrozenFontList {
     /// The arrays and the fonts that the snapshot names must be live.
     unsafe fn from_snapshot(snapshot: &FfiCascadeSnapshot) -> Self {
         // SAFETY: The caller guarantees that the arrays are live.
-        let (ffi_entries, ffi_ranges, ffi_fallback_entries, ffi_fallback_ranges, system_fallback_features) = unsafe {
+        let (ffi_entries, ffi_ranges, ffi_fallback_entries, ffi_fallback_ranges, system_fallback_features, variations) = unsafe {
             (
                 ak::slice_from_raw_parts(snapshot.entries, snapshot.entry_count),
                 ak::slice_from_raw_parts(snapshot.ranges, snapshot.range_count),
@@ -1175,6 +1203,10 @@ impl FrozenFontList {
                 ak::slice_from_raw_parts(
                     snapshot.system_fallback_features,
                     snapshot.system_fallback_feature_count,
+                ),
+                ak::slice_from_raw_parts(
+                    snapshot.system_fallback_variations,
+                    snapshot.system_fallback_variation_count,
                 ),
             )
         };
@@ -1217,6 +1249,7 @@ impl FrozenFontList {
                     );
                     FrozenEntry {
                         font,
+                        is_generic: entry.is_generic,
                         ranges: range_span,
                         enclosing: if entry.range_count == 0 {
                             UnicodeRange::EVERYTHING
@@ -1257,7 +1290,8 @@ impl FrozenFontList {
                 width: snapshot.system_fallback_width,
                 slope: snapshot.system_fallback_slope,
                 features: system_fallback_features.into(),
-                allows_small_caps_synthesis: snapshot.system_fallback_allows_small_caps_synthesis,
+                variations: variations.into(),
+                synthesis: snapshot.system_fallback_synthesis,
             }),
             fonts: fonts.into_boxed_slice(),
             ascii_cache: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
@@ -1352,7 +1386,9 @@ impl FrozenFontList {
                 style.point_size,
                 style.features.as_ptr(),
                 style.features.len(),
-                style.allows_small_caps_synthesis,
+                style.variations.as_ptr(),
+                style.variations.len(),
+                style.synthesis,
             )
         };
         // SAFETY: A non-null answer carries the reference this handle takes over.
@@ -1591,7 +1627,8 @@ impl FrozenFontList {
                 continue;
             }
             let font = entry.font().expect("an entry with a glyph has a font");
-            if !presentation.forced || presentation_matches(font) {
+            let prefer_emoji = entry.is_generic && presentation.is_emoji;
+            if !(presentation.forced || prefer_emoji) || presentation_matches(font) {
                 selected = Some(font);
                 break;
             }

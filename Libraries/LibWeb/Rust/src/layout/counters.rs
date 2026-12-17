@@ -35,6 +35,12 @@ pub(crate) const LIST_ITEM_COUNTER_NAME: [u16; 9] = [
     b'm' as u16,
 ];
 
+pub(super) fn list_item_counter_name() -> &'static CssString {
+    static NAME: std::sync::LazyLock<CssString> =
+        std::sync::LazyLock::new(|| CssString::from_utf16(&LIST_ITEM_COUNTER_NAME));
+    &NAME
+}
+
 pub(crate) fn is_list_item_counter_name(name: &[u16]) -> bool {
     name == LIST_ITEM_COUNTER_NAME
 }
@@ -168,7 +174,6 @@ pub(crate) struct CountersSets {
     // OPTIMIZATION: A build asks of each owner it places whether the owner holds a set, which the bit answers without a
     //               lookup in the map for the owners that never held one.
     may_hold_sets: Arc<Vec<u64>>,
-    list_item_counter_name: Option<CssString>,
     /// While a build resolves counters in tree order (see [`Self::begin_tree_order_walk`]), the owners it resolved that
     /// are open at the current point of the walk, each the parent of the next, with their sets: the ancestors of the
     /// next owner, and below the nearest, its preceding sibling and that sibling's last descendants.
@@ -202,7 +207,9 @@ impl CountersSets {
     fn set_of(&self, engine: &RetainedState, owner: CounterOwner) -> Option<&CountersSet> {
         let mut owner = owner;
         loop {
-            if let Some(set) = self.sets.get(&owner) {
+            if self.may_hold_set(owner.element)
+                && let Some(set) = self.sets.get(&owner)
+            {
                 return Some(set);
             }
             owner = CounterOwner::element(parent_element(engine, owner)?);
@@ -217,7 +224,7 @@ impl CountersSets {
             _ => false,
         };
         if is_parent_set {
-            if self.sets.contains_key(&owner) {
+            if self.may_hold_set(owner.element) {
                 self.sets.remove(&owner);
             }
         } else {
@@ -228,17 +235,18 @@ impl CountersSets {
         }
     }
 
+    /// Whether `owner` has a set of its own, apart from its parent element's.
+    pub(crate) fn holds_set_of(&self, owner: CounterOwner) -> bool {
+        self.may_hold_set(owner.element) && self.sets.contains_key(&owner)
+    }
+
+    /// Whether the element or one of its pseudo-elements could hold a set.
     #[inline]
-    fn element_may_hold_set(&self, element: StyleNodeID) -> bool {
+    fn may_hold_set(&self, element: StyleNodeID) -> bool {
         let slot = element.element_slot();
         self.may_hold_sets
             .get(slot / 64)
             .is_some_and(|word| word & (1 << (slot % 64)) != 0)
-    }
-
-    /// Whether `owner` has a set of its own, apart from its parent element's.
-    pub(crate) fn holds_set_of(&self, owner: CounterOwner) -> bool {
-        self.element_may_hold_set(owner.element) && self.sets.contains_key(&owner)
     }
 
     /// Gives `owner` the set `set`, see [`Self::may_hold_sets`].
@@ -260,7 +268,7 @@ impl CountersSets {
                 self.insert(owner, set);
             }
             None => {
-                if self.sets.contains_key(&owner) {
+                if self.may_hold_set(owner.element) {
                     self.sets.remove(&owner);
                 }
             }
@@ -281,7 +289,7 @@ impl CountersSets {
 
     /// Drops the sets of an element and its pseudo-elements, once its identity is retired.
     pub(crate) fn forget(&mut self, element: StyleNodeID) {
-        if !self.element_may_hold_set(element) {
+        if !self.may_hold_set(element) {
             return;
         }
         if !self.sets.is_empty() {
@@ -293,12 +301,6 @@ impl CountersSets {
         if let Some(word) = Arc::make_mut(&mut self.may_hold_sets).get_mut(slot / 64) {
             *word &= !(1 << (slot % 64));
         }
-    }
-
-    fn list_item_counter_name(&mut self) -> CssString {
-        self.list_item_counter_name
-            .get_or_insert_with(|| CssString::from_utf16(&LIST_ITEM_COUNTER_NAME))
-            .clone()
     }
 
     // https://drafts.csswg.org/css-lists-3/#valdef-counter-set-counter-name-integer
@@ -1084,21 +1086,15 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
             }
 
             if style_has_implicit_list_item_increment(style) {
-                let list_item_counter_name = sets.list_item_counter_name();
+                let name = list_item_counter_name();
                 let counters = Arc::make_mut(counters.get_or_insert_with(Default::default));
-                scope_to_style_containment(counters, &list_item_counter_name);
+                scope_to_style_containment(counters, name);
                 let reversed = counters
                     .iter()
                     .rev()
-                    .find(|counter| counter.name == list_item_counter_name)
+                    .find(|counter| &counter.name == name)
                     .is_some_and(|counter| counter.reversed);
-                increment_a_counter(
-                    engine,
-                    counters,
-                    &list_item_counter_name,
-                    element,
-                    if reversed { -1 } else { 1 },
-                );
+                increment_a_counter(engine, counters, name, element, if reversed { -1 } else { 1 });
             }
 
             // 4. Counter values are explicitly set (counter-set).
@@ -1123,4 +1119,32 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
         }
         sets.store(element, counters, parent_set.as_ref());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_an_element_drops_each_of_its_counter_sets() {
+        let element = StyleNodeID::element(64);
+        let other = CounterOwner::element(StyleNodeID::element(63));
+        let mut sets = CountersSets::default();
+        sets.store_resolved(other, Some(Arc::default()));
+        sets.forget(element);
+        for owner in CounterOwner::every_owner_of(element) {
+            sets.store_resolved(owner, Some(Arc::default()));
+            assert!(sets.holds_set_of(owner));
+        }
+        let snapshot = sets.clone();
+        sets.forget(element);
+        for owner in CounterOwner::every_owner_of(element) {
+            assert!(!sets.holds_set_of(owner));
+            assert!(snapshot.holds_set_of(owner));
+            sets.store_resolved(owner, None);
+        }
+        assert!(sets.holds_set_of(other));
+        sets.store_resolved(other, None);
+        assert!(sets.is_empty());
+    }
 }

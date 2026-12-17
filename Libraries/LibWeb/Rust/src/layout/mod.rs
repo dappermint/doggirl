@@ -12,7 +12,7 @@ pub(crate) use crate::css::display::*;
 
 pub(crate) mod abspos_engine;
 pub(crate) mod abspos_inputs;
-mod bidi;
+pub(crate) mod bidi;
 pub(crate) mod block_formatting_context;
 pub(crate) mod box_alignment;
 pub mod commit;
@@ -37,6 +37,7 @@ pub mod inline_level_iterator;
 mod intrinsic_sizing;
 pub(crate) mod layout_changes;
 mod layout_node_arena;
+pub(crate) use layout_node_arena::render_state_row_scroll_offset;
 mod layout_pass;
 pub(crate) mod line_box;
 pub(crate) mod line_box_fragment;

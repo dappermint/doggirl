@@ -37,8 +37,6 @@ namespace Compositor {
 // take — as a Skia runtime effect. Exposed so a benchmark can time the shipped effect, rather than a copy of it.
 sk_sp<SkColorFilter> force_dark_image_color_filter();
 
-using PresentedScrollbar = Compositing::RustFFI::PresentedScrollbar;
-
 // What a painting draws with: the fonts, and the caches of what the painter makes from them and from the rest. It draws
 // no image frame without `image_frames`, no canvas without `canvas_surfaces`, and no video without
 // `current_video_frame`. Whoever keeps the resources keeps them for longer than the painters that draw with them.
@@ -54,7 +52,6 @@ struct PainterResources {
 };
 
 struct PainterOptions {
-    bool allows_lcd_text { false };
     // How much brighter than white the surface can show an image with a gain map, which is 1 where it cannot.
     float gain_map_headroom { 1.f };
 };
@@ -103,6 +100,7 @@ private:
     }
 
     void play_command_bytes(Compositing::DisplayListCommandType, ReadonlyBytes payload);
+    void play_glyph_run(ReadonlyBytes payload, bool lcd_antialiased);
 #define DECLARE_PLAY_COMMAND(command_type) \
     void play_command(Compositing::command_type const&);
     ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED(DECLARE_PLAY_COMMAND)
@@ -118,26 +116,24 @@ private:
     void push_device_space_plane_clip(ReadonlySpan<Gfx::FloatVector3> polygon_vertices);
     void fill_rect(Compositing::RustFFI::ResolvedFillRect const&);
     void fill_rect_with_rounded_corners(Compositing::RustFFI::ResolvedFillRectWithRoundedCorners const&);
-    void paint_scrollbar(PresentedScrollbar const&);
+    void stroke_rect(Compositing::RustFFI::ResolvedStrokeRect const&);
     void draw_composited_context(Compositing::RustFFI::CompositedContextDraw const&);
     // Has the Rust replay paint a raster, through the painter that is made for the raster.
     struct RasterContent {
         void (*paint)(void* context, Compositing::RustFFI::FfiRasterPainter*);
         void* context;
     };
-    void paint_raster(Gfx::PaintingSurface&, Compositing::RustFFI::CanvasAtStart const&, RasterContent);
-    void play_command_with_tile(Compositing::DisplayListCommandType, ReadonlyBytes payload, Compositing::RustFFI::TileRaster const&, RasterContent);
-    // The raster the cache holds of the tile, or one that is painted now. Null where no surface can hold the tile.
-    sk_sp<SkImage> raster_of_tile(Compositing::RustFFI::TileRaster const&, RasterContent);
+    sk_sp<SkImage> make_raster(Gfx::IntSize, Compositing::RustFFI::CanvasAtStart const&, RasterContent);
+    void draw_raster(SkImage&, Compositing::RustFFI::RasterDraw const&);
+    void play_command_with_raster(Compositing::DisplayListCommandType, ReadonlyBytes payload, sk_sp<SkImage>);
     void draw_repeated_tile(Compositing::DrawRepeatedTile const&, sk_sp<SkImage> tile_raster);
     void fill_path(Compositing::FillPath const&, sk_sp<SkImage> pattern_tile_raster);
     void stroke_path(Compositing::StrokePath const&, sk_sp<SkImage> pattern_tile_raster);
-    bool draw_vector_image_from_raster(Compositing::RustFFI::VectorImagePlacement const&, bool may_make_raster, RasterContent);
     void draw_surface(Compositing::RustFFI::SurfaceDraw const&);
 
     void clip_path(SkPath, Gfx::WindingRule, bool anti_aliased);
 
-    SkPaint paint_style_to_skia_paint(Compositing::DisplayListPaintStyle const&, Gfx::FloatRect const& bounding_rect, sk_sp<SkImage> pattern_tile_raster);
+    SkPaint paint_style_to_skia_paint(Compositing::DisplayListPaintStyle const&, sk_sp<SkImage> pattern_tile_raster);
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&);
     sk_sp<SkImageFilter> backdrop_image_filter(Compositing::ReplayLayer const&, bool limited_to_region);
     sk_sp<SkImageFilter> image_filter_from_bytes(ReadonlyBytes, Optional<Gfx::FloatRect> blur_edge = {});
@@ -152,12 +148,6 @@ private:
     ReadonlyBytes m_current_command_payload;
 
     int m_save_count_of_canvas_before_painting { 0 };
-    // How many levels the save stack of the canvas had as the painting began. A fill at that level passed through no
-    // clip but the one that the painting began with.
-    int m_save_count_of_canvas_at_start { 0 };
-    // Whole pixels of the surface under an opaque fill, where text can be drawn with LCD antialiasing. Empty until the
-    // painting draws such a fill.
-    Gfx::IntRect m_opaque_text_background;
 };
 
 }

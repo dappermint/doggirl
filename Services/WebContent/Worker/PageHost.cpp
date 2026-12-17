@@ -172,7 +172,7 @@ void PageHost::request_file(Web::FileRequest request)
 }
 
 // NB: The Hub knows the worker that asks, so it needs no document.
-void PageHost::request_extension_resource(URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId>, Optional<URL::URL> const&, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, ExtensionResourceCallback on_complete)
+void PageHost::request_extension_resource(URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId>, bool, Optional<URL::URL> const&, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, ExtensionResourceCallback on_complete)
 {
     m_client.request_extension_resource(url, method, url_that_redirected, web_request_type, move(on_complete));
 }
@@ -206,15 +206,25 @@ Optional<Web::FileAPI::SerializedBlobURLEntry> PageHost::page_did_request_blob_u
     return response->take_entry();
 }
 
-RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request)
+// A nested worker follows the display that its own worker follows.
+RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageHost::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request, Optional<Web::CompositorContextId>)
 {
-    auto started_thread = start_dedicated_worker_thread(request.owner_token);
+    Optional<Web::CompositorContextId> display_tick_context_id;
+    if (auto* link = m_client.dedicated_worker_thread_link())
+        display_tick_context_id = link->display_tick_context_id();
+    auto started_thread = start_dedicated_worker_thread(request.owner_token, display_tick_context_id);
     if (started_thread.is_error()) {
         dbgln("Unable to start a dedicated worker: {}", started_thread.error());
         return {};
     }
     m_client.async_register_dedicated_worker(move(request), move(started_thread.value().browser_end_of_worker_connection));
     return move(started_thread.value().link);
+}
+
+bool PageHost::wait_for_display_tick()
+{
+    auto* link = m_client.dedicated_worker_thread_link();
+    return link && link->wait_for_display_tick();
 }
 
 void PageHost::ensure_compositor_host()

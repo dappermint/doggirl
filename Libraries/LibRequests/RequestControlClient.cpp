@@ -89,20 +89,22 @@ RequestControlClient::DecideWebRequest RequestControlClient::decide_web_request(
         auto self = weak_this.strong_ref();
         if (!self)
             return;
+        if (decision.response_body_filter_id.has_value())
+            self->async_filter_response_body(web_request_id, *decision.response_body_filter_id);
         auto replaces_headers = decision.headers.has_value();
         auto headers = move(decision.headers).value_or({});
-        self->async_decided_web_request(web_request_id, decision.cancel, move(decision.redirect_url), move(decision.response_body), move(decision.response_content_type), replaces_headers, move(headers), decision.extension_request_id);
+        self->async_decided_web_request(web_request_id, decision.cancel, move(decision.redirect_url), move(decision.response_body), move(decision.response_content_type), replaces_headers, move(headers), decision.extension_request_id, move(decision.supplied_username), move(decision.supplied_password));
     };
 }
 
-void RequestControlClient::web_request_will_start(int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id)
+void RequestControlClient::web_request_will_start(int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error)
 {
     auto decide = decide_web_request(web_request_id);
     if (!on_web_request_will_start) {
         decide({});
         return;
     }
-    on_web_request_will_start(client_id, page_id, web_request_id, web_request_chain_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, move(decide));
+    on_web_request_will_start(client_id, page_id, web_request_id, web_request_chain_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, move(request_body_form_data), move(request_body_bytes), request_body_size, move(request_body_error), move(decide));
 }
 
 void RequestControlClient::web_request_will_send_headers(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> request_headers)
@@ -121,14 +123,33 @@ void RequestControlClient::web_request_finished(int client_id, Optional<u64> pag
         on_web_request_finished(client_id, page_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, response_headers, network_error, was_stopped, awaited_web_request_id, from_cache);
 }
 
-void RequestControlClient::web_request_headers_received(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> response_headers, bool from_cache)
+void RequestControlClient::web_request_headers_received(int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL url, ByteString method, ByteString resource_type, Optional<URL::URL> document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, Vector<HTTP::Header> response_headers, bool from_cache, bool takes_supplied_credentials)
 {
     auto decide = decide_web_request(web_request_id);
     if (!on_web_request_headers_received) {
         decide({});
         return;
     }
-    on_web_request_headers_received(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, response_headers, from_cache, move(decide));
+    on_web_request_headers_received(client_id, page_id, web_request_id, extension_request_id, url, method, resource_type, document_url, document_namespace_id, document_local_id, status_code, response_headers, from_cache, takes_supplied_credentials, move(decide));
+}
+
+// NB: The UI process only gets these for filters that it asked for, which have their handlers set up first.
+void RequestControlClient::response_body_filter_data(u64 filter_id, ByteBuffer data)
+{
+    if (on_response_body_filter_data)
+        on_response_body_filter_data(filter_id, move(data));
+}
+
+void RequestControlClient::response_body_filter_finished(u64 filter_id)
+{
+    if (on_response_body_filter_finished)
+        on_response_body_filter_finished(filter_id);
+}
+
+void RequestControlClient::response_body_filter_failed(u64 filter_id, u8 reason)
+{
+    if (on_response_body_filter_failed)
+        on_response_body_filter_failed(filter_id, reason);
 }
 
 void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)

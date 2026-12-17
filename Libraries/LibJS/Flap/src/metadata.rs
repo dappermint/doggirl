@@ -29,7 +29,7 @@ pub enum ParameterMode {
     InOut,
 }
 
-/// One `Value` of an operation's `Op::Values` record.
+/// One `Value` of the `op::NameValues` record of an operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlowPathField {
     /// The name of the bytecode field that holds the operand.
@@ -40,7 +40,7 @@ pub struct SlowPathField {
     pub optional: bool,
 }
 
-/// The variable-length input operands that end an `Op::Values` record.
+/// The variable-length input operands that end an `op::NameValues` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlowPathArray {
     /// The name of the bytecode field that holds the operands.
@@ -51,7 +51,7 @@ pub struct SlowPathArray {
     pub optional: bool,
 }
 
-/// The `Op::Values` record of an operation: one `Value` per scalar operand
+/// The `op::NameValues` record of an operation: one `Value` per scalar operand
 /// field in declaration order, followed by the variable-length operands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlowPathLayout {
@@ -64,14 +64,14 @@ pub struct SlowPathLayout {
 /// The control word every form returns is the runtime's `SlowPathControl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlowPathAbi {
-    /// `AsmSlowPathResult f(VM*, u32 pc, Op::Name const*, Value inputs...)`,
+    /// `AsmSlowPathResult f(VM*, u32 pc, op::Name const*, Value inputs...)`,
     /// where `AsmSlowPathResult` is `{ i64 control; u64 value; }` returned in
     /// two registers and `value` is the encoded output, if there is one.
     Scalar,
-    /// `i64 f(VM*, u32 pc, Op::Name const*, Op::Name::Values& outputs, Value inputs...)`,
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& outputs, Value inputs...)`,
     /// where the inputs include input/output operands.
     Mixed,
-    /// `i64 f(VM*, u32 pc, Op::Name const*, Op::Name::Values& values)`.
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& values)`.
     Record,
 }
 
@@ -103,7 +103,7 @@ impl SlowPathLayout {
     }
 
     pub fn new(op: &InstructionDefinition) -> Self {
-        // Match the generated Op::Values record: one Value per scalar operand,
+        // Match the generated op::NameValues record: one Value per scalar operand,
         // followed by the variable-length input operands. Non-value metadata
         // remains in the instruction and is not copied into this record.
         let mut layout = Self::default();
@@ -689,15 +689,15 @@ fn try_field_type_info(ty: &str) -> Option<FieldType> {
             "Operand" => ("Operand", OPERAND_SIZE, "operand"),
             "Optional<Operand>" => ("Option<Operand>", OPERAND_SIZE, "optional_operand"),
             "Label" => ("Label", 4, "label"),
-            "Optional<Label>" => ("Option<Label>", 5, "optional_label"),
             "IdentifierTableIndex" => ("IdentifierTableIndex", 2, "u32_newtype"),
             "Optional<IdentifierTableIndex>" => ("Option<IdentifierTableIndex>", 2, "optional_u32_newtype"),
             "PropertyKeyTableIndex" => ("PropertyKeyTableIndex", 2, "u32_newtype"),
             "StringTableIndex" => ("StringTableIndex", 2, "u32_newtype"),
             "Optional<StringTableIndex>" => ("Option<StringTableIndex>", 2, "optional_u32_newtype"),
             "EnvironmentCoordinate" => ("EnvironmentCoordinate", 3, "env_coord"),
-            "Builtin" | "Completion::Type" | "IteratorHint" | "EnvironmentMode" | "PutKind" | "ArgumentsKind"
-            | "FunctionNamePrefix" => ("u8", 1, "u8"),
+            "Builtin" | "Completion::Type" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" | "FunctionNamePrefix" => {
+                ("u8", 1, "u8")
+            }
             "Value" => ("u64", 8, "u64"),
             "PropertyLookupCacheIndex"
             | "ProfiledPropertyLookupCacheIndex"
@@ -705,9 +705,7 @@ fn try_field_type_info(ty: &str) -> Option<FieldType> {
             | "EnvironmentCoordinateCacheIndex"
             | "ObjectShapeCacheIndex" => ("u32", 2, "cache_index"),
             // NB: The sites of these are rare and they cannot share a slot, so they stay wide.
-            "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" | "EnvironmentShapeCacheIndex" => {
-                ("u32", 4, "u32")
-            }
+            "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" => ("u32", 4, "u32"),
             "ArithFeedbackIndex" | "CallFeedbackIndex" | "KeyedFeedbackIndex" | "ValueFeedbackIndex" => {
                 ("u16", 2, "u16")
             }
@@ -1002,7 +1000,7 @@ handler Second() { dispatch_next; }
             "test.flap",
             r#"
 specialize Add(rhs: Int32);
-specialize JumpIf(
+specialize JumpTrue(
     condition: Int32) as HotLoop;
 "#,
         )

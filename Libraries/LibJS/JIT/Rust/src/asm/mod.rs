@@ -218,9 +218,6 @@ pub enum Condition {
     BelowOrEqual,
     Above,
     AboveOrEqual,
-    /// Signed overflow of the last arithmetic operation.
-    Overflow,
-    NoOverflow,
     /// The result is zero / not zero. Same flags as `Equal` / `NotEqual`.
     Zero,
     NonZero,
@@ -242,8 +239,6 @@ impl Condition {
             Condition::BelowOrEqual => Condition::Above,
             Condition::Above => Condition::BelowOrEqual,
             Condition::AboveOrEqual => Condition::Below,
-            Condition::Overflow => Condition::NoOverflow,
-            Condition::NoOverflow => Condition::Overflow,
             Condition::Zero => Condition::NonZero,
             Condition::NonZero => Condition::Zero,
             Condition::Negative => Condition::PositiveOrZero,
@@ -313,11 +308,4 @@ impl DoubleCondition {
             DoubleCondition::Unordered => unordered,
         }
     }
-}
-
-/// Whether converting a double to an int32 accepts negative zero (as 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NegativeZero {
-    Allow,
-    Fail,
 }

@@ -10,8 +10,8 @@
 //! its own index space in `ExecutableFeedback`. Instructions with a property lookup cache record their value feedback
 //! in the slot of their cache instead, which spares them an index.
 //!
-//! Slot indices are encoded as u16. An executable with more sites of one kind than fit in a u16 shares the last slot
-//! between the remaining sites, which only merges their feedback (see `generator::MAX_FEEDBACK_SLOT_COUNT`).
+//! Slot indices are encoded as u16. An executable with more sites of one kind than there are slots shares the last slot
+//! between the remaining sites, which only merges their feedback (see `operand::UNCACHED_SITE`).
 
 use core::cell::{Cell, OnceCell};
 use core::ptr::NonNull;
@@ -28,10 +28,10 @@ use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 /// How many feedback slots of each kind an executable's bytecode indexes into.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct FeedbackSlotCounts {
-    pub arith: u32,
-    pub value: u32,
-    pub call: u32,
-    pub keyed: u32,
+    pub arith: u16,
+    pub value: u16,
+    pub call: u16,
+    pub keyed: u16,
 }
 
 /// The `count` elements of type T at `offset` in `storage`.
@@ -79,7 +79,7 @@ pub struct ExecutableFeedback {
     call_caches: Box<[CallCache]>,
 }
 
-const _: () = assert!(size_of::<ExecutableFeedback>() == 120);
+const _: () = assert!(size_of::<ExecutableFeedback>() == 112);
 
 impl ExecutableFeedback {
     /// Where the call feedback starts in the storage.
@@ -388,19 +388,19 @@ impl CallFeedback {
         decode_weak_reference(&self.forwarded_target)
     }
 
-    /// Records that the first callee forwarded a call to `target`. Returns whether the feedback changed.
+    /// Records that the first callee forwarded a call to `target`.
     pub fn record_forwarded_call(
         &self,
         target: Gc<CellHeader>,
         forwarding: CallFeedbackForwarding,
         argument_count: usize,
-    ) -> bool {
+    ) {
         let argument_count = u16::try_from(argument_count).unwrap_or(u16::MAX);
         let Some(forwarded_target) = self.forwarded_target() else {
             self.forwarded_target.set(Some(target));
             self.forwarding.set(forwarding as u8);
             self.forwarded_argument_count.set(argument_count);
-            return true;
+            return;
         };
         let flag = if self.forwarding.get() != forwarding as u8 || self.forwarded_argument_count.get() != argument_count
         {
@@ -412,11 +412,9 @@ impl CallFeedback {
                 call_feedback_flags::FORWARDED_POLYMORPHIC
             }
         } else {
-            return false;
+            return;
         };
-        let old_flags = self.flags.get();
-        self.flags.set(old_flags | flag);
-        old_flags | flag != old_flags
+        self.flags.set(self.flags.get() | flag);
     }
 }
 

@@ -12,7 +12,7 @@ use super::super::*;
 use super::install_scratch::InstallScratch;
 use super::live::Live;
 use super::main_effects::InstalledElementEffects;
-use super::records::Record;
+use super::records::{BoxlessPseudoReads, Record};
 use std::sync::Arc;
 
 /// Which style of an element a swap installs: the element's own, or that of its synthetic pseudo-element of
@@ -316,7 +316,10 @@ impl RetainedState {
             {
                 ahead.prefetch();
             }
-            let Some(record) = live.demanded_record(node) else {
+            let Some(slot) = live.demanded_slot(node) else {
+                continue;
+            };
+            let Some(record) = slot.record() else {
                 continue;
             };
             let first_swap = installation.swaps.len();
@@ -338,7 +341,7 @@ impl RetainedState {
                 self.record_environment(node, record, parent_record, parent_environment, &mut scratch.minted);
             let computed_record = record;
             let record: &Arc<Record> = &self.record_in_environment(record, environment);
-            let pseudo_element_records = live.demanded_pseudo_element_records(node);
+            let pseudo_element_records = slot.pseudo_element_records();
             assert_eq!(
                 record.pseudo_element_styles(),
                 super::records::PseudoElementStyles::of(pseudo_element_records),
@@ -379,9 +382,21 @@ impl RetainedState {
             // The installation is final: the main thread installs what the render side did, and nothing takes
             // it back.
             self.assign_element_record(node, record, new_record);
+            let reads = slot.boxless_pseudo_read_flags();
+            let boxless_reads = |mask| reads & mask != 0;
+            if boxless_reads(BoxlessPseudoReads::HOST_EFFECTS) {
+                let width = boxless_reads(BoxlessPseudoReads::CONTAINER_WIDTH);
+                let height = boxless_reads(BoxlessPseudoReads::CONTAINER_HEIGHT);
+                self.note_length_reads_for_host(
+                    node,
+                    (width, height),
+                    true,
+                    boxless_reads(BoxlessPseudoReads::VIEWPORT),
+                );
+            }
             // What the container conditions of the rules it and its pseudo-elements matched read
             // of the containers above it is the host's to record, which restyles it when they move.
-            if let Some(reads) = live.demanded_container_reads(node) {
+            if let Some(reads) = slot.container_reads() {
                 self.note_container_effects_for_host(node, reads);
             }
             let new = new_record.raw();
@@ -505,12 +520,19 @@ impl RetainedState {
                     if old_pseudo == new_pseudo {
                         // A pseudo-element whose record stays plans the animations it names again where
                         // their `@keyframes` may have moved, as for a first record.
-                        if plan_owed && main_holds_new_pseudo && new_pseudo != 0 {
+                        if main_holds_new_pseudo
+                            && new_pseudo != 0
+                            && (plan_owed || self.rechecks_starting_style(node, kind, new_pseudo_record))
+                        {
                             self.note_pseudo_element_composition(
                                 &mut pseudo_elements,
                                 node,
                                 kind,
-                                computed::FinalStyleRecordID::NONE,
+                                if plan_owed {
+                                    computed::FinalStyleRecordID::NONE
+                                } else {
+                                    old_pseudo_record
+                                },
                                 new_pseudo_record,
                             );
                         }
@@ -698,10 +720,41 @@ impl RetainedState {
             }
             installation.end_element(node, first_swap);
         }
+        let pending = &mut self.size_container_queries.invalidated_starting_styles;
+        if !pending.is_empty() {
+            for row in rows.iter().filter(|row| row.pseudo_kind == u8::MAX) {
+                let node = StyleNodeID::from_raw(row.style_node).expect("an installed row names an element");
+                pending.remove(&node);
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
         scratch.ordered = ordered;
         installation.document_damage =
             super::super::style_invalidation::merged_damage(Some(0), scratch.document_damage.iter().copied());
         rows
+    }
+
+    pub(super) fn rechecks_starting_style(
+        &self,
+        node: StyleNodeID,
+        kind: u8,
+        new: computed::FinalStyleRecordID,
+    ) -> bool {
+        if !self.size_container_queries.invalidated_starting_styles.contains(&node)
+            || !self.record_declares_transitions(new)
+        {
+            return false;
+        }
+        match self.transition_baseline(node, kind) {
+            None => false,
+            Some(None) => true,
+            Some(Some(record)) => {
+                let before = computed::StyleRecordView::of_host_record(record);
+                before.dependency_flags & computed::IN_DISPLAY_NONE_SUBTREE != 0
+            }
+        }
     }
 
     /// Whether a row moving `node` from the record the host holds, `old`, to the installed `new`
@@ -738,7 +791,10 @@ impl RetainedState {
         {
             return true;
         }
-        let Some(underlying) = underlying.filter(|&underlying| underlying != new) else {
+        if underlying == Some(new) {
+            return self.rechecks_starting_style(node, u8::MAX, new) && may_be_rendered(new);
+        }
+        let Some(underlying) = underlying else {
             return false;
         };
         let moves_transition_declarations = self.transition_declarations_moved(underlying.raw(), new.raw());
@@ -772,12 +828,11 @@ impl RetainedState {
         }
         let values = crate::css::computed_value_views::ComputedValuesView::of(&record.payloads);
         let inline_axis_is_horizontal = values.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB;
-        self.note_container_unit_reads_for_host(
-            node,
+        let axes = crate::css::style_compute::container_relative_axes_read(
             record.rare().reads.container_units,
             inline_axis_is_horizontal,
-            pseudo,
         );
+        self.note_length_reads_for_host(node, axes, pseudo, false);
     }
 
     /// Whether `node`, or an ancestor of it, was display:none before this installation, noting the
@@ -1097,6 +1152,48 @@ mod tests {
         };
         assert!(!rebuilds(damages[0]));
         assert!(rebuilds(damages[1]));
+    }
+
+    #[test]
+    fn an_unrelated_style_read_preserves_the_starting_style_recheck_after_a_resize() {
+        use crate::css::css_tokenizer::TokenizerInput;
+        use crate::css::parser::syntax_parser::parse_shared_stylesheet;
+        use crate::css::rule::{NativeRuleList, read::RuleRef};
+
+        let (mut engine, nodes) = document_with_children(3);
+        let (container, unrelated, target) = (nodes[0], nodes[1], nodes[2]);
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        let rules = add_rules(
+            &mut engine,
+            sheet,
+            ".container { container-type: inline-size; } .target { transition: opacity 1s; } .target { opacity: 0; }",
+        );
+        let source = TokenizerInput::Latin1(b"@container (width > 200px) {}");
+        let query = NativeRuleList::from_parsed(parse_shared_stylesheet(source, None)).rule_at(0);
+        let conditions = RuleRef::Materialized(&query).container().unwrap().clone();
+        engine.set_rule_gated_by_container_query(rules[2]);
+        engine.register_native_rule(rules[2], 1, 1, Default::default(), Box::new([conditions]), true);
+        add_class(&mut engine, container, "container");
+        add_class(&mut engine, target, "target");
+        engine.document_style_computation_inputs.has_starting_style_rules = true;
+        start_live(&mut engine, container);
+        engine.take_installation().note_held_by_the_host(&mut engine.retained);
+        engine.record_transition_baseline(target, u8::MAX, None);
+        engine.set_element_size_container_query_facts(container, true, false);
+        engine.set_element_size_container_query_facts(target, false, true);
+
+        engine.record_size_container_query_dependents(container);
+        let record = engine.computed_group_sets.assigned_style_record(target).unwrap();
+        assert!(engine.rechecks_starting_style(target, u8::MAX, record));
+        engine.demand_installation(unrelated).unwrap().unwrap();
+        let mut rechecked = None;
+        engine.run_style_update(container, |rows| {
+            let row = rows.iter().find(|row| row.style_node == target.raw()).unwrap();
+            assert_eq!(row.old_style_record, row.new_style_record);
+            rechecked = Some(row.owes_a_transition_step);
+        });
+        assert_eq!(rechecked, Some(true));
+        assert!(engine.size_container_queries.invalidated_starting_styles.is_empty());
     }
 
     #[test]

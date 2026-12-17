@@ -125,16 +125,47 @@ impl WrittenRows {
         //               walk the words directly, leaving shared chunks of zeros alone. For a
         //               few writes to a large document, visit only the words they touched.
         if self.bits.len() < nodes.len() {
-            for word in 0..self.bits.len() {
-                if self.bits[word] != 0 {
-                    self.bits[word] = 0;
-                }
-            }
+            self.drain_words(|_, _| {});
         } else {
             for node in &nodes {
                 self.bits[node.element_slot() / 64] = 0;
             }
         }
+        nodes
+    }
+
+    fn drain_words(&mut self, mut visit: impl FnMut(usize, u64)) {
+        for word in 0..self.bits.len() {
+            let bits = self.bits[word];
+            if bits != 0 {
+                self.bits[word] = 0;
+                visit(word, bits);
+            }
+        }
+    }
+
+    /// Take the elements out in element order.
+    fn take_sorted(&mut self) -> Vec<StyleNodeID> {
+        if self.bits.len() >= self.nodes.len() {
+            let mut nodes = self.take();
+            nodes.sort_unstable();
+            return nodes;
+        }
+        if self.nodes.is_sorted() {
+            return self.take();
+        }
+
+        // OPTIMIZATION: For dense writes we visit every word anyway. Each set bit gives
+        //               the element's index, so collect them in order as we clear them.
+        let mut nodes = std::mem::take(&mut self.nodes);
+        nodes.clear();
+        self.drain_words(|word, mut bits| {
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                nodes.push(StyleNodeID::element(index as u32));
+                bits &= bits - 1;
+            }
+        });
         nodes
     }
 
@@ -231,7 +262,7 @@ fn backed_pseudo_element_key(facts: &ElementFacts, host_fact_sets: &HostFactSets
 
 /// Whether the two say the same of the keys their elements carry.
 fn carry_the_same_keys(was: &ElementFacts, is: &ElementFacts, host_fact_sets: &HostFactSets) -> bool {
-    was.tag == is.tag
+    was.tag() == is.tag()
         && was.folded_tag() == is.folded_tag()
         && was.id() == is.id()
         && was.classes() == is.classes()
@@ -262,7 +293,8 @@ impl<T: Clone> SharedList<T> {
 /// What one element publishes of itself, which its selectors test.
 #[derive(Clone, Default, PartialEq)]
 pub(in crate::css::style) struct ElementFacts {
-    tag: StyleAtomID,
+    /// Kept out of the interned lists, so identical elements in different shadow trees can share them.
+    tree_scope: TreeScopeID,
     /// The `ElementFacts::RESIDENT` and the other flags.
     flags: u8,
     /// The element's heading level, 1 to 9, or zero where it is not a heading.
@@ -272,7 +304,7 @@ pub(in crate::css::style) struct ElementFacts {
     /// of its shadow host it stands for.
     host_facts: HostFactSetID,
     states: StateSet,
-    /// The element's id, namespace, language, directionality, tree scope and assigned slot, and its
+    /// The element's tag, id, namespace, language, directionality and assigned slot, and its
     /// classes, attributes, parts and custom states, with its folded tag and part exposure, interned
     /// by content.
     lists: FactLists,
@@ -320,8 +352,7 @@ impl ElementFacts {
     /// identity is live and stands in a tree, its tree scope and its assigned slot.
     fn says_the_same_as(&self, other: &Self) -> bool {
         const LINK_FLAGS: u8 = ElementFacts::LIVE | ElementFacts::CONNECTED;
-        self.tag == other.tag
-            && self.flags & !LINK_FLAGS == other.flags & !LINK_FLAGS
+        self.flags & !LINK_FLAGS == other.flags & !LINK_FLAGS
             && self.heading_level == other.heading_level
             && self.host_facts == other.host_facts
             && self.states == other.states
@@ -333,7 +364,7 @@ impl ElementFacts {
     fn refresh_dispatch_bloom(&mut self) {
         let mut bloom = self.lists.bloom()
             | dispatch_bloom_bit(DispatchKey::Universal)
-            | dispatch_bloom_bit(DispatchKey::TagName(self.tag));
+            | dispatch_bloom_bit(DispatchKey::TagName(self.tag()));
         if self.heading_level() != 0 {
             bloom |= dispatch_bloom_bit(DispatchKey::Heading);
         }
@@ -355,7 +386,7 @@ impl ElementFacts {
 
     #[must_use]
     pub(in crate::css::style) fn tag(&self) -> StyleAtomID {
-        self.tag
+        self.lists.tag()
     }
 
     #[must_use]
@@ -440,13 +471,18 @@ impl ElementFacts {
     fn named_keys(&self) -> impl Iterator<Item = CarriedKey> + '_ {
         let (folded_tag, id) = (self.folded_tag(), self.id());
         [
-            Some(CarriedKey::Tag(self.tag)),
+            Some(CarriedKey::Tag(self.tag())),
             (!folded_tag.is_none()).then_some(CarriedKey::Tag(folded_tag)),
             (!id.is_none()).then_some(CarriedKey::Id(id)),
         ]
         .into_iter()
         .flatten()
         .chain(self.classes().iter().copied().map(CarriedKey::Class))
+    }
+
+    #[must_use]
+    pub(super) fn tree_scope(&self) -> TreeScopeID {
+        self.tree_scope
     }
 
     /// The Bloom summary of the dispatch keys the element carries.
@@ -460,8 +496,8 @@ impl ElementFacts {
     }
 }
 
-/// How one element stands in the tree. Its tree scope and assigned slot are held in its fact lists,
-/// and whether it is live and connected in its facts' flags, so that a row is 56 bytes.
+/// How one element stands in the tree. Its facts hold its tree scope and, in their lists, its
+/// assigned slot. Their flags say whether it is live and connected.
 #[derive(Clone, Default, PartialEq)]
 struct Links {
     parent: Option<StyleNodeID>,
@@ -525,6 +561,10 @@ impl Row {
     /// Whether the row's element stands in a tree.
     fn connected(&self) -> bool {
         self.facts.flag(ElementFacts::CONNECTED)
+    }
+
+    fn has_relations(&self) -> bool {
+        self.live() && self.connected()
     }
 }
 
@@ -859,6 +899,7 @@ pub(in crate::css::style) struct Projection {
 
 /// Everything an element arrives with that its selectors test, which its row takes in one write.
 pub(in crate::css::style) struct ArrivalFacts<'a> {
+    pub host_facts: HostFactSet,
     /// How the element stands in the tree, where it arrives there with its facts.
     pub relations: Option<TreeRelations>,
     pub tag: StyleAtomID,
@@ -1041,11 +1082,13 @@ impl Projection {
         };
         let hovered = HoveredFacts::of(chain, &self.committed);
         self.hover.before = std::mem::replace(&mut self.hover.committed, hovered);
-        let mut written = self.written.take();
+        let written = match note_changes {
+            NoteChanges::Yes => self.written.take_sorted(),
+            NoteChanges::No => self.written.take(),
+        };
         self.pending_change_scan.clear();
         self.changes.clear();
         if note_changes == NoteChanges::Yes {
-            written.sort_unstable();
             let any_hover = !self.hover.before.facts.is_empty() || !self.hover.committed.facts.is_empty();
             let mut facts_changes: Vec<(StyleNodeID, ElementChange)> = Vec::new();
             let mut state_changes: Vec<(StyleNodeID, ElementChange)> = Vec::new();
@@ -1321,6 +1364,27 @@ impl Projection {
         self.links_written.nodes.iter().copied()
     }
 
+    /// The subtrees whose depths may have increased since the last transaction.
+    pub(in crate::css::style) fn depth_recompute_roots(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
+        // Only arrivals and changes of parent can increase depth. A sibling change can write
+        // the parent's links without moving it.
+        let moved = |node| {
+            self.written_relations(node).filter(|relations| {
+                self.committed_relations(node)
+                    .is_none_or(|committed| committed.parent != relations.parent)
+            })
+        };
+        // A moved parent's walk covers its children, even if they were written before it.
+        self.links_written().filter(move |&node| {
+            let Some(relations) = moved(node) else {
+                return false;
+            };
+            relations
+                .parent
+                .is_none_or(|parent| !self.links_written.contains(parent.element_slot()) || moved(parent).is_none())
+        })
+    }
+
     /// The elements whose relations were written since the last transaction was released, each
     /// once, in the order they were first written.
     pub(in crate::css::style) fn relations_written(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
@@ -1338,6 +1402,16 @@ impl Projection {
     #[must_use]
     pub(in crate::css::style) fn changes(&self) -> &[(StyleNodeID, ElementChange)] {
         &self.changes
+    }
+
+    /// The relation changes at the start of the transaction's changes, in element order.
+    pub(super) fn changed_relations(
+        &self,
+    ) -> impl Iterator<Item = (StyleNodeID, Option<TreeRelations>, Option<TreeRelations>)> + '_ {
+        self.changes.iter().map_while(|&(node, change)| match change {
+            ElementChange::Relations(old, new) => Some((node, old, new)),
+            _ => None,
+        })
     }
 
     // -- Hover ---------------------------------------------------------------------------------
@@ -1585,11 +1659,15 @@ impl Projection {
     /// found it.
     #[must_use]
     pub(in crate::css::style) fn is_connected_on(&self, side: TransactionFactSide, node: StyleNodeID) -> bool {
-        let row = match side {
-            TransactionFactSide::Before => self.before.get(node.element_slot()),
-            TransactionFactSide::After => self.committed.get(node.element_slot()),
-        };
-        row.and_then(relations_of).is_some()
+        self.relations_on(side, node).is_some()
+    }
+
+    /// The element's relations on one side of the transaction, where it stood in a tree.
+    pub(super) fn relations_on(&self, side: TransactionFactSide, node: StyleNodeID) -> Option<TreeRelations> {
+        match side {
+            TransactionFactSide::Before => self.before.get(node.element_slot()).and_then(relations_of),
+            TransactionFactSide::After => self.committed_relations(node),
+        }
     }
 
     /// Whether the children of `parent` stood in a tree before the update: where it did, or for a shadow root, which
@@ -1683,7 +1761,7 @@ impl Projection {
             visited += 1;
             let facts = &row.facts;
             for atom in [
-                facts.tag,
+                facts.tag(),
                 facts.folded_tag(),
                 facts.id(),
                 facts.language(),
@@ -1736,10 +1814,12 @@ impl Projection {
     /// Whether the rules of trees other than the element's own can reach it: it hosts a shadow
     /// tree, is slotted, or is a part exposed outside its tree.
     #[must_use]
-    pub(in crate::css::style) fn is_reached_from_other_trees(&self, node: StyleNodeID) -> bool {
-        self.shadow_root_of(node).is_some()
-            || self.assigned_slot_of(node).is_some()
-            || !self.part_hosts_of(node).is_empty()
+    pub(in crate::css::style) fn is_reached_from_other_trees(&self, node: StyleNodeID, facts: &ElementFacts) -> bool {
+        debug_assert!(node.text_index().is_none());
+        facts.lists.assigned_slot().is_some()
+            || self
+                .shadow(node)
+                .is_some_and(|links| links.shadow_root.is_some() || !links.part_hosts.as_slice().is_empty())
     }
 
     #[must_use]
@@ -1874,7 +1954,7 @@ impl Projection {
     pub(in crate::css::style) fn tree_scope(&self, node: StyleNodeID) -> TreeScopeID {
         self.committed
             .get(node.element_slot())
-            .map_or(TreeScopeID::DOCUMENT, |row| row.facts.lists.tree_scope())
+            .map_or(TreeScopeID::DOCUMENT, |row| row.facts.tree_scope())
     }
 
     #[must_use]
@@ -2106,11 +2186,11 @@ writes_for_test! {
 }
 
 fn relations_of(row: &Row) -> Option<TreeRelations> {
-    (row.live() && row.connected()).then_some(TreeRelations {
+    row.has_relations().then_some(TreeRelations {
         parent: row.links.parent,
         previous_element_sibling: row.links.previous_element_sibling,
         next_element_sibling: row.links.next_element_sibling,
-        tree_scope: row.facts.lists.tree_scope(),
+        tree_scope: row.facts.tree_scope(),
         assigned_slot: row.facts.lists.assigned_slot(),
     })
 }
@@ -2186,7 +2266,10 @@ fn note_changes(
     (was_hovered, is_hovered): (bool, bool),
     changes: &mut Vec<(StyleNodeID, ElementChange)>,
 ) {
-    let (old, new) = (before.and_then(relations_of), after.and_then(relations_of));
+    let (was_connected, is_connected) = (
+        before.is_some_and(Row::has_relations),
+        after.is_some_and(Row::has_relations),
+    );
     let empty = ElementFacts::default();
     let (was, is) = (
         before.map_or(&empty, |row| &row.facts),
@@ -2195,29 +2278,26 @@ fn note_changes(
     let mut note = |change| changes.push((node, change));
     match pass {
         ChangePass::Relations => {
+            let (old, new) = (before.and_then(relations_of), after.and_then(relations_of));
             if old != new {
                 note(ElementChange::Relations(old, new));
             }
         }
         // NB: An element that leaves says every fact it had by leaving, and the host forgets them as it publishes that.
-        ChangePass::Facts | ChangePass::States if old.is_some() && new.is_none() => {}
+        ChangePass::Facts | ChangePass::States if was_connected && !is_connected => {}
         // NB: Every fact of an element arriving is said by its arrival.
-        ChangePass::Facts if old.is_none() && new.is_some() => {
+        ChangePass::Facts if !was_connected && is_connected => {
             if !was.says_the_same_as(is) {
                 note(ElementChange::ArrivingFacts);
             }
         }
         ChangePass::Facts => {
-            if was.tag != is.tag {
+            if was.tag() != is.tag() {
                 note(ElementChange::Feature(LocalFeatureKey::TagName));
             }
-            if was.has_text_content() != is.has_text_content() {
-                note(ElementChange::Feature(LocalFeatureKey::Emptiness));
-            }
-            if was.heading_level() != is.heading_level() {
-                note(ElementChange::Feature(LocalFeatureKey::HeadingLevel));
-            }
-            if was.lists_identity() != is.lists_identity() {
+            // Changes to the tree, text content or states often leave the interned lists alone.
+            let lists_changed = was.lists_identity() != is.lists_identity();
+            if lists_changed {
                 if was.folded_tag() != is.folded_tag() {
                     note(ElementChange::Feature(LocalFeatureKey::FoldedTagName));
                 }
@@ -2235,6 +2315,11 @@ fn note_changes(
                 for_each_unsorted_difference(was.custom_states(), is.custom_states(), |state| {
                     note(ElementChange::Feature(LocalFeatureKey::CustomState(state)));
                 });
+            }
+            if was.has_text_content() != is.has_text_content() {
+                note(ElementChange::Feature(LocalFeatureKey::Emptiness));
+            }
+            if lists_changed {
                 for_each_difference(
                     was.attributes(),
                     is.attributes(),
@@ -2249,13 +2334,16 @@ fn note_changes(
                 if was.directionality() != is.directionality() {
                     note(ElementChange::Feature(LocalFeatureKey::Directionality));
                 }
-                if was.part_exposure() != is.part_exposure() {
-                    note(ElementChange::Feature(LocalFeatureKey::PartExposure));
-                }
+            }
+            if was.heading_level() != is.heading_level() {
+                note(ElementChange::Feature(LocalFeatureKey::HeadingLevel));
+            }
+            if lists_changed && was.part_exposure() != is.part_exposure() {
+                note(ElementChange::Feature(LocalFeatureKey::PartExposure));
             }
         }
         ChangePass::States => {
-            if old.is_none() && new.is_some() {
+            if !was_connected && is_connected {
                 return;
             }
             let hovered = |hovered: bool| match hovered {
@@ -2263,7 +2351,7 @@ fn note_changes(
                 false => 0,
             };
             // NB: An element that leaves the tree leaves the hover chain with it, which is no change of its state.
-            let hover_moved = new.is_some() && was_hovered != is_hovered;
+            let hover_moved = is_connected && was_hovered != is_hovered;
             let (was_states, is_states) = (
                 was.states.0 | hovered(was_hovered && hover_moved),
                 is.states.0 | hovered(is_hovered && hover_moved),
@@ -2362,7 +2450,7 @@ fn for_each_dispatch_probe_masked(
         visit(DispatchKey::Heading, None);
     }
     if present_kinds & DISPATCH_KIND_TAG_NAME != 0 {
-        visit(DispatchKey::TagName(facts.tag), None);
+        visit(DispatchKey::TagName(facts.tag()), None);
         let folded_tag = facts.folded_tag();
         if !folded_tag.is_none() {
             visit(DispatchKey::TagName(folded_tag), None);
@@ -2406,7 +2494,7 @@ fn for_each_dispatch_probe_masked(
 impl<'a> ProjectionRow<'a> {
     #[must_use]
     pub(in crate::css::style) fn tag(self) -> StyleAtomID {
-        self.facts.tag
+        self.facts.tag()
     }
 
     #[must_use]
@@ -2475,6 +2563,7 @@ impl<'a> ProjectionEvaluator<'a> {
     }
 
     /// Keep sibling positions, and the answers of positional tests, in `workspace`.
+    /// The caller clears the positions filtered by a selector list after each transaction.
     #[must_use]
     pub(in crate::css::style) fn with_match_workspace(mut self, workspace: &'a mut MatchScratch) -> Self {
         self.subject.match_workspace = Some(workspace);
@@ -2599,7 +2688,7 @@ impl ElementFeatures for ProjectionRow<'_> {
 
     #[inline]
     fn local_name_is(&self, name: StyleAtomID) -> bool {
-        self.facts.tag == name
+        self.facts.tag() == name
     }
 
     #[inline]
@@ -2717,7 +2806,7 @@ impl<'a> SelectorSubject for ProjectionSubject<'a> {
 
     #[inline]
     fn same_type(&self, row: ProjectionRow<'a>, other: ProjectionRow<'a>) -> bool {
-        row.facts.tag == other.facts.tag && row.facts.namespace() == other.facts.namespace()
+        row.facts.tag() == other.facts.tag() && row.facts.namespace() == other.facts.namespace()
     }
 
     #[inline]
@@ -2887,6 +2976,42 @@ impl<'a> SelectorSubject for ProjectionSubject<'a> {
         }
     }
 
+    // A selector list alone identifies the filter only when there is no enclosing
+    // scope, shadow tree or relative selector that could change what it matches.
+    fn remembers_of_indices(&self, bindings: &SelectorBindings<StyleNodeID>) -> bool {
+        (self.owned_match_workspace.is_some() || self.match_workspace.is_some())
+            && bindings.scope_root_instance.is_none()
+            && bindings.scope_shadow_root.is_none()
+            && bindings.relative_anchor.is_none()
+            && !bindings.matching_relative_argument
+            && self.part_exposure_scope.is_none()
+    }
+
+    fn of_index_of(
+        &self,
+        list: super::super::selector_evaluation::SelectorListKey,
+        from_end: bool,
+        node: StyleNodeID,
+    ) -> Option<i64> {
+        let workspace = self
+            .match_workspace
+            .as_deref()
+            .or(self.owned_match_workspace.as_ref())?;
+        workspace.of_indices.get(&(list, from_end, node)).copied()
+    }
+
+    fn record_of_index(
+        &mut self,
+        list: super::super::selector_evaluation::SelectorListKey,
+        from_end: bool,
+        node: StyleNodeID,
+        index: i64,
+    ) {
+        if let Some(workspace) = self.workspace_mut() {
+            workspace.of_indices.insert((list, from_end, node), index);
+        }
+    }
+
     #[inline]
     fn sibling_index(&mut self, position: NthPosition, node: StyleNodeID) -> Result<Option<i64>, Incomplete> {
         if position.step == 0 && self.positional_index_policy != PositionalIndexPolicy::All {
@@ -2906,7 +3031,7 @@ impl<'a> SelectorSubject for ProjectionSubject<'a> {
                     let facts = projection
                         .facts_on(fact_side, sibling)
                         .ok_or(Incomplete::MissingFacts(sibling))?;
-                    Ok((facts.tag, facts.namespace()))
+                    Ok((facts.tag(), facts.namespace()))
                 },
             },
         )
@@ -3081,6 +3206,34 @@ mod tests {
         assert_eq!(rows.take(), [element(1), element(2), element(8192)]);
         for index in [1, 2, 8192] {
             assert!(!rows.contains(index));
+        }
+    }
+
+    #[test]
+    fn taking_writes_in_element_order_clears_exactly_the_written_rows() {
+        let mut rows = WrittenRows::default();
+        for indices in [
+            &[192, 65, 64, 1, 63, 193, 65][..],
+            &[1, 2, 3, 4, 5, 6],
+            &[8192, 1, 8191, 1],
+            &[],
+        ] {
+            let mut expected = Vec::new();
+            for &index in indices {
+                let node = element(index);
+                rows.insert(node, node.element_slot());
+                expected.push(node);
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            let fork = rows.clone();
+            let written = rows.take_sorted();
+            assert_eq!(written, expected);
+            for &node in &written {
+                assert!(fork.contains(node.element_slot()));
+                assert!(!rows.contains(node.element_slot()));
+            }
+            rows.reuse(written);
         }
     }
 
@@ -3273,6 +3426,25 @@ mod tests {
         let ours = projection.facts(element(2)).unwrap().classes();
         let theirs = fork.facts(element(2)).unwrap().classes();
         assert!(!ours.is_empty() && std::ptr::eq(ours.as_ptr(), theirs.as_ptr()));
+    }
+
+    #[test]
+    fn changing_the_tree_scope_keeps_the_same_selector_lists() {
+        let projection = document();
+        let node = element(2);
+        let mut fork = projection.clone();
+        let new_relations = TreeRelations {
+            tree_scope: TreeScopeID(2),
+            ..fork.written_relations(node).unwrap()
+        };
+        fork.write_relations(node, Some(new_relations));
+        assert_eq!(fork.tree_scope(node), TreeScopeID::DOCUMENT);
+        fork.commit();
+        assert_eq!(fork.committed_relations(node), Some(new_relations));
+        assert_eq!(projection.tree_scope(node), TreeScopeID::DOCUMENT);
+        let original = projection.facts(node).unwrap().classes();
+        assert_eq!(original, [ITEM]);
+        assert!(std::ptr::eq(original, fork.facts(node).unwrap().classes()));
     }
 
     #[test]

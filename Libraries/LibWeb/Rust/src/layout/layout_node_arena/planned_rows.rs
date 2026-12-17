@@ -16,13 +16,14 @@ mod planned_style_fact {
     pub(crate) const HAS_PRESERVE_3D_TRANSFORM_STYLE: u32 = 1 << 2;
     pub(crate) const HAS_AUTO_CONTENT_VISIBILITY: u32 = 1 << 3;
     pub(crate) const HAS_SCROLL_SNAP_AREA: u32 = 1 << 4;
-    pub(crate) const HAS_NON_NORMAL_MIX_BLEND_MODE: u32 = 1 << 5;
+    pub(crate) const HAS_TEXT_BOX_TRIM: u32 = 1 << 5;
     pub(crate) const MAKES_SCROLL_CONTAINER: u32 = 1 << 6;
     /// The style may make the box establish a containing block for positioned boxes.
     pub(crate) const MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS: u32 = 1 << 7;
     pub(crate) const IS_ABSOLUTELY_POSITIONED: u32 = 1 << 8;
     /// The box has size containment or is a size container, which a box's replaced content facts follow.
     pub(crate) const HAS_SIZE_CONTAINMENT_OR_IS_SIZE_CONTAINER: u32 = 1 << 9;
+    pub(crate) const HAS_NON_NORMAL_MIX_BLEND_MODE: u32 = 1 << 10;
     /// Where the SVG paint resource kinds the row enrolls start, in the bits above the others.
     pub(crate) const SVG_PAINT_RESOURCE_KINDS_SHIFT: u32 = 16;
 }
@@ -48,6 +49,9 @@ pub(crate) fn planned_record_style_facts(style: ComputedValuesView<'_>) -> u32 {
     }
     if style.misc_interaction().scroll_snap_strictness != crate::css::css_enums::scroll_snap_strictness::NONE {
         facts |= HAS_SCROLL_SNAP_AREA;
+    }
+    if style.text_box_trim() != crate::css::css_enums::text_box_trim::NONE {
+        facts |= HAS_TEXT_BOX_TRIM;
     }
     if super::super::node_facts::style_makes_scroll_container(style) {
         facts |= MAKES_SCROLL_CONTAINER;
@@ -160,13 +164,14 @@ fn planned_row_enrolls_for_replaced_content_facts(row: &NodeData, style_facts: u
 /// whose facts are `style_facts` (see [`planned_style_facts_for_kind`]), tells the rest of the document with
 /// [`LayoutNodeArena::note_planned_element_row_style`], or derive what attaching it derives with
 /// [`LayoutNodeArena::note_planned_child_attached_with_derived_facts`]: a row that may establish a containing block, is
-/// absolutely positioned, enrolls for a sync, holds SVG paint resources, is a scroll container or is the document
-/// element's. Any other row of a planned parent takes nothing from either.
+/// absolutely positioned, enrolls for a sync, holds SVG paint resources, trims lines, is a scroll container or is the
+/// document element's. Any other row of a planned parent takes nothing from either.
 pub(crate) fn planned_element_row_notes_its_style(row: &NodeData, style_facts: u32) -> bool {
     use planned_style_fact::*;
     style_facts
         & (MAY_ESTABLISH_POSITIONING_CONTAINING_BLOCKS
             | IS_ABSOLUTELY_POSITIONED
+            | HAS_TEXT_BOX_TRIM
             | MAKES_SCROLL_CONTAINER
             | (u32::from(u8::MAX) << SVG_PAINT_RESOURCE_KINDS_SHIFT))
         != 0
@@ -210,6 +215,9 @@ impl LayoutNodeArena {
         }
 
         // As the build notes the style of a row it made.
+        if style_facts & HAS_TEXT_BOX_TRIM != 0 {
+            self.pending_text_box_trim.insert(slot);
+        }
         if self.data(slot).flags.get() & NodeFlag::IsDocumentElement as u32 != 0 {
             let viewport = self.bound_viewport_row();
             if !viewport.is_invalid() {
@@ -605,9 +613,6 @@ impl LayoutNodeArena {
     ) -> bool {
         use planned_style_fact::*;
         debug_assert_eq!(self.data(child).parent.get(), parent);
-        if !parent_is_planned {
-            self.note_child_attached_to_built_parent(parent);
-        }
         let data = self.data(child);
         let kind = data.kind.get();
         // NB: A text neither establishes a containing block nor is positioned.
@@ -750,7 +755,7 @@ impl LayoutNodeArena {
     pub(crate) fn note_child_list_restructured(&mut self, parent: NodeSlotId) {
         self.invalidate_self_and_ancestors(
             parent,
-            AncestorInvalidation::StructuralChange,
+            AncestorInvalidation::StructuralChanges(1),
             AncestorIntrinsicSizes::Reset,
         );
     }

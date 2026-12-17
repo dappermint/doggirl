@@ -372,10 +372,11 @@ private:
     virtual void did_change_picture_in_picture_video_size(Gfx::IntSize video_size) override;
     virtual void did_change_picture_in_picture_player_controls_visibility(bool shown) override;
     virtual void did_request_file(ByteString path, i32 request_id) override;
-    virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) override;
+    virtual void did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id) override;
     virtual void did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json) override;
     void did_send_content_script_api_request(Web::HTML::CrossProcessId document_id, String const& extension_uuid, u64 request_id, String const& namespace_name, String const& function_name, String const& arguments_json);
     virtual void did_check_responsiveness(u64 token) override;
+    virtual void did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) override;
     virtual void did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) override;
     virtual void did_inject_extension_content(Web::HTML::CrossProcessId document_id, u64 token, Web::WebExtensions::ContentInjectionOutcome outcome, Optional<String> result) override;
     void send_extension_message(Extension const&, Web::HTML::CrossProcessId sender_document_id, Optional<String> const& sender_content_script_extension_uuid, JsonObject const& sender, u64 request_id, String const& message_json);
@@ -403,7 +404,7 @@ private:
     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
-    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
+    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Web::HTML::InputMode input_mode) override;
     virtual void did_change_theme_color(Gfx::Color color) override;
     virtual void did_change_background_color(Gfx::Color color) override;
     virtual void did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
@@ -489,14 +490,14 @@ private:
     virtual void did_request_before_unload(String source) override;
     virtual void did_request_confirm(Utf16String message) override;
     virtual void did_request_prompt(Utf16String message, Utf16String default_) override;
-    virtual void did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon, Web::HTML::FaviconChangeCause cause) override;
+    virtual void did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause) override;
     virtual void did_request_delete_all_cookies(u64 request_id, URL::URL url) override;
     Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url);
     void did_close_browsing_context();
     virtual void did_complete_close_preflight(u64 request_id, bool approved) override;
     virtual void did_show_validation_message(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) override;
     virtual void did_close_select_dropdown() override;
-    virtual void did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
+    virtual void did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
     virtual void did_request_primary_paste() override;
     virtual void did_update_primary_selection(String text) override;
     virtual void did_update_session_history_entry_scroll_restoration_mode(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity entry_identity, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;

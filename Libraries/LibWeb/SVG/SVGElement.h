@@ -40,6 +40,7 @@ public:
     void publish_svg_attribute_facts();
 
     bool is_resource_element() const;
+    void set_referenced_marker_ids(Array<Utf16FlyString, 3> const&);
     bool is_referenceable_in_display_none_subtree() const;
 
     virtual bool is_presentational_hint(Utf16FlyString const&) const final override;
@@ -67,9 +68,10 @@ protected:
     virtual void inserted() override;
     virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root) override;
     virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor) override;
+    static bool is_use_element_shadow_root(DOM::Node const&);
     void update_use_elements_that_reference_this();
     bool describes_svg_paint_resource() const;
-    void remove_from_use_element_that_reference_this();
+    void remove_from_use_element_that_reference_this(DOM::Node const& old_root);
     void mark_resource_box_referencing_elements_for_layout_tree_update();
     void mark_resource_box_referencing_elements_for_layout_update();
 

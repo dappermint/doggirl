@@ -880,6 +880,22 @@ pub struct CompoundRef<'a> {
     pub simple_selectors: SimpleSelectors<'a>,
 }
 
+impl<'a> CompoundRef<'a> {
+    /// Components are stored in matching order. Unless this is the leftmost compound, the next
+    /// selector starts just past the last simple selector we tested.
+    #[must_use]
+    #[inline]
+    pub(crate) fn left(self) -> Option<(Combinator, Selector<'a>)> {
+        (self.combinator != Combinator::None).then_some((
+            self.combinator,
+            Selector {
+                arena: self.simple_selectors.arena,
+                at: ComponentOffset(self.simple_selectors.end),
+            },
+        ))
+    }
+}
+
 /// The simple selectors of a compound, decoded from their components as they are read.
 #[derive(Clone, Copy, Debug)]
 pub struct SimpleSelectors<'a> {
@@ -994,6 +1010,13 @@ pub(crate) struct ComponentRef<'a> {
     index: usize,
 }
 
+impl<'a> ComponentRef<'a> {
+    #[must_use]
+    pub(crate) fn decode(self) -> SimpleSelector<'a> {
+        self.arena.decode(self.index)
+    }
+}
+
 impl<'a> SimpleSelector<'a> {
     /// The selectors nested in the simple selector: what a pseudo-class takes, what a `::slotted()` takes, and the
     /// selectors of the style rule a `&` names.
@@ -1019,7 +1042,7 @@ impl<'a> SimpleView<'a> {
             Self::Id(name) => SimpleSelector::Id(name),
             Self::Class(name) => SimpleSelector::Class(name),
             Self::TagName(name) => SimpleSelector::TagName(name),
-            Self::Other(other) | Self::PseudoClass { component: other, .. } => other.arena.decode(other.index),
+            Self::Other(other) | Self::PseudoClass { component: other, .. } => other.decode(),
         }
     }
 }
@@ -1106,6 +1129,7 @@ impl<'a> Selector<'a> {
 
     /// The first compound, the subject's, as the matcher reads it.
     #[must_use]
+    #[inline]
     pub(crate) fn first_compound(self) -> CompoundRef<'a> {
         let start = self.at.0 as usize;
         let (end, relation) = self.first_compound_end();

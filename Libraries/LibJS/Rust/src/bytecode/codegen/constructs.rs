@@ -8,7 +8,7 @@
 //! running them, and patterns, which a value goes through after everything in the rows that follow them. These walk their
 //! rows by what they are, and let `sweep` go through the pieces of code in them. All of it goes to the same emission core.
 
-use libjs_abi::ClassElementKind;
+use libjs_abi::{ClassElementKind, GetIteratorMode};
 
 use crate::ast::BinaryOp;
 use crate::ast::ClassMethodKind;
@@ -168,10 +168,7 @@ impl Generator<'_> {
         self.sweep_class(class, first_row, 0, 0)?;
         self.current_source_offset = SourceOffset(tree.node_pos(statement));
         let (value, _) = self.pop_operand();
-        // NB: Whatever comes after this may still see the binding uninitialized, in a function that got called early.
-        self.target_of_declaration(ident);
-        let target = self.pop_value();
-        self.store_to_target(target, value, true);
+        self.store_declared(ident, value, DeclarationKind::Let);
         self.end_of_statement();
         Ok(())
     }
@@ -649,10 +646,11 @@ impl Generator<'_> {
         let (test, update, body) = (tree.extra_at(extra), tree.extra_at(extra + 1), tree.extra_at(extra + 2));
 
         self.reset_completion();
-        let bindings = self.scope_bindings_at(position);
-        let environment = self.begin_scope(position, false);
+        let bindings = self.begin_scope_bindings(position);
+        let environment = bindings.map(|bindings| self.enter_scope_environment(bindings, false));
         self.push_control(Control::Block { environment });
 
+        let functions_before_init = self.context.scope.nested_function_count();
         let mut row = first_row;
         if init != 0 {
             let is_expression = !matches!(
@@ -673,7 +671,12 @@ impl Generator<'_> {
         let per_iteration_bindings = (init != 0 && tree.node_tag(NodeId(init)) == tag::LET)
             .then_some(())
             .and(bindings.zip(environment));
-        if let Some((bindings, environment)) = per_iteration_bindings {
+        // OPTIMIZATION: The initial CreatePerIterationEnvironment of ForBodyEvaluation separates the
+        // first iteration from closures created by the initializer. Only nested functions and direct eval
+        // can capture its bindings. The copy before the update expression is still needed on continue.
+        if let Some((bindings, environment)) = per_iteration_bindings
+            && (self.context.scope.nested_function_count() != functions_before_init || self.has_direct_eval())
+        {
             self.copy_scope_environment(bindings, environment);
         }
 
@@ -767,7 +770,7 @@ impl Generator<'_> {
                 } else {
                     self.new_label()
                 };
-                self.emit_comparison_jump(BinaryOp::StrictlyEquals, value, register, label, miss);
+                self.emit_comparison_jump(BinaryOp::StrictlyEquals, register, value, label, miss);
                 if miss != fallback {
                     self.bind_label(miss);
                 }
@@ -786,12 +789,15 @@ impl Generator<'_> {
         };
 
         self.push_control(Control::Switch { break_label: end_label });
-        let initialized_locals = self.context.initialized_locals.clone();
+        let initialized_bindings = self.context.scope.initialized_bindings.clone();
         let mut row = discriminant.index() + 1;
         for (index, case) in cases.iter().enumerate() {
             self.bind_label(labels[index]);
             // NB: The code of a case runs without the cases before it having run.
-            self.context.initialized_locals.clone_from(&initialized_locals);
+            self.context
+                .scope
+                .initialized_bindings
+                .clone_from(&initialized_bindings);
             let test = tree.node_a(case);
             let first_statement_row = if test != 0 { test as usize + 1 } else { row };
             self.sweep_rows(first_statement_row, case.index())?;
@@ -799,7 +805,7 @@ impl Generator<'_> {
         }
         self.pop_control();
         self.bind_label(end_label);
-        self.context.initialized_locals = initialized_locals;
+        self.context.scope.initialized_bindings = initialized_bindings;
 
         self.pop_control();
         self.end_scope(environment);
@@ -1003,8 +1009,23 @@ impl Generator<'_> {
     ) -> Result<Option<ScopeBindings>, OutOfStack> {
         let tree = self.tree;
         let right = NodeId(tree.extra_at(tree.node_b(statement)));
-        let bindings = self.scope_bindings_at(position);
-        let environment = self.begin_scope(position, false);
+        let bindings = self.begin_scope_bindings(position);
+        // OPTIMIZATION: ForIn/OfHeadEvaluation puts the loop bindings in their dead zone while evaluating
+        // the RHS. Reading a local or `this` and following named properties cannot refer to a captured
+        // loop binding. Getters run in their own lexical environments. Check after declaring the loop
+        // names so that e.g. `for (const x of x.items)` still shadows the outer x.
+        let environment = bindings.and_then(|bindings| {
+            let mut base = tree.skip_parens(right);
+            while tree.node_tag(base) == tag::MEMBER {
+                base = tree.expression_a(base);
+            }
+            if tree.node_tag(base) == tag::THIS
+                || (tree.node_tag(base) == tag::IDENT && self.context.scope.is_local(Name(tree.node_a(base))))
+            {
+                return None;
+            }
+            Some(self.enter_scope_environment(bindings, false))
+        });
         self.push_control(Control::Block { environment });
         if let LoopTarget::Declared { target, kind, .. } = target {
             self.declare_target_names(target, kind);
@@ -1017,7 +1038,7 @@ impl Generator<'_> {
             self.leave_scope_environment(environment);
         }
         self.end_of_statement();
-        Ok(bindings.filter(|_| environment.is_some()))
+        Ok(bindings)
     }
 
     /// The code that runs for each value of a loop.
@@ -1032,7 +1053,7 @@ impl Generator<'_> {
         let extra = tree.node_b(statement);
         let (right, body) = (tree.extra_at(extra), tree.extra_at(extra + 1));
         let environment: Option<ScopeEnvironment> =
-            bindings.map(|bindings| self.enter_scope_environment(bindings, false, None));
+            bindings.map(|bindings| self.enter_scope_environment(bindings, false));
         self.push_control(Control::Block { environment });
         self.current_source_offset = SourceOffset(tree.node_pos(statement));
         if let LoopTarget::Declared {
@@ -1141,12 +1162,11 @@ impl Generator<'_> {
             dst_iterator_next: next,
             dst_iterator_done: iterator_done,
             iterable: source,
-            hint: if is_await {
-                libjs_abi::IteratorHint::Async
+            mode: if is_await {
+                GetIteratorMode::Async
             } else {
-                libjs_abi::IteratorHint::Sync
+                GetIteratorMode::SyncAllowFastArray
             } as u8,
-            fast_array_mode_allowed: !is_await,
             cache,
         });
 
@@ -1363,6 +1383,7 @@ impl Generator<'_> {
                 } else {
                     let identifier = self.intern_identifier(ident.name);
                     emit_initialize_lexical_binding(self, identifier, argument);
+                    self.context.scope.mark_initialized(ident.name);
                 }
             } else {
                 self.bind_target(target, first_row, argument, PatternMode::Declares(DeclarationKind::Let))?;
@@ -1527,7 +1548,7 @@ impl Generator<'_> {
             (_, PatternMode::Assigns) => {
                 let reference = self.pop_value();
                 self.check_target_is_initialized(reference);
-                self.store_to_target(reference, value, false);
+                self.store_to_target(reference, value);
                 Ok(())
             }
             (_, PatternMode::Declares(kind)) => {
@@ -1730,8 +1751,7 @@ impl Generator<'_> {
             dst_iterator_next: next,
             dst_iterator_done: done,
             iterable: value,
-            hint: libjs_abi::IteratorHint::Sync as u8,
-            fast_array_mode_allowed: true,
+            mode: GetIteratorMode::SyncAllowFastArray as u8,
             cache,
         });
 

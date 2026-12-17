@@ -32,7 +32,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
 use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::editing::algorithms::string;
@@ -44,6 +43,7 @@ use crate::html::dates::MS_PER_DAY;
 use crate::html::dates::MS_PER_HOUR;
 use crate::html::dates::MS_PER_MINUTE;
 use crate::html::dates::MS_PER_SECOND;
+use crate::html::hyperlink::url_input;
 use crate::html::input_state;
 use crate::html::input_state::type_state;
 use crate::html::microsyntaxes::CodeUnits;
@@ -61,6 +61,7 @@ use ak::time::civil_from_days;
 use ak::time::days_since_epoch;
 use ak::time::is_leap_year;
 use ak::time::iso8061_weeks_in_year;
+use liburl_rust::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -507,6 +508,12 @@ pub(crate) fn allowed_value_step(main_thread: &MainThread<'_>, input: NodeRef) -
 
     // 5. Otherwise, the allowed value step is the number returned by the rules for parsing floating-point number
     //    values when they are applied to the attribute's value, multiplied by the step scale factor.
+    // AD-HOC: HTML scales the fractional step as given. For compatibility, round it first for controls that can only
+    //         represent whole days, months or weeks.
+    let step = match type_state {
+        INPUT_TYPE_STATE_DATE | INPUT_TYPE_STATE_MONTH | INPUT_TYPE_STATE_WEEK => step.round().max(1.0),
+        _ => step,
+    };
     Some(step * step_scale_factor(type_state))
 }
 
@@ -538,6 +545,14 @@ fn step_base(main_thread: &MainThread<'_>, input: NodeRef) -> f64 {
     0.0
 }
 
+fn step_tolerance(step: f64) -> f64 {
+    if step.round() == step {
+        0.0
+    } else {
+        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
+    }
+}
+
 /// Whether `value` is an integral multiple of `step`, which is positive.
 fn is_integral_multiple(value: f64, step: f64) -> bool {
     debug_assert!(step > 0.0);
@@ -559,11 +574,7 @@ fn is_integral_multiple(value: f64, step: f64) -> bool {
 
     // NB: There is no spec for the integral multiple. However, chromium uses tolerance so we comply here.
     //     https://github.com/chromium/chromium/blob/18aeefb6d0fe94e267c08e1aaeaf2632937f4ce2/third_party/blink/renderer/core/html/forms/step_range.cc#L67
-    let acceptable_error = if step.round() == step {
-        0.0
-    } else {
-        step / f64::from(1_u32 << f32::MANTISSA_DIGITS)
-    };
+    let acceptable_error = step_tolerance(step);
     division_remainder <= acceptable_error || division_remainder >= (step - acceptable_error)
 }
 
@@ -632,6 +643,93 @@ fn is_number_mismatching_step(main_thread: &MainThread<'_>, input: NodeRef, numb
     // and that number subtracted from the step base is not an integral multiple of the allowed value step, the element
     // is suffering from a step mismatch.
     !is_integral_multiple(step_base(main_thread, input) - number, allowed_value_step)
+}
+
+fn representable_step(type_state: u8, step: f64) -> f64 {
+    if !matches!(type_state, INPUT_TYPE_STATE_TIME | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME)
+        || !step.is_finite()
+        || step.fract() == 0.0
+    {
+        return step;
+    }
+
+    let decimal = ak::convert_to_decimal_exponential_form(step, ak::RemoveTrailingZeroes::Yes);
+    let mut numerator = u128::from(decimal.fraction);
+    let Some(mut denominator) = 10_u128.checked_pow(decimal.exponent.unsigned_abs()) else {
+        return 1.0;
+    };
+    let (mut previous, mut spacing) = (0, 1);
+    while denominator != 0 {
+        let quotient = numerator / denominator;
+        (previous, spacing) = (spacing, previous + quotient * spacing);
+        if spacing != 0 && is_integral_multiple(spacing as f64, step) {
+            break;
+        }
+        (numerator, denominator) = (denominator, numerator % denominator);
+    }
+    spacing as f64
+}
+
+pub(crate) fn nearest_step_values(main_thread: &MainThread<'_>, input: NodeRef) -> [Option<f64>; 2] {
+    let Some(step) = allowed_value_step(main_thread, input) else {
+        return [None, None];
+    };
+    let base = step_base(main_thread, input);
+    let type_state = type_state(input);
+    let spacing = representable_step(type_state, step);
+    let position = (value_as_number(input) - base) / spacing;
+    let decimal_places = |n: f64| n.to_string().split_once('.').map_or(0, |(_, fraction)| fraction.len());
+    let precision = decimal_places(step).max(decimal_places(base));
+
+    [(position.floor(), -1.0), (position.ceil(), 1.0)].map(|(mut index, direction)| {
+        if spacing != step && !is_integral_multiple(index * spacing, step) {
+            let remainder = spacing % step;
+            let drift = remainder.min(step - remainder);
+            let tolerance = step_tolerance(step);
+            if drift > 0.0 && drift <= tolerance {
+                let distance_to_alignment = (-direction * index * drift).rem_euclid(step);
+                index += direction * ((distance_to_alignment - tolerance) / drift).ceil();
+            }
+        }
+
+        let mut value = base + index * spacing;
+        if !value.is_finite() {
+            return None;
+        }
+        if precision != 0 {
+            value = format!("{value:.precision$}").parse().ok()?;
+        }
+        if is_number_underflowing(main_thread, input, value) || is_number_overflowing(main_thread, input, value) {
+            return None;
+        }
+        let serialized = convert_number_to_string(type_state, value);
+        let reparsed = convert_string_to_number(type_state, &serialized.encode_utf16().collect::<Vec<_>>())?;
+        (reparsed == value && is_integral_multiple(base - value, step)).then_some(value)
+    })
+}
+
+pub(crate) fn display_value(main_thread: &mut MainThread<'_>, input: NodeRef, value: f64) -> String {
+    let type_state = type_state(input);
+    let serialized = convert_number_to_string(type_state, value);
+    match type_state {
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => serialized,
+        INPUT_TYPE_STATE_WEEK => match serialized.split_once("-W") {
+            Some((year, week)) => format!("Week {week}, {year}"),
+            None => serialized,
+        },
+        _ => {
+            let milliseconds = if type_state == INPUT_TYPE_STATE_MONTH {
+                let year = 1970 + (value / 12.0).floor() as i64;
+                days_since_epoch(year, value.rem_euclid(12.0) as u32 + 1, 1) as f64 * MS_PER_DAY
+            } else {
+                value
+            };
+            if milliseconds.abs() > MAX_TIME_VALUE || milliseconds % MS_PER_SECOND != 0.0 {
+                return serialized;
+            }
+            date_time_fields::format_value(main_thread, input, milliseconds)
+        }
+    }
 }
 
 /// What `input` is suffering from among an underflow, an overflow and a step mismatch, as the VALIDITY_* bits of
@@ -716,7 +814,8 @@ pub(crate) fn suffering_from_a_type_mismatch(main_thread: &mut MainThread<'_>, i
             // AD-HOC: https://github.com/whatwg/html/issues/11083 and https://github.com/web-platform-tests/wpt/pull/51011
             //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
             //         engines actually do. So we instead just implement what matches the behavior in existing engines.
-            !value(input).is_empty() && !hooks::input_step(main_thread, input, InputStep::ValueParsesAsAURL, false)
+            let value = value(input);
+            !value.is_empty() && basic_parse(url_input(value.as_units()), BasicParseOptions::new()).is_none()
         }
 
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch

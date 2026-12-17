@@ -13,7 +13,7 @@ inline fn max(lhs: u32, rhs: u32) -> u32 {
 
 inline fn call_length(count: u32) -> u32 {
     # NB: 7 is what a Call takes up before its arguments, which are a byte each. Any call breaks if it goes out of date.
-    let length: u32 = 7 + count;
+    let length: u32 = count + 7;
     length
 }
 
@@ -242,6 +242,26 @@ inline fn load_keyed_property_lookup_cache(
     property_cache
 }
 
+# The first entry of the property lookup cache of a private access, if it is for `object` and the private environment
+# of the running function.
+inline fn load_private_element_cache(
+    cache: PropertyLookupCacheIndex,
+    object: Object,
+    else miss: Label
+) -> PropertyLookupCache {
+    guard let property_cache = load_keyed_property_lookup_cache(cache, miss) else miss;
+    let shape = object.shape;
+    guard property_cache.shape == shape else miss;
+    guard property_cache.shape_dictionary_generation == shape.dictionary_generation else miss;
+    let function = exec_ctx.function;
+    assert(function != 0);
+    guard function.class_bits has ECMASCRIPT_FUNCTION_FLAG_HAS_RARE_DATA else miss;
+    let ecmascript_function: ECMAScriptFunctionObject = alias(function);
+    let environment: Environment = alias(ecmascript_function.private_environment);
+    guard property_cache.key is box_cell(environment) else miss;
+    property_cache
+}
+
 inline fn array_index(value: Value, else failure: Label) -> u32 {
     guard let Value<i32>(signed_index) = value else failure;
     let index = u32(signed_index);
@@ -327,7 +347,7 @@ inline fn walk_cached_environment_chain(
     declarative_environment
 }
 
-inline fn initialize_binding(
+inline fn store_binding(
     source_operand: in Operand,
     cache: EnvironmentCoordinate,
     initial_environment: Environment
@@ -337,9 +357,10 @@ inline fn initialize_binding(
     dispatch_next;
 }
 
-inline fn set_binding(
+# Only mutable bindings are cached for assignment. They can still be in the TDZ.
+inline fn dynamic_set_binding(
     source_operand: in Operand,
-    cache: EnvironmentCoordinate,
+    cache: EnvironmentCoordinateCacheIndex,
     initial_environment: Environment,
     slow: SlowPath
 ) {
@@ -347,30 +368,12 @@ inline fn set_binding(
         call_slow_path(slow);
     };
 
-    let [environment, binding_index] = walk_environment_chain(initial_environment, cache);
+    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
+    guard let environment = walk_cached_environment_chain(initial_environment, hops) else failure;
     let binding_values = environment.binding_values;
     guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
     binding_values[binding_index] = load(source_operand);
     dispatch_next;
-}
-
-inline fn load_binding_flag(
-    environment: DeclarativeEnvironment,
-    binding_index: u32
-) -> u8 {
-    let binding_shape = environment.shape;
-    if binding_shape == 0 {
-        environment.rare_data.binding_flags[binding_index]
-    } else {
-        let shape_size: u64 = alias(binding_shape.binding_flags_size);
-        if shape_size <= alias(binding_index) {
-            let local_index: u64 = alias(binding_index) - shape_size;
-            environment.rare_data.binding_flags[local_index]
-        } else {
-            binding_shape.binding_flags[binding_index]
-        }
-    }
 }
 
 inline fn caged_primitive_storage_address(
@@ -750,14 +753,18 @@ inline fn strict_equality(
     rhs: Value,
     equal: Label,
     not_equal: Label,
-    feedback: ArithFeedbackIndex,
-    else slow: Label
+    feedback: ArithFeedbackIndex
 ) {
     let mut rhs_tag = extract_tag(rhs);
     branch_eq(rhs_tag, INT32_TAG, rhs_i32);
     let mut lhs_tag = extract_tag(lhs);
     guard lhs_tag == rhs_tag else different_tags;
     equality_same_tag(lhs, rhs, lhs_tag, equal, not_equal, compare_f64, feedback) else slow;
+
+    let slow = || @cold {
+        guard runtime_strict_equality(lhs, rhs) == 0 else equal;
+        goto not_equal;
+    };
 
     let compare_f64 = || {
         record_arith_feedback(feedback, ARITH_FEEDBACK_DOUBLE);
@@ -885,17 +892,6 @@ inline fn loose_equality(
     };
 }
 
-inline fn strict_inequality(
-    lhs: Value,
-    rhs: Value,
-    not_equal: Label,
-    equal: Label,
-    feedback: ArithFeedbackIndex,
-    else slow: Label
-) {
-    strict_equality(lhs, rhs, equal, not_equal, feedback) else slow;
-}
-
 inline fn loose_inequality(
     lhs: Value,
     rhs: Value,
@@ -950,6 +946,43 @@ inline fn jump_equality(
     };
 
     operation(lhs, rhs, take_true, take_false, feedback) else failure;
+}
+
+inline fn store_strict_equality_result(
+    dst: out Operand,
+    lhs: Value,
+    rhs: Value,
+    if_equal: Value,
+    if_not_equal: Value,
+    feedback: ArithFeedbackIndex
+) {
+    let equal = || {
+        store(dst, if_equal);
+        dispatch_next;
+    };
+    let not_equal = || {
+        store(dst, if_not_equal);
+        dispatch_next;
+    };
+
+    strict_equality(lhs, rhs, equal, not_equal, feedback);
+}
+
+inline fn jump_strict_equality(
+    lhs: Value,
+    rhs: Value,
+    equal_target: BytecodeOffset,
+    not_equal_target: BytecodeOffset,
+    feedback: ArithFeedbackIndex
+) {
+    let equal = || {
+        jump(equal_target);
+    };
+    let not_equal = || {
+        jump(not_equal_target);
+    };
+
+    strict_equality(lhs, rhs, equal, not_equal, feedback);
 }
 
 inline fn compare_numeric_values(
@@ -1042,6 +1075,12 @@ inline fn jump_relational(
 
 inline fn runtime_truthiness(value: Value) -> u64 {
     let result: u64 = call_helper(asm_helper_to_boolean, value);
+    assert(result < 2);
+    result
+}
+
+inline fn runtime_strict_equality(lhs: Value, rhs: Value) -> u64 {
+    let result: u64 = call_helper_with_two_arguments(asm_helper_strictly_equals, lhs, rhs);
     assert(result < 2);
     result
 }
@@ -1169,7 +1208,10 @@ inline fn record_value_feedback(slot: ValueFeedbackIndex, value: Value) @profili
 inline fn record_cache_value_feedback(cache: ProfiledPropertyLookupCacheIndex, value: Value) @profiling {
     let feedback = feedback_base();
     let index: u64 = alias(load(cache));
-    let unmasked: u64 = feedback.value_buckets - (index << 3) - 8;
+    # The complement of i is -(i + 1). Express the bucket address as a
+    # base plus a scaled index so the assembler can fold the multiply.
+    let bucket_index: u64 = index ^ 0xffffffffffffffff;
+    let unmasked: u64 = feedback.value_buckets + bucket_index * 8;
     let cage_base = primitive_storage_cage_base();
     let buckets: Sequence<Value> = alias(
         cage_base + ((unmasked << PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT) >> PRIMITIVE_STORAGE_CAGE_OFFSET_SHIFT)
@@ -1745,42 +1787,6 @@ inline fn truthiness_of_other_values(value: Value, if_true: Label, if_false: Lab
     goto if_true;
 }
 
-inline fn jump_if(
-    condition: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) {
-    let value = load(condition);
-    let take_false = || {
-        jump(false_target);
-    };
-    let take_true = || {
-        jump(true_target);
-    };
-
-    match value {
-        Value<bool> => {
-            branch_bits_set(value, 1, take_true);
-            goto take_false;
-        },
-
-        Value<i32> => {
-            branch_nonzero32(value, take_true);
-            goto take_false;
-        },
-
-        _ => {
-            truthiness_of_other_values(value, take_true, take_false);
-        },
-    }
-}
-
-handler JumpIf(
-    condition: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator = jump_if(condition, true_target, false_target);
-
 inline fn jump_true(
     condition: in Operand,
     target: BytecodeOffset
@@ -1977,15 +1983,7 @@ handler JumpStrictlyEquals(
     rhs: in Operand,
     true_target: BytecodeOffset,
     false_target: BytecodeOffset
-) @terminator = jump_equality(
-    load(lhs),
-    load(rhs),
-    true_target,
-    false_target,
-    strict_equality,
-    jump_strictly_equals_values,
-    arith_feedback
-);
+) @terminator = jump_strict_equality(load(lhs), load(rhs), true_target, false_target, arith_feedback);
 
 handler JumpStrictlyInequals(
     arith_feedback: ArithFeedbackIndex,
@@ -1993,15 +1991,7 @@ handler JumpStrictlyInequals(
     rhs: in Operand,
     true_target: BytecodeOffset,
     false_target: BytecodeOffset
-) @terminator = jump_equality(
-    load(lhs),
-    load(rhs),
-    true_target,
-    false_target,
-    strict_inequality,
-    jump_strictly_inequals_values,
-    arith_feedback
-);
+) @terminator = jump_strict_equality(load(lhs), load(rhs), false_target, true_target, arith_feedback);
 
 # Loop back edges. The bytecode generator emits these variants for jumps to
 # an earlier block, and they consume tier-up budget each time they run.
@@ -2011,15 +2001,6 @@ handler JumpLoop(
 ) @terminator {
     count_loop_iteration();
     jump(target);
-}
-
-handler JumpIfLoop(
-    condition: in Operand,
-    true_target: BytecodeOffset,
-    false_target: BytecodeOffset
-) @terminator {
-    count_loop_iteration();
-    jump_if(condition, true_target, false_target);
 }
 
 handler JumpTrueLoop(
@@ -2164,15 +2145,7 @@ handler JumpStrictlyEqualsLoop(
     false_target: BytecodeOffset
 ) @terminator {
     count_loop_iteration();
-    jump_equality(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        strict_equality,
-        jump_strictly_equals_values,
-        arith_feedback
-    );
+    jump_strict_equality(load(lhs), load(rhs), true_target, false_target, arith_feedback);
 }
 
 handler JumpStrictlyInequalsLoop(
@@ -2183,15 +2156,7 @@ handler JumpStrictlyInequalsLoop(
     false_target: BytecodeOffset
 ) @terminator {
     count_loop_iteration();
-    jump_equality(
-        load(lhs),
-        load(rhs),
-        true_target,
-        false_target,
-        strict_inequality,
-        jump_strictly_inequals_values,
-        arith_feedback
-    );
+    jump_strict_equality(load(lhs), load(rhs), false_target, true_target, arith_feedback);
 }
 
 handler Increment(
@@ -2317,7 +2282,6 @@ handler SetLexicalEnvironment(
 handler GetBinding(
     value_feedback: ValueFeedbackIndex,
     dst: out Operand,
-    identifier: IdentifierTableIndex,
     cache: EnvironmentCoordinate
 ) {
     let [environment, binding_index] =
@@ -2351,10 +2315,9 @@ handler DynamicGetBinding(
     dispatch_next;
 }
 
-handler GetInitializedBinding(
+inline fn get_initialized_binding(
     value_feedback: ValueFeedbackIndex,
     dst: out Operand,
-    identifier: IdentifierTableIndex,
     cache: EnvironmentCoordinate
 ) {
     let [environment, binding_index] =
@@ -2364,6 +2327,12 @@ handler GetInitializedBinding(
     store(dst, value);
     dispatch_next;
 }
+
+handler GetInitializedBinding(
+    value_feedback: ValueFeedbackIndex,
+    dst: out Operand,
+    cache: EnvironmentCoordinate
+) = get_initialized_binding(value_feedback, dst, cache);
 
 handler DynamicGetInitializedBinding(
     value_feedback: ValueFeedbackIndex,
@@ -2387,16 +2356,9 @@ handler DynamicGetInitializedBinding(
 }
 
 handler InitializeLexicalBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = initialize_binding(src, cache, exec_ctx.lexical_environment);
-
-handler InitializeVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = initialize_binding(src, cache, exec_ctx.variable_environment);
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.lexical_environment);
 
 handler DynamicInitializeLexicalBinding(
     identifier: IdentifierTableIndex,
@@ -2416,56 +2378,38 @@ handler DynamicInitializeLexicalBinding(
     dispatch_next;
 }
 
-handler DynamicInitializeVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinateCacheIndex
+# Static assignments always name a mutable slot. Only SetLexicalBinding can find it uninitialized.
+handler SetLexicalBinding(
+    cache: EnvironmentCoordinate,
+    src: in Operand
 ) {
-    let slow = || @cold {
-        call_slow_path(dynamic_initialize_variable_binding);
+    let failure = || @cold {
+        call_slow_path(set_lexical_binding);
     };
 
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else slow;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.variable_environment,
-        hops
-    ) else slow;
-    environment.binding_values[binding_index] = load(src);
+    let [environment, binding_index] = walk_environment_chain(exec_ctx.lexical_environment, cache);
+    let binding_values = environment.binding_values;
+    guard binding_values[binding_index] is not Value<Empty> else failure;
+    binding_values[binding_index] = load(src);
     dispatch_next;
 }
 
-handler SetLexicalBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = set_binding(src, cache, exec_ctx.lexical_environment, set_lexical_binding);
+# Keep assignments distinct from initialization so the JIT can recognize writes to mapped parameters.
+handler SetInitializedBinding(
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.lexical_environment);
 
 handler SetVariableBinding(
-    identifier: IdentifierTableIndex,
-    src: in Operand,
-    cache: EnvironmentCoordinate
-) = set_binding(src, cache, exec_ctx.variable_environment, set_variable_binding);
+    cache: EnvironmentCoordinate,
+    src: in Operand
+) = store_binding(src, cache, exec_ctx.variable_environment);
 
 handler DynamicSetLexicalBinding(
     identifier: IdentifierTableIndex,
     src: in Operand,
     cache: EnvironmentCoordinateCacheIndex
-) {
-    let failure = || @cold {
-        call_slow_path(dynamic_set_lexical_binding);
-    };
-
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.lexical_environment,
-        hops
-    ) else failure;
-    let binding_values = environment.binding_values;
-    guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
-    binding_values[binding_index] = load(src);
-    dispatch_next;
-}
+) = dynamic_set_binding(src, cache, exec_ctx.lexical_environment, dynamic_set_lexical_binding);
 
 # Declaration instantiation enables each Annex B assignment for this execution of the program.
 handler SetVariableBindingOfBlockFunction(
@@ -2478,22 +2422,7 @@ handler DynamicSetVariableBinding(
     identifier: IdentifierTableIndex,
     src: in Operand,
     cache: EnvironmentCoordinateCacheIndex
-) {
-    let failure = || @cold {
-        call_slow_path(dynamic_set_variable_binding);
-    };
-
-    guard let [hops, binding_index] = load_cached_environment_coordinate(cache) else failure;
-    guard let environment = walk_cached_environment_chain(
-        exec_ctx.variable_environment,
-        hops
-    ) else failure;
-    let binding_values = environment.binding_values;
-    guard binding_values[binding_index] is not Value<Empty> else failure;
-    guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else failure;
-    binding_values[binding_index] = load(src);
-    dispatch_next;
-}
+) = dynamic_set_binding(src, cache, exec_ctx.variable_environment, dynamic_set_variable_binding);
 
 handler ResolveBinding(
     dst: out Operand,
@@ -2516,12 +2445,6 @@ handler SetResolvedBinding(
     src: Operand
 ) @cold = call_slow_path(set_resolved_binding);
 
-handler TypeofBinding(
-    dst: out Operand,
-    identifier: IdentifierTableIndex,
-    cache: EnvironmentCoordinate
-) @cold = call_slow_path(typeof_binding);
-
 handler DynamicTypeofBinding(
     dst: out Operand,
     identifier: IdentifierTableIndex,
@@ -2535,12 +2458,6 @@ handler TypeofGlobal(
     identifier: IdentifierTableIndex,
     cache: GlobalVariableCacheIndex
 ) @cold = call_slow_path(typeof_global);
-
-handler VerifyEnvironmentCoordinate(
-    identifier: IdentifierTableIndex,
-    coordinate: EnvironmentCoordinate,
-    mode: EnvironmentMode
-) @cold = call_slow_path(verify_environment_coordinate);
 
 handler HasPrivateId(
     dst: out Operand,
@@ -2564,13 +2481,6 @@ handler ArrayAppend(
     src: Operand,
     is_spread: bool
 ) @cold = call_slow_path(array_append);
-
-handler CreateVariable(
-    identifier: IdentifierTableIndex,
-    mode: EnvironmentMode,
-    is_immutable: bool,
-    is_strict: bool
-) @cold = call_slow_path(create_variable);
 
 handler EnterObjectEnvironment(
     dst: out Operand,
@@ -2789,7 +2699,7 @@ handler Await(
 ) @terminator @cold = call_slow_path(await);
 
 handler Yield(
-    continuation_label: Optional<Label>,
+    continuation_label: BytecodeOffset,
     value: Operand
 ) @terminator @cold = call_slow_path(yield);
 
@@ -2970,28 +2880,14 @@ handler StrictlyEquals(
     dst: out Operand,
     lhs: in Operand,
     rhs: in Operand
-) = store_equality_result(
-    dst,
-    load(lhs),
-    load(rhs),
-    strict_equality,
-    strictly_equals_values,
-    arith_feedback
-);
+) = store_strict_equality_result(dst, load(lhs), load(rhs), Value<True>, Value<False>, arith_feedback);
 
 handler StrictlyInequals(
     arith_feedback: ArithFeedbackIndex,
     dst: out Operand,
     lhs: in Operand,
     rhs: in Operand
-) = store_equality_result(
-    dst,
-    load(lhs),
-    load(rhs),
-    strict_inequality,
-    strictly_inequals_values,
-    arith_feedback
-);
+) = store_strict_equality_result(dst, load(lhs), load(rhs), Value<False>, Value<True>, arith_feedback);
 
 handler DynamicGetCalleeAndThisFromEnvironment(
     value_feedback: ValueFeedbackIndex,
@@ -3356,58 +3252,30 @@ handler GetById(
     };
 
     let invoke_accessor_slow = || @cold {
-        guard call_interp(asm_try_inline_get_by_id_accessor) == 0 else {
-            call_slow_path(get_by_id_cached_accessor);
-        };
-        let inline_vm = current_vm();
-        exec_ctx = inline_vm.running_execution_context;
-        assert(exec_ctx != 0);
-        values = exec_ctx.slots;
-        let inline_executable = exec_ctx.executable;
-        assert(inline_executable != 0);
-        pb = inline_executable.bytecode_data;
-        switch_dispatch_table(inline_executable);
-        pc = 0;
-        goto_handler(pc);
+        call_slow_path(get_by_id_cached_accessor);
     };
 
-    let accessor_slow = |is_polymorphic: u64| @cold {
-        guard is_polymorphic == 0 else try_cache;
-        goto invoke_accessor_slow();
-    };
-
-    let handle_null_getter = |accessor: Accessor, is_polymorphic: u64| @cold {
-        # A native accessor makes its getter when something first asks for it.
-        guard accessor.flags lacks ACCESSOR_FLAG_LAZY_GETTER else accessor_slow(is_polymorphic);
-        let produced: Value = Value<Undefined>;
-        record_cache_value_feedback(cache, produced);
-        store(dst, produced);
-        dispatch_next;
-    };
-
-    let invoke_accessor = |accessor_value: Value, receiver_object: Object, property_cache: PropertyLookupCache, is_polymorphic: u64| @cold {
+    let invoke_accessor = |accessor_value: Value, receiver_object: Object, property_cache: PropertyLookupCache| @cold {
         let accessor: Accessor = unbox_object(accessor_value);
         let getter = accessor.getter;
-        guard getter != 0 else handle_null_getter(accessor, is_polymorphic);
+        guard getter != 0 else {
+            # A native accessor makes its getter when something first asks for it.
+            guard accessor.flags lacks ACCESSOR_FLAG_LAZY_GETTER else invoke_accessor_slow;
+            let produced: Value = Value<Undefined>;
+            record_cache_value_feedback(cache, produced);
+            store(dst, produced);
+            dispatch_next;
+        };
         let function: Object = alias(getter);
         let flags = function.flags;
-        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else accessor_slow(is_polymorphic);
+        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else invoke_accessor_slow;
 
         if flags has OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION {
-            if is_polymorphic == 0 {
-                # The JIT learns the getter of an own property from the slow path.
-                if property_cache.prototype == 0 {
-                    guard property_cache.getter == getter else invoke_accessor_slow;
-                }
-                guard let result = load_direct_getter_value(function, receiver_object) else invoke_accessor_slow;
-                record_cache_value_feedback(cache, result);
-                store(dst, result);
-                dispatch_next;
-            }
+            # The JIT learns the getter of an own property from the slow path.
             if property_cache.prototype == 0 {
-                guard property_cache.getter == getter else try_cache;
+                guard property_cache.getter == getter else invoke_accessor_slow;
             }
-            guard let result = load_direct_getter_value(function, receiver_object) else try_cache;
+            guard let result = load_direct_getter_value(function, receiver_object) else invoke_accessor_slow;
             record_cache_value_feedback(cache, result);
             store(dst, result);
             dispatch_next;
@@ -3427,13 +3295,11 @@ handler GetById(
         let native_frame: ExecutionContext = alias(frame_base);
         let native_frame_end: u64 = frame_base + SIZEOF_EXECUTION_CONTEXT;
         assert(native_frame_end >= frame_base);
-        guard native_frame_end <= native_stack_limit else accessor_slow(is_polymorphic);
-        let native_limit_vm = current_vm();
-        let machine_stack_limit: u64 = native_limit_vm.stack_base + VM_STACK_SPACE_LIMIT;
-        assert(machine_stack_limit >= native_limit_vm.stack_base);
-        guard machine_stack_limit <= fp else accessor_slow(is_polymorphic);
-        let native_stack_update_vm = current_vm();
-        native_stack_update_vm.interpreter_stack_top = native_frame_end;
+        guard native_frame_end <= native_stack_limit else invoke_accessor_slow;
+        let machine_stack_limit: u64 = native_stack_vm.stack_base + VM_STACK_SPACE_LIMIT;
+        assert(machine_stack_limit >= native_stack_vm.stack_base);
+        guard machine_stack_limit <= fp else invoke_accessor_slow;
+        native_stack_vm.interpreter_stack_top = native_frame_end;
         # RawNativeFunction is the zero-valued native function table type.
         native_frame.slot_count = native_function_type;
         native_frame.argument_count = native_function_type;
@@ -3462,11 +3328,10 @@ handler GetById(
         # The exception helper only needs a PC within the current instruction.
         native_frame.caller_return_pc = native_pc + 1;
         native_frame.caller_dst_raw = destination_offset;
-        let native_running_vm = current_vm();
-        native_running_vm.running_execution_context = native_frame;
+        native_stack_vm.running_execution_context = native_frame;
         # The getter runs in its own realm, as in call_raw_native_function().
-        native_frame.realm_without_function = native_running_vm.current_realm;
-        native_running_vm.current_realm = function.shape.realm;
+        native_frame.realm_without_function = native_stack_vm.current_realm;
+        native_stack_vm.current_realm = function.shape.realm;
         exec_ctx = native_frame;
         values = exec_ctx.slots;
         let native_function = native_function_entry.function;
@@ -3508,8 +3373,8 @@ handler GetById(
         dispatch_next;
     };
 
-    # The other entries of a polymorphic cache (the first one did not match). Accessors and missing
-    # properties are left to the runtime's probe.
+    # The other entries of a polymorphic cache (the first one did not match).
+    # Leave missing properties to the runtime's probe.
     let try_polymorphic_entries = |object: Object, shape: Shape| {
         let polymorphic_executable = exec_ctx.executable;
         let tagged_cache: u64 = alias(polymorphic_executable.property_lookup_caches[load(cache)]);
@@ -3525,7 +3390,8 @@ handler GetById(
         let fourth_entry_address: u64 = third_entry_address + PROPERTY_LOOKUP_CACHE_ENTRY_SIZE;
         let fourth_entry: PropertyLookupCache = alias(fourth_entry_address);
         guard fourth_entry.shape != shape else use_polymorphic_entry(object, fourth_entry, shape);
-        goto try_cache;
+        # All four shapes missed. A second cache lookup cannot find this one.
+        goto slow;
     };
 
     let use_polymorphic_entry = |object: Object, entry: PropertyLookupCache, shape: Shape| {
@@ -3536,14 +3402,19 @@ handler GetById(
             let entry_prototype_chain_validity = entry.prototype_chain_validity;
             guard entry_prototype_chain_validity != 0 else try_cache;
             guard entry_prototype_chain_validity.valid != 0 else try_cache;
-            goto load_polymorphic_value(entry_prototype, object, entry);
+            goto load_polymorphic_value(entry_prototype, entry);
         };
-        goto load_polymorphic_value(object, object, entry);
+        goto load_polymorphic_value(object, entry);
     };
 
-    let load_polymorphic_value = |holder: Object, object: Object, entry: PropertyLookupCache| {
+    let load_polymorphic_value = |holder: Object, entry: PropertyLookupCache| {
         let polymorphic_value = holder.named_properties[entry.property_offset];
-        guard polymorphic_value is not Value<Accessor> else invoke_accessor(polymorphic_value, object, entry, 1);
+        guard polymorphic_value is not Value<Accessor> else @cold {
+            let object: Object = unbox_object(load(base));
+            # A getter on a global object may need a different receiver (see accessor_this_value()).
+            guard object.flags lacks OBJECT_FLAG_IS_GLOBAL_OBJECT else slow;
+            goto invoke_accessor(polymorphic_value, object, entry);
+        };
         record_cache_value_feedback(cache, polymorphic_value);
         store(dst, polymorphic_value);
         dispatch_next;
@@ -3557,13 +3428,13 @@ handler GetById(
 
     guard let Value<Object>(object) = load(base) else try_primitive;
     let shape = object.shape;
-    guard let property_cache = load_property_lookup_cache(cache) else try_cache;
+    guard let property_cache = load_property_lookup_cache(cache) else slow;
     guard property_cache.shape == shape else try_polymorphic_entries(object, shape);
     guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else try_cache;
     let load_cached_value = |holder: Object, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
         guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let value = holder.named_properties[property_cache.property_offset];
-        guard value is not Value<Accessor> else invoke_accessor(value, object, property_cache, 0);
+        guard value is not Value<Accessor> else invoke_accessor(value, object, property_cache);
         record_cache_value_feedback(cache, value);
         store(dst, value);
         dispatch_next;
@@ -3650,7 +3521,6 @@ handler PutByIdWithThis(
     this_value: Operand,
     property: PropertyKeyTableIndex,
     src: Operand,
-    kind: PutKind,
     cache: PropertyLookupCacheIndex
 ) @cold = call_slow_path(put_by_id_with_this);
 
@@ -3897,8 +3767,7 @@ handler PutByValueWithThis(
     base: Operand,
     property: Operand,
     this_value: Operand,
-    src: Operand,
-    kind: PutKind
+    src: Operand
 ) @cold = call_slow_path(put_by_value_with_this);
 
 handler PutBySpread(
@@ -3988,13 +3857,6 @@ handler GetLength(
     goto use_length_entry(object, property_cache, shape);
 }
 
-handler GetLengthWithThis(
-    dst: out Operand,
-    base: Operand,
-    this_value: Operand,
-    cache: ProfiledPropertyLookupCacheIndex
-) @cold = call_slow_path(get_length_with_this);
-
 handler GetMethod(
     dst: out Operand,
     object: Operand,
@@ -4007,8 +3869,7 @@ handler GetIterator(
     dst_iterator_next: out Operand,
     dst_iterator_done: out Operand,
     iterable: Operand,
-    hint: IteratorHint,
-    fast_array_mode_allowed: bool,
+    mode: GetIteratorMode,
     cache: PropertyLookupCacheIndex
 ) @cold = call_slow_path(get_iterator);
 
@@ -4101,7 +3962,6 @@ handler SetGlobal(
         let binding_index = global_cache.environment_binding_index;
         let binding_values = environment.binding_values;
         guard binding_values[binding_index] is not Value<Empty> else slow;
-        guard i32(load_binding_flag(environment, binding_index)) has BINDING_FLAG_MUTABLE else slow;
         binding_values[binding_index] = load(src);
         dispatch_next;
     };
@@ -4223,11 +4083,13 @@ inline fn enter_ecmascript_function_call(
     let slot_address: u64 = frame_end - alias(formal_count) * SIZEOF_VALUE;
     let argument_slots: Sequence<Value> = alias(slot_address);
     copy_call_arguments(argument_slots, argument_operand_indices, actual_argument_count);
-    let mut argument_index: u32 = actual_argument_count;
-    let undefined_slot: Value = Value<Undefined>;
-    while argument_index < formal_count {
-        argument_slots[argument_index] = undefined_slot;
-        argument_index = argument_index + 1;
+    if actual_argument_count < formal_count {
+        let undefined_slot: Value = Value<Undefined>;
+        let mut argument_index: u32 = actual_argument_count;
+        do {
+            argument_slots[argument_index] = undefined_slot;
+            argument_index = argument_index + 1;
+        } while argument_index < formal_count;
     }
     pb = executable_pointer.bytecode_data;
     switch_dispatch_table(executable_pointer);
@@ -4260,12 +4122,10 @@ inline fn call_raw_native_function(
     let native_frame_end: u64 = frame_base + native_frame_size;
     assert(native_frame_end >= frame_base);
     guard native_frame_end <= native_stack_limit else slow;
-    let native_limit_vm = current_vm();
-    let machine_stack_limit: u64 = native_limit_vm.stack_base + VM_STACK_SPACE_LIMIT;
-    assert(machine_stack_limit >= native_limit_vm.stack_base);
+    let machine_stack_limit: u64 = native_stack_vm.stack_base + VM_STACK_SPACE_LIMIT;
+    assert(machine_stack_limit >= native_stack_vm.stack_base);
     guard machine_stack_limit <= fp else slow;
-    let native_stack_update_vm = current_vm();
-    native_stack_update_vm.interpreter_stack_top = native_frame_end;
+    native_stack_vm.interpreter_stack_top = native_frame_end;
     native_frame.slot_count = actual_argument_count;
     native_frame.argument_count = actual_argument_count;
     native_frame.passed_argument_count = actual_argument_count;
@@ -4293,16 +4153,15 @@ inline fn call_raw_native_function(
     native_frame.caller_dst_raw = destination_offset;
     let native_frame_values = native_frame.slots;
     copy_call_arguments(native_frame_values, argument_operand_indices, actual_argument_count);
-    let native_running_vm = current_vm();
-    native_running_vm.running_execution_context = native_frame;
+    native_stack_vm.running_execution_context = native_frame;
     # The function runs in its own realm, which may be another one. The
     # frame keeps the caller's realm, which the return makes current again,
     # as does the runtime when it unwinds the frame of a function that threw.
-    native_frame.realm_without_function = native_running_vm.current_realm;
-    native_running_vm.current_realm = function.shape.realm;
+    native_frame.realm_without_function = native_stack_vm.current_realm;
+    native_stack_vm.current_realm = function.shape.realm;
     exec_ctx = native_frame;
     values = exec_ctx.slots;
-    let native_function_entry = &native_running_vm.native_function_table[native_function_index & NATIVE_FUNCTION_TABLE_INDEX_MASK];
+    let native_function_entry = &native_stack_vm.native_function_table[native_function_index & NATIVE_FUNCTION_TABLE_INDEX_MASK];
     assert(native_function_entry.type < NATIVE_FUNCTION_TYPE_COUNT);
     let native_function = native_function_entry.function;
     # FIXME: Bind native_payload directly once the allocator can keep the
@@ -4718,11 +4577,6 @@ handler NewObjectWithNoPrototype(
     dst: out Operand
 ) @cold = call_slow_path(new_object_with_no_prototype);
 
-handler CacheObjectShape(
-    object: Operand,
-    cache: ObjectShapeCacheIndex
-) @cold = call_slow_path(cache_object_shape);
-
 handler InitObjectLiteralProperty(
     object: Operand,
     property: PropertyKeyTableIndex,
@@ -4824,18 +4678,6 @@ handler CreateDataPropertyOrThrow(
     value: Operand
 ) @cold = call_slow_path(create_data_property_or_throw);
 
-handler CreateImmutableBinding(
-    environment: Operand,
-    identifier: IdentifierTableIndex,
-    strict_binding: bool
-) @cold = call_slow_path(create_immutable_binding);
-
-handler CreateMutableBinding(
-    environment: Operand,
-    identifier: IdentifierTableIndex,
-    can_be_deleted: bool
-) @cold = call_slow_path(create_mutable_binding);
-
 handler CreateRestParams(
     dst: out Operand,
     rest_index: u32
@@ -4843,23 +4685,20 @@ handler CreateRestParams(
 
 handler CreateArguments(
     dst: out Optional<Operand>,
-    kind: ArgumentsKind,
-    is_immutable: bool,
-    creates_parameter_bindings: bool
+    kind: ArgumentsKind
 ) @cold = call_slow_path(create_arguments);
 
 handler CreateLexicalEnvironment(
     dst: out Operand,
     parent: Operand,
-    capacity: u32,
-    shape_cache: EnvironmentShapeCacheIndex,
-    is_catch_environment: bool
+    layout: u32
 ) @cold = call_slow_path(create_lexical_environment);
 
 handler CreatePrivateEnvironment() @cold = call_slow_path(create_private_environment);
 
 handler CreateVariableEnvironment(
-    capacity: u32
+    dst: out Operand,
+    layout: u32
 ) @cold = call_slow_path(create_variable_environment);
 
 handler DeleteById(
@@ -4953,12 +4792,41 @@ handler ResolveThisBinding() {
 
 handler GetPrivateById(
     dst: out Operand,
-    base: Operand,
-    property: IdentifierTableIndex
-) @cold = call_slow_path(get_private_by_id);
+    base: in Operand,
+    property: IdentifierTableIndex,
+    cache: ProfiledPropertyLookupCacheIndex
+) {
+    let slow = || @cold {
+        call_slow_path(get_private_by_id);
+    };
+
+    guard let Value<Object>(object) = load(base) else slow;
+    guard let property_cache = load_private_element_cache(cache, object) else slow;
+    let value = object.named_properties[property_cache.property_offset];
+    record_cache_value_feedback(cache, value);
+    store(dst, value);
+    dispatch_next;
+}
 
 handler PutPrivateById(
-    base: Operand,
+    base: in Operand,
     property: IdentifierTableIndex,
-    src: Operand
-) @cold = call_slow_path(put_private_by_id);
+    src: in Operand,
+    cache: PropertyLookupCacheIndex
+) {
+    let slow = || @cold {
+        call_slow_path(put_private_by_id);
+    };
+
+    guard let Value<Object>(object) = load(base) else slow;
+    guard let property_cache = load_private_element_cache(cache, object) else slow;
+    object.named_properties[property_cache.property_offset] = load(src);
+    dispatch_next;
+}
+
+# An initialized immutable binding keeps its value for the lifetime of this environment.
+handler GetImmutableBinding(
+    value_feedback: ValueFeedbackIndex,
+    dst: out Operand,
+    cache: EnvironmentCoordinate
+) = get_initialized_binding(value_feedback, dst, cache);

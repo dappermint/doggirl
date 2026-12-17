@@ -1,11 +1,10 @@
 {
   "app-id": "org.ladybird.Ladybird",
   "runtime": "org.kde.Platform",
-  "runtime-version": "6.10",
+  "runtime-version": "6.11",
   "sdk": "org.kde.Sdk",
   "sdk-extensions": [
-    "org.freedesktop.Sdk.Extension.llvm22",
-    "org.freedesktop.Sdk.Extension.rust-stable"
+    "org.freedesktop.Sdk.Extension.llvm22"
   ],
   "command": "ladybird",
   "finish-args": [
@@ -26,6 +25,7 @@
     "*.a",
     "/lib/cmake",
     "/lib/pkgconfig",
+    "/lib/debug/rust",
     "/include",
     "/share/aclocal",
     "/share/cmake",
@@ -680,6 +680,10 @@
         {
           "type": "patch",
           "path": "../vcpkg/overlay-ports/curl/wait-for-http2-stream-limit.patch"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/curl/pass-through-unknown-content-codings.patch"
         }
       ],
       "config-opts": [
@@ -708,6 +712,22 @@
       ]
     },
     {
+      "name": "rust",
+      "buildsystem": "simple",
+      "build-options": {
+        "no-debuginfo": true
+      },
+      "build-commands": [
+        "./rustc/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig",
+        "./cargo/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig",
+        "./rust-std/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig"
+      ],
+      "cleanup": [ "*" ],
+      "sources": [
+        "rust-toolchain-sources.json"
+      ]
+    },
+    {
       "name": "Ladybird",
       "buildsystem": "cmake-ninja",
       "sources": [
@@ -716,6 +736,18 @@
           "url": "https://raw.githubusercontent.com/chromium/chromium/aa04f175415addb04bb78936b0d8b973fbd8ea61/net/http/transport_security_state_static.json",
           "dest": "Caches/HSTSPreload/",
           "sha256": "4ca70f051571a198246bc337bd357f759fb8f9fdeddbe66b65960997540ee163"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/Noto-COLRv1.ttf",
+          "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+          "sha256": "0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/LICENSE",
+          "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+          "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
         },
         {
           "type": "file",
@@ -755,7 +787,8 @@
       ],
       "build-options": {
         "ldflags": "-Wl,-rpath-link,/app/lib",
-        "append-path": "/usr/lib/sdk/llvm22/bin:/usr/lib/sdk/rust-stable/bin",
+        "append-path": "/usr/lib/sdk/llvm22/bin",
+        "prepend-path": "/app/rust/bin",
         "prepend-ld-library-path": "/usr/lib/sdk/llvm22/lib"
       },
       "config-opts": [

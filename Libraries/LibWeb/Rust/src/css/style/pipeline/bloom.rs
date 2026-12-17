@@ -196,6 +196,109 @@ fn collect_compound_hashes(
     true
 }
 
+/// A counting filter and the path from a root whose keys it holds.
+/// Keep the common part of the path when switching branches.
+pub(super) struct AncestorPath {
+    pub(super) filter: AncestorFilter,
+    ancestors: Vec<(StyleNodeID, SmallVec<[u32; 8]>)>,
+}
+
+impl AncestorPath {
+    pub(super) fn new() -> Self {
+        Self {
+            filter: AncestorFilter::new(),
+            ancestors: Vec::new(),
+        }
+    }
+
+    pub(super) fn nodes(&self) -> impl Iterator<Item = StyleNodeID> + '_ {
+        self.ancestors.iter().rev().map(|(node, _)| *node)
+    }
+
+    /// Make the filter hold exactly the keys of `parent` and its ancestors.
+    pub(super) fn enter_parent(&mut self, tree: &super::projection::Projection, parent: Option<StyleNodeID>) {
+        self.enter_parent_with(tree, parent, |node| {
+            tree.row_of(node).map_or_else(SmallVec::new, super::ancestor_keys_of)
+        });
+    }
+
+    pub(super) fn enter_parent_with(
+        &mut self,
+        tree: &super::projection::Projection,
+        parent: Option<StyleNodeID>,
+        keys_of: impl Fn(StyleNodeID) -> SmallVec<[u32; 8]>,
+    ) {
+        let held = self.ancestors.last().map(|(node, _)| *node);
+        if held == parent {
+            return;
+        }
+        if let Some(node) = parent
+            && tree.parent(node) == held
+        {
+            self.hold_ancestor(node, keys_of(node));
+            return;
+        }
+        // NB: The ancestors held run down from a root, so a parent held among them is held with
+        //     all of its own; ascending to it only lets go of those under it.
+        if let Some(node) = parent
+            && let Some(position) = self.ancestors.iter().rposition(|(held, _)| *held == node)
+        {
+            self.let_go_of_ancestors_after(position + 1);
+            return;
+        }
+        let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
+        let mut ancestor = parent;
+        while let Some(node) = ancestor {
+            chain.push(node);
+            ancestor = tree.parent(node);
+        }
+        chain.reverse();
+        let common = self
+            .ancestors
+            .iter()
+            .zip(&chain)
+            .take_while(|((held, _), wanted)| held == *wanted)
+            .count();
+        self.let_go_of_ancestors_after(common);
+        for &node in &chain[common..] {
+            self.hold_ancestor(node, keys_of(node));
+        }
+    }
+
+    /// Take the keys of every ancestor held past the first `count` out of the filter.
+    fn let_go_of_ancestors_after(&mut self, count: usize) {
+        while self.ancestors.len() > count {
+            let (_, keys) = self.ancestors.pop().expect("an ancestor was held");
+            for key in keys {
+                self.filter.remove(key);
+            }
+        }
+    }
+
+    /// Put the keys of `node`, a child of the last ancestor held, into the filter.
+    fn hold_ancestor(&mut self, node: StyleNodeID, keys: SmallVec<[u32; 8]>) {
+        for &key in &keys {
+            self.filter.insert(key);
+        }
+        self.ancestors.push((node, keys));
+    }
+
+    pub(super) fn recycle(&mut self) {
+        self.let_go_of_ancestors_after(0);
+        super::live::recycle(&mut self.ancestors);
+    }
+
+    pub(super) fn heap_size(&self) -> usize {
+        self.filter.heap_size()
+            + crate::heap_size::vec_bytes(&self.ancestors)
+            + self
+                .ancestors
+                .iter()
+                .map(|(_, keys)| crate::heap_size::small_vec_bytes(keys))
+                .sum::<usize>()
+    }
+}
+
 /// A counting Bloom filter of the keys of the current element's ancestors.
 pub(super) struct AncestorFilter {
     /// One bit per slot (512 bytes, 8 cache lines), kept in sync with `counters` so probes stay in L1.
@@ -222,10 +325,8 @@ impl AncestorFilter {
     }
 
     #[inline(always)]
-    fn might_contain_hash(&self, hash: u32) -> bool {
-        let (first, second) = Self::slots(hash);
-        (self.bits[first >> 6] & (1_u64 << (first & 63))) != 0
-            && (self.bits[second >> 6] & (1_u64 << (second & 63))) != 0
+    fn has_bit(&self, slot: usize) -> bool {
+        self.bits[slot >> 6] & (1_u64 << (slot & 63)) != 0
     }
 
     /// Hold every key, rejecting nothing.
@@ -272,25 +373,34 @@ impl AncestorFilter {
         if first == 0 {
             return true;
         }
-        if !self.might_contain_hash(first) {
+        let (first_primary, first_secondary) = Self::slots(first);
+        if !self.has_bit(first_primary) {
             return false;
         }
         let second = second_word & HASH_MASK;
         if second == 0 {
-            return true;
+            return self.has_bit(first_secondary);
         }
-        if !self.might_contain_hash(second) {
+        let (second_primary, second_secondary) = Self::slots(second);
+        if !self.has_bit(second_primary) {
             return false;
         }
         let third = third_word & HASH_MASK;
         if third == 0 {
-            return true;
+            return self.has_bit(first_secondary) && self.has_bit(second_secondary);
         }
-        if !self.might_contain_hash(third) {
+        let (third_primary, third_secondary) = Self::slots(third);
+        if !self.has_bit(third_primary) {
             return false;
         }
         let fourth = (first_word >> HASH_BITS) | (second_word >> HASH_BITS) << 8 | (third_word >> HASH_BITS) << 16;
-        fourth == 0 || self.might_contain_hash(fourth)
+        if fourth != 0 {
+            let (primary, secondary) = Self::slots(fourth);
+            if !self.has_bit(primary) || !self.has_bit(secondary) {
+                return false;
+            }
+        }
+        self.has_bit(first_secondary) && self.has_bit(second_secondary) && self.has_bit(third_secondary)
     }
 }
 
@@ -370,6 +480,34 @@ pub(super) fn earlier_sibling_key(selector: crate::css::selector::Selector<'_>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_required_ancestor_needs_both_bits() {
+        let keys = [0x123001, 0x456002, 0x789003, 0xabc004];
+        for count in 0..=keys.len() {
+            let fourth = if count == 4 { keys[3] } else { 0 };
+            let hashes = AncestorHashes {
+                packed: std::array::from_fn(|i| {
+                    let key = if i < count { keys[i] } else { 0 };
+                    key | ((fourth >> (8 * i)) & 0xff) << HASH_BITS
+                }),
+            };
+            let mut filter = AncestorFilter::new();
+            for &key in &keys[..count] {
+                filter.insert(key);
+            }
+            assert!(filter.might_contain_all(&hashes));
+            for &key in &keys[..count] {
+                let (first, second) = AncestorFilter::slots(key);
+                for slot in [first, second] {
+                    let mask = 1_u64 << (slot & 63);
+                    filter.bits[slot >> 6] &= !mask;
+                    assert!(!filter.might_contain_all(&hashes));
+                    filter.bits[slot >> 6] |= mask;
+                }
+            }
+        }
+    }
 
     fn required_hash_count(text: &str) -> usize {
         let parsed = crate::css::selector_parser::parse_selector_list(

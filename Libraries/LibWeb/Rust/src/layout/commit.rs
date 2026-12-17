@@ -552,8 +552,7 @@ impl<'tree> Commit<'_, 'tree> {
         );
         // NB: A row keeps the containing block stamped on it while that stays the containing block its link names. A
         //     row stamped with none, because its containing block had no row yet, is stamped again.
-        if !row_existed_before_this_commit
-            || link_change.paint_order_link_inputs_changed
+        if (row_existed_before_this_commit && link_change.paint_order_link_inputs_changed)
             || link.placement.containing_block.is_invalid()
             || crate::painting::paint_read::GeometryRead::paintable_data(&self.arena().paintable_rows(), node)
                 .containing_block
@@ -814,34 +813,55 @@ impl<'tree> Commit<'_, 'tree> {
                 paint_change |= RowPaintChange::ORDER;
             }
             fragment_content_changed |= enclosing_line_root_changes.fragment_changed;
-            self.note_paint_change_of_inline_box(node, paint_change);
-        } else {
-            if offset_changed {
-                paint_change |= RowPaintChange::PLACE;
+        } else if offset_changed {
+            // A new box starts with no containing block. Where its parent is its containing
+            // block and already committed, record it now. PLACE below will invalidate the
+            // parent's ink overflow along with the box's. This saves revisiting the link and
+            // sending the same change again at the end of the commit.
+            if !row_existed_before_this_commit {
+                let block = link.placement.containing_block;
+                if !block.is_invalid()
+                    && self.arena().data(node).parent.get() == block
+                    && self.was_met(block)
+                    && !self.broken_boxes.contains_key(&block.slot_index())
+                    && self.arena().paintable_row_is_populated(block)
+                {
+                    self.arena_mut()
+                        .paintable_rows_mut()
+                        .paintable_data_mut(node)
+                        .containing_block = block;
+                }
             }
-            self.arena_mut().note_paint_change(node, paint_change);
+            paint_change |= RowPaintChange::PLACE;
         }
-        let is_svg_svg = self.arena().data(node).kind.get() == crate::layout::node_data::NodeKind::SVGSVGBox;
-        let svg_own_geometry_changed = is_svg_svg
-            && (offset_changed
-                || change.box_properties_changed
-                || change.placement_changed
-                || change.scrollable_overflow_changed);
-        if offset_changed || svg_own_geometry_changed {
-            self.arena_mut()
-                .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::MovedWithDescendants);
-        }
-        if fragment_content_changed && (!is_svg_svg || svg_own_geometry_changed || change.child_sequence_changed) {
-            self.arena_mut()
-                .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::RecommittedInPlace);
+        // NewRow already covers both the box and its descendants.
+        if row_existed_before_this_commit {
+            let is_svg_svg = self.arena().data(node).kind.get() == crate::layout::node_data::NodeKind::SVGSVGBox;
+            let svg_own_geometry_changed = is_svg_svg
+                && (offset_changed
+                    || change.box_properties_changed
+                    || change.placement_changed
+                    || change.scrollable_overflow_changed);
+            if offset_changed || svg_own_geometry_changed {
+                self.arena_mut()
+                    .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::MovedWithDescendants);
+            }
+            if fragment_content_changed && (!is_svg_svg || svg_own_geometry_changed || change.child_sequence_changed) {
+                self.arena_mut()
+                    .note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::RecommittedInPlace);
+            }
         }
         if change.scrollable_overflow_changed {
             self.arena_mut().note_scrollable_overflow_change(
                 node,
                 change.had_scrollable_overflow,
                 fragment.scrollable_overflow.has_scrollable_overflow,
-                false,
+                paint_change,
             );
+        } else if painted_geometry_lives_in_enclosing_line_root {
+            self.note_paint_change_of_inline_box(node, paint_change);
+        } else {
+            self.arena_mut().note_paint_change(node, paint_change);
         }
         self.arena_mut().note_scroll_offset_may_leave_range(node);
         // A layout pass bumps no epoch, so its geometry is laid out against the epoch the node has now.
@@ -933,7 +953,7 @@ impl<'tree> Commit<'_, 'tree> {
                 slot,
                 later_fragments_had_scrollable_overflow,
                 later_fragments_have_scrollable_overflow,
-                false,
+                RowPaintChange::NONE,
             );
         }
         if !identical {

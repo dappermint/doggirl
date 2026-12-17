@@ -53,7 +53,6 @@ pub(crate) fn is_loop_back_edge(opcode: OpCode) -> bool {
     matches!(
         opcode,
         O::JumpLoop
-            | O::JumpIfLoop
             | O::JumpTrueLoop
             | O::JumpFalseLoop
             | O::JumpLessThanLoop
@@ -158,7 +157,7 @@ impl<'a> GraphBuilder<'a, '_> {
         debug_assert!(!self.function.is_virtual());
         for index in 0..self.function.instructions.len() {
             let (Instruction::Yield {
-                continuation_label: Some(continuation),
+                continuation_label: continuation,
                 ..
             }
             | Instruction::YieldIteratorResult {

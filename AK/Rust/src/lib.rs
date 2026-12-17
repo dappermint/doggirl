@@ -398,8 +398,8 @@ impl_utf16_string_owner!(Utf16FlyString);
 impl Utf16String {
     /// Creates a string in AK's native representation and initializes its storage from UTF-8.
     pub fn from_utf8(string: &str) -> Self {
-        if string.is_ascii() {
-            return Self::from_ascii_without_validation(string.as_bytes());
+        if let Some(string) = Self::try_from_ascii(string.as_bytes()) {
+            return string;
         }
 
         // SAFETY: The string remains alive for the duration of the call.
@@ -509,11 +509,11 @@ impl Utf16String {
     pub unsafe fn from_utf16_known_ascii(string: &[u16]) -> Self {
         debug_assert!(string.iter().all(|&u| u <= 0x7f));
         if string.len() < size_of::<usize>() {
-            let mut bytes = [0; size_of::<usize>() - 1];
+            let mut bytes = [0; size_of::<usize>()];
             for (index, &code_unit) in string.iter().enumerate() {
                 bytes[index] = code_unit as u8;
             }
-            return Self::from_short_ascii(&bytes[..string.len()]);
+            return Self::from_short_ascii(bytes, string.len());
         }
         let result = Self::create_uninitialized(string.len(), StorageKind::Ascii);
         // SAFETY: `result.long_storage()` has space for `string.len()` bytes and does not overlap `string`.
@@ -552,8 +552,22 @@ impl Utf16String {
     /// Creates a string in AK's native representation from ASCII bytes.
     #[inline]
     pub fn from_ascii(string: &[u8]) -> Self {
-        assert!(string.is_ascii(), "an ASCII string holds ASCII bytes");
-        Self::from_ascii_without_validation(string)
+        Self::try_from_ascii(string).expect("an ASCII string holds ASCII bytes")
+    }
+
+    /// Creates a string from the first `length` bytes of `string`, which must be ASCII.
+    #[inline]
+    pub fn from_ascii_prefix(string: &[u8], length: usize) -> Self {
+        // OPTIMIZATION: If a whole word can be read, mask out the bytes after the prefix instead of
+        //               copying a variable number of bytes into a zero-filled word.
+        if length < size_of::<usize>()
+            && let Some(&word) = string.first_chunk()
+        {
+            let bytes = first_bytes_of_word(word, length);
+            assert!(bytes.is_ascii(), "an ASCII string holds ASCII bytes");
+            return Self::from_short_ascii(bytes, length);
+        }
+        Self::from_ascii(&string[..length])
     }
 
     /// Creates a string in AK's native representation from bytes that are known to be ASCII, without looking at them.
@@ -569,8 +583,8 @@ impl Utf16String {
 
     /// Creates a string in AK's native representation from Latin-1 bytes, one per code unit.
     pub fn from_latin1(string: &[u8]) -> Self {
-        if string.is_ascii() {
-            return Self::from_ascii_without_validation(string);
+        if let Some(string) = Self::try_from_ascii(string) {
+            return string;
         }
 
         let result = Self::create_uninitialized(string.len(), StorageKind::Latin1);
@@ -589,10 +603,10 @@ impl Utf16String {
             }
             Utf16StringUnits::Ascii(units) if units.len() < size_of::<usize>() => {
                 let mut bytes = [0; size_of::<usize>()];
-                let bytes = &mut bytes[..units.len()];
-                bytes.copy_from_slice(units);
-                bytes.make_ascii_lowercase();
-                Self::from_short_ascii(bytes)
+                let characters = &mut bytes[..units.len()];
+                characters.copy_from_slice(units);
+                characters.make_ascii_lowercase();
+                Self::from_short_ascii(bytes, units.len())
             }
             Utf16StringUnits::Ascii(units) => Self::from_ascii(&units.to_ascii_lowercase()),
             Utf16StringUnits::Latin1(units) => Self::from_latin1(&units.to_ascii_lowercase()),
@@ -618,14 +632,15 @@ impl Utf16String {
         pieces: impl IntoIterator<Item = &'a [u8]>,
     ) -> Self {
         if is_ascii && length < size_of::<usize>() {
-            let mut bytes = [0; size_of::<usize>() - 1];
+            let mut bytes = [0; size_of::<usize>()];
             let mut byte_count = 0;
             for piece in pieces {
                 bytes[byte_count..byte_count + piece.len()].copy_from_slice(piece);
                 byte_count += piece.len();
             }
             assert_eq!(byte_count, length, "the pieces add up to the length of the string");
-            return Self::from_ascii(&bytes[..length]);
+            assert!(bytes.is_ascii(), "an ASCII string holds ASCII bytes");
+            return Self::from_short_ascii(bytes, length);
         }
 
         let result = Self::create_uninitialized(length, StorageKind::one_byte(is_ascii));
@@ -824,7 +839,7 @@ impl Utf16String {
 
         let is_ascii = !has_non_ascii;
         if is_ascii && length < size_of::<usize>() {
-            let mut bytes = [0u8; size_of::<usize>() - 1];
+            let mut bytes = [0u8; size_of::<usize>()];
             let mut offset = 0usize;
             let mut widest_unit = 0u16;
             for piece in iter {
@@ -848,7 +863,7 @@ impl Utf16String {
                 widest_unit <= 0x7f && bytes.is_ascii(),
                 "the pieces are the ones that were measured"
             );
-            return Self::from_short_ascii(&bytes[..length]);
+            return Self::from_short_ascii(bytes, length);
         }
 
         let result = Self::create_uninitialized(length, StorageKind::one_byte(is_ascii));
@@ -891,9 +906,10 @@ impl Utf16String {
     /// storage directly.
     pub fn from_ascii_with(length: usize, fill: impl FnOnce(&mut [u8])) -> Self {
         if length < size_of::<usize>() {
-            let mut bytes = [0; size_of::<usize>() - 1];
+            let mut bytes = [0; size_of::<usize>()];
             fill(&mut bytes[..length]);
-            return Self::from_ascii(&bytes[..length]);
+            assert!(bytes.is_ascii(), "an ASCII string holds ASCII bytes");
+            return Self::from_short_ascii(bytes, length);
         }
 
         let result = Self::create_uninitialized(length, StorageKind::Ascii);
@@ -908,9 +924,19 @@ impl Utf16String {
     }
 
     #[inline]
+    fn try_from_ascii(string: &[u8]) -> Option<Self> {
+        if string.len() < size_of::<usize>() {
+            // A short string fits in one word. Check all its bytes together, including the zero padding.
+            let bytes = Self::short_string_bytes(string);
+            return bytes.is_ascii().then(|| Self::from_short_ascii(bytes, string.len()));
+        }
+        string.is_ascii().then(|| Self::from_ascii_without_validation(string))
+    }
+
+    #[inline]
     fn from_ascii_without_validation(string: &[u8]) -> Self {
         if string.len() < size_of::<usize>() {
-            return Self::from_short_ascii(string);
+            return Self::from_short_ascii(Self::short_string_bytes(string), string.len());
         }
 
         let result = Self::create_uninitialized(string.len(), StorageKind::Ascii);
@@ -921,22 +947,19 @@ impl Utf16String {
     }
 
     #[inline]
-    fn from_short_ascii(string: &[u8]) -> Self {
-        assert!(string.len() < size_of::<usize>());
+    fn short_string_bytes(string: &[u8]) -> [u8; size_of::<usize>()] {
         let mut bytes = [0; size_of::<usize>()];
-        let tag = ((string.len() as u8) << SHORT_STRING_BYTE_COUNT_SHIFT) | SHORT_STRING_FLAG as u8;
-        #[cfg(target_endian = "little")]
-        {
-            bytes[0] = tag;
-            bytes[1..][..string.len()].copy_from_slice(string);
-        }
-        #[cfg(target_endian = "big")]
-        {
-            bytes[size_of::<usize>() - 1] = tag;
-            bytes[..string.len()].copy_from_slice(string);
-        }
+        bytes[..string.len()].copy_from_slice(string);
+        bytes
+    }
+
+    /// The first `length` bytes are ASCII and the remaining bytes are zero.
+    #[inline]
+    fn from_short_ascii(bytes: [u8; size_of::<usize>()], length: usize) -> Self {
+        debug_assert!(bytes.is_ascii() && bytes[length..].iter().all(|&byte| byte == 0));
+        let raw = short_string_word(bytes, length);
         // SAFETY: The constructed word is AK's short-string representation and owns no allocation.
-        unsafe { Self::from_raw_owned(usize::from_ne_bytes(bytes)) }
+        unsafe { Self::from_raw_owned(raw) }
     }
 
     fn create_uninitialized(length: usize, kind: StorageKind) -> Self {
@@ -1243,6 +1266,25 @@ impl Utf16FlyString {
     }
 }
 
+#[inline]
+fn first_bytes_of_word(bytes: [u8; size_of::<usize>()], length: usize) -> [u8; size_of::<usize>()] {
+    debug_assert!(length < size_of::<usize>());
+    let mask = (1usize << (length * 8)) - 1;
+    (usize::from_le_bytes(bytes) & mask).to_le_bytes()
+}
+
+// The tag occupies the low byte. On little-endian machines, move the characters up a
+// byte in the word so the compiler can read them all with a single load.
+#[inline]
+fn short_string_word(bytes: [u8; size_of::<usize>()], length: usize) -> usize {
+    assert!(length < size_of::<usize>());
+    let tag = (length << SHORT_STRING_BYTE_COUNT_SHIFT) | SHORT_STRING_FLAG;
+    let characters = usize::from_ne_bytes(bytes);
+    #[cfg(target_endian = "little")]
+    let characters = characters << 8;
+    characters | tag
+}
+
 /// Returns AK's one-word representation for a short ASCII string.
 pub const fn utf16_short_string_raw(string: &str) -> Option<usize> {
     let bytes = string.as_bytes();
@@ -1496,5 +1538,39 @@ pub unsafe fn utf16_string_units(raw: &usize) -> Utf16StringUnits<'_> {
         // SAFETY: Long UTF-16 storage starts immediately after the aligned header and contains
         // `length` u16 code units.
         Utf16StringUnits::Utf16(unsafe { crate::slice_from_raw_parts(storage.cast::<u16>(), length) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_string_prefixes_clear_the_rest_of_the_word() {
+        let mut bytes = [0xff; size_of::<usize>()];
+        for length in 0..bytes.len() {
+            let prefix = first_bytes_of_word(bytes, length);
+            assert_eq!(prefix, Utf16String::short_string_bytes(&bytes[..length]));
+            bytes[length] = length as u8;
+        }
+    }
+
+    #[test]
+    fn short_strings_have_the_same_word_as_literals() {
+        for length in 0..size_of::<usize>() {
+            for byte in 0..=u8::MAX {
+                for index in 0..length.max(1) {
+                    let mut string = [b'x'; size_of::<usize>()];
+                    string[index] = byte;
+                    let string = &string[..length];
+                    let bytes = Utf16String::short_string_bytes(string);
+                    assert_eq!(bytes.is_ascii(), string.is_ascii());
+                    if bytes.is_ascii() {
+                        let literal = std::str::from_utf8(string).unwrap();
+                        assert_eq!(Some(short_string_word(bytes, length)), utf16_short_string_raw(literal));
+                    }
+                }
+            }
+        }
     }
 }

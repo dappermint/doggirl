@@ -20,7 +20,6 @@ use core::hash::Hasher;
 use core::mem::discriminant;
 
 use super::dominators::CachedDominators;
-use super::edit;
 use super::edit::Replacements;
 use crate::ir::BlockId;
 use crate::ir::Graph;
@@ -137,8 +136,12 @@ fn hash_payload<T: Hash>(value: &T) -> u32 {
 fn op_payload_hash(op: &Op) -> u32 {
     match op {
         Op::Constant(bits) => hash_u64(*bits),
+        Op::LoadImmutableEnvironmentBinding { index } => mix32(*index),
         Op::LoadFunctionEnvironment { private } => u32::from(*private),
-        Op::TaggedEquals { equal } => u32::from(*equal),
+        Op::TaggedEquals { equal }
+        | Op::StrictlyEquals { equal }
+        | Op::StringsEqual { equal }
+        | Op::StringEqualsValue { equal } => u32::from(*equal),
         Op::CheckElements { kind } => hash_payload(kind),
         Op::Int32Binary { op } | Op::Int32WrappingBinary { op } | Op::Float64Binary { op } => hash_payload(op),
         Op::Int32Compare { comparison } | Op::Float64Compare { comparison } => hash_payload(comparison),
@@ -192,9 +195,10 @@ fn run_with_hash(
     if numbered_count < 2 {
         return false;
     }
-    let dominators = dominators.get_or_compute(graph);
+    let dominators = dominators.get_or_compute_tree(graph);
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
+    let mut any_changed = false;
     // Pre-sized non-growing open-addressed table keyed on the node hash.
     // Leaving a dominator subtree unwinds insertions in strict LIFO order, so
     // restoring each bucket's previous head preserves linear-probing invariants
@@ -244,6 +248,7 @@ fn run_with_hash(
         } else {
             None
         };
+        let mut block_changed = false;
         for (body_index, &node_id) in body.iter().enumerate() {
             let node = graph.node(node_id);
             if !is_numbered(&node.op) {
@@ -284,6 +289,8 @@ fn run_with_hash(
                     replacements.replace(node_id, existing);
                 }
                 removed.insert(node_id.index());
+                block_changed = true;
+                any_changed = true;
                 continue;
             }
             // In a dominator-tree leaf, the final numbered node can never dominate another numbered node.
@@ -298,6 +305,11 @@ fn run_with_hash(
             previous[node_id.index()] = old_head;
             added.push((slot as u32, old_head));
         }
+        if block_changed {
+            graph.blocks[block.index()]
+                .body
+                .retain(|node| !removed.contains(node.index()));
+        }
         if added.len() > checkpoint {
             steps.push(Step::Leave(checkpoint));
         }
@@ -305,9 +317,8 @@ fn run_with_hash(
             steps.push(Step::Enter(*child));
         }
     }
-    if !removed.is_empty() {
+    if any_changed {
         replacements.apply(graph);
-        edit::remove_nodes(graph, &removed);
         return true;
     }
     false
@@ -319,23 +330,27 @@ mod tests {
     use crate::code::Repr;
     use crate::ir::Block;
 
+    fn run_with_collisions(graph: &mut Graph) {
+        let work = crate::test_zone();
+        run_with_hash(graph, work, &mut CachedDominators::new_in(work), |_, _| 0);
+    }
+
     #[test]
     fn hash_collisions_do_not_make_different_nodes_equivalent() {
         let mut graph = Graph::default();
         graph.add_block(Block::default());
-        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
-        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32), 0);
-        let first = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
-        let different_input = graph.add(Op::BoxInt32, &[b], Some(Repr::Tagged), 0);
-        let different_operation = graph.add(Op::Int32ToFloat64, &[a], Some(Repr::Float64), 0);
-        let duplicate = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
-        let returned = graph.add(Op::Return, &[duplicate], None, 0);
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32));
+        let first = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged));
+        let different_input = graph.add(Op::BoxInt32, &[b], Some(Repr::Tagged));
+        let different_operation = graph.add(Op::Int32ToFloat64, &[a], Some(Repr::Float64));
+        let duplicate = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged));
+        let returned = graph.add(Op::Return, &[duplicate], None);
         graph.blocks[0]
             .body
             .assign(&[first, different_input, different_operation, duplicate]);
         graph.blocks[0].control = Some(returned);
-        let mut dominators = CachedDominators::new_in(crate::test_zone());
-        run_with_hash(&mut graph, crate::test_zone(), &mut dominators, |_, _| 0);
+        run_with_collisions(&mut graph);
         assert_eq!(graph.blocks[0].body, [first, different_input, different_operation]);
         assert_eq!(graph.node(returned).inputs, [first]);
     }
@@ -344,22 +359,20 @@ mod tests {
     fn payload_fields_disambiguate_gvn_hashes() {
         let mut graph = Graph::default();
         graph.add_block(Block::default());
-        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
-        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32), 0);
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32));
         let env_pub = graph.add(
             Op::LoadFunctionEnvironment { private: false },
             &[a],
             Some(Repr::Tagged),
-            0,
         );
         let env_priv = graph.add(
             Op::LoadFunctionEnvironment { private: true },
             &[a],
             Some(Repr::Tagged),
-            0,
         );
-        let eq = graph.add(Op::TaggedEquals { equal: true }, &[a, b], Some(Repr::Int32), 0);
-        let ne = graph.add(Op::TaggedEquals { equal: false }, &[a, b], Some(Repr::Int32), 0);
+        let eq = graph.add(Op::TaggedEquals { equal: true }, &[a, b], Some(Repr::Int32));
+        let ne = graph.add(Op::TaggedEquals { equal: false }, &[a, b], Some(Repr::Int32));
         let empty = Replacements::new(&graph, crate::test_zone());
         assert_ne!(node_hash(graph.node(a), &empty), node_hash(graph.node(b), &empty));
         assert_ne!(
@@ -375,9 +388,9 @@ mod tests {
         let entry = graph.add_block(Block::default());
         let left = graph.add_block(Block::default());
         let right = graph.add_block(Block::default());
-        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32), 0);
-        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32), 0);
-        let common = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32));
+        let common = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged));
         let branch = graph.add(
             Op::Branch {
                 condition: crate::ir::BranchCondition::Bool,
@@ -386,20 +399,18 @@ mod tests {
             },
             &[],
             None,
-            0,
         );
         graph.blocks[entry.index()].body.push(common);
         graph.blocks[entry.index()].control = Some(branch);
         for block in [left, right] {
-            let local = graph.add(Op::BoxInt32, &[b], Some(Repr::Tagged), 0);
-            let duplicate = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged), 0);
-            let returned = graph.add(Op::Return, &[duplicate], None, 0);
+            let local = graph.add(Op::BoxInt32, &[b], Some(Repr::Tagged));
+            let duplicate = graph.add(Op::BoxInt32, &[a], Some(Repr::Tagged));
+            let returned = graph.add(Op::Return, &[duplicate], None);
             graph.blocks[block.index()].predecessors.push(entry);
             graph.blocks[block.index()].body.assign(&[local, duplicate]);
             graph.blocks[block.index()].control = Some(returned);
         }
-        let mut dominators = CachedDominators::new_in(crate::test_zone());
-        run_with_hash(&mut graph, crate::test_zone(), &mut dominators, |_, _| 0);
+        run_with_collisions(&mut graph);
         for block in [left, right] {
             assert_eq!(graph.block(block).body.len(), 1);
             assert_eq!(graph.node(graph.block(block).body[0]).inputs, [b]);

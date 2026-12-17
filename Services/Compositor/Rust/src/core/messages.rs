@@ -23,17 +23,20 @@ use crate::webgl::host::{ContextOptions, MappedMemory};
 use crate::webgl::replay::ReplayError;
 use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::commands::CanvasId;
-use libcompositing_rust::display_list::replay::{ReplayFrame, ReplayPainter, ReplaySelection, replay_display_list};
+use libcompositing_rust::display_list::raster_caches::RasterCaches;
+use libcompositing_rust::display_list::replay::{
+    ReplayCanvas, ReplayFrame, ReplayPainter, ReplaySelection, replay_display_list,
+};
 use libcompositing_rust::ipc_types::compositor_control_server::messages::{
     AwaitSynchronizedResizeFrame, BeginSynchronizedResize, BindPresentation, BindPresentationResponse,
     CommitSynchronizedResize, CreateRemoteLayer, CreateRemoteLayerResponse, DestroyRemoteLayer,
-    SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetDisplayMetadata, SetRemoteLayerFit, SetUiOverlays,
-    SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer,
+    SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetDisplayMetadata, SetRemoteLayerFit,
+    SetRemoteLayerOfContext, SetUiOverlays, SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer,
 };
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
     HandleAndDispatchKeyEvent, HandleAndDispatchMouseEvent, HandleAndDispatchPinchEvent, PresentedBitmapReadyToPaint,
-    SetClientGpuPresentationCapability, SetReducesMotion, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
+    SetReducesMotion, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
 };
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     ApplyScrollRequests, BeginInputTraceForTesting, BeginInputTraceForTestingResponse,
@@ -52,7 +55,8 @@ use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     WebglReadBufferSubDataResponse, WebglReadPixels, WebglReadPixelsResponse, WebglSetCommandBuffer, WebglSyncCall,
     WebglSyncCallResponse, WheelEventCanceled, WheelEventLetThrough, WheelEventLetThroughResponse,
 };
-use libcompositing_rust::ipc_types::render_clock_server::messages::RequestClockTick;
+use libcompositing_rust::ipc_types::render_clock_client::messages::WorkerDisplayTickRefused;
+use libcompositing_rust::ipc_types::render_clock_server::messages::{RequestClockTick, RequestWorkerDisplayTick};
 use libcompositing_rust::ipc_types::{
     Compositing_RemoteLayerHostHandle, Compositing_RemoteLayerHostKind, Compositing_WebGL_WebGLVersion,
     Compositing_WheelEventAnswer as WheelEventAnswer, Compositing_WheelStepLetThrough as WheelStepLetThrough,
@@ -309,7 +313,14 @@ impl MessagesFromWebContent<'_> {
                 }
                 None => ReplaySelection::default(),
             };
-            replay_display_list(&tree, &storage, root_group_color, &frame, selection, start, painter);
+            replay_display_list(
+                &tree,
+                &storage,
+                root_group_color,
+                &frame,
+                selection,
+                ReplayCanvas::new(start, painter, &mut RasterCaches::default()),
+            );
         });
         Ok(success)
     }
@@ -523,8 +534,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
             .canvas_2d_contexts()
             .create(self.client_id, self.core.raster(), creation)
             .map_err(Misbehavior)?;
-        self.core
-            .canvases_changed(self.client_id, &[message.canvas_id], self.now);
+        self.core.canvas_2d_was_created(self.client_id, message.canvas_id);
         Ok(())
     }
 
@@ -1048,6 +1058,21 @@ impl render_clock_server::Stub for MessagesFromWebContent<'_> {
             .request_clock_tick(message.context_id, message.maximum_frames_per_second);
         Ok(())
     }
+
+    fn request_worker_display_tick(&mut self, message: RequestWorkerDisplayTick) -> Result<(), Misbehavior> {
+        if self.context_is_owned_by_sender(message.context_id)?
+            && self.core.request_worker_display_tick(message.context_id, self.now)
+        {
+            return Ok(());
+        }
+        self.core.host.post_to_render_clock_of_web_content(
+            self.client_id,
+            WorkerDisplayTickRefused {
+                context_id: message.context_id,
+            },
+        );
+        Ok(())
+    }
 }
 
 pub struct MessagesFromPresentation<'a> {
@@ -1114,19 +1139,6 @@ impl compositor_presentation_server::Stub for MessagesFromPresentation<'_> {
         Ok(())
     }
 
-    fn set_client_gpu_presentation_capability(
-        &mut self,
-        message: SetClientGpuPresentationCapability,
-    ) -> Result<(), Misbehavior> {
-        self.core.set_presentation_gpu_capability(
-            self.presentation_id,
-            message.supported,
-            message.adapter_luid,
-            self.now,
-        );
-        Ok(())
-    }
-
     fn set_scrollbar_track_press_jumps(&mut self, message: SetScrollbarTrackPressJumps) -> Result<(), Misbehavior> {
         self.core
             .set_scrollbar_track_press_jumps(self.presentation_id, message.jumps, self.now);
@@ -1176,9 +1188,19 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
         Ok(())
     }
 
-    fn show_context_in_remote_layer(&mut self, message: ShowContextInRemoteLayer) -> Result<(), Misbehavior> {
+    fn set_remote_layer_of_context(&mut self, message: SetRemoteLayerOfContext) -> Result<(), Misbehavior> {
         self.core
-            .show_context_in_remote_layer(message.remote_layer_id, message.context_id, self.now);
+            .set_remote_layer_of_context(message.context_id, message.remote_layer_id, self.now);
+        Ok(())
+    }
+
+    fn show_context_in_remote_layer(&mut self, message: ShowContextInRemoteLayer) -> Result<(), Misbehavior> {
+        self.core.show_context_in_remote_layer(
+            message.remote_layer_id,
+            message.context_id,
+            message.wait_for_frame,
+            self.now,
+        );
         Ok(())
     }
 

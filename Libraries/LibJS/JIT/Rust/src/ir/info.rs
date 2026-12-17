@@ -346,21 +346,21 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
             ..P::PURE
         }),
         OpKind::LoadOuterEnvironment | OpKind::BoxCell => OpMeta::PURE,
+        OpKind::LoadImmutableEnvironmentBinding => OpMeta::PURE.never_empty(),
         OpKind::LoadEnvironmentBinding => {
             OpMeta::PURE.with_properties(P::reading(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS)))
         }
         OpKind::StoreEnvironmentBinding => {
             OpMeta::PURE.with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS)))
         }
-        OpKind::AppendEnvironmentBinding => {
-            OpMeta::PURE.with_properties(P::writing(Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS)))
-        }
-        OpKind::SetLexicalEnvironment | OpKind::LeavePrivateEnvironment | OpKind::KeepOwnEnvironments => OpMeta::PURE
-            .with_properties(P {
-                reads: Locations::FRAME,
-                writes: Locations::FRAME,
-                ..P::PURE
-            }),
+        OpKind::SetLexicalEnvironment
+        | OpKind::SetLexicalAndVariableEnvironment
+        | OpKind::LeavePrivateEnvironment
+        | OpKind::KeepOwnEnvironments => OpMeta::PURE.with_properties(P {
+            reads: Locations::FRAME,
+            writes: Locations::FRAME,
+            ..P::PURE
+        }),
         OpKind::IsCallable => OpMeta::PURE.never_empty(),
         OpKind::ToBoolean => OpMeta::PURE.with_properties(P::CALL),
         OpKind::PrimitiveToString => OpMeta::PURE.with_properties(P::ALLOCATING_CALL),
@@ -385,7 +385,11 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
         OpKind::CheckInt32 => OpMeta::PURE.exiting(ExitKind::NotInt32),
         OpKind::CheckNumber => OpMeta::PURE.exiting(ExitKind::BadType),
         OpKind::BoxInt32 | OpKind::BoxBool => OpMeta::PURE.never_empty(),
-        OpKind::Int32WrappingBinary | OpKind::Int32Compare | OpKind::TaggedEquals | OpKind::SameValue => OpMeta::PURE,
+        OpKind::Int32WrappingBinary
+        | OpKind::Int32Compare
+        | OpKind::TaggedEquals
+        | OpKind::SameValue
+        | OpKind::StrictlyEquals => OpMeta::PURE,
         OpKind::CheckTypedArray => OpMeta::check(ExitKind::BadElements),
         OpKind::CheckArray => OpMeta::check(ExitKind::BadType),
         OpKind::CheckPropertyAbsenceCacheable => OpMeta::check(ExitKind::BadShape),
@@ -421,6 +425,7 @@ const fn meta_for_kind(kind: OpKind) -> OpMeta {
             })
             .exiting(ExitKind::ArgumentsIndex)
             .never_empty(),
+        OpKind::CheckNoAlias => OpMeta::PURE.exiting(ExitKind::Hoisted),
         OpKind::CheckIdentityComparable => OpMeta::check(ExitKind::BadType),
         OpKind::CheckObject => OpMeta::check(ExitKind::NotObject),
         OpKind::CheckObjectOrNull => OpMeta::check(ExitKind::BadType),
@@ -702,8 +707,8 @@ impl Op<'_> {
             | Op::Exit { .. } => I::NONE,
             Op::LoadOuterEnvironment
             | Op::BoxCell
+            | Op::LoadImmutableEnvironmentBinding { .. }
             | Op::LoadEnvironmentBinding { .. }
-            | Op::AppendEnvironmentBinding
             | Op::LoadTypedArrayLength
             | Op::LoadTypedArrayDataOffset
             | Op::TypedArrayDataAddress
@@ -726,6 +731,7 @@ impl Op<'_> {
             Op::LoadElementAt { .. } | Op::LoadStringCodeUnit | Op::StoreArrayIteratorIndex => I::POINTER_INT32,
             Op::StoreEnvironmentBinding { .. } => I::Exactly(&[Repr::Pointer, Repr::Tagged]),
             Op::SetLexicalEnvironment
+            | Op::SetLexicalAndVariableEnvironment
             | Op::IsCallable
             | Op::ToBoolean
             | Op::PrimitiveToString
@@ -761,12 +767,14 @@ impl Op<'_> {
             Op::ToObject
             | Op::TaggedEquals { .. }
             | Op::SameValue
+            | Op::StrictlyEquals { .. }
             | Op::InitializeNamed { .. }
             | Op::InitializeElement { .. }
+            | Op::CheckNoAlias
             | Op::CheckIdentityComparable
             | Op::HasInPrototypeChain
-            | Op::StringsEqual
-            | Op::StringEqualsValue
+            | Op::StringsEqual { .. }
+            | Op::StringEqualsValue { .. }
             | Op::ConcatenateStrings { .. }
             | Op::CallArrayPush
             | Op::ProbePropertyStore { .. } => I::TAGGED_2,
@@ -914,9 +922,7 @@ impl BranchCondition {
             | BranchCondition::PlainArrayPrototypeChain
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet { .. }
-            | BranchCondition::ResolvedString
-            | BranchCondition::BindingMutable { .. }
-            | BranchCondition::NextBindingOfShape { .. } => &[Repr::Pointer],
+            | BranchCondition::ResolvedString => &[Repr::Pointer],
             BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
             BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],

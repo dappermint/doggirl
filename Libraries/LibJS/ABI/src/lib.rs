@@ -121,13 +121,6 @@ pub enum PutKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum EnvironmentMode {
-    Lexical,
-    Var,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum ArgumentsKind {
     Mapped,
     Unmapped,
@@ -146,6 +139,15 @@ pub enum FunctionNamePrefix {
 #[repr(u32)]
 pub enum IteratorHint {
     Sync,
+    Async,
+}
+
+/// The iterator hint of a GetIterator instruction, and whether it may iterate an array in fast array mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GetIteratorMode {
+    Sync,
+    SyncAllowFastArray,
     Async,
 }
 

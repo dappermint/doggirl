@@ -253,16 +253,20 @@ impl<T: Clone + Default, const CHUNK: usize> CowColumn<T, CHUNK> {
     }
 
     /// Whether the row at `index` is in a chunk no snapshot shares, marking the chunk so if it is.
+    /// Returns `None` if the column does not hold the row.
     #[inline]
-    fn owns_chunk_of(&mut self, index: usize) -> bool {
+    fn owns_chunk_of(&mut self, index: usize) -> Option<bool> {
         let chunk_index = index / CHUNK;
+        if chunk_index >= self.chunk_count {
+            return None;
+        }
         let edit_token = *self.edit_token.get_mut();
         if let Some(&slot) = self.chunks.get(chunk_index)
             && slot.owner == edit_token
         {
-            return true;
+            return Some(true);
         }
-        self.try_claim_unshared_chunk(chunk_index, edit_token)
+        Some(self.try_claim_unshared_chunk(chunk_index, edit_token))
     }
 
     #[cold]
@@ -527,8 +531,7 @@ where
 {
     /// The row at `index` of the column `column` holds. `None` if the column does not hold it.
     pub(crate) fn new(mut column: C, index: usize) -> Option<Self> {
-        column.get(index)?;
-        let staged = if column.owns_chunk_of(index) {
+        let staged = if column.owns_chunk_of(index)? {
             None
         } else {
             column.get(index).cloned()
@@ -834,6 +837,7 @@ mod tests {
         assert_eq!(column.get(3), Some(&0));
         assert_eq!(column.get(4), None);
         assert_eq!(column.set(4, 1), None);
+        assert_eq!(column.replace(4, 1), None);
         assert!(column.row_mut(4).is_none());
         assert_eq!(column.publish().get(4), None);
     }

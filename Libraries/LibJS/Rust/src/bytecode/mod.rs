@@ -35,7 +35,7 @@ pub mod constant;
 pub mod constant_fold;
 #[cfg(not(test))]
 pub mod dump;
-pub mod encoded_value;
+pub mod dump_options;
 #[cfg(not(test))]
 pub mod encoding;
 #[cfg(not(test))]

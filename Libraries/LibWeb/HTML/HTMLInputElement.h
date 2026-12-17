@@ -94,9 +94,6 @@ public:
     bool run_input_step(DOM::RustFFI::InputStep, bool flag, DOM::Node* other);
     Utf16String input_string(DOM::RustFFI::InputString);
 
-    bool user_validity() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY); }
-    void set_user_validity(bool);
-
     bool has_uncommitted_changes() const { return has_text_control_flag(DOM::RustFFI::INPUT_HAS_UNCOMMITTED_CHANGES); }
 
     void ensure_user_agent_shadow_tree(Badge<Internals::Internals>) { DOM::RustFFI::rust_html_input_shadow_tree_step(this, DOM::RustFFI::InputShadowTreeStep::CreateIfNeeded, false); }
@@ -108,6 +105,10 @@ public:
     bool indeterminate() const;
 
     bool can_have_text_editing_cursor() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR); }
+
+    bool accepts_multiple_email_addresses() const { return type_state() == TypeAttributeState::Email && has_attribute(AttributeNames::multiple); }
+    bool show_data_list_suggestions();
+    void did_choose_data_list_suggestion(Utf16String const&);
 
     void did_pick_color(Optional<Color> picked_color, ColorPickerUpdateState state);
     void did_dismiss_color_picker(Optional<Utf16String> value_before_picker);
@@ -169,14 +170,6 @@ public:
     // NB: libweb_rust calls this as the form owner changes, see Rust/src/html/form_owner.rs.
     void form_owner_changed();
 
-    // NB: The fragment parser sets this while it appends the attributes of an element it made, and runs the reset
-    //     algorithm right after it clears it, see Rust/src/html/input_attributes.rs.
-    enum class ParserIsAppendingAttributes : bool {
-        No,
-        Yes,
-    };
-    void set_parser_is_appending_attributes(ParserIsAppendingAttributes state) { set_text_control_flag(DOM::RustFFI::INPUT_PARSER_IS_APPENDING_ATTRIBUTES, state == ParserIsAppendingAttributes::Yes); }
-
     // NB: libweb_rust runs this as step 4 of the type change steps, see Rust/src/html/input_attributes.rs. Answers
     //     whether the element needs its shadow tree made again, which libweb_rust does.
     bool input_type_changed(TypeAttributeState new_state);
@@ -194,9 +187,10 @@ public:
     bool multiple_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_MULTIPLE_APPLIES); }
     bool required_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_REQUIRED_APPLIES); }
     bool checked_applies() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_CHECKED_APPLIES); }
-    bool has_selectable_text() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT); }
+    // NB: Out of line, since WebContent asks it too, and the LibWeb DLL on Windows does not export the type facts.
+    bool has_selectable_text() const;
 
-    bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER); }
+    bool supports_a_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_SUPPORTS_A_PICKER) || supports_data_list_suggestions(); }
     bool is_open() const { return has_text_control_flag(DOM::RustFFI::INPUT_PICKER_IS_OPEN); }
     void set_is_open(bool);
 
@@ -221,8 +215,6 @@ private:
     void show_picker_of_supported_type();
     virtual void computed_properties_changed() override;
     bool installed_style_needs_shadow_tree() const;
-
-    virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
 
     // ^DOM::EventTarget
     virtual void did_lose_focus() override;
@@ -276,9 +268,16 @@ private:
         // The selected files of a file input.
         // https://html.spec.whatwg.org/multipage/input.html#concept-input-type-file-selected
         GC::Ptr<FileAPI::FileList> selected_files;
+
+        u32 next_suggestion_id { 0 };
     };
     TypeSpecificState& ensure_type_specific_state();
     OwnPtr<TypeSpecificState> m_type_specific_state;
+
+    bool supports_data_list_suggestions() const;
+    bool close_data_list_suggestions();
+    bool move_data_list_highlight(bool down);
+    bool accept_highlighted_suggestion();
 
     GC::Ptr<DecodedImageData> image_data() const;
 

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::dominators::CachedDominators;
 use super::dominators::Dominators;
 use super::verify::verify_with;
 use crate::code::Repr;
@@ -20,13 +21,17 @@ fn verify(graph: &Graph) -> Result<(), String> {
     verify_with(graph, &crate::test_work()).map_err(|errors| errors.to_string())
 }
 
+fn run_with_dominators(pass: fn(&mut Graph, &ak::Zone, &mut CachedDominators) -> bool, graph: &mut Graph) {
+    let work = crate::test_zone();
+    pass(graph, work, &mut CachedDominators::new_in(work));
+}
+
 fn node<'z>(graph: &mut Graph<'z>, op: Op<'z>, inputs: Vec<NodeId>, repr: Option<Repr>) -> NodeId {
     graph.add_node(Node {
         op,
         inputs: graph.list(&inputs),
         repr,
         frame_state: None,
-        pc: 0,
     })
 }
 
@@ -350,7 +355,7 @@ fn element_counts_move_out_of_loops_that_only_store_elements() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run_with_dominators, &mut graph);
     assert!(graph.blocks[0].body.contains(&length), "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![store]);
 }
@@ -409,7 +414,7 @@ fn loads_of_slots_that_nothing_writes_move_out_of_loops_that_call() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run_with_dominators, &mut graph);
     assert_eq!(graph.blocks[0].body, vec![unwritten], "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![written, call]);
     verify(&graph).unwrap();
@@ -622,7 +627,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     let ret = node(&mut graph, Op::Return, vec![object], None);
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run_with_dominators, &mut graph);
     for metadata in [length, offset, data] {
         assert!(graph.blocks[0].body.contains(&metadata));
     }
@@ -1036,6 +1041,30 @@ fn truthiness_of_a_wrapper_link_checks_the_osr_input_once() {
 }
 
 #[test]
+fn uses_in_the_body_and_control_share_a_box_of_an_unboxed_phi() {
+    let (mut graph, condition) = diamond();
+    let phi = graph.blocks[3].phis[0];
+    let one = graph.constant(crate::ir::value::int32(1));
+    let two = graph.constant(crate::ir::value::int32(2));
+    graph.nodes[phi.index()].inputs.assign(&[one, two]);
+    let check = graph.add(Op::CheckInt32, &[phi], Some(Repr::Int32));
+    let same = graph.add(Op::SameValue, &[condition, phi], Some(Repr::Bool));
+    graph.blocks[3].body.assign(&[check, same]);
+    let ret = graph.blocks[3].control.unwrap();
+
+    super::representation::run(&mut graph, crate::test_zone());
+
+    assert_eq!(graph.node(phi).repr, Some(Repr::Int32));
+    let boxed = graph.blocks[3].body[0];
+    assert_eq!(graph.blocks[3].body, [boxed, same]);
+    assert_eq!(graph.node(boxed).op, Op::BoxInt32);
+    assert_eq!(graph.node(boxed).inputs, [phi]);
+    assert_eq!(graph.node(same).inputs, [condition, boxed]);
+    assert_eq!(graph.node(ret).inputs, [boxed]);
+    verify(&graph).unwrap();
+}
+
+#[test]
 fn simplification_tests_the_truthiness_of_boxed_int32_values_unboxed() {
     // b0 branches on the truthiness of a boxed int32 to b1 and b2, with b3
     // as the fallback for other values.
@@ -1298,7 +1327,7 @@ fn hoisted_checks_gate_exits_by_the_loop_headers_executable() {
         graph.blocks[2].control = Some(ret);
         graph.exit_sites.push((failed_executable, 77, ExitKind::NotObject));
         verify(&graph).unwrap();
-        super::licm::run(&mut graph, crate::test_zone());
+        run_with_dominators(super::licm::run_with_dominators, &mut graph);
         verify(&graph).unwrap();
         assert_eq!(graph.blocks[0].body.contains(&check), failed_executable == 0);
         let recovery = graph.frame_state(graph.node(check).frame_state.unwrap());
@@ -1530,7 +1559,7 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
         graph.blocks[5].control = Some(ret);
 
         verify(&graph).unwrap();
-        super::bounds_check_elimination::run(&mut graph, crate::test_zone());
+        run_with_dominators(super::bounds_check_elimination::run_with_dominators, &mut graph);
         verify(&graph).unwrap();
 
         let guarded = graph.blocks[1].body.iter().any(|node| {
@@ -1547,7 +1576,7 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
 fn another_dead_code_sweep_depends_on_changes_to_the_graph() {
     let mut work = crate::test_work();
     let mut steps = crate::test_steps();
-    let run_dce = |graph: &mut Graph, work: &mut ak::Zone| work.scope(|work| super::dce::run(graph, work));
+    let run_dce = |graph: &mut Graph, work: &mut ak::Zone| work.scope(|work| super::dce::run(graph, work).folded_branches);
     let run_ea = |graph: &mut Graph, work: &mut ak::Zone, steps: &mut [ak::Zone; 2]| {
         let changed = work.scope(|work| super::escape_analysis::run_checked(graph, work, &mut steps[0]));
         steps[0].reset();
@@ -1566,20 +1595,19 @@ fn another_dead_code_sweep_depends_on_changes_to_the_graph() {
         },
         &[],
         Some(Repr::Tagged),
-        0,
     );
     graph.blocks[0].body.push(allocation);
     assert!(run_ea(&mut graph, &mut work, &mut steps));
     assert!(!graph.blocks[0].body.contains(&allocation));
 
-    let guard = graph.add(Op::AssumeLegacyArgumentsUnread, &[], None, 0);
+    let guard = graph.add(Op::AssumeLegacyArgumentsUnread, &[], None);
     graph.blocks[0].body.push(guard);
     graph.legacy_arguments_guards.push((guard, graph.list(&[condition])));
     assert!(run_ea(&mut graph, &mut work, &mut steps));
     assert!(!graph.blocks[0].body.contains(&guard));
 
     // Returning the condition makes both arms of the diamond redundant.
-    graph.blocks[3].control = Some(graph.add(Op::Return, &[condition], None, 0));
+    graph.blocks[3].control = Some(graph.add(Op::Return, &[condition], None));
     assert!(run_dce(&mut graph, &mut work));
     assert!(!run_ea(&mut graph, &mut work, &mut steps));
     assert!(!run_dce(&mut graph, &mut work));
@@ -1590,16 +1618,16 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
     use crate::code::ResumeMode;
     use crate::ir::{FrameState, value};
     let (mut graph, _) = diamond();
-    let mut constant = |bits| graph.add(Op::Constant(bits), &[], Some(Repr::Tagged), 0);
+    let mut constant = |bits| graph.add(Op::Constant(bits), &[], Some(Repr::Tagged));
     let half = constant(0.5f64.to_bits());
     let one = constant(value::int32(1));
     let yes = constant(value::TRUE);
     let no = constant(value::FALSE);
     let number = graph.blocks[3].phis[0];
     graph.nodes[number.index()].inputs.assign(&[half, one]);
-    let boolean = graph.add(Op::Phi, &[yes, no], Some(Repr::Tagged), 0);
+    let boolean = graph.add(Op::Phi, &[yes, no], Some(Repr::Tagged));
     graph.blocks[3].phis.push(boolean);
-    let check = graph.add(Op::CheckNumber, &[number], Some(Repr::Float64), 0);
+    let check = graph.add(Op::CheckNumber, &[number], Some(Repr::Float64));
     graph.blocks[3].body.push(check);
 
     // One arm passes the still tagged number to a phi that needs an integer.
@@ -1622,13 +1650,12 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
         },
         &[boolean],
         None,
-        0,
     ));
     for index in 4..=5 {
-        graph.blocks[index].control = Some(graph.add(Op::Jump { target: BlockId(7) }, &[], None, 0));
+        graph.blocks[index].control = Some(graph.add(Op::Jump { target: BlockId(7) }, &[], None));
     }
-    graph.blocks[6].control = Some(graph.add(Op::Return, &[no], None, 0));
-    let integer = graph.add(Op::Phi, &[number, one], Some(Repr::Tagged), 0);
+    graph.blocks[6].control = Some(graph.add(Op::Return, &[no], None));
+    let integer = graph.add(Op::Phi, &[number, one], Some(Repr::Tagged));
     graph.blocks[7].phis.push(integer);
     let frame = graph.add_frame_state(FrameState {
         executable: 0,
@@ -1645,10 +1672,10 @@ fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
         ..graph.frame_state(frame).clone()
     }));
     graph.blocks[7].start_frame_state = Some(frame);
-    let checked = graph.add(Op::CheckInt32, &[integer], Some(Repr::Int32), 0);
+    let checked = graph.add(Op::CheckInt32, &[integer], Some(Repr::Int32));
     graph.nodes[checked.index()].frame_state = Some(frame);
     graph.blocks[7].body.push(checked);
-    graph.blocks[7].control = Some(graph.add(Op::Return, &[integer], None, 0));
+    graph.blocks[7].control = Some(graph.add(Op::Return, &[integer], None));
 
     verify(&graph).unwrap();
     super::representation::run(&mut graph, crate::test_zone());

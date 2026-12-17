@@ -33,7 +33,7 @@ use super::compile_queue::Compiled;
 use super::data_memory::DataMemory;
 use super::executable_memory::{CodeBlock, ExecutableMemory};
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryData, PropertyLookupCacheEntryType};
-use crate::bytecode::executable_data::ExecutableData;
+use crate::bytecode::executable_data::{EnvironmentLayout, ExecutableData};
 use crate::gc::class::{GcCell, class_of};
 use crate::gc::defer_gc::DeferGc;
 use crate::interpreter::vm::Vm;
@@ -566,13 +566,11 @@ struct TemplateExecutableFlags {
     function_environment_needed: bool,
     mapped_arguments_alias_parameters: bool,
     supports_legacy_arguments: bool,
-    mutable_bindings: Box<[EnvironmentCoordinate]>,
 }
 
 impl TemplateExecutableFlags {
     fn capture(executable: &Executable, function: Gc<EcmascriptFunctionObject>) -> Self {
         let shared = function.shared_data();
-        let mutable_bindings = collect_mutable_bindings(executable, function);
         Self {
             is_strict: shared.strict(),
             formal_parameter_count: shared.formal_parameter_count(),
@@ -583,74 +581,21 @@ impl TemplateExecutableFlags {
             function_environment_needed: function.function_environment_needed(),
             mapped_arguments_alias_parameters: !shared.mapped_argument_names().is_empty(),
             supports_legacy_arguments: function.supports_legacy_caller_or_arguments(),
-            mutable_bindings,
         }
     }
 
     fn matches(&self, executable: &Executable, function: Gc<EcmascriptFunctionObject>) -> bool {
         let shared = function.shared_data();
-        if self.is_strict != shared.strict()
-            || self.formal_parameter_count != shared.formal_parameter_count()
-            || self.uses_this != shared.uses_this()
-            || self.has_own_new_target != !shared.is_arrow_function()
-            || self.has_instance_elements != function.has_class_data()
-            || self.keeps_own_environments != executable.keeps_own_environments()
-            || self.function_environment_needed != function.function_environment_needed()
-            || self.mapped_arguments_alias_parameters != !shared.mapped_argument_names().is_empty()
-            || self.supports_legacy_arguments != function.supports_legacy_caller_or_arguments()
-        {
-            return false;
-        }
-        for &coord in &self.mutable_bindings {
-            let mut env = function.environment();
-            for _ in 0..coord.hops {
-                env = env.and_then(|e| e.outer_environment());
-            }
-            let Some(env) = env else {
-                return false;
-            };
-            let Some(decl) = env.as_declarative_environment() else {
-                return false;
-            };
-            if (coord.index as usize) >= decl.binding_count.get() as usize
-                || !decl.binding_is_declared_mutable(coord.index as usize)
-            {
-                return false;
-            }
-        }
-        true
+        self.is_strict == shared.strict()
+            && self.formal_parameter_count == shared.formal_parameter_count()
+            && self.uses_this == shared.uses_this()
+            && self.has_own_new_target == !shared.is_arrow_function()
+            && self.has_instance_elements == function.has_class_data()
+            && self.keeps_own_environments == executable.keeps_own_environments()
+            && self.function_environment_needed == function.function_environment_needed()
+            && self.mapped_arguments_alias_parameters == !shared.mapped_argument_names().is_empty()
+            && self.supports_legacy_arguments == function.supports_legacy_caller_or_arguments()
     }
-}
-
-fn collect_mutable_bindings(executable: &Executable, function: Gc<EcmascriptFunctionObject>) -> Box<[EnvironmentCoordinate]> {
-    if function.allocates_function_environment() || executable.code().captured_bindings_known_empty() {
-        return Box::new([]);
-    }
-    let Some(accesses) = executable
-        .jit_state_if_created()
-        .and_then(|s| s.captured_binding_accesses.get().cloned())
-        .or_else(|| executable.code().cached_captured_binding_accesses())
-    else {
-        return Box::new([]);
-    };
-    let mut coords = Vec::new();
-    for &coord in &accesses.stores {
-        if coords.contains(&coord) {
-            continue;
-        }
-        let mut env = function.environment();
-        for _ in 0..coord.hops {
-            env = env.and_then(|e| e.outer_environment());
-        }
-        if let Some(env) = env
-            && let Some(decl) = env.as_declarative_environment()
-            && (coord.index as usize) < decl.binding_count.get() as usize
-            && decl.binding_is_declared_mutable(coord.index as usize)
-        {
-            coords.push(coord);
-        }
-    }
-    coords.into_boxed_slice()
 }
 
 #[derive(Clone)]
@@ -757,8 +702,7 @@ enum RelinkCell {
     PrimitiveString(Utf16FlyString),
     EnvironmentShape {
         cache_idx: Option<u32>,
-        names: Box<[Utf16FlyString]>,
-        flags: Box<[u8]>,
+        layout: Arc<EnvironmentLayout>,
     },
     IntrinsicProperty {
         holder: RealmIntrinsicObjectId,
@@ -917,7 +861,6 @@ enum RelinkDependency {
 pub(crate) struct JitTemplate {
     code: Box<[u8]>,
     data_offset: u32,
-    entry_offset: u32,
     site_index_frame_offset: i32,
     register_dump_frame_offset: i32,
     has_array_iterator_watchpoints: bool,
@@ -1464,11 +1407,11 @@ fn find_captured_binding_coordinate(
     if function.allocates_function_environment() || executable.code().captured_bindings_known_empty() {
         return None;
     }
-    let accesses = executable
+    let loads = executable
         .jit_state_if_created()
-        .and_then(|s| s.captured_binding_accesses.get().cloned())
-        .or_else(|| executable.code().cached_captured_binding_accesses())?;
-    for &(coord, _) in &accesses.loads {
+        .and_then(|s| s.captured_binding_loads.get().cloned())
+        .or_else(|| executable.code().cached_captured_binding_loads())?;
+    for &(coord, _) in &*loads {
         if read_captured_binding_cell(function, coord) == Some(target_cell) {
             return Some(coord);
         }
@@ -2022,7 +1965,6 @@ pub(crate) fn capture_template(
     Some(Arc::new(JitTemplate {
         code: compiled.code[..].to_vec().into_boxed_slice(),
         data_offset: compiled.data_offset,
-        entry_offset: compiled.entry_offset,
         site_index_frame_offset: compiled.site_index_frame_offset,
         register_dump_frame_offset: compiled.register_dump_frame_offset,
         has_array_iterator_watchpoints: compiled.has_array_iterator_watchpoints,
@@ -2121,23 +2063,15 @@ fn classify_primary_cell(
     }
     if let Some(env_shape) = cell.downcast::<EnvironmentShape>() {
         let mut cache_idx = None;
-        for i in 0..source_executable.environment_shape_cache_count() {
-            if source_executable.environment_shape_cache_slot(i).get() == Some(env_shape) {
+        for i in 0..source_executable.environment_shape_count() {
+            if source_executable.environment_shape(i) == Some(env_shape) {
                 cache_idx = Some(i);
                 break;
             }
         }
-        let len = env_shape.size();
-        let mut names = Vec::with_capacity(len);
-        let mut flags = Vec::with_capacity(len);
-        for i in 0..len {
-            names.push(env_shape.binding_name(i).clone());
-            flags.push(env_shape.binding_flags(i));
-        }
         return Some(RelinkCell::EnvironmentShape {
             cache_idx,
-            names: names.into_boxed_slice(),
-            flags: flags.into_boxed_slice(),
+            layout: env_shape.storage.clone(),
         });
     }
     if let Some(shape) = cell.downcast::<Shape>() {
@@ -2903,17 +2837,20 @@ fn resolve_relink_cell(
         RelinkCell::ArrayIteratorNextBuiltin => array_iterator_next_builtin(vm, target_realm).map(Gc::upcast),
         RelinkCell::WellKnownSymbol(id) => Some(id.resolve(vm).upcast()),
         RelinkCell::PrimitiveString(fly) => Some(PrimitiveString::create_from_fly_string(vm, fly).upcast()),
-        RelinkCell::EnvironmentShape { cache_idx, names, flags } => {
+        RelinkCell::EnvironmentShape { cache_idx, layout } => {
             if let Some(i) = *cache_idx
-                && i < target_executable.environment_shape_cache_count()
-                && let Some(existing) = target_executable.environment_shape_cache_slot(i).get()
-                && existing.size() == names.len()
-                && (0..names.len())
-                    .all(|j| existing.binding_name(j) == &names[j] && existing.binding_flags(j) == flags[j])
+                && i < target_executable.environment_shape_count()
+                && let Some(existing) = target_executable.environment_shape(i)
+                && (Arc::ptr_eq(&existing.storage, layout)
+                    || (existing.size() == layout.names.len()
+                        && existing.is_catch_environment() == layout.is_catch_environment
+                        && (0..layout.names.len()).all(|j| {
+                            existing.binding_name(j) == &layout.names[j] && existing.binding_flags(j) == layout.flags[j]
+                        })))
             {
                 return Some(existing.upcast());
             }
-            Some(EnvironmentShape::create(vm, names, flags).upcast())
+            Some(EnvironmentShape::create(vm, layout).upcast())
         }
         RelinkCell::IntrinsicProperty {
             holder,
@@ -3625,7 +3562,6 @@ fn try_relink_and_install_inner(
     let id = vm.jit.next_code_id();
     let mut code = JitCode::new(
         memory,
-        template.entry_offset,
         DataMemory::allocate(vm.jit.data_allocator(), &template.tables),
         template.layout,
         final_cells,

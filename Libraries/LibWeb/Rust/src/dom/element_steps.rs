@@ -30,8 +30,10 @@ use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_class::NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_BOX_KIND;
 use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
+use super::node_class::NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_INSERTION_STEPS;
 use super::node_class::NODE_CLASS_HAS_MOVING_STEPS;
+use super::node_class::NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_POST_CONNECTION_STEPS;
 use super::node_class::NODE_CLASS_HAS_PRESENTATIONAL_HINTS;
 use super::node_class::NODE_CLASS_HAS_REMOVING_STEPS;
@@ -201,6 +203,10 @@ pub(crate) struct ElementSteps {
     /// which tell the style engine of the change, as the steps decide state that the style engine reads then. Those of
     /// other classes run after them.
     pub(crate) attribute_change_steps_precede_cxx: bool,
+    /// Whether the steps only act on a parent or ancestor of the element.
+    pub(crate) attribute_change_steps_need_parent: bool,
+    /// Whether the class's own attribute change steps do nothing for id and class.
+    pub(crate) attribute_change_steps_ignore_id_and_class: bool,
     /// The insertion steps, the removing steps and the moving steps of a class, which its C++ class forwards to, see
     /// RUST_FORWARDED_STEPS. Those of a class that Rust has none for are those of its C++ class.
     pub(crate) insertion_steps: Option<InsertionStep>,
@@ -253,6 +259,8 @@ impl ElementSteps {
         box_kind: None,
         attribute_change_steps: None,
         attribute_change_steps_precede_cxx: false,
+        attribute_change_steps_need_parent: false,
+        attribute_change_steps_ignore_id_and_class: false,
         insertion_steps: None,
         removing_steps: None,
         moving_steps: None,
@@ -289,6 +297,22 @@ impl ElementSteps {
         Self {
             attribute_change_steps: Some(attribute_change_steps),
             attribute_change_steps_precede_cxx: true,
+            ..self
+        }
+    }
+
+    const fn requiring_parent(self) -> Self {
+        assert!(self.attribute_change_steps.is_some());
+        Self {
+            attribute_change_steps_need_parent: true,
+            ..self
+        }
+    }
+
+    const fn ignoring_id_and_class(self) -> Self {
+        assert!(self.attribute_change_steps.is_some());
+        Self {
+            attribute_change_steps_ignore_id_and_class: true,
             ..self
         }
     }
@@ -448,6 +472,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&hyperlink::ANCHOR_PAYLOAD)
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
     ),
     (
@@ -455,6 +480,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&hyperlink::AREA_PAYLOAD)
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_insertion_steps(map::insertion_steps)
             .with_removing_steps(map::removing_steps)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
@@ -467,6 +493,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         NodeClassId::HTMLBaseElement,
         ElementSteps::NONE
             .with_attribute_change_steps(base::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_insertion_steps(base::insertion_steps)
             .with_removing_steps(base::removing_steps)
             .with_moving_steps(base::moving_steps),
@@ -480,6 +507,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_creation_steps(button::creation_steps)
             .with_attribute_change_steps(button::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_activation_behavior(button::activation_behavior)
             .with_form_value(button::optional_value),
     ),
@@ -509,13 +537,15 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&dialog::PAYLOAD)
             .with_insertion_steps(dialog::insertion_steps)
             .with_removing_steps(dialog::removing_steps)
-            .with_attribute_change_steps(dialog::attribute_change_steps),
+            .with_attribute_change_steps(dialog::attribute_change_steps)
+            .ignoring_id_and_class(),
     ),
     (NodeClassId::HTMLDivElement, html::DIV),
     (
         NodeClassId::HTMLFieldSetElement,
         ElementSteps::box_kind(ElementBoxKind::FieldSet)
             .with_attribute_change_steps(field_set::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_insertion_steps(field_set::insertion_steps)
             .with_children_changed_steps(field_set::children_changed_steps),
     ),
@@ -552,6 +582,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
                 radio_button_group::legacy_canceled_activation_behavior,
             )
             .with_attribute_change_steps_before_cxx(input_attributes::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_reset_algorithm(input_state::reset_algorithm)
             .with_clear_algorithm(input_state::clear_algorithm)
             .with_cloning_steps(input_state::cloning_steps)
@@ -559,7 +590,10 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (
         NodeClassId::HTMLLIElement,
-        html::LI.with_attribute_change_steps(attribute_change_steps::li),
+        html::LI
+            .with_attribute_change_steps(attribute_change_steps::li)
+            .requiring_parent()
+            .ignoring_id_and_class(),
     ),
     (
         NodeClassId::HTMLLabelElement,
@@ -619,7 +653,9 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (NodeClassId::HTMLOListElement, html::OLIST),
     (
         NodeClassId::HTMLOptGroupElement,
-        ElementSteps::NONE.with_attribute_change_steps(attribute_change_steps::optgroup),
+        ElementSteps::NONE
+            .with_attribute_change_steps(attribute_change_steps::optgroup)
+            .requiring_parent(),
     ),
     (
         NodeClassId::HTMLOptionElement,
@@ -637,6 +673,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         ElementSteps::NONE
             .with_payload(&output::PAYLOAD)
             .with_attribute_change_steps(output::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_reset_algorithm(output::reset_algorithm)
             .with_clear_algorithm(output::clear_algorithm),
     ),
@@ -664,6 +701,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         html::SELECT
             .with_payload(&select::PAYLOAD)
             .with_attribute_change_steps(select::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_insertion_steps(select_rendering::insertion_steps)
             .with_removing_steps(select_rendering::removing_steps)
             .with_children_changed_steps(select_rendering::children_changed_steps)
@@ -713,6 +751,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         html::TEXT_AREA
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::TextArea))
             .with_attribute_change_steps(text_area::attribute_change_steps)
+            .ignoring_id_and_class()
             .with_insertion_steps(text_area::insertion_steps)
             .with_children_changed_steps(text_area::children_changed_steps)
             .with_reset_algorithm(text_area::reset_algorithm)
@@ -750,6 +789,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     (NodeClassId::SVGElement, ElementSteps::box_kind(ElementBoxKind::NoBox)),
     (NodeClassId::SVGAnimateElement, SVG_ANIMATION_ELEMENT),
     (NodeClassId::SVGAnimateMotionElement, SVG_ANIMATION_ELEMENT),
+    (NodeClassId::SVGAnimateTransformElement, SVG_ANIMATION_ELEMENT),
     (NodeClassId::SVGSetElement, SVG_ANIMATION_ELEMENT),
     (
         NodeClassId::SVGAElement,
@@ -881,6 +921,12 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
         }
         if steps.attribute_change_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
+            if !steps.attribute_change_steps_need_parent {
+                bits[index] |= NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
+            }
+            if !steps.attribute_change_steps_ignore_id_and_class {
+                bits[index] |= NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
+            }
         }
         if steps.reset_algorithm.is_some() {
             bits[index] |= NODE_CLASS_HAS_RESET_ALGORITHM;
@@ -1014,7 +1060,7 @@ pub(super) fn legacy_activation_behaviors(class: NodeClassId) -> Option<(LegacyA
 /// The activation behavior that Rust has for `element`, if it has any: that of its class, where the class says the
 /// element has it.
 #[inline(always)]
-pub(super) fn activation_behavior_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ActivationBehaviorStep> {
+pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ActivationBehaviorStep> {
     let steps = element_steps(element.class_id());
     let activation_behavior = steps.activation_behavior?;
     steps
@@ -1070,6 +1116,9 @@ pub(super) fn run_attribute_change_steps(
         && !steps.attribute_change_steps_precede_cxx
     {
         attribute_change_steps(main_thread, element, name, old_value, value_changed);
+    }
+    if value_changed && name.namespace().is_none() && element.class_id().is_a(NodeClassId::SVGElement) {
+        svg::animation::transform_attribute_changed(main_thread, element, name.local_name().units());
     }
     if name.namespace().is_none() && is_form_associated_element(element) {
         form_controls::attribute_change_steps(main_thread, element, name.local_name().units(), old_value.is_some());

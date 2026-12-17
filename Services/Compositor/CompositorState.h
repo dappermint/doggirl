@@ -93,6 +93,7 @@ public:
     IPC::RawMessage::OutcomeInRust handle_message_from_presentation(PresentationId, IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_control(IPC::RawMessage&);
     IPC::RawMessage::OutcomeInRust handle_message_from_render_clock(WebContentClientId, IPC::RawMessage&);
+    void did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
     // A screenshot for the Browser of a context of the client, which names the context and area once it has handed over
     // their frames. The Browser is answered through on_screenshot_taken.
@@ -151,7 +152,6 @@ private:
     // them calls back into that logic.
     static RustFFI::FfiCompositorCoreHost core_host(CompositorState&);
     static RustFFI::FfiRasterHost raster_host(CompositorState&);
-    static RustFFI::GpuBackend gpu_backend(RefPtr<Gfx::SkiaBackendContext> const&);
     // Makes the painter of a painting, which lives until the painting ends.
     Compositing::RustFFI::FfiRasterPainter begin_painting(Web::CompositorContextId, Gfx::PaintingSurface&, RustFFI::TargetState const&, RustFFI::PaintingResources, bool allows_lcd_text, float gain_map_headroom);
     static void end_painting(void* painter);

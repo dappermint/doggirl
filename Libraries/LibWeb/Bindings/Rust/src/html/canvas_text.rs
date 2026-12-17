@@ -32,10 +32,17 @@ impl ContextState {
         let font = self.current_font(vm);
         let letter_spacing = self.resolved_letter_spacing();
         let word_spacing = self.resolved_word_spacing();
-        let runs = shape_text(&font.cascade, text, FloatPoint { x, y }, letter_spacing, word_spacing);
+        let is_rtl = self.direction_is_rtl();
+        let runs = shape_text(
+            &font.cascade,
+            text,
+            is_rtl,
+            FloatPoint { x, y },
+            letter_spacing,
+            word_spacing,
+        );
         let path = path_of_runs(&runs);
         let text_width: f32 = runs.iter().map(|run| run.width).sum();
-        let is_rtl = self.direction_is_rtl();
         let transform = text_transform(
             &self.drawing_state(),
             is_rtl,
@@ -87,10 +94,12 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         let font = self.current_font(cx.vm());
         let letter_spacing = self.resolved_letter_spacing();
         let word_spacing = self.resolved_word_spacing();
+        let is_rtl = self.direction_is_rtl();
         let runs = with_prepared_text_utf16(&text, |prepared| {
             shape_text(
                 &font.cascade,
                 prepared,
+                is_rtl,
                 FloatPoint { x: 0.0, y: 0.0 },
                 letter_spacing,
                 word_spacing,
@@ -141,7 +150,7 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             &heap_runs
         };
         let state = self.drawing_state();
-        let transform = text_transform(&state, self.direction_is_rtl(), first_font, x, text_width, max_width);
+        let transform = text_transform(&state, is_rtl, first_font, x, text_width, max_width);
         let translation = transform.map_point(FloatPoint { x, y });
         let horizontal_scale = transform.a();
         self.record_draw(&state, |recorder, compositing| {
@@ -195,16 +204,6 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         let font = self.current_font(cx.vm());
         let letter_spacing = self.resolved_letter_spacing();
         let word_spacing = self.resolved_word_spacing();
-        let runs = with_prepared_text_utf16(&text, |prepared| {
-            shape_text(
-                &font.cascade,
-                prepared,
-                FloatPoint { x: 0.0, y: 0.0 },
-                letter_spacing,
-                word_spacing,
-            )
-        });
-
         // FIXME: 4. Let language be the target's language.
         // FIXME: 5. If language is "inherit": ...
         // FIXME: 6. If language is the empty string, then set language to explicitly unknown.
@@ -213,6 +212,17 @@ impl<K: CanvasKind> RenderingContext2D<K> {
 
         // 8. Form a hypothetical infinitely-wide CSS line box containing a single inline box containing the text text,
         //    with the CSS content language set to language, and with its CSS properties set as follows: ...
+        let runs = with_prepared_text_utf16(&text, |prepared| {
+            shape_text(
+                &font.cascade,
+                prepared,
+                is_rtl,
+                FloatPoint { x: 0.0, y: 0.0 },
+                letter_spacing,
+                word_spacing,
+            )
+        });
+
         // FIXME: Actually use a LineBox here instead of, you know, using the default font and measuring its size
         //        (which is not the spec at all).
         let mut width = 0.0_f32;

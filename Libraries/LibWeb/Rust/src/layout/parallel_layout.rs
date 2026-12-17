@@ -51,6 +51,13 @@ const BOXES_COUNTED_PER_JOB: usize = 16;
 const MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD: usize = 64;
 const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
 
+/// Whether the siblings starting at `first` could supply enough jobs for a fork.
+pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {
+    pass.forks_runs()
+        && !matches!(FORK_SETTINGS.mode, ForkMode::Sequential)
+        && (!pass.next_sibling(first).is_invalid() || forces_forks(pass))
+}
+
 pub(crate) fn fork_candidates<T: Copy>(
     pass: &LayoutPass<'_>,
     items: impl IntoIterator<Item = T>,
@@ -235,9 +242,10 @@ pub(crate) fn planned_elements_up_to_parallel_threshold<N: Copy>(
 
 /// Runs the jobs of a layout tree build, on the style layout threads where it may, and answers their results in the
 /// order of the jobs. Each job only reads the arena and the style engine.
-pub(crate) fn run_tree_build_jobs<J: Send, R: Send>(
+pub(super) fn run_tree_build_jobs<J: Send, R: Send>(
     arena: &LayoutNodeArena,
     engine: &crate::css::style::RetainedState,
+    progress: &tree_plan::planner::JobProgress,
     jobs: Vec<J>,
     run: impl Fn(J) -> R + Sync,
 ) -> Vec<R> {
@@ -256,10 +264,16 @@ pub(crate) fn run_tree_build_jobs<J: Send, R: Send>(
             if rayon::current_thread_index().is_some() {
                 return jobs.into_par_iter().map(&run).collect();
             }
-            match engine.started_style_layout_pool() {
-                Some(pool) => pool.install(|| jobs.into_par_iter().map(&run).collect()),
-                None => in_order(jobs),
-            }
+            let Some(pool) = engine.started_style_layout_pool() else {
+                return in_order(jobs);
+            };
+            // ThreadPool::install would wait without waking a worker sleeping on JobProgress.
+            // Hand the pool these jobs the same way a walk hands it a subtree.
+            let mut results = Vec::new();
+            pool.in_place_scope(|scope| {
+                progress.spawn(scope, || jobs.into_par_iter().map(&run).collect_into_vec(&mut results));
+            });
+            results
         }
     }
 }

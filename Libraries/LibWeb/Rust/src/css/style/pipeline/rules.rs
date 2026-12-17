@@ -104,6 +104,7 @@ pub(super) struct PlacementID(u32);
 ///     order to its placement, which every entry of the sheet and layer shares.
 #[derive(Clone, Copy)]
 pub(super) struct EntryPlacement {
+    pub(super) native_appearance_only: bool,
     pub(super) origin: CascadeOrigin,
     pub(super) group: ScopeGroupID,
     pub(super) layer_rank: u64,
@@ -2884,6 +2885,14 @@ impl RuleIndex {
         let layer_scope = self.layer_scope_of(group);
         let sheet = program.rule_sheet(rule);
         let placement = self.entries.place(sheet, group, version.layer, || EntryPlacement {
+            native_appearance_only: placement.origin == CascadeOrigin::UserAgent
+                && program.native_target(rule).is_some_and(|target| {
+                    target
+                        .layer_name()
+                        .iter()
+                        .copied()
+                        .eq("-internal-native-appearance".encode_utf16())
+                }),
             origin: placement.origin,
             group,
             layer_rank: program.layer_rank(layer_scope, version.layer),
@@ -3433,8 +3442,7 @@ fn stays_in_user_agent_index<'a>(previous: &'a RuleIndex, current: &'a RuleIndex
     }
 }
 
-/// The keys an entry's subject can be reached by, and the families of its scope's buckets it is
-/// in besides its own elements'.
+/// The keys an entry's subject can be reached by and the families of its scope's buckets it is in.
 fn placement_in_buckets(
     selector: crate::css::selector::Selector<'_>,
     compiled: EntryFacts,
@@ -3446,6 +3454,7 @@ fn placement_in_buckets(
         keys.push(key);
     }
     let families = Families {
+        own: !compiled.host_only,
         revalidates: compiled.revalidates,
         host: compiled.host,
         slotted: compiled.slotted,
@@ -3485,9 +3494,10 @@ fn insert_entry(
     }
 }
 
-/// The families of a scope's buckets an entry is in besides its own elements'.
+/// The families of a scope's buckets an entry is in.
 #[derive(Clone, Copy)]
 struct Families {
+    own: bool,
     revalidates: bool,
     host: bool,
     slotted: bool,
@@ -3510,8 +3520,8 @@ impl ScopeIndex {
 
     fn families_mut(&mut self, families: Families) -> [(bool, &mut Buckets); 5] {
         [
-            (true, &mut self.own),
-            (families.revalidates, &mut self.own_revalidation),
+            (families.own, &mut self.own),
+            (families.own && families.revalidates, &mut self.own_revalidation),
             (families.host, &mut self.host),
             (families.slotted, &mut self.slotted),
             (families.part, &mut self.part),
@@ -3688,7 +3698,8 @@ mod tests {
         assert_eq!(count(&user_agent.buckets.part), 0);
 
         let first = index.scope_index(first_scope).expect("the first scope has sheets");
-        assert_eq!(count(&first.own), 3);
+        // Only the host of this tree can match :host, so never try it on the tree's own elements.
+        assert_eq!(count(&first.own), 2);
         assert_eq!(count(&first.host), 1);
         assert_eq!(count(&first.slotted), 1);
         assert_eq!(count(&first.part), 0);

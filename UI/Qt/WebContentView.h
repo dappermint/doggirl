@@ -24,11 +24,12 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebView/AccessibilityTreeManager.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/WebCompatReport.h>
-#include <UI/Qt/BackingStoreRelease.h>
 #include <UI/Qt/CompositorLayerPicker.h>
+#include <UI/Qt/PageHost.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
 
@@ -41,14 +42,6 @@
 #include <QUrl>
 #include <QVariant>
 #include <memory>
-
-#ifdef AK_OS_MACOS
-#    define LADYBIRD_QT_USE_IOSURFACE_LAYER 1
-#elif defined(USE_DIRECTX)
-#    define LADYBIRD_QT_USE_WIN32_PAGE_WINDOW 1
-#elif defined(USE_VULKAN_DMABUF_IMAGES)
-#    define LADYBIRD_QT_USE_VULKAN_WINDOW 1
-#endif
 
 #include <QWidget>
 
@@ -69,9 +62,7 @@ class QCursor;
 
 namespace Ladybird {
 
-class WaylandPageSurface;
 class WaylandPointerLock;
-enum class LayerUpdateStage : u8;
 
 }
 
@@ -79,8 +70,12 @@ namespace Ladybird {
 
 using WebContentViewBase = QWidget;
 
+Web::UIEvents::KeyModifier get_modifiers_from_qt_keyboard_modifiers(Qt::KeyboardModifiers);
+Web::UIEvents::KeyModifier get_modifiers_from_qt_key_event(QKeyEvent const&);
+
 class CrashOverlayUrlLabel;
 class CrashReportReviewWidget;
+class DataListPopup;
 class PageOverlay;
 class ScreenshotViewer;
 class SelectDropdown;
@@ -97,6 +92,8 @@ struct WebContentViewInitialState {
     Optional<u64> display_id;
     Optional<float> high_dynamic_range_headroom;
     Optional<u64> owner_view_id;
+    // The page host that the Hub makes the view in, which is the one that the view is added to afterwards.
+    Optional<u64> id_of_page_host_in_hub;
     bool is_tab { true };
 };
 
@@ -111,12 +108,6 @@ public:
     WebContentView(QWidget* window, Optional<u64> hub_view_id = {}, WebContentViewInitialState initial_state = {});
     virtual ~WebContentView() override;
 
-#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    // The GPU that the views present on, when the window system says which one it presents on.
-    static Optional<Gfx::GpuDeviceIdentity> presentation_gpu_device();
-    static Vector<u64> presentation_drm_format_modifiers();
-#endif
-
     // Shows an image over the page, at a position in the view, where the window system can stack it above the page
     // itself. Returns false where it cannot, and Qt has to show the image some other way.
     bool show_image_over_page(QImage const&, QPoint position);
@@ -124,6 +115,7 @@ public:
 
     virtual void paintEvent(QPaintEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
+    virtual void enterEvent(QEnterEvent*) override;
     virtual void leaveEvent(QEvent* event) override;
     virtual void mouseMoveEvent(QMouseEvent*) override;
     virtual void mousePressEvent(QMouseEvent*) override;
@@ -143,7 +135,16 @@ public:
     virtual void focusInEvent(QFocusEvent*) override;
     virtual void focusOutEvent(QFocusEvent*) override;
     void update_page_focus();
+    void update_input_panel();
+    void show_input_panel_for_click();
     virtual bool event(QEvent*) override;
+
+    // The page host that the view belongs to, which shows the view's page while it shows the view.
+    PageHost* page_host() const { return m_page_host; }
+    void set_page_host(Badge<PageHost>, PageHost* page_host) { m_page_host = page_host; }
+    bool is_shown_by_page_host() const;
+    // Gives the view a page host that shows nothing but the view.
+    void show_in_page_host_of_its_own();
 
     void set_viewport_rect(Gfx::IntRect);
     void push_viewport_size();
@@ -153,6 +154,7 @@ public:
     // How much the page is dimmed under a page dialog, from 0 to 1, where the page is presented above anything Qt paints
     // over it.
     void set_page_dim(qreal);
+    qreal page_dim() const { return m_page_dim; }
     // A card that floats over the page, such as the find bar. Qt paints it above the page, so whatever presents the
     // page above Qt's painting steps aside while it shows.
     enum class FloatingSurfaceStay : u8 {
@@ -164,7 +166,6 @@ public:
     // The address field's suggestions float over the page as such a card does, but outlive the view, as they belong to
     // the window.
     void set_suggestions_over_page(bool);
-    void prepare_for_window_move();
     void finish_window_move();
     void close_select_dropdown_after_crash();
     void cancel_mouse_press();
@@ -330,6 +331,9 @@ private:
     QPointF m_last_click_position;
     int m_click_count { 0 };
 
+    bool m_focused_field_wants_input_panel { false };
+
+    QPointer<DataListPopup> m_data_list_popup;
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
     u64 m_select_dropdown_closes_queued { 0 };
@@ -387,9 +391,6 @@ private:
 
 #ifdef AK_OS_MACOS
     void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
-    void show_swipe_indicator(bool swipes_back, qreal progress);
-    void confirm_swipe_indicator();
-    void hide_swipe_indicator(bool swipes_back);
 
     NativeTextEditingBindings m_native_text_editing_bindings;
 
@@ -404,155 +405,32 @@ private:
     quint64 m_last_wheel_event_timestamp { 0 };
 #endif
 
-#if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER) || defined(LADYBIRD_HAS_WAYLAND_GPU_QUERY)
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     virtual bool eventFilter(QObject*, QEvent*) override;
     void watch_ancestors_for_moves();
     void place_native_view_again();
     Vector<QPointer<QWidget>> m_watched_ancestors;
 #endif
 
-#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    friend class PageHost;
+    void did_change_whether_page_host_shows_view();
+    PageHost* m_page_host { nullptr };
+    qreal m_page_dim { 0 };
+    OwnPtr<PageHost> m_page_host_of_its_own;
 
-    bool ensure_iosurface_layer_attached_to_native_view();
-    void present_current_paintable_as_layer_contents();
-    void update_iosurface_layer_frame();
-    void update_iosurface_layer_background_color();
-    void detach_iosurface_layer_from_native_view();
-    void destroy_iosurface_layer();
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     void update_whether_qt_paints_view();
     virtual QPaintEngine* paintEngine() const override;
     virtual void childEvent(QChildEvent*) override;
-
-    void* m_iosurface_layer { nullptr };
-    void* m_page_dim_layer { nullptr };
-    void* m_swipe_indicator_layer { nullptr };
-    enum class SwipeIndicatorState : u8 {
-        Hidden,
-        Shown,
-        Activated,
-    };
-    SwipeIndicatorState m_swipe_indicator_state { SwipeIndicatorState::Hidden };
-
-    // The Compositor commits the page's frames into a remote layer, which this layer shows by the ID of its context.
-    static bool can_host_remote_layers();
-    virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) override;
-    void update_remote_layer_host();
-    void synchronize_resize_with_remote_layer();
-    void await_resized_frame_before_commit(u64 token);
-    void release_resized_frame_with_commit(u64 token);
-    Optional<u64> m_synchronized_resize_token;
-    MonotonicTime m_last_resize_time { MonotonicTime::now_coarse() };
-    bool m_page_lags_behind_resize { false };
-    void* m_remote_layer_host { nullptr };
-    u32 m_remote_layer_context_id { 0 };
-    bool m_asked_for_remote_layer { false };
-#endif
-
-#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    virtual void remote_layer_changed(Compositing::RemoteLayerHostHandle) override;
-    virtual void childEvent(QChildEvent*) override;
-    virtual bool eventFilter(QObject*, QEvent*) override;
-    bool has_visible_child_over_page() const;
-    void update_whether_view_hosts_remote_layer();
-    void update_remote_layer_window_position();
-    void place_remote_layer_window(LayerUpdateStage);
-    bool m_hosts_remote_layer { false };
-    void* m_remote_layer_window { nullptr };
-    WId m_remote_layer_window_parent { 0 };
-    Optional<QPoint> m_remote_layer_window_position;
-
-    // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.
-    struct FrameReadFromGpu {
-        Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
-        RefPtr<Gfx::Bitmap const> bitmap;
-    };
-    mutable FrameReadFromGpu m_frame_read_from_gpu;
 #endif
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    struct VulkanRenderer;
-    struct VulkanWindow;
-    struct VulkanWindowRenderer;
-    friend struct VulkanWindow;
-    friend struct VulkanWindowRenderer;
-
-    void create_vulkan_window();
-    void release_vulkan_window_surface_for_move();
-    void destroy_vulkan_window();
-    void update_vulkan_window_mask();
-    void update_vulkan_alpha_blending_support();
-    bool current_paintable_can_use_vulkan_window() const;
-    void schedule_vulkan_window_update();
-    void update_vulkan_window_geometry();
-    void set_vulkan_window_container_visible(bool);
-    void fall_back_to_bitmap_rendering();
-    void fall_back_from_vulkan_window();
-    void vulkan_window_exposure_changed();
     QRect rect_covered_by_page_window() const;
-    bool vulkan_window_update_would_only_resize() const;
-    void remap_unexposed_vulkan_window();
-
-    virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
 
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    virtual void backing_stores_were_retired() override;
-
-    bool create_page_surface();
-    enum class PageSurfaceContent {
-        Unchanged,
-        MayHaveChanged,
-    };
-    void update_page_surface(PageSurfaceContent);
-    void hide_page_surface();
-    bool page_surface_can_show_frames() const;
-    void give_up_on_page_surface();
-    void fall_back_from_page_surface();
-    void destroy_page_surface();
-    void release_retired_backing_stores_no_longer_painted();
-    void release_all_retired_backing_stores();
-    QRect rect_shown_in_window() const;
-    QPoint position_in_surface_of(QWindow const& parent, QPoint) const;
-
-    // Shows the page's frames on Wayland by handing their dma-bufs to the compositor of the desktop. Without it, the
-    // page's window draws them in a swap chain of its own.
-    OwnPtr<WaylandPageSurface> m_page_surface;
-
-    bool m_page_surface_failed { false };
-    // Where the page surface shows a frame, in device pixels of the view.
-    QRect m_page_surface_rect;
-    // Where the page surface last showed a frame, in the logical coordinates of the browser window's surface.
-    QPoint m_page_surface_position;
-    // The backing stores the view is done with that the compositor of the desktop may still read. The page they belong
-    // to can stop displaying the tab before the compositor is done.
-    struct BackingStoreWaitingForRelease {
-        u64 page_id { 0 };
-        i32 bitmap_id { -1 };
-    };
-    Vector<BackingStoreWaitingForRelease> m_backing_stores_waiting_for_release;
-    struct RetiredBackingStore {
-        u64 page_id;
-        i32 bitmap_id;
-        u64 device;
-        u64 inode;
-        NonnullRefPtr<BackingStoreRelease> release;
-    };
-    Vector<RetiredBackingStore> m_retired_backing_stores;
+    virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
+    virtual void let_go_of_backing_stores() override;
 #    endif
-
-    VulkanWindow* m_vulkan_window { nullptr };
-    QWidget* m_vulkan_window_container { nullptr };
-    Optional<bool> m_vulkan_window_supports_alpha_blending;
-    // Whether frames come in a format or layout that the page's window can never import.
-    bool m_vulkan_window_cannot_import_frames { false };
-    bool m_remapped_unexposed_vulkan_window { false };
-    QTimer m_unexposed_vulkan_window_timer;
-    // Waits for the browser window to be exposed again, before the page's window is mapped again.
-    QObject* m_top_level_expose_watcher { nullptr };
-    // The size of the page's last frame on screen, in device pixels.
-    QSize m_presented_page_window_size;
-    // Counts the changes to what the page's window shows, so that a present that would only resize it can be skipped.
-    u64 m_page_window_content_serial { 0 };
-    u64 m_presented_page_window_content_serial { 0 };
 
     // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.
     struct FrameReadFromGpu {

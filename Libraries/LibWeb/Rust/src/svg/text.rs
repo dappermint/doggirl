@@ -20,8 +20,8 @@ use crate::dom::strings::units_equal_ascii;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute_in_no_namespace, in_quirks_mode};
 use crate::layout::svg_formatting_context::{
-    FfiSvgAttributeFacts, FfiSvgLengthValue, FfiSvgNumberPercentage, FfiSvgTextPosition, SVG_LENGTH_KIND_LENGTH,
-    SVG_LENGTH_KIND_NUMBER, SVG_LENGTH_KIND_PERCENTAGE,
+    FfiSvgLengthValue, FfiSvgNumberPercentage, FfiSvgTextPosition, SVG_LENGTH_KIND_LENGTH, SVG_LENGTH_KIND_NUMBER,
+    SVG_LENGTH_KIND_PERCENTAGE, SvgAttributeFacts,
 };
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
@@ -52,7 +52,7 @@ fn length_value(style_value: Option<StyleValueArc>) -> Option<FfiSvgLengthValue>
 }
 
 /// `value` parsed using the CSS syntax [ <number> | <length> | <percentage> ], if it parses to a scalar value.
-fn parse_length(value: &[u16]) -> Option<FfiSvgLengthValue> {
+pub(super) fn parse_length(value: &[u16]) -> Option<FfiSvgLengthValue> {
     // https://svgwg.org/svg2-draft/types.html#presentation-attribute-css-value
     // When a presentation attribute defined using the CSS Value Definition Syntax is parsed, this is done as follows:
     // Replace all instances of <length-percentage> in grammar with [<length-percentage> | <number>].
@@ -157,7 +157,7 @@ pub(crate) fn text_positions(element: Element<'_>) -> Box<[FfiSvgTextPosition]> 
         .collect()
 }
 
-/// The ‘textLength’ of a text positioning element `element`, where it gives a valid one.
+/// The ‘textLength’ of a text content element `element`, where it gives a valid one.
 /// https://svgwg.org/svg2-draft/text.html#TextElementTextLengthAttribute
 fn text_length(element: Element<'_>) -> Option<FfiSvgLengthValue> {
     let value = code_units(attribute_in_no_namespace(element, "textLength")?.units());
@@ -186,13 +186,13 @@ fn reference_fragment_atom(main_thread: &mut MainThread<'_>, host: &DocumentHost
     unsafe { host_atoms::intern(host, id.raw_identity()) }.0
 }
 
-/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text positioning element, the ‘startOffset’ of a `<textPath>`, and
-/// the element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
+/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’ of a `<textPath>`, and the
+/// element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
 pub(crate) fn write_text_facts(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     element: NodeRef,
-    facts: &mut FfiSvgAttributeFacts,
+    facts: &mut SvgAttributeFacts,
 ) {
     let class_id = element.class_id();
     if class_id == NodeClassId::SVGTextPathElement || class_id == NodeClassId::SVGPatternElement {
@@ -201,13 +201,14 @@ pub(crate) fn write_text_facts(
     let Some(view) = element.read(main_thread).as_element() else {
         return;
     };
-    if is_text_positioning_element(class_id) {
+    if is_text_positioning_element(class_id) || class_id == NodeClassId::SVGTextPathElement {
         facts.text_length = text_length(view).unwrap_or_default();
         // https://svgwg.org/svg2-draft/text.html#TextElementLengthAdjustAttribute
         // lengthAdjust = "spacing | spacingAndGlyphs"
         facts.text_length_adjusts_glyphs = attribute_in_no_namespace(view, "lengthAdjust")
             .is_some_and(|value| units_equal_ascii(value.units(), "spacingAndGlyphs"));
-    } else if class_id == NodeClassId::SVGTextPathElement {
+    }
+    if class_id == NodeClassId::SVGTextPathElement {
         // https://svgwg.org/svg2-draft/text.html#TextPathElementStartOffsetAttribute
         facts.text_path_start_offset = attribute_in_no_namespace(view, "startOffset")
             .and_then(|value| parse_svg_number_percentage(value.units()))

@@ -75,6 +75,8 @@ pub(super) const LOCAL_NAME_IS_NAME: u16 = 1 << 6;
 /// The name is that of the id attribute, or of the class attribute, without a namespace.
 pub(super) const LOCAL_NAME_IS_ID: u16 = 1 << 7;
 pub(super) const LOCAL_NAME_IS_CLASS: u16 = 1 << 8;
+/// The name is that of the dir attribute, without a namespace.
+pub(super) const LOCAL_NAME_IS_DIR: u16 = 1 << 9;
 /// The attribute change steps of every element act on each change to an attribute with the name, which has no
 /// namespace.
 pub(super) const LOCAL_NAME_HAS_BASE_STEPS: u16 = 1 << 10;
@@ -86,11 +88,13 @@ pub(super) const LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE: u16 = 1 << 11;
 pub(super) const LOCAL_NAME_HAS_HTML_ELEMENT_STEPS: u16 = 1 << 12;
 /// The insertion steps of an HTML element read an attribute with the local name as the element connects: the style
 /// attribute, whose declarations await their Content Security Policy check, the name attribute, which the document
-/// registers, the dir attribute, which can give the element auto directionality, and the nonce and autofocus
-/// attributes.
+/// registers, the dir attribute, which can give the element auto directionality, the form attribute of a listed
+/// control, and the nonce and autofocus attributes.
 pub(super) const LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT: u16 = 1 << 13;
 /// The local name is "bdi", in any namespace, which gives an HTML element with it auto directionality.
 pub(super) const LOCAL_NAME_IS_BDI: u16 = 1 << 14;
+/// The local name is "lang", in any namespace.
+pub(super) const LOCAL_NAME_IS_LANG: u16 = 1 << 15;
 
 /// The LOCAL_NAME_* facts of a name whose local name is `local_name`, in a namespace where `has_namespace` says so.
 fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) -> u16 {
@@ -99,20 +103,22 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         return 0;
     };
     let facts_in_any_namespace = match ascii {
-        b"style" | b"name" | b"dir" | b"nonce" | b"autofocus" => LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT,
+        b"style" | b"name" | b"dir" | b"nonce" | b"autofocus" | b"form" => LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT,
         b"bdi" => LOCAL_NAME_IS_BDI,
+        b"lang" => LOCAL_NAME_IS_LANG,
         _ => 0,
     };
     if has_namespace {
         return facts_in_any_namespace;
     }
-    let collection_and_slot_facts = match ascii {
+    let attribute_facts = match ascii {
         b"class" => (1 << 0) | LOCAL_NAME_IS_CLASS,
         b"name" => (1 << 1) | (1 << 2) | LOCAL_NAME_IS_NAME,
         b"id" => (1 << 2) | LOCAL_NAME_IS_ID,
         b"href" => 1 << 3,
         b"type" => 1 << 4,
         b"slot" => LOCAL_NAME_IS_SLOT,
+        b"dir" => LOCAL_NAME_IS_DIR,
         _ => 0,
     };
     let step_facts = match ascii {
@@ -136,11 +142,11 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
         b"nonce" => LOCAL_NAME_HAS_BASE_STEPS,
         // The names HTML::HTMLElement::attribute_changed() acts on, and its event handler content attributes.
-        b"inert" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
+        b"inert" | b"inputmode" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ if ascii.starts_with(b"on") => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ => 0,
     };
-    facts_in_any_namespace | collection_and_slot_facts | step_facts
+    facts_in_any_namespace | attribute_facts | step_facts
 }
 
 impl QualifiedNameImpl {

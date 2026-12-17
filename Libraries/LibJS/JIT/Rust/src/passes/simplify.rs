@@ -153,7 +153,7 @@ fn int32_term<'w>(graph: &Graph, value: NodeId, depth: u32, work: &'w Zone) -> O
 
 /// Adds the wrapping int32 arithmetic of `term` to `block` before
 /// `position`, returning its value and the position after it.
-fn build_int32_term(graph: &mut Graph, term: &Int32Term, block: BlockId, position: usize, pc: u32) -> (NodeId, usize) {
+fn build_int32_term(graph: &mut Graph, term: &Int32Term, block: BlockId, position: usize) -> (NodeId, usize) {
     match term {
         Int32Term::Value(value) => (*value, position),
         Int32Term::Constant(integer) => (
@@ -161,9 +161,9 @@ fn build_int32_term(graph: &mut Graph, term: &Int32Term, block: BlockId, positio
             position,
         ),
         Int32Term::Binary(op, lhs, rhs) => {
-            let (lhs, position) = build_int32_term(graph, lhs, block, position, pc);
-            let (rhs, position) = build_int32_term(graph, rhs, block, position, pc);
-            let node = graph.add(Op::Int32WrappingBinary { op: *op }, &[lhs, rhs], Some(Repr::Int32), pc);
+            let (lhs, position) = build_int32_term(graph, lhs, block, position);
+            let (rhs, position) = build_int32_term(graph, rhs, block, position);
+            let node = graph.add(Op::Int32WrappingBinary { op: *op }, &[lhs, rhs], Some(Repr::Int32));
             graph.blocks[block.index()].body.insert(position, node);
             (node, position + 1)
         }
@@ -289,8 +289,6 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
         | BranchCondition::PropertyIteratorCacheValid
-        | BranchCondition::BindingMutable { .. }
-        | BranchCondition::NextBindingOfShape { .. }
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
         | BranchCondition::MagicalLength
@@ -560,26 +558,24 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
             };
             let folded = folded.or_else(|| {
                 let (comparison, doubles) = double_compare?;
-                let pc = graph.node(node).pc;
                 let mut operands = [inputs[0], inputs[1]];
                 for (operand, double) in operands.iter_mut().zip(doubles) {
                     let input = *operand;
                     *operand = double.unwrap_or_else(|| {
-                        let conversion = graph.add(Op::Int32ToFloat64, &[input], Some(Repr::Float64), pc);
+                        let conversion = graph.add(Op::Int32ToFloat64, &[input], Some(Repr::Float64));
                         graph.blocks[block.index()].body.insert(index - 1, conversion);
                         index += 1;
                         conversion
                     });
                 }
-                let compare = graph.add(Op::Float64Compare { comparison }, &operands, Some(Repr::Bool), pc);
+                let compare = graph.add(Op::Float64Compare { comparison }, &operands, Some(Repr::Bool));
                 graph.blocks[block.index()].body.insert(index - 1, compare);
                 index += 1;
                 Some(compare)
             });
             let folded = folded.or_else(|| {
                 let term = wrapping?;
-                let pc = graph.node(node).pc;
-                let (result, position) = build_int32_term(graph, &term, block, index - 1, pc);
+                let (result, position) = build_int32_term(graph, &term, block, index - 1);
                 index = position + 1;
                 Some(result)
             });
@@ -588,8 +584,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
                 if let Some(double) = dissolved_double(graph, integer) {
                     return Some(double);
                 }
-                let pc = graph.node(node).pc;
-                let conversion = graph.add(Op::Int32ToFloat64, &[integer], Some(Repr::Float64), pc);
+                let conversion = graph.add(Op::Int32ToFloat64, &[integer], Some(Repr::Float64));
                 graph.blocks[block.index()].body.insert(index - 1, conversion);
                 index += 1;
                 Some(conversion)
@@ -746,7 +741,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
     }
     let mut changed = changed_control_flow || mutated_in_place || !replacements.is_empty() || !removed.is_empty();
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     // NB: Folds can give a check users that need the int32, like the
     //     unboxing of a boxing of it, and the loop never visits the nodes
     //     that folds add before the node they replace. A check that any node
@@ -778,7 +773,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) -> bool {
     }
     changed |= !replacements.is_empty() || !removed.is_empty();
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     if changed_control_flow {
         edit::clean_up_control_flow(graph, work);
     }

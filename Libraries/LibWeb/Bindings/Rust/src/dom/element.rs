@@ -31,7 +31,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, validate_and_extract_exception, wrap_wrappable,
+    DomNode, check_validity, dom_exception, hook_exception, validate_and_extract_exception,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi, cell_into_abi};
@@ -47,6 +47,7 @@ use crate::css::css::{
 };
 use crate::css::style_property_map_read_only::StylePropertyMapReadOnly;
 use crate::dom::dom_token_list::DOMTokenList;
+use crate::dom::named_node_map::NamedNodeMap;
 use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
@@ -77,12 +78,19 @@ use libweb_rust::dom::bindings::{
     TreeLink,
 };
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_class::{NodeClassId, node_classes};
 use libweb_rust::dom::qualified_name;
 
 /// https://dom.spec.whatwg.org/#concept-element
 #[derive(Clone, Trace)]
 pub(crate) struct CppElement(CppCell);
+
+impl From<DomNode<node_classes::Element>> for CppElement {
+    fn from(node: DomNode<node_classes::Element>) -> Self {
+        // SAFETY: The node is an Element.
+        unsafe { Self::from_raw(node.as_ptr()) }
+    }
+}
 
 impl CppElement {
     pub(crate) fn from_lent(element: &LentCppCell<cpp_class::Element>) -> Self {
@@ -520,11 +528,10 @@ fn create_attribute_map(this: &DomNode) -> NonNull<c_void> {
 
 /// https://dom.spec.whatwg.org/#dom-element-attributes
 #[inline(always)]
-pub(crate) fn attributes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn attributes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<NamedNodeMap>> {
     let map = attribute_map(this, cx);
-    // SAFETY: The element keeps its NamedNodeMap alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of
-    //         a NamedNodeMap.
-    Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, map)) })
+    // SAFETY: The element keeps its NamedNodeMap alive, the cell of an interface implemented in Rust.
+    Ok(unsafe { cell_from_abi(map.as_ptr()) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-getattributenode

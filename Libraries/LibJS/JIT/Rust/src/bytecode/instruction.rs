@@ -50,6 +50,13 @@ impl Operand {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Slot(Operand),
+    /// An int32 immediate of a specialized instruction.
+    Int32(i32),
+}
+
 /// Whether an instruction reads an operand, writes it, or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandRole {
@@ -121,21 +128,20 @@ pub struct DecodeError {
     pub kind: DecodeErrorKind,
 }
 
-/// How a slow path that takes an instruction's `Op` record receives its
-/// operands, following Flap's `SlowPathLayout`. The record (`Op::Values`) has
-/// one value per scalar operand field, in field order, followed by the values
-/// of the operand array.
+/// How a slow path receives the operands of an instruction, following Flap's
+/// `SlowPathLayout`. The record (`op::NameValues`) has one value per scalar
+/// operand field, in field order, followed by the values of the operand array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlowPathAbi {
-    /// `AsmSlowPathResult f(VM*, u32 pc, Op const*, Value input...)`: the
+    /// `AsmSlowPathResult f(VM*, u32 pc, op::Name const*, Value input...)`: the
     /// inputs are passed by value and the single output, if any, comes back as
     /// the second return word.
     Scalar,
-    /// `i64 f(VM*, u32 pc, Op const*, Op::Values& outputs, Value input...)`:
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& outputs, Value input...)`:
     /// inputs (and input/outputs) by value, outputs written to the record.
     ScalarInputs,
-    /// `i64 f(VM*, u32 pc, Op const*, Op::Values& values)`: everything in the
-    /// record, including the operand array.
+    /// `i64 f(VM*, u32 pc, op::Name const*, op::NameValues& values)`:
+    /// everything in the record, including the operand array.
     Record,
 }
 
@@ -145,8 +151,6 @@ pub struct SlowPathField {
     /// Byte offset of the operand within the instruction.
     pub instruction_offset: u32,
     pub role: OperandRole,
-    /// Whether the operand is an `Optional<Operand>`; absent ones read as the empty value.
-    pub optional: bool,
 }
 
 /// The operand array of an instruction, as seen by its slow path.
@@ -156,7 +160,6 @@ pub struct SlowPathArray {
     pub instruction_offset: u32,
     /// Byte offset of the one-byte element count within the instruction.
     pub count_offset: u32,
-    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +222,9 @@ impl Instruction<'_> {
             | Instruction::PutById { cache, .. }
             | Instruction::GetLength { cache, .. }
             | Instruction::GetByValue { cache, .. }
-            | Instruction::PutByValue { cache, .. } => Some(cache),
+            | Instruction::PutByValue { cache, .. }
+            | Instruction::GetPrivateById { cache, .. }
+            | Instruction::PutPrivateById { cache, .. } => Some(cache),
             _ => None,
         }
     }
@@ -398,14 +403,14 @@ mod tests {
             operands_with_roles(&decoded.instruction),
             [(7, OperandRole::Out), (12, OperandRole::In)]
         );
-        assert!(!decoded.instruction.is_terminator());
+        assert!(!decoded.instruction.opcode().is_terminator());
         assert!(OpCode::Mov.can_fall_through());
     }
 
     #[test]
-    fn decodes_hand_assembled_jump_if() {
+    fn decodes_hand_assembled_jump_nullish() {
         let mut bytes = vec![0; 16];
-        let mut jump = vec![OpCode::JumpIf as u8];
+        let mut jump = vec![OpCode::JumpNullish as u8];
         jump.push(5); // condition
         jump.extend(32u32.to_ne_bytes()); // true_target
         jump.extend(48u32.to_ne_bytes()); // false_target
@@ -417,7 +422,7 @@ mod tests {
         assert_eq!(decoded.next_pc(), 26);
         assert_eq!(
             decoded.instruction,
-            Instruction::JumpIf {
+            Instruction::JumpNullish {
                 condition: operand(5),
                 true_target: Label(32),
                 false_target: Label(48)
@@ -425,9 +430,9 @@ mod tests {
         );
         assert_eq!(jump_targets(&decoded.instruction), [32, 48]);
         assert_eq!(operands_with_roles(&decoded.instruction), [(5, OperandRole::In)]);
-        assert!(decoded.instruction.is_terminator());
-        assert!(OpCode::JumpIf.is_terminator());
-        assert!(!OpCode::JumpIf.can_fall_through());
+        assert!(decoded.instruction.opcode().is_terminator());
+        assert!(OpCode::JumpNullish.is_terminator());
+        assert!(!OpCode::JumpNullish.can_fall_through());
         assert!(OpCode::JumpTrue.is_terminator());
         assert!(OpCode::JumpTrue.can_fall_through());
         assert!(!OpCode::Return.can_fall_through());
@@ -461,7 +466,7 @@ mod tests {
                 (21, OperandRole::In),
             ]
         );
-        assert!(!decoded.instruction.is_terminator());
+        assert!(!decoded.instruction.opcode().is_terminator());
     }
 
     #[test]
@@ -488,15 +493,9 @@ mod tests {
             Instruction::GetBinding {
                 value_feedback: 0,
                 dst: operand(5),
-                identifier: IdentifierTableIndex(3),
                 cache: EnvironmentCoordinate { hops: 1, index: 2 },
             },
-            Instruction::CreateArguments {
-                dst: None,
-                kind: 1,
-                is_immutable: true,
-                creates_parameter_bindings: false,
-            },
+            Instruction::CreateArguments { dst: None, kind: 1 },
             Instruction::AddRhsInt32 {
                 arith_feedback: 0,
                 dst: operand(5),
@@ -513,13 +512,10 @@ mod tests {
                 src: operand(6),
             },
             Instruction::Yield {
-                continuation_label: Some(Label(0)),
+                continuation_label: Label(0),
                 value: operand(5),
             },
-            Instruction::Yield {
-                continuation_label: None,
-                value: operand(5),
-            },
+            Instruction::Return { value: operand(5) },
         ];
         let mut bytes = Vec::new();
         for instruction in &instructions {
@@ -555,7 +551,7 @@ mod tests {
         );
         assert_eq!(jump_targets(&decoded[8].instruction), [0]);
         assert!(jump_targets(&decoded[9].instruction).is_empty());
-        assert!(decoded[9].instruction.is_terminator());
+        assert!(decoded[9].instruction.opcode().is_terminator());
     }
 
     #[test]

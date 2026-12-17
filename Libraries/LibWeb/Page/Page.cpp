@@ -20,6 +20,7 @@
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWeb/Bindings/CSS.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -316,6 +317,14 @@ void Page::navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigab
     // NB: The tab's focused navigable outlives the documents it shows, and is cleared when it is itself destroyed.
     if (GC::Ref { navigable } == m_mouse_event_tracking_navigable.ptr())
         m_mouse_event_tracking_navigable = nullptr;
+
+    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
+        auto target = m_pending_non_blocking_dialog_target.ptr();
+        if (!target || target->document().has_been_destroyed()) {
+            select_dropdown_closed(m_select_dropdown_request_id, {});
+            m_client->page_did_close_select_dropdown();
+        }
+    }
 }
 
 void Page::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Optional<UniqueNodeID> node_id, ScreenshotOrigin origin)
@@ -843,7 +852,7 @@ void Page::keyboard_scroll_editability_changed(DOM::Document& document)
 {
     if (m_keyboard_scroll_state_is_current && has_local_traversable()
         && local_traversable()->active_document().ptr() == &document
-        && m_keyboard_scroll_focus_is_editable != (document.active_input_events_target() != nullptr))
+        && m_keyboard_scroll_focus_is_editable != (DOM::RustFFI::rust_html_active_input_events_target(&document, nullptr) != nullptr))
         invalidate_compositor_keyboard_scroll_state();
 }
 
@@ -855,7 +864,7 @@ Compositing::KeyboardScrollState Page::take_keyboard_scroll_state_for_compositor
     m_keyboard_scroll_event_path = move(snapshot.event_path);
     m_keyboard_scroll_dom_target = snapshot.scroll_target;
     auto document = local_traversable()->active_document();
-    m_keyboard_scroll_focus_is_editable = document && document->active_input_events_target();
+    m_keyboard_scroll_focus_is_editable = document && DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     auto state = snapshot.state;
     state.generation = m_keyboard_scroll_state_generation;
     m_keyboard_scroll_state_is_scrollable = state.target.has_value();
@@ -1628,8 +1637,14 @@ void Page::file_picker_closed(Span<HTML::SelectedFile> selected_files)
     }
 }
 
-bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target, HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items)
+bool Page::did_request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items)
 {
+    auto navigable = target.document().navigable();
+    if (!navigable)
+        return false;
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&target, &rect);
+
     // A picker left pending by a select that's gone, or by one in a document that's no longer fully active, blocks
     // nothing: That select can't take the choice.
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select) {
@@ -1642,7 +1657,7 @@ bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target,
     }
 
     // The select whose picker shows sends its options again when they change.
-    bool updates_the_picker = m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr() == target.ptr();
+    bool updates_the_picker = m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && m_pending_non_blocking_dialog_target.ptr().ptr() == &target;
     if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::None && !updates_the_picker)
         return false;
     // A choice comes back with the ID of the request that showed its picker, so one made in a picker that has since
@@ -1650,13 +1665,22 @@ bool Page::did_request_select_dropdown(GC::Weak<HTML::HTMLSelectElement> target,
     if (!updates_the_picker)
         ++m_select_dropdown_request_id;
     m_pending_non_blocking_dialog = PendingNonBlockingDialog::Select;
-    m_pending_non_blocking_dialog_target = move(target);
+    m_pending_non_blocking_dialog_target = GC::Weak<HTML::HTMLElement> { target };
     m_select_dropdown_items = items;
-    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, local_root_id, content_position, minimum_width, item_font_size, move(items));
+    auto style = target.computed_style();
+    auto item_font_size = style ? style->font_size() : CSS::InitialValues::font_size();
+    auto select_rect = navigable->to_page_rect(rect);
+    if (is<HTML::HTMLInputElement>(target)) {
+        m_last_select_dropdown_rect = Gfx::enclosing_int_rect(select_rect.to_type<float>() * client().device_pixels_per_css_pixel()).to_type<DevicePixels>();
+    } else {
+        m_last_select_dropdown_rect = css_to_device_rect(select_rect);
+        m_last_select_dropdown_rect.set_bottom(css_to_device_point(select_rect.bottom_left()).y());
+    }
+    m_client->page_did_request_select_dropdown(m_select_dropdown_request_id, navigable->local_root()->id(), m_last_select_dropdown_rect, item_font_size, move(items));
     return true;
 }
 
-void Page::close_select_dropdown_of(HTML::HTMLSelectElement const& select)
+void Page::close_select_dropdown_of(HTML::HTMLElement const& select)
 {
     if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select || m_pending_non_blocking_dialog_target.ptr().ptr() != &select)
         return;
@@ -1668,16 +1692,28 @@ void Page::close_select_dropdown_of(HTML::HTMLSelectElement const& select)
 
 void Page::select_dropdown_closed(u64 request_id, Optional<u32> const& selected_item_id)
 {
-    if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::Select && request_id == m_select_dropdown_request_id) {
-        m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
-        m_select_dropdown_items.clear();
+    if (m_pending_non_blocking_dialog != PendingNonBlockingDialog::Select || request_id != m_select_dropdown_request_id)
+        return;
 
-        if (m_pending_non_blocking_dialog_target) {
-            auto& select_element = as<HTML::HTMLSelectElement>(*m_pending_non_blocking_dialog_target);
-            DOM::RustFFI::rust_html_select_did_select_item(&select_element, selected_item_id.has_value(), selected_item_id.value_or(0));
-            m_pending_non_blocking_dialog_target = nullptr;
+    m_pending_non_blocking_dialog = PendingNonBlockingDialog::None;
+    auto target = m_pending_non_blocking_dialog_target.ptr();
+    m_pending_non_blocking_dialog_target = nullptr;
+    auto items = move(m_select_dropdown_items);
+    if (!target)
+        return;
+
+    if (auto* input = as_if<HTML::HTMLInputElement>(*target)) {
+        input->set_is_open(false);
+        for (auto const& item : items) {
+            auto const& suggestion = item.get<HTML::DataListSuggestion>();
+            if (suggestion.id == selected_item_id) {
+                input->did_choose_data_list_suggestion(suggestion.value);
+                break;
+            }
         }
+        return;
     }
+    DOM::RustFFI::rust_html_select_did_select_item(&as<HTML::HTMLSelectElement>(*target), selected_item_id.has_value(), selected_item_id.value_or(0));
 }
 
 void Page::request_clipboard_entries_for_paste(ClipboardRequest request)
@@ -1696,7 +1732,7 @@ void Page::request_clipboard_entries(ClipboardRequest request, HTML::CrossProces
     client().page_did_request_clipboard_entries(request_id, reading_document_id);
 }
 
-void Page::retrieved_clipboard_entries(u64 request_id, Vector<Clipboard::SystemClipboardItem> items)
+void Page::retrieved_clipboard_entries(u64 request_id, Optional<Vector<Clipboard::SystemClipboardItem>> items)
 {
     if (auto request = m_pending_clipboard_requests.take(request_id); request.has_value())
         (*request)->function()(move(items));
@@ -1840,11 +1876,11 @@ void Page::replace_context_menu_misspelling(Utf16String const& replacement)
         return;
     auto& document = text->document();
     auto* navigable = as_if<HTML::LocalNavigable>(document.navigable().ptr());
-    auto* target = document.active_input_events_target(text.ptr());
+    GC::Ptr<DOM::Node> target = DOM::RustFFI::rust_html_active_input_events_target(&document, text.ptr());
     if (!navigable || !target)
         return;
-    target->set_selection_anchor(*text, misspelling.start);
-    target->set_selection_focus(*text, misspelling.end);
+    DOM::RustFFI::rust_html_input_events_target_edit(target.ptr(), DOM::RustFFI::InputEventsTargetCommand::SetSelectionAnchor, text.ptr(), static_cast<u32>(misspelling.start), nullptr, nullptr, 0);
+    DOM::RustFFI::rust_html_input_events_target_edit(target.ptr(), DOM::RustFFI::InputEventsTargetCommand::SetSelectionFocus, text.ptr(), static_cast<u32>(misspelling.end), nullptr, nullptr, 0);
     (void)navigable->event_handler().insert_replacement_text(replacement);
 }
 
@@ -2558,8 +2594,7 @@ void Page::invalidate_style_for_preference_change()
 
     auto invalidate_document = [](DOM::Document& document) {
         document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
-        document.set_needs_media_query_evaluation();
-        document.update_svg_favicon_for_color_scheme();
+        document.update_favicon(HTML::FaviconChangeCause::MediaQuery);
     };
 
     // Each page invalidates the documents it hosts.

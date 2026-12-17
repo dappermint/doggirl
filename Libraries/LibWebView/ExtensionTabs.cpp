@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
@@ -25,6 +26,7 @@
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/Omnibox.h>
 #include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Settings.h>
@@ -335,6 +337,7 @@ static void send_window_to_pages(ViewImplementation& view)
 
 static void settle_awaited_tabs(Optional<u64> closing_view_id = {});
 static void schedule_tick();
+static void place_opened_tab(WeakPtr<ViewImplementation> const&);
 
 enum class DeliverEvents : u8 {
     Now,
@@ -505,6 +508,9 @@ static HashMap<u64, u64>& test_window_owners()
 struct TestUi {
     Vector<String> requests;
     Function<void(String)> waiting;
+    // NB: The tabs that the page opens wait for their place in a window until it releases them, as tabs wait for the UI.
+    bool holds_tab_placement { false };
+    Vector<WeakPtr<ViewImplementation>> held_tabs;
 };
 
 static HashMap<u64, TestUi>& test_uis()
@@ -622,7 +628,13 @@ void window_request_done(u64 request_id, Optional<String> error, Optional<u64> w
 // The page of a test that played the UI is gone, and with it its windows and the answers to its requests.
 static void test_ui_did_close(u64 test_view_id)
 {
-    test_uis().remove(test_view_id);
+    if (auto ui = test_uis().take(test_view_id); ui.has_value() && !ui->held_tabs.is_empty()) {
+        // NB: The view of the page may be on its way out, so the tabs are placed once the event loop runs.
+        Core::deferred_invoke([held_tabs = move(ui->held_tabs)] {
+            for (auto const& tab : held_tabs)
+                place_opened_tab(tab);
+        });
+    }
     Vector<u64> keys;
     for (auto const& [key, view_id] : test_window_owners()) {
         if (view_id == test_view_id)
@@ -764,6 +776,35 @@ void play_ui_for_testing(ViewImplementation& view, StringView action, StringView
         report_window_for_testing(view, json, move(answer));
         return;
     }
+    if (action == "tab-placement-hold"sv) {
+        test_uis().ensure(view.view_id()).holds_tab_placement = true;
+        answer({});
+        return;
+    }
+    if (action == "tab-placement-release"sv) {
+        auto& ui = test_uis().ensure(view.view_id());
+        if (!json.is_empty()) {
+            auto tab_id = json.to_number<u64>();
+            if (!tab_id.has_value()) {
+                answer("The tab ID is not a number"_string);
+                return;
+            }
+            // NB: The tab is placed once it leaves the list, as placing it can run the calls that wait for it.
+            auto index = ui.held_tabs.find_first_index_if([&](auto const& tab) { return tab && tab->view_id() == *tab_id; });
+            if (!index.has_value()) {
+                answer("The tab is not held"_string);
+                return;
+            }
+            place_opened_tab(ui.held_tabs.take(*index));
+            answer({});
+            return;
+        }
+        ui.holds_tab_placement = false;
+        for (auto const& tab : exchange(ui.held_tabs, {}))
+            place_opened_tab(tab);
+        answer({});
+        return;
+    }
     if (action == "window-request"sv) {
         auto& ui = test_uis().ensure(view.view_id());
         if (ui.waiting)
@@ -818,12 +859,29 @@ void view_did_open(ViewImplementation& view)
 {
     // NB: The view is not done being made yet, so it tells whether it is a tab once the event loop runs.
     Core::deferred_invoke([weak_view = view.make_weak_ptr()] {
-        if (!weak_view || !is_tab(*weak_view))
+        if (!weak_view)
             return;
-        Vector<FFI::FfiPlacementEvent> events;
-        FFI::web_extensions_window_model_tab_opened(&window_model(), weak_view->view_id(), has_ui(), now_in_milliseconds(), &events, collect_placement_event);
-        placement_did_change(move(events));
+        for (auto const& [test_view_id, ui] : test_uis()) {
+            if (any_of(ui.held_tabs, [&](auto const& tab) { return tab.ptr() == weak_view.ptr(); }))
+                return;
+        }
+        place_opened_tab(weak_view);
     });
+}
+
+static void place_opened_tab(WeakPtr<ViewImplementation> const& view)
+{
+    if (!view || !is_tab(*view))
+        return;
+    Vector<FFI::FfiPlacementEvent> events;
+    FFI::web_extensions_window_model_tab_opened(&window_model(), view->view_id(), has_ui(), now_in_milliseconds(), &events, collect_placement_event);
+    placement_did_change(move(events));
+}
+
+void view_did_open_from(ViewImplementation const& opener, ViewImplementation& view)
+{
+    if (auto ui = test_uis().find(opener.view_id()); ui != test_uis().end() && ui->value.holds_tab_placement)
+        ui->value.held_tabs.append(view.make_weak_ptr());
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/onUpdated
@@ -907,6 +965,23 @@ static bool is_ready(ViewImplementation const& view, bool needs_activation)
     return !needs_activation || placement->active || !view.on_activate_tab;
 }
 
+// The tab calls that wait for tabs that are not in a window yet to be placed or gone.
+struct PlacementWaiter {
+    Vector<WeakPtr<ViewImplementation>> views;
+    RefPtr<WebContentPage> page;
+    Function<void()> callback;
+};
+
+// NB: A page may name tabs that are not placed yet in a loop, so the Hub holds a bounded number of its calls.
+static constexpr size_t max_placement_waiters_per_page = 64;
+static constexpr size_t max_placement_waiters = 1024;
+
+static Vector<PlacementWaiter>& placement_waiters()
+{
+    static NeverDestroyed<Vector<PlacementWaiter>> waiters;
+    return *waiters;
+}
+
 static void settle_awaited_tabs(Optional<u64> closing_view_id)
 {
     auto& tabs = awaited_tabs();
@@ -920,6 +995,46 @@ static void settle_awaited_tabs(Optional<u64> closing_view_id)
         if (finished.view)
             finished.callback(*finished.view);
     }
+
+    auto& waiters = placement_waiters();
+    for (size_t i = 0; i < waiters.size();) {
+        auto is_waiting_for = [&](auto const& view) { return view && view->view_id() != closing_view_id && !placement_of(*view).has_value(); };
+        if (any_of(waiters[i].views, is_waiting_for)) {
+            ++i;
+            continue;
+        }
+        // NB: A call may change the placement of tabs itself, so it runs once the change that settled it is recorded,
+        //     and extensions hear of that change first.
+        Core::deferred_invoke(waiters.take(i).callback);
+    }
+}
+
+// Calls the callback once each tab with one of the IDs is placed or gone, if each is a tab that is not placed yet, and
+// the page may have one more call wait. Returns whether it waits.
+static bool when_placed(WebContentPage& page, ReadonlySpan<u64> tab_ids, Function<void()> callback)
+{
+    if (tab_ids.is_empty())
+        return false;
+    Vector<WeakPtr<ViewImplementation>> views;
+    views.ensure_capacity(tab_ids.size());
+    for (auto tab_id : tab_ids) {
+        auto view = ViewImplementation::find_view_by_id(tab_id);
+        if (!view.has_value() || !is_tab(*view) || placement_of(*view).has_value())
+            return false;
+        views.unchecked_append(view->make_weak_ptr());
+    }
+    auto& waiters = placement_waiters();
+    if (waiters.size() >= max_placement_waiters)
+        return false;
+    size_t waiters_of_page = 0;
+    for (auto const& waiter : waiters) {
+        if (waiter.page == &page)
+            ++waiters_of_page;
+    }
+    if (waiters_of_page >= max_placement_waiters_per_page)
+        return false;
+    waiters.append({ move(views), page, move(callback) });
+    return true;
 }
 
 static void when_ready(ViewImplementation& view, bool needs_activation, Function<void(ViewImplementation const&)> callback)
@@ -929,6 +1044,18 @@ static void when_ready(ViewImplementation& view, bool needs_activation, Function
         return;
     }
     awaited_tabs().append({ view.make_weak_ptr(), needs_activation, move(callback) });
+}
+
+void when_tab_placed(u64 tab_id, Function<void(ViewImplementation const*)> callback)
+{
+    auto view = ViewImplementation::find_view_by_id(tab_id);
+    if (!view.has_value() || !is_tab(*view)) {
+        callback(nullptr);
+        return;
+    }
+    when_ready(*view, false, [callback = move(callback)](ViewImplementation const& view) {
+        callback(placement_of(view).has_value() ? &view : nullptr);
+    });
 }
 
 void view_did_become_active(ViewImplementation const& view)
@@ -1360,7 +1487,12 @@ private:
     WeakPtr<ViewImplementation> m_sender_tab;
 };
 
-void handle_request(WebContentPage& page, Extension const& extension, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json)
+enum class WaitForPlacement : u8 {
+    No,
+    Yes,
+};
+
+static void handle_request(WebContentPage& page, Extension const& extension, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json, WaitForPlacement wait_for_placement)
 {
     PendingCall const call { page, extension, document_id, request_id };
     auto reject = [&](String error) {
@@ -1390,6 +1522,31 @@ void handle_request(WebContentPage& page, Extension const& extension, CanonicalN
         sender_window_id = window_id_of(*sender_view);
 
     auto action = extension.handle_tabs_request(function_name, arguments_json, placed_tabs(), window_model(), sender_tab_id, sender_window_id);
+    // NB: A tab that a page opened is named in other events, as of webNavigation, before the UI reports its window, so a
+    //     call that names such a tab runs again once it is placed or gone. That is soon, as a tab that the UI does not
+    //     report gets a window of its own. A call that also names an ID of no such tab fails at once.
+    if (wait_for_placement == WaitForPlacement::Yes && action.kind == ExtensionTabsAction::Kind::Error) {
+        // NB: The error names the first unknown ID, which may be that of a tab that is not placed yet, so the call fails
+        //     for an ID of no tab with an error that names it.
+        for (auto tab_id : action.tab_ids) {
+            auto view = ViewImplementation::find_view_by_id(tab_id);
+            if (!view.has_value() || !is_tab(*view)) {
+                reject(MUST(String::formatted("Invalid tab ID: {}", tab_id)));
+                return;
+            }
+        }
+        auto retry = [call, sender = sender.make_weak_ptr(), sender_url, function_name = MUST(String::from_utf8(function_name)), arguments_json = MUST(String::from_utf8(arguments_json)), error = action.string] {
+            if (!call.page->is_open())
+                return;
+            if (!sender) {
+                call.respond(error);
+                return;
+            }
+            handle_request(call.page, call.extension, *sender, sender_url, call.document_id, call.request_id, function_name, arguments_json, WaitForPlacement::No);
+        };
+        if (when_placed(page, action.tab_ids, move(retry)))
+            return;
+    }
     // NB: The tab of an action is one of the tabs that the request was given.
     auto view_of_tab = [&](u64 tab_id) {
         auto view = ViewImplementation::find_view_by_id(tab_id);
@@ -1428,6 +1585,66 @@ void handle_request(WebContentPage& page, Extension const& extension, CanonicalN
             else
                 call.answer_with_tab(view);
         });
+        return;
+    }
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/query
+    case ExtensionTabsAction::Kind::Search: {
+        auto const& settings = Application::settings();
+        auto engine = action.search_engine.has_value() ? settings.find_search_engine_by_name(*action.search_engine) : settings.search_engine_settings().engine;
+        if (!engine.has_value()) {
+            reject(action.search_engine.has_value() ? MUST(String::formatted("{} was not found", *action.search_engine)) : "There is no search engine"_string);
+            return;
+        }
+        auto url = url_for_omnibox_destination(action.string, OmniboxDestinationKind::Search, engine, AppendTLD::No);
+        if (!url.has_value()) {
+            reject("The search could not be made"_string);
+            return;
+        }
+        // NB: The new window opens as windows.create() opens one.
+        if (action.window_key != 0) {
+            WindowRequest request;
+            request.kind = WindowRequest::Kind::OpenWindow;
+            request.focused = true;
+            request.urls.append(url.release_value());
+            send_window_request(action.window_key, move(request), [call](Optional<String> error, Optional<u64> new_window_key) {
+                if (!error.has_value() && !new_window_key.has_value())
+                    error = "The window could not be opened"_string;
+                call.respond(move(error));
+            });
+            return;
+        }
+        if (action.opens_window && has_ui()) {
+            reject("The browser cannot open such a window"_string);
+            return;
+        }
+        auto view = action.tab_id != 0 ? Optional<ViewImplementation&> { *view_of_tab(action.tab_id) }
+            : sender_view.has_value()  ? sender_view->open_blank_new_tab_for_extension(Web::HTML::ActivateTab::Yes)
+                                       : Optional<ViewImplementation&> {};
+        if (!view.has_value()) {
+            reject("The tab could not be opened"_string);
+            return;
+        }
+        view->load_from_browser_ui(*url);
+        resolve({});
+        return;
+    }
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/get
+    // NB: The query URLs of the engines are not given out, as in other browsers.
+    case ExtensionTabsAction::Kind::ListSearchEngines: {
+        auto const& settings = Application::settings();
+        auto default_engine = settings.search_engine_settings().engine;
+        JsonArray engines;
+        auto append = [&](SearchEngine const& engine) {
+            JsonObject object;
+            object.set("name"sv, engine.name);
+            object.set("isDefault"sv, default_engine.has_value() && default_engine->name == engine.name);
+            engines.must_append(move(object));
+        };
+        for (auto const& engine : builtin_search_engines())
+            append(engine);
+        for (auto const& engine : settings.custom_search_engines())
+            append(engine);
+        resolve(engines.serialized());
         return;
     }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/update
@@ -1529,6 +1746,7 @@ void handle_request(WebContentPage& page, Extension const& extension, CanonicalN
             if (action.tab_id != 0)
                 request.view_id = action.tab_id;
             request.urls = move(action.urls);
+            request.extension_name = extension.name();
             break;
         case ExtensionTabsAction::Kind::ChangeWindow:
             request.kind = WindowRequest::Kind::ChangeWindow;
@@ -1638,6 +1856,11 @@ void handle_request(WebContentPage& page, Extension const& extension, CanonicalN
     }
     }
     VERIFY_NOT_REACHED();
+}
+
+void handle_request(WebContentPage& page, Extension const& extension, CanonicalNavigable const& sender, URL::URL const& sender_url, Web::HTML::CrossProcessId document_id, u64 request_id, StringView function_name, StringView arguments_json)
+{
+    handle_request(page, extension, sender, sender_url, document_id, request_id, function_name, arguments_json, WaitForPlacement::Yes);
 }
 
 }

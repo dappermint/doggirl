@@ -18,7 +18,6 @@ use super::super::GprSet;
 use super::super::JumpPatch;
 use super::super::Label;
 use super::super::MachineFrame;
-use super::super::NegativeZero;
 use super::super::PortableMacroAssembler;
 use super::super::Width;
 use super::super::Width::W32;
@@ -79,8 +78,6 @@ fn condition_code(condition: Condition) -> Cond {
         Condition::BelowOrEqual => Cond::BelowOrEqual,
         Condition::Above => Cond::Above,
         Condition::AboveOrEqual => Cond::AboveOrEqual,
-        Condition::Overflow => Cond::Overflow,
-        Condition::NoOverflow => Cond::NoOverflow,
         Condition::Negative => Cond::Sign,
         Condition::PositiveOrZero => Cond::NotSign,
     }
@@ -585,10 +582,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.mov_rm(W32, dst, address);
     }
 
-    fn load32_sign_extend(&mut self, dst: Gpr, address: &Address) {
-        self.assembler.movsxd_rm(dst, address);
-    }
-
     fn load64(&mut self, dst: Gpr, address: &Address) {
         self.assembler.mov_rm(W64, dst, address);
     }
@@ -733,10 +726,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.with_imm32(AluOp::And, W32, dst, lhs, imm as i32);
     }
 
-    fn and64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr) {
-        self.commutative(AluOp::And, W64, dst, lhs, rhs);
-    }
-
     fn and64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u64) {
         if imm == u64::from(u32::MAX) {
             // Zero-extending move.
@@ -815,21 +804,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.neg(W32, dst);
     }
 
-    fn neg64(&mut self, dst: Gpr, src: Gpr) {
-        self.mov_if_needed(W64, dst, src);
-        self.assembler.neg(W64, dst);
-    }
-
-    fn not32(&mut self, dst: Gpr, src: Gpr) {
-        self.mov_if_needed(W32, dst, src);
-        self.assembler.not(W32, dst);
-    }
-
-    fn not64(&mut self, dst: Gpr, src: Gpr) {
-        self.mov_if_needed(W64, dst, src);
-        self.assembler.not(W64, dst);
-    }
-
     fn shl32(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
         self.shift_register(ShiftOp::Shl, W32, dst, src, amount);
     }
@@ -854,10 +828,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.shift_imm(ShiftOp::Shr, W32, dst, src, amount);
     }
 
-    fn shr64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Shr, W64, dst, src, amount);
-    }
-
     fn shr64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
         self.shift_imm(ShiftOp::Shr, W64, dst, src, amount);
     }
@@ -868,14 +838,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
         self.shift_imm(ShiftOp::Sar, W32, dst, src, amount);
-    }
-
-    fn sar64(&mut self, dst: Gpr, src: Gpr, amount: Gpr) {
-        self.shift_register(ShiftOp::Sar, W64, dst, src, amount);
-    }
-
-    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
-        self.shift_imm(ShiftOp::Sar, W64, dst, src, amount);
     }
 
     // NB: Overflow branches do not macro-fuse with the arithmetic before them, so they keep only themselves within
@@ -902,21 +864,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_mul32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
         self.mul32(dst, lhs, rhs);
-        self.assembler.jcc(Cond::Overflow, overflow);
-    }
-
-    fn branch_neg32_overflow(&mut self, dst: Gpr, src: Gpr, overflow: Label) {
-        self.neg32(dst, src);
-        self.assembler.jcc(Cond::Overflow, overflow);
-    }
-
-    fn branch_add64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
-        self.commutative(AluOp::Add, W64, dst, lhs, rhs);
-        self.assembler.jcc(Cond::Overflow, overflow);
-    }
-
-    fn branch_sub64_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
-        self.subtract(W64, dst, lhs, rhs);
         self.assembler.jcc(Cond::Overflow, overflow);
     }
 
@@ -1113,18 +1060,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.set_condition(condition_code(condition), dst);
     }
 
-    fn select64(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr) {
-        let cond = condition_code(condition);
-        self.assembler.cmp_rr(W64, lhs, rhs);
-        if dst == if_true {
-            self.assembler.cmovcc(cond.invert(), W64, dst, if_false);
-        } else {
-            // A plain mov does not change the flags.
-            self.mov_if_needed(W64, dst, if_false);
-            self.assembler.cmovcc(cond, W64, dst, if_true);
-        }
-    }
-
     fn select32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr) {
         let cond = condition_code(condition);
         self.assembler.cmp_rr(W32, lhs, rhs);
@@ -1139,11 +1074,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn jump(&mut self, target: Label) {
         self.assembler.jmp(target);
-    }
-
-    fn jump_absolute(&mut self, address: u64) {
-        self.move_imm64(SCRATCH, address);
-        self.assembler.jmp_r(SCRATCH);
     }
 
     fn call(&mut self, target: Label) {
@@ -1265,26 +1195,24 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.cvtsi2sd(W64, dst, src);
     }
 
-    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label, negative_zero: NegativeZero) {
+    fn branch_convert_double_to_int32(&mut self, dst: Gpr, src: Fpr, fail: Label) {
         self.assembler.cvttsd2si(W32, dst, src);
         self.assembler.xorpd(FP_SCRATCH, FP_SCRATCH);
         self.assembler.cvtsi2sd(W32, FP_SCRATCH, dst);
         self.assembler.ucomisd(FP_SCRATCH, src);
         self.assembler.jcc(Cond::NotEqual, fail);
         self.assembler.jcc(Cond::Parity, fail);
-        if negative_zero == NegativeZero::Fail {
-            let done = self.assembler.new_label();
-            self.branch_group(|m| {
-                m.assembler.test_rr(W32, dst, dst);
-                m.assembler.jcc(Cond::NotEqual, done);
-            });
-            self.assembler.movmskpd(SCRATCH, src);
-            self.branch_group(|m| {
-                m.assembler.test_ri(W32, SCRATCH, 1);
-                m.assembler.jcc(Cond::NotEqual, fail);
-            });
-            self.assembler.bind(done);
-        }
+        let done = self.assembler.new_label();
+        self.branch_group(|m| {
+            m.assembler.test_rr(W32, dst, dst);
+            m.assembler.jcc(Cond::NotEqual, done);
+        });
+        self.assembler.movmskpd(SCRATCH, src);
+        self.branch_group(|m| {
+            m.assembler.test_ri(W32, SCRATCH, 1);
+            m.assembler.jcc(Cond::NotEqual, fail);
+        });
+        self.assembler.bind(done);
     }
 
     fn truncate_double_to_int64(&mut self, dst: Gpr, src: Fpr) {

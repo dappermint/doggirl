@@ -170,32 +170,27 @@ void republish_presentational_hints(DOM::Element& element)
 }
 
 // Whether the element has hints to publish that come from beside its own presentational attributes.
-static bool element_has_presentational_hints_from_context(DOM::Element const& element)
+static bool element_has_presentational_hints_from_context(DOM::Element const& element, bool is_link)
 {
-    bool is_body = is<HTML::HTMLBodyElement>(element);
-    if (is_body || is<HTML::HTMLInputElement>(element) || element.publishes_presentational_hints_on_arrival() || element.supports_dimension_attributes()
-        || (element.namespace_uri() == Namespace::HTML && first_is_one_of(element.local_name(), HTML::TagNames::td, HTML::TagNames::th, HTML::TagNames::img))) {
-        if (element.publishes_presentational_hints_on_arrival())
+    if (element.publishes_presentational_hints_on_arrival())
+        return true;
+    // A table cell can take hints from its table's border and cellpadding, and an image from its
+    // <picture>'s <source>, without a presentational attribute of its own.
+    if (element.namespace_uri() == Namespace::HTML && first_is_one_of(element.local_name(), HTML::TagNames::td, HTML::TagNames::th, HTML::TagNames::img))
+        return true;
+    // The cascade also reads the width and height attributes of an element that supports them.
+    if (element.supports_dimension_attributes()
+        && (element.has_attribute(HTML::AttributeNames::width) || element.has_attribute(HTML::AttributeNames::height)))
+        return true;
+    // A body takes its margins from its frame's marginwidth and marginheight.
+    if (is<HTML::HTMLBodyElement>(element)) {
+        if (auto navigable = element.document().navigable(); navigable && navigable->container()
+            && (navigable->container()->has_attribute(HTML::AttributeNames::marginwidth) || navigable->container()->has_attribute(HTML::AttributeNames::marginheight)))
             return true;
-        // A table cell can take hints from its table's border and cellpadding, and an image from its
-        // <picture>'s <source>, without a presentational attribute of its own.
-        if (element.namespace_uri() == Namespace::HTML && first_is_one_of(element.local_name(), HTML::TagNames::td, HTML::TagNames::th, HTML::TagNames::img))
-            return true;
-        // The cascade also reads the width and height attributes of an element that supports them.
-        if (element.supports_dimension_attributes()
-            && (element.has_attribute(HTML::AttributeNames::width) || element.has_attribute(HTML::AttributeNames::height)))
-            return true;
-        // A body takes its margins from its frame's marginwidth and marginheight.
-        if (is_body) {
-            if (auto navigable = element.document().navigable(); navigable && navigable->container()
-                && (navigable->container()->has_attribute(HTML::AttributeNames::marginwidth) || navigable->container()->has_attribute(HTML::AttributeNames::marginheight)))
-                return true;
-        }
     }
     // A body's link, vlink and alink attributes are presentational hints on every link, by the
     // link's :link, :visited and :active state.
-    return (element.matches_link_pseudo_class() || element.matches_visited_pseudo_class())
-        && (element.document().normal_link_color().has_value() || element.document().visited_link_color().has_value() || element.document().active_link_color().has_value());
+    return is_link && (element.document().normal_link_color().has_value() || element.document().visited_link_color().has_value() || element.document().active_link_color().has_value());
 }
 
 static void set_replaced_content_input(StyleEngine& style_engine, StyleNodeID node, StyleEngineFFI::FfiReplacedContentInputKind kind, u8 present, u32 first, u32 second = 0, u32 third = 0, u32 fourth = 0)
@@ -417,26 +412,28 @@ void StyleEngineFFI::web_css_element_arrival_facts(DOM::Node const* element_node
     if (asks & ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD)
         style_engine.note_validity_state_withheld();
     // NB: libweb_rust works out the other states, see Rust/src/css/element_states.rs.
-    auto set = [&](FfiStateFact fact) {
-        if (web_css_element_matches_state_fact(&element, to_underlying(fact)))
+    auto set = [&](FfiStateFact fact, bool matches) {
+        if (matches)
             facts->states |= static_cast<u64>(1) << to_underlying(fact);
     };
-    set(FfiStateFact::Target);
-    set(FfiStateFact::PictureInPicture);
+    set(FfiStateFact::Target, element.is_target());
+    set(FfiStateFact::PictureInPicture, element.is_picture_in_picture_element());
     if (asks & ARRIVAL_ASKS_FOCUS_VISIBLE)
-        set(FfiStateFact::FocusVisible);
+        set(FfiStateFact::FocusVisible, element.should_indicate_focus());
     if (asks & ARRIVAL_ASKS_LOCAL_LINK)
-        set(FfiStateFact::LocalLink);
+        set(FfiStateFact::LocalLink, element.matches_local_link_pseudo_class());
     if (asks & ARRIVAL_ASKS_MEDIA_STATES) {
         for (auto fact : { FfiStateFact::Buffering, FfiStateFact::Muted, FfiStateFact::Paused, FfiStateFact::Playing, FfiStateFact::Seeking, FfiStateFact::Stalled })
-            set(fact);
+            set(fact, web_css_element_matches_state_fact(&element, to_underlying(fact)));
     }
 
     facts->associated_pseudo_kind_plus_one = associated_pseudo_kind_plus_one(element);
     // NB: Whether scripting is enabled is asked here, as the facts are, rather than across the boundary once more.
     if (element.local_name() == HTML::TagNames::noscript && element.document().is_scripting_enabled())
         facts->answers |= ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX;
-    if (element_has_presentational_hints_from_context(element))
+    // arrival_states() has already tested :link and :visited for this element.
+    bool const is_link = facts->states & (static_cast<u64>(1) << to_underlying(FfiStateFact::AnyLink));
+    if (element_has_presentational_hints_from_context(element, is_link))
         facts->answers |= ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT;
     if (element.has_inline_style_declarations())
         facts->answers |= ARRIVAL_ANSWERS_HAS_INLINE_STYLE;
@@ -462,9 +459,14 @@ void StyleEngineFFI::web_css_publish_dom_paint_facts_of_arrivals(DOM::Node const
         auto const& node = nodes[index];
         if (index + nodes_ahead < count)
             prefetch_node(*nodes[index + nodes_ahead]);
-        // Inertness, editability and the wheel handler state are inherited from the place the node arrived in.
-        node->publish_dom_paint_facts();
-        // As is being in the shadow tree of the focused text control.
+        // A node arriving with a fresh identity has no paint facts yet and no box to mark. Publish
+        // only non-default facts for the layout tree builder to pick up when it creates a box.
+        if (auto facts = Layout::Node::dom_paint_facts_of(node.ptr()); facts != 0 && node->style_node_id() != 0) {
+            auto& owner = node->document();
+            owner.set_may_have_dom_paint_facts();
+            style_engine_set_node_dom_paint_facts(owner.style_computer().style_engine().host(), node->style_node_id(), facts);
+        }
+        // The node may also be in the shadow tree of the focused text control.
         if (focused_text_control) {
             if (auto* shadow_root = as_if<DOM::ShadowRoot>(node->root()); shadow_root && shadow_root->host() == focused_text_control)
                 DOM::RustFFI::rust_html_publish_is_in_focused_text_control(node.ptr(), true);
@@ -645,7 +647,7 @@ void const* StyleEngineFFI::web_css_style_engine_host(DOM::Node const* document)
 void StyleEngineFFI::web_css_lend_media_environment(DOM::Node const* document, void* context, void (*call)(void*, Parser::ValueParserFFI::FfiMediaEnvironment))
 {
     MediaEnvironmentSnapshot environment { document_of(document) };
-    call(context, environment.ffi_environment());
+    call(context, environment.ffi_environment(&document_of(document).steady_viewport_for_media_rules()));
 }
 
 void StyleEngineFFI::web_css_take_in_pending_style_arrivals(DOM::Node const* document_node)

@@ -44,6 +44,7 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/FontFace.h>
+#include <LibWeb/CSS/FontFaceState.h>
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
@@ -494,7 +495,7 @@ bool Internals::has_pending_image_loads() const
 
 void Internals::set_font_display_time(CSS::FontFace& font_face, u32 milliseconds)
 {
-    font_face.set_font_display_time_for_testing(milliseconds);
+    font_face.state().set_font_display_time_for_testing(milliseconds);
 }
 
 WebIDL::ExceptionOr<Utf16String> Internals::set_time_zone(Utf16String const& time_zone)
@@ -716,6 +717,11 @@ void Internals::send_key_through_ui_process(Utf16String const& key_name, WebIDL:
 void Internals::grant_transient_activation()
 {
     window().notify_about_user_activation();
+}
+
+void Internals::set_blocks_pop_ups(bool blocks)
+{
+    page().set_should_block_pop_ups(blocks);
 }
 
 namespace {
@@ -951,8 +957,34 @@ static void for_each_select_picker_option(Vector<HTML::SelectItem> const& items,
                 for (auto const& option : group.items)
                     callback(option);
             },
+            [](HTML::DataListSuggestion const&) { },
             [](HTML::SelectItemSeparator const&) { });
     }
+}
+
+String Internals::data_list_suggestions()
+{
+    StringBuilder builder;
+    for (auto const& item : page().select_dropdown_items()) {
+        if (!item.has<HTML::DataListSuggestion>())
+            continue;
+        auto const& suggestion = item.get<HTML::DataListSuggestion>();
+        if (!builder.is_empty())
+            builder.append(", "sv);
+        if (suggestion.highlighted)
+            builder.append('*');
+        builder.append(suggestion.value);
+        if (!suggestion.label.is_empty())
+            builder.appendff(" ({})", suggestion.label);
+    }
+    return builder.to_string_without_validation();
+}
+
+void Internals::choose_data_list_suggestion(WebIDL::UnsignedLong index)
+{
+    auto const& items = page().select_dropdown_items();
+    if (index < items.size() && items[index].has<HTML::DataListSuggestion>())
+        page().select_dropdown_closed(page().select_dropdown_request_id(), items[index].get<HTML::DataListSuggestion>().id);
 }
 
 String Internals::select_picker_items()
@@ -967,6 +999,12 @@ String Internals::select_picker_items()
         builder.append(option.label);
     });
     return builder.to_string_without_validation();
+}
+
+GC::Ref<Geometry::DOMRect> Internals::last_select_picker_anchor()
+{
+    auto rect = page().last_select_dropdown_rect();
+    return Geometry::DOMRect::create(rect.x().to_double(), rect.y().to_double(), rect.width().to_double(), rect.height().to_double());
 }
 
 void Internals::choose_select_picker_item(Utf16String const& label)
@@ -2878,6 +2916,14 @@ GC::Ref<WebIDL::Promise> Internals::load_test_extension(Utf16String const& name)
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::answer_next_extension_permission_prompt(Utf16String const& id, Utf16String const& answer)
+{
+    auto action = MUST(String::formatted("permission-{}", answer));
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing(action, id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::unload_extension(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2927,6 +2973,18 @@ GC::Ref<WebIDL::Promise> Internals::no_extension_event_waits_for_request(Utf16St
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::change_history_for_testing(Utf16String const& action, Utf16String const& json)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        auto action_string = action.to_utf8();
+        if (!action_string.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
+            on_answer->function()("Unknown action"_string);
+            return;
+        }
+        page().client().page_did_request_extension_change_for_testing(action_string, json.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::click_extension_action(Utf16String const& id)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2969,6 +3027,20 @@ GC::Ref<WebIDL::Promise> Internals::answer_window_request_for_testing(Utf16Strin
     });
 }
 
+GC::Ref<WebIDL::Promise> Internals::hold_tab_placement_for_testing()
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("tab-placement-hold"_string, {}, on_answer);
+    });
+}
+
+GC::Ref<WebIDL::Promise> Internals::release_tab_placement_for_testing(Utf16String const& tab_id)
+{
+    return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
+        page().client().page_did_request_extension_change_for_testing("tab-placement-release"_string, tab_id.to_utf8(), on_answer);
+    });
+}
+
 GC::Ref<WebIDL::Promise> Internals::extension_menu_items_for_testing(Utf16String const& context)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
@@ -2976,10 +3048,10 @@ GC::Ref<WebIDL::Promise> Internals::extension_menu_items_for_testing(Utf16String
     });
 }
 
-GC::Ref<WebIDL::Promise> Internals::extension_menu_item_click_for_testing(u64 id)
+GC::Ref<WebIDL::Promise> Internals::extension_menu_item_click_for_testing(u64 id, u32 modifiers)
 {
     return promise_for_extension_popup_answer(window(), [&](auto on_answer) {
-        page().client().page_did_request_extension_change_for_testing("menu-click"_string, String::number(id), on_answer);
+        page().client().page_did_request_extension_change_for_testing("menu-click"_string, MUST(String::formatted("{} {}", id, modifiers)), on_answer);
     });
 }
 
@@ -4140,6 +4212,11 @@ Vector<i32> Internals::active_timer_ids(HTML::Window& window)
 WebIDL::UnsignedLongLong Internals::task_queue_length()
 {
     return HTML::main_thread_event_loop().task_queue().size_slow();
+}
+
+GC::Ptr<DOM::Node> Internals::active_favicon()
+{
+    return window().associated_document().active_favicon();
 }
 
 Utf16String Internals::canvas_color_scheme()

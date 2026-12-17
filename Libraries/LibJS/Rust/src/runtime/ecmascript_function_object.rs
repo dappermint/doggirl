@@ -11,13 +11,13 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::gc::visitor::Visitor;
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
@@ -638,7 +638,7 @@ impl EcmascriptFunctionObject {
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(self.name());
         if should_dump_bytecode() {
-            rust_executable.dump();
+            rust_executable.dump(Some(&shared_data));
         }
         Ok(rust_executable)
     }
@@ -866,13 +866,6 @@ impl EcmascriptFunctionObject {
             // 7. Let localEnv be NewFunctionEnvironment(F, newTarget).
             // NB: Or what the function's code needs of one.
             let local_environment = new_call_environment(vm, self.as_ecmascript_function_gc(), new_target);
-            let shared_data = self.shared_data();
-            let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-            local_environment.set_environment_shape_cache(
-                shared_data.function_environment_shape_cache(),
-                function_environment_bindings_count,
-            );
-            local_environment.ensure_capacity(function_environment_bindings_count);
 
             // 8. Set the LexicalEnvironment of calleeContext to localEnv.
             callee_context.lexical_environment.set(Some(local_environment.upcast()));
@@ -992,13 +985,6 @@ impl EcmascriptFunctionObject {
     #[inline(never)]
     fn create_inline_call_environment(&self, vm: &Vm, new_target: Option<Gc<Object>>) -> Option<Gc<Environment>> {
         let local_environment = new_call_environment(vm, self.as_ecmascript_function_gc(), new_target);
-        let shared_data = self.shared_data();
-        let function_environment_bindings_count = shared_data.function_environment_bindings_count();
-        local_environment.set_environment_shape_cache(
-            shared_data.function_environment_shape_cache(),
-            function_environment_bindings_count,
-        );
-        local_environment.ensure_capacity(function_environment_bindings_count);
         Some(local_environment.upcast())
     }
 

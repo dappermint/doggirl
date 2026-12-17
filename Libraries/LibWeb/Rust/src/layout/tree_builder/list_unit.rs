@@ -370,7 +370,7 @@ fn bounded_window(
         }
         // NB: The boxes of the nodes that left the list are still in it, and no mark names them.
         if reasons & CHILD_LIST_REMOVAL != 0 {
-            for row in read_old_rows_from(arena, root_data.first_child.get()) {
+            for row in old_rows_between(arena, root_data.first_child.get(), NodeSlotId::INVALID) {
                 // NB: The list's own pseudo-element boxes go first and last in it, outside every window.
                 let data = arena.data(row.slot);
                 if row.is_wrapper || data.generated_for.get() != 0 {
@@ -628,18 +628,17 @@ fn first_entry_after_dropped_generated_content(
             .is_some_and(|last| last >= from)
     };
     let old_rows = match window {
-        Some(window) => read_old_rows_between(
+        Some(window) => old_rows_between(
             arena,
             window
                 .start
                 .map_or_else(|| arena.data(root).first_child.get(), |start| arena.bound_row(start)),
             window.end.map_or(NodeSlotId::INVALID, |end| arena.bound_row(end)),
         ),
-        None => read_old_rows_from(arena, arena.data(root).first_child.get()),
+        None => old_rows_between(arena, arena.data(root).first_child.get(), NodeSlotId::INVALID),
     };
     let mut first_stale_label = None;
     let first_dropped_label = old_rows
-        .into_iter()
         .filter(|row| {
             if row.is_wrapper
                 || plan.tree.stands_in_for(row.slot)
@@ -735,6 +734,9 @@ fn last_kept_entry_showing_counter_value(
 ) -> Option<u32> {
     use crate::layout::counters::CounterOwner;
     let generated_content = arena.generated_content();
+    if !generated_content.any_content_shows_counter_value() {
+        return None;
+    }
     if generated_content.shows_counter_value(CounterOwner {
         element,
         generated_for: crate::layout::node_data::GENERATED_FOR_AFTER,
@@ -794,16 +796,11 @@ fn read_planned_list(
     let tree = &plan.tree;
     let root_box = tree.node(root);
     let mut rows = Vec::new();
-    // NB: The children of a box are pushed last to first, so that the walk visits them first to last.
-    let mut stack: Vec<(NodeSlotId, u32)> = Vec::new();
-    let mut child = root_box.last_child();
-    while !child.is_invalid() {
-        stack.push((child, 0));
-        child = tree.node(child).previous_sibling();
-    }
-    while let Some((slot, depth)) = stack.pop() {
-        let planned = tree.node(slot);
-        let role = if tree.is_stand_in(slot) {
+    let mut slot = root_box.first_child();
+    let mut depth = 0;
+    while !slot.is_invalid() {
+        let (planned, is_kept) = tree.node_and_is_stand_in(slot);
+        let role = if is_kept {
             PlannedRole::Kept
         } else if planned.has_flag(NodeFlag::Anonymous)
             && planned.generated_for() == 0
@@ -841,13 +838,18 @@ fn read_planned_list(
                 NodeSlotId::INVALID
             },
         });
-        if role == PlannedRole::Wrapper {
-            let mut grandchild = planned.last_child();
-            while !grandchild.is_invalid() {
-                stack.push((grandchild, depth + 1));
-                grandchild = tree.node(grandchild).previous_sibling();
-            }
+        if role == PlannedRole::Wrapper && !planned.first_child().is_invalid() {
+            slot = planned.first_child();
+            depth += 1;
+            continue;
         }
+        // Only a wrapper can have more rows of the list below it.
+        let mut current = planned;
+        while current.next_sibling().is_invalid() && depth != 0 {
+            current = tree.node(current.parent());
+            depth -= 1;
+        }
+        slot = current.next_sibling();
     }
     (rows, (root_box.first_child(), root_box.last_child()))
 }
@@ -860,48 +862,41 @@ struct OldRow {
     is_wrapper: bool,
 }
 
-/// The rows of the list as it was from its row `start` on, in pre-order: `start` and the rows after it, and the children
-/// of the anonymous boxes the list made among them, see [`LayoutNodeArena::is_list_closure_wrapper`].
-fn read_old_rows_from(arena: &LayoutNodeArena, start: NodeSlotId) -> Vec<OldRow> {
-    read_old_rows_between(arena, start, NodeSlotId::INVALID)
-}
-
-/// The rows of the list as it was from its row `start` up to its row `last`, or to its end where `last` is invalid, as
-/// [`read_old_rows_from`] reads them.
-fn read_old_rows_between(arena: &LayoutNodeArena, start: NodeSlotId, last: NodeSlotId) -> Vec<OldRow> {
-    let mut rows = Vec::new();
-    let mut stack = Vec::new();
-    let push_children_down_to = |stack: &mut Vec<NodeSlotId>, last: NodeSlotId, first: NodeSlotId| {
-        let mut child = last;
-        while !child.is_invalid() {
-            stack.push(child);
-            if child == first {
-                break;
-            }
-            child = arena.data(child).previous_sibling.get();
+/// The old rows from `start` through its sibling `last` (or to the end of the list if invalid), in pre-order.
+/// Only descend into the anonymous boxes the list made, see [`LayoutNodeArena::is_list_closure_wrapper`].
+fn old_rows_between(arena: &LayoutNodeArena, start: NodeSlotId, last: NodeSlotId) -> impl Iterator<Item = OldRow> + '_ {
+    let mut next = start;
+    let mut depth = 0;
+    std::iter::from_fn(move || {
+        let slot = next;
+        if slot.is_invalid() {
+            return None;
         }
-    };
-    if !start.is_invalid() {
-        let parent = arena.data(start).parent.get();
-        let last = if last.is_invalid() {
-            arena.data(parent).last_child.get()
-        } else {
-            last
-        };
-        push_children_down_to(&mut stack, last, start);
-    }
-    while let Some(slot) = stack.pop() {
+        let data = arena.data(slot);
         let is_wrapper = arena.is_list_closure_wrapper(slot);
-        rows.push(OldRow {
-            slot,
-            parent: arena.data(slot).parent.get(),
-            is_wrapper,
-        });
-        if is_wrapper {
-            push_children_down_to(&mut stack, arena.data(slot).last_child.get(), NodeSlotId::INVALID);
+        if is_wrapper && !data.first_child.get().is_invalid() {
+            next = data.first_child.get();
+            depth += 1;
+        } else {
+            let mut current = slot;
+            let mut row = data;
+            while row.next_sibling.get().is_invalid() && depth != 0 {
+                current = row.parent.get();
+                row = arena.data(current);
+                depth -= 1;
+            }
+            next = if current == last {
+                NodeSlotId::INVALID
+            } else {
+                row.next_sibling.get()
+            };
         }
-    }
-    rows
+        Some(OldRow {
+            slot,
+            parent: data.parent.get(),
+            is_wrapper,
+        })
+    })
 }
 
 /// The facts of a box's display that tell an anonymous box of a list from another.
@@ -969,15 +964,15 @@ fn reconcile(
                 .is_some_and(|row| row.slot == end && row.role == PlannedRole::Kept && row.depth == 0),
         "a window ends at a box the list keeps"
     );
-    let old_rows = read_old_rows_between(host.arena(), start, end);
+    let old_rows: Vec<_> = old_rows_between(host.arena(), start, end).collect();
 
     // The anonymous boxes the list makes again take over those it had: the one that held the first box below them the
     // list keeps, under the same parent, or else the next one under that parent, in the order of the list, that is
     // like it.
     let mut taken_over: HashMap<NodeSlotId, NodeSlotId> = HashMap::default();
     let mut taken: HashSet<NodeSlotId> = HashSet::default();
-    let has_planned_wrappers = planned.iter().any(|row| row.role == PlannedRole::Wrapper);
-    if has_planned_wrappers && old_rows.iter().any(|row| row.is_wrapper) {
+    let mut new_wrappers_with_kept_rows = HashSet::default();
+    if planned.iter().any(|row| row.role == PlannedRole::Wrapper) {
         let arena = host.arena();
         let old_wrappers: HashSet<NodeSlotId> = old_rows
             .iter()
@@ -1035,6 +1030,10 @@ fn reconcile(
             if let Some(old) = candidate {
                 taken_over.insert(wrapper.slot, old);
                 taken.insert(old);
+            } else if first_kept.is_some() {
+                // This new wrapper sits directly under the root or a reused wrapper. It is
+                // one of the new top rows below, but its subtree is not entirely new.
+                new_wrappers_with_kept_rows.insert(wrapper.slot);
             }
         }
     }
@@ -1144,11 +1143,9 @@ fn reconcile(
         host.arena_mut().derive_flex_or_grid_item_flags(wrapper);
     }
 
-    let is_old_parent = |slot: NodeSlotId| slot == root || (!taken.is_empty() && taken.contains(&slot));
     let unit = UnitCommit {
         taken_over: &taken_over,
-        root,
-        taken_old_parents: &taken,
+        reused_wrappers: &taken,
         kept: &|slot| plan.tree.stands_in_for(slot),
     };
     commit_plan(host, state, root, &plan, descendant_count, false, Some(&unit));
@@ -1191,8 +1188,8 @@ fn reconcile(
         .iter()
         .filter(|row| {
             row.role != PlannedRole::Kept
-                && (taken_over.is_empty() || !taken_over.contains_key(&row.slot))
-                && is_old_parent(map(row.parent))
+                && !taken_over.contains_key(&row.slot)
+                && (row.parent == root || taken_over.contains_key(&row.parent))
         })
         .map(|row| row.slot)
         .collect();
@@ -1224,30 +1221,15 @@ fn reconcile(
     }
     // NB: A new anonymous box that holds a kept box, at any depth, is not new as a whole: the kept box noted its move
     //     above.
-    if !new_top_rows.is_empty() {
-        if planned.iter().any(|row| row.role == PlannedRole::Kept && row.parent != root) {
-            let parents_in_plan: HashMap<NodeSlotId, NodeSlotId> =
-                planned.iter().map(|row| (row.slot, row.parent)).collect();
-            let mut ancestors_of_kept_rows: HashSet<NodeSlotId> = HashSet::default();
-            for row in planned.iter().filter(|row| row.role == PlannedRole::Kept && row.parent != root) {
-                let mut ancestor = row.parent;
-                while ancestor != root && ancestors_of_kept_rows.insert(ancestor) {
-                    ancestor = parents_in_plan[&ancestor];
-                }
-            }
-            for &row in &new_top_rows {
-                if !ancestors_of_kept_rows.contains(&row) {
-                    host.arena_mut().note_new_layout_subtree_attached(row);
-                    state.fresh_subtree_roots.push(row);
-                }
-            }
-        } else {
-            for &row in &new_top_rows {
-                host.arena_mut().note_new_layout_subtree_attached(row);
-                state.fresh_subtree_roots.push(row);
-            }
-        }
-    }
+    let first_fresh = state.fresh_subtree_roots.len();
+    state.fresh_subtree_roots.extend(
+        new_top_rows
+            .iter()
+            .copied()
+            .filter(|row| !new_wrappers_with_kept_rows.contains(row)),
+    );
+    host.arena_mut()
+        .note_new_layout_subtrees_attached(state.fresh_subtree_roots[first_fresh..].iter().copied());
     // An anonymous box that took another over and whose children changed lays out again, as its list's box does.
     if !taken.is_empty() {
         let mut changed_wrappers: HashSet<NodeSlotId> = HashSet::default();

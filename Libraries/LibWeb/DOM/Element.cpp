@@ -22,7 +22,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibURL/Parser.h>
 #include <LibUnicode/Locale.h>
@@ -403,12 +402,8 @@ size_t Element::external_memory_size() const
     size_t list_size = m_element_core.data.allocation_size();
     if (auto const* declarations = m_element_core.data.inline_declarations())
         list_size = JS::saturating_add_external_memory_size(list_size, CSS::Parser::ValueParserFFI::rust_declaration_block_external_memory_size(declarations));
-    if (auto cached_attr_bytes = m_element_core.data.cached_attribute_values_external_memory_size(); cached_attr_bytes.has_value()) {
-        list_size = JS::saturating_add_external_memory_size(list_size, *cached_attr_bytes);
-    } else {
-        for (auto const& attribute : m_element_core.data.span())
-            list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
-    }
+    for (auto const& attribute : m_element_core.data.span())
+        list_size = JS::saturating_add_external_memory_size(list_size, JS::utf16_string_external_memory_size(attribute.value));
     // NB: Elements that share a list each answer for their share of it.
     auto holders = m_element_core.data.holder_count();
     return JS::saturating_add_external_memory_size(size, holders > 1 ? list_size / holders : list_size);
@@ -575,7 +570,9 @@ Optional<URL::Origin> Element::extract_an_origin() const
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
-void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement)
+// NB: Unless InNewTopLevelTraversable is No, the hyperlink is followed as if it had target="_blank" and rel="noopener",
+//     so that it opens as a popup that script opens does.
+void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML::UserNavigationInvolvement user_involvement, InNewTopLevelTraversable in_new_top_level_traversable)
 {
     // 1. If subject cannot navigate, then return.
     if (cannot_navigate())
@@ -587,6 +584,8 @@ void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML:
     // 3. If subject is an a or area element, then set targetAttributeValue to the result of getting an element's target given subject.
     if (is_html_anchor_element() || is_html_area_element() || is_svg_a_element() || is_mathml_anchor_element())
         target_attribute_value = get_an_elements_target();
+    if (in_new_top_level_traversable != InNewTopLevelTraversable::No)
+        target_attribute_value = "_blank"_utf16;
 
     // 4. Let urlRecord be the result of encoding-parsing a URL given subject's href attribute value, relative to subject's node document.
     auto href = get_attribute_ns({}, HTML::AttributeNames::href);
@@ -600,12 +599,19 @@ void Element::follow_the_hyperlink(Optional<Utf16String> hyperlink_suffix, HTML:
     if (!url_record.has_value())
         return;
 
+    // INTEROP: Other browsers do not open a javascript: URL in a new top-level traversable for a link.
+    if (in_new_top_level_traversable != InNewTopLevelTraversable::No && url_record->scheme() == "javascript"sv)
+        return;
+
     // 6. Let noopener be the result of getting an element's noopener with subject, urlRecord, and targetAttributeValue.
-    auto noopener = get_an_elements_noopener(*url_record, target_attribute_value);
+    auto noopener = in_new_top_level_traversable != InNewTopLevelTraversable::No
+        ? HTML::TokenizedFeature::NoOpener::Yes
+        : get_an_elements_noopener(*url_record, target_attribute_value);
 
     // 7. Let targetNavigable be the first return value of applying the rules for choosing a navigable given
     //    targetAttributeValue, subject's node navigable, and noopener.
-    auto target_navigable = document().navigable()->choose_a_navigable(target_attribute_value, noopener).navigable;
+    auto activate_tab = in_new_top_level_traversable == InNewTopLevelTraversable::InBackground ? HTML::ActivateTab::No : HTML::ActivateTab::Yes;
+    auto target_navigable = document().navigable()->choose_a_navigable(target_attribute_value, noopener, activate_tab).navigable;
 
     // 8. If targetNavigable is null, then return.
     if (!target_navigable)
@@ -789,8 +795,14 @@ static GC::Ptr<Element> first_element_with_id_in_the_same_tree(Element const& el
 }
 
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-element
-GC::Ptr<Element> get_the_attribute_associated_element(Element const& element, Optional<Utf16String> const& content_attribute_value, GC::Ptr<Element> explicitly_set_attribute_element)
+GC::Ptr<DOM::Element> Element::get_the_attribute_associated_element(Utf16FlyString const& content_attribute, GC::Ptr<DOM::Element> explicitly_set_attribute_element) const
 {
+    // 1. Let element be the result of running reflectedTarget's get the element.
+    auto const& element = *this;
+
+    // 2. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
+    auto content_attribute_value = element.get_attribute_ns({}, content_attribute);
+
     // 3. If reflectedTarget's explicitly set attr-element is not null:
     if (explicitly_set_attribute_element) {
         // 1. If reflectedTarget's explicitly set attr-element is a descendant of any of element's shadow-including
@@ -815,23 +827,14 @@ GC::Ptr<Element> get_the_attribute_associated_element(Element const& element, Op
     return {};
 }
 
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-element
-GC::Ptr<DOM::Element> Element::get_the_attribute_associated_element(Utf16FlyString const& content_attribute, GC::Ptr<DOM::Element> explicitly_set_attribute_element) const
-{
-    // 1. Let element be the result of running reflectedTarget's get the element.
-    auto const& element = *this;
-
-    // 2. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
-    auto content_attribute_value = element.get_attribute_ns({}, content_attribute);
-
-    return DOM::get_the_attribute_associated_element(element, content_attribute_value, explicitly_set_attribute_element);
-}
-
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements
-Optional<GC::RootVector<GC::Ref<Element>>> get_the_attribute_associated_elements(Element const& element, Function<Optional<Utf16String>()> const& get_the_content_attribute, Optional<Vector<GC::Weak<Element>> const&> explicitly_set_attribute_elements)
+Optional<GC::RootVector<GC::Ref<DOM::Element>>> Element::get_the_attribute_associated_elements(Utf16FlyString const& content_attribute, Optional<Vector<GC::Weak<DOM::Element>> const&> explicitly_set_attribute_elements) const
 {
     // 1. Let elements be an empty list.
     GC::RootVector<GC::Ref<Element>> elements;
+
+    // 2. Let element be the result of running reflectedTarget's get the element.
+    auto const& element = *this;
 
     // 3. If reflectedTarget's explicitly set attr-elements is not null:
     if (explicitly_set_attribute_elements.has_value()) {
@@ -848,7 +851,7 @@ Optional<GC::RootVector<GC::Ref<Element>>> get_the_attribute_associated_elements
     // 4. Otherwise:
     else {
         // 1. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
-        auto content_attribute_value = get_the_content_attribute();
+        auto content_attribute_value = element.get_attribute_ns({}, content_attribute);
 
         // 2. If contentAttributeValue is null, then return null.
         if (!content_attribute_value.has_value())
@@ -874,16 +877,6 @@ Optional<GC::RootVector<GC::Ref<Element>>> get_the_attribute_associated_elements
 
     // 5. Return elements.
     return elements;
-}
-
-// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#attr-associated-elements
-Optional<GC::RootVector<GC::Ref<DOM::Element>>> Element::get_the_attribute_associated_elements(Utf16FlyString const& content_attribute, Optional<Vector<GC::Weak<DOM::Element>> const&> explicitly_set_attribute_elements) const
-{
-    // 2. Let element be the result of running reflectedTarget's get the element.
-    auto const& element = *this;
-
-    return DOM::get_the_attribute_associated_elements(
-        element, [&] { return element.get_attribute_ns({}, content_attribute); }, explicitly_set_attribute_elements);
 }
 
 CSS::ElementBoxKind Element::box_kind() const
@@ -1009,6 +1002,10 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
             RustFFI::rust_editing_did_change_checking_state(this);
     }
 
+    // NB: Whether the focused area is mutable is part of the input method state, which asks the UI for a keyboard.
+    if (value_changed == AttributeValueChanged::Yes && local_name == HTML::AttributeNames::readonly && document().focused_area().ptr() == this)
+        document().page().client().page_did_change_input_method_context();
+
     if (value_changed == AttributeValueChanged::Yes) {
         // An SVG element's parsed attributes are layout input, published under its style node. Published here,
         // after the change steps, rather than from SVGElement's: each SVG element runs its base class's steps before it
@@ -1023,6 +1020,12 @@ void Element::run_attribute_change_steps(Utf16FlyString const& local_name, Optio
                         SVG::AttributeNames::maskContentUnits,
                         SVG::AttributeNames::patternUnits,
                         SVG::AttributeNames::patternContentUnits,
+                        SVG::AttributeNames::markerWidth,
+                        SVG::AttributeNames::markerHeight,
+                        SVG::AttributeNames::markerUnits,
+                        SVG::AttributeNames::refX,
+                        SVG::AttributeNames::refY,
+                        SVG::AttributeNames::orient,
                         SVG::AttributeNames::x1,
                         SVG::AttributeNames::y1,
                         SVG::AttributeNames::x2,
@@ -1329,7 +1332,7 @@ void Element::record_engine_container_query_effects(Layout::BegunRead const& rea
                 root->set_is_style_query_container();
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::ScrollStateContainerUsage:
-            (void)document.scroll_state_query_containers().snapshot_for_query(*container);
+            RustFFI::rust_css_scroll_state_container_queried(container.ptr());
             break;
         case CSS::StyleEngineFFI::FfiContainerEffectKind::NeedsEvaluationAfterLayout:
             if (!document.layout_is_up_to_date())
@@ -2300,13 +2303,16 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
             document().element_with_id_was_removed({}, *this);
         if (m_has_name)
             document().element_with_name_was_removed({}, *this);
-        // A shadow root leaves with its host, so an element in a shadow tree registered its names
-        // with the shadow root it still has, not with the root its host left.
-        auto& anchor_name_root = is<ShadowRoot>(root()) ? root() : old_root;
-        if (unregister_current_anchor_names(*this, anchor_name_root)) {
-            // Positioned boxes anywhere may hold geometry resolved against these names, which
-            // the partial relayout planner's subtree check can no longer see.
-            document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
+        // Only an element with an installed style could have registered anchor names.
+        if (m_installed_style) {
+            // A shadow root leaves with its host, so an element in a shadow tree registered its names
+            // with the shadow root it still has, not with the root its host left.
+            auto& anchor_name_root = is<ShadowRoot>(root()) ? root() : old_root;
+            if (unregister_current_anchor_names(*this, anchor_name_root)) {
+                // Positioned boxes anywhere may hold geometry resolved against these names, which
+                // the partial relayout planner's subtree check can no longer see.
+                document().record_partial_relayout_escape(PartialRelayoutEscapeReason::AnchorNamesUnregisteredByElementRemoval);
+            }
         }
     }
 
@@ -2323,7 +2329,7 @@ void Element::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, No
     if (is_subtree_root == IsSubtreeRoot::Yes && old_root.is_connected())
         PointerLock::removing_steps(*this);
 
-    if (has_style()) {
+    if (m_installed_style) {
         Layout::ForcedReadScope read { document() };
         replace_installed_style(read, {});
     }
@@ -2444,8 +2450,8 @@ void Element::set_style_node_id(CSS::StyleNodeID style_node_id)
     // What the element and its pseudo-elements have scrolled to is held against its identity for the rows a build
     // stamps for them, so it arrives with the identity, as the element connects or its identity changes.
     if (style_node_id != 0) {
-        if (!scroll_offset({}).is_zero())
-            Layout::publish_element_scroll_offset(*this);
+        if (rare_data())
+            RustFFI::rust_dom_element_publish_scroll_offset(this);
         for_each_synthetic_pseudo_element([](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
             if (!pseudo_element.scroll_offset().is_zero())
                 pseudo_element.publish_scroll_offset();
@@ -2872,9 +2878,7 @@ bool Element::rust_scroll_step(Node* node, RustFFI::ScrollStep step, RustFFI::Sc
             WebIDL::resolve_promise(*promise, *scroll_promise);
         return true;
     }
-    case RustFFI::ScrollStep::IsUnscrolledAndDoesNotSnap: {
-        if (!element.scroll_offset({}).is_zero())
-            return false;
+    case RustFFI::ScrollStep::DoesNotSnap: {
         document.update_style();
         auto const* misc_interaction_values = element.style_group<CSS::ComputedValues::MiscInteractionValues>();
         return !misc_interaction_values || misc_interaction_values->scroll_snap_strictness_value() == CSS::ScrollSnapStrictness::None;
@@ -3565,9 +3569,9 @@ void Element::for_each_attribute(Function<void(Attr const&)> callback) const
     synchronize_all_attributes();
     if (m_element_core.data.is_empty())
         return;
-    auto attribute_map = attributes();
+    (void)attributes();
     for (size_t i = 0; i < m_element_core.data.size(); ++i)
-        callback(*attribute_map->item(i));
+        callback(static_cast<Attr const&>(*RustFFI::rust_dom_named_node_map_item(this, i)));
 }
 
 void Element::for_each_attribute(Function<void(Utf16FlyString, Utf16String)> callback) const
@@ -4324,35 +4328,20 @@ CSSPixelPoint Element::scroll_offset(Optional<CSS::PseudoElement> pseudo_element
             return pseudo_element->scroll_offset();
         return {};
     }
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->scroll_offset : CSSPixelPoint {};
+    CSSPixelPoint offset;
+    RustFFI::rust_dom_element_scroll_offset(this, &offset);
+    return offset;
 }
 
-u8 Element::last_relative_scroll_direction() const
+bool Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
 {
-    auto const* rare_data = element_rare_data();
-    return rare_data ? rare_data->last_relative_scroll_direction : 0;
-}
-
-void Element::set_last_relative_scroll_direction(u8 direction)
-{
-    if (direction == last_relative_scroll_direction())
-        return;
-    ensure_element_rare_data().last_relative_scroll_direction = direction;
-}
-
-void Element::store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> pseudo_element_type, CSSPixelPoint offset)
-{
-    if (pseudo_element_type.has_value()) {
-        if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
-            pseudo_element->set_scroll_offset(offset);
-        return;
-    }
-    if (!offset.is_zero())
-        ensure_element_rare_data().scroll_offset = offset;
-    else if (auto* rare_data = element_rare_data())
-        rare_data->scroll_offset = {};
-    Layout::publish_element_scroll_offset(*this);
+    if (!pseudo_element_type.has_value())
+        return RustFFI::rust_dom_element_store_scroll_offset(this, offset);
+    if (scroll_offset(pseudo_element_type) == offset)
+        return false;
+    if (auto pseudo_element = get_synthetic_pseudo_element(*pseudo_element_type); pseudo_element.has_value())
+        pseudo_element->set_scroll_offset(offset);
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#translation-mode
@@ -4700,18 +4689,6 @@ Optional<Utf16FlyString> Element::document_scoped_view_transition_name()
 
     // 3. Otherwise, return none.
     return {};
-}
-
-// https://drafts.csswg.org/css-view-transitions-1/#capture-the-image
-// To capture the image given an element element, perform the following steps. They return an image.
-Optional<Gfx::DecodedImageFrame> Element::capture_the_image()
-{
-    // FIXME: Actually implement this.
-    auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, Gfx::IntSize(1, 1)));
-    auto frame = Gfx::DecodedImageFrame::create(*bitmap);
-    if (frame.is_error())
-        return {};
-    return frame.release_value();
 }
 
 // https://w3c.github.io/pointerevents/#dfn-active-pointer
@@ -5074,13 +5051,13 @@ void set_cached_reflected_element_array(DOM::Element& element, WrapperWorld cons
 }
 
 // Used by the [SameObject]-like cache checks of the reflected FrozenArray<Element>? attributes.
-bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell> array, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const& elements)
+bool cached_reflected_element_array_contains_same_elements(GC::Ptr<GC::ForeignCell> array, GC::RootVector<GC::Ref<DOM::Element>> const& elements)
 {
-    if (!array || !elements.has_value())
-        return !array && !elements.has_value();
+    if (!array)
+        return false;
 
     static_assert(sizeof(GC::Ref<DOM::Element>) == sizeof(DOM::Element*));
-    return web_bindings_frozen_element_array_contains_same_elements(*array, reinterpret_cast<DOM::Element* const*>(elements->data()), elements->size());
+    return web_bindings_frozen_element_array_contains_same_elements(*array, reinterpret_cast<DOM::Element* const*>(elements.data()), elements.size());
 }
 
 }

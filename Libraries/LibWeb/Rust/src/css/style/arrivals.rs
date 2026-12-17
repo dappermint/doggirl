@@ -47,7 +47,10 @@ crate::stage::main_thread_ffi_entries!(without_host);
 unsafe extern "C" {
     /// Asks for a frame where `document` records its first input since its last style update, having flushed the
     /// transaction a geometry read deferred first where `flush_deferred_geometry_transaction`.
-    fn web_css_request_frame_for_first_recorded_input(document: &NodeCell, flush_deferred_geometry_transaction: bool);
+    pub(crate) fn web_css_request_frame_for_first_recorded_input(
+        document: &NodeCell,
+        flush_deferred_geometry_transaction: bool,
+    );
     fn web_css_is_in_style_stabilization_epoch(document: &NodeCell) -> bool;
 }
 
@@ -100,7 +103,7 @@ impl Arrivals {
 
     pub(super) fn request_frame_for_first_recorded_input(&self, host: &DocumentHost, document: NodeRef, flush: bool) {
         let flush = flush && document.document_core().may_have_deferred_style_change_event();
-        if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_writes()) {
+        if !flush && (self.pending.get() > 0 || host.engine_memo().has_unpublished_element_writes()) {
             return;
         }
         // SAFETY: The document is live.

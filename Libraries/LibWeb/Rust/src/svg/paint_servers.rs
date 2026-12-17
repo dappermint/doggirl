@@ -24,7 +24,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::row_reads::RowSnapshot;
-use crate::layout::svg_formatting_context::{FfiSvgAttributeFacts, FfiSvgNumberPercentage};
+use crate::layout::svg_formatting_context::{FfiSvgNumberPercentage, SvgAttributeFacts};
 use crate::painting::display_list::commands::OptionalAffineTransform;
 use crate::painting::host::{
     FfiSvgGradientDescription, FfiSvgGradientKind, FfiSvgGradientSpreadMethod, FfiSvgPatternDescription,
@@ -63,7 +63,15 @@ pub(crate) fn percentage(value: f32) -> FfiSvgNumberPercentage {
 /// gives, or none where it is not present or invalid.
 /// https://svgwg.org/svg2-draft/coords.html#TransformProperty
 pub(crate) fn transform_attribute(element: Element<'_>, name: &str) -> Option<AffineTransform> {
-    parse_svg_transform_matrix(attribute_in_no_namespace(element, name)?.units())
+    let attribute = attribute_in_no_namespace(element, name).map(|value| value.units());
+    if let Some(transforms) = super::animation::animated_transforms(element.node().into(), attribute) {
+        return Some(super::attribute_parser::transform_matrix(
+            transforms
+                .into_iter()
+                .map(|(kind, values)| super::attribute_parser::Transform { kind, values }),
+        ));
+    }
+    parse_svg_transform_matrix(attribute?)
 }
 
 fn is_gradient(class_id: NodeClassId) -> bool {
@@ -341,11 +349,7 @@ fn pattern_content_units(main_thread: &MainThread<'_>, chain: &[NodeRef]) -> u8 
 
 /// Writes the coordinate systems and the tile size of a `<pattern>` `element`, which it inherits from the patterns its
 /// href references where it has none, into `facts`.
-pub(crate) fn write_pattern_facts(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    facts: &mut FfiSvgAttributeFacts,
-) {
+pub(crate) fn write_pattern_facts(main_thread: &mut MainThread<'_>, element: NodeRef, facts: &mut SvgAttributeFacts) {
     if element.class_id() != NodeClassId::SVGPatternElement {
         return;
     }

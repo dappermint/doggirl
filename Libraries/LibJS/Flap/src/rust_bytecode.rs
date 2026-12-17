@@ -98,7 +98,7 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
         "u8" => format!("u32::from(bytes[{offset}])"),
         "u16" => format!("{reader}read_u16(bytes, {offset})"),
         "i32" => format!("{reader}read_u32(bytes, {offset}) as i32"),
-        "u32" | "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" | "EnvironmentShapeCacheIndex" => {
+        "u32" | "TemplateObjectCacheIndex" | "ObjectPropertyIteratorCacheIndex" => {
             format!("{reader}read_u32(bytes, {offset})")
         }
         "PropertyLookupCacheIndex"
@@ -115,9 +115,6 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
             format!("match bytes[{offset}] {{ u8::MAX => None, raw => Some(Operand::from_raw(u32::from(raw))) }}")
         }
         "Label" => format!("Label({reader}read_u32(bytes, {offset}))"),
-        "Optional<Label>" => {
-            format!("if bytes[{offset} + 4] != 0 {{ Some(Label({reader}read_u32(bytes, {offset}))) }} else {{ None }}")
-        }
         "IdentifierTableIndex" => format!("IdentifierTableIndex({reader}read_name_index(bytes, {offset}))"),
         "Optional<IdentifierTableIndex>" => {
             format!("{reader}read_optional_name_index(bytes, {offset}).map(IdentifierTableIndex)")
@@ -130,8 +127,9 @@ pub fn read_expr_for_type(ty: &str, offset: &str, reader: &str) -> String {
         "EnvironmentCoordinate" => format!(
             "EnvironmentCoordinate {{ hops: u32::from(bytes[{offset}]), index: u32::from({reader}read_u16(bytes, {offset} + 1)) }}"
         ),
-        "Builtin" | "Completion::Type" | "IteratorHint" | "EnvironmentMode" | "PutKind" | "ArgumentsKind"
-        | "FunctionNamePrefix" => format!("bytes[{offset}]"),
+        "Builtin" | "Completion::Type" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" | "FunctionNamePrefix" => {
+            format!("bytes[{offset}]")
+        }
         other => unreachable!("Unknown field type: {other}"),
     }
 }
@@ -327,21 +325,6 @@ pub fn generate_opcode_method(mut w: impl Write, ops: &[InstructionDefinition]) 
         writeln!(w, "            {} => OpCode::{},", wildcard_pattern(op), op.name)?;
     }
     writeln!(w, "        }}")?;
-    writeln!(w, "    }}")?;
-    writeln!(w)?;
-    Ok(())
-}
-
-/// Emit `Instruction::is_terminator()`. Must be called inside an `impl Instruction`.
-pub fn generate_is_terminator_method(mut w: impl Write, ops: &[InstructionDefinition]) -> GeneratorResult {
-    writeln!(w, "    pub fn is_terminator(&self) -> bool {{")?;
-    writeln!(w, "        matches!(self, ")?;
-    let terminators: Vec<&InstructionDefinition> = ops.iter().filter(|op| op.is_terminator).collect();
-    for (i, op) in terminators.iter().enumerate() {
-        let sep = if i + 1 < terminators.len() { " |" } else { "" };
-        writeln!(w, "            {}{}", wildcard_pattern(op), sep)?;
-    }
-    writeln!(w, "        )")?;
     writeln!(w, "    }}")?;
     writeln!(w)?;
     Ok(())
@@ -637,20 +620,16 @@ pub fn generate_typed_instructions(
         }
         writeln!(w, "impl TypedInstruction for {}{anonymous_lifetime} {{", op.name)?;
         writeln!(w, "    const CAN_FALL_THROUGH: bool = {};", op.can_fall_through())?;
-        let mut labels = fields
-            .iter()
-            .filter(|field| matches!(field.ty.as_str(), "Label" | "Optional<Label>"))
-            .peekable();
+        let mut labels = fields.iter().filter(|field| field.ty == "Label").peekable();
         if labels.peek().is_some() {
             writeln!(w, "    #[inline(always)]")?;
             writeln!(w, "    fn for_each_label(&self, mut visit: impl FnMut(Label)) {{")?;
             for field in labels {
                 let name = rust_field_name(&field.name);
-                match (field.ty.as_str(), field.is_array) {
-                    ("Label", false) => writeln!(w, "        visit(self.{name});")?,
-                    ("Label", true) => writeln!(w, "        self.{name}.iter().copied().for_each(&mut visit);")?,
-                    (_, false) => writeln!(w, "        self.{name}.into_iter().for_each(&mut visit);")?,
-                    (_, true) => writeln!(w, "        self.{name}.iter().copied().flatten().for_each(&mut visit);")?,
+                if field.is_array {
+                    writeln!(w, "        self.{name}.iter().copied().for_each(&mut visit);")?;
+                } else {
+                    writeln!(w, "        visit(self.{name});")?;
                 }
             }
             writeln!(w, "    }}")?;
@@ -707,14 +686,6 @@ fn emit_field_store(mut w: impl Write, name: &str, kind: &str, offset: usize) ->
         "label" => {
             writeln!(w, "{prefix}encoder.note_label({offset});")?;
             writeln!(w, "{prefix}{}", store(&format!("{name}.0.to_ne_bytes()"), 4))?;
-        }
-        "optional_label" => {
-            // Optional<Label> layout: u32 value, then bool has_value.
-            writeln!(w, "{prefix}if let Some(lbl) = {name} {{")?;
-            writeln!(w, "{prefix}    encoder.note_label({offset});")?;
-            writeln!(w, "{prefix}    {}", store("lbl.0.to_ne_bytes()", 4))?;
-            writeln!(w, "{prefix}    out[{}] = 1;", offset + 4)?;
-            writeln!(w, "{prefix}}}")?;
         }
         "cache_index" => writeln!(
             w,

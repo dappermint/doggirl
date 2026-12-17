@@ -91,6 +91,40 @@ TEST_CASE(monochrome_emoji_font_is_not_emoji_font)
     EXPECT(!font_is_emoji(TEST_INPUT("fonts/mono-emoji.ttf"sv)));
 }
 
+TEST_CASE(generic_family_defers_to_color_emoji_for_default_emoji_presentation)
+{
+    auto load = [](StringView path) {
+        return MUST(Gfx::Typeface::try_load_from_mapped_file(MUST(Core::MappedFile::map(path)), 0))->font(12);
+    };
+    auto text = load(TEST_INPUT("fonts/mono-emoji.ttf"sv));
+    auto color = load(TEST_INPUT("fonts/colrv1-noname.ttf"sv));
+    using FamilyKind = Gfx::FontCascadeListBuilder::FamilyKind;
+    auto make_cascade = [&](FamilyKind kind, bool with_color) {
+        auto builder = Gfx::FontCascadeListBuilder::create();
+        auto family = Gfx::FontCascadeListBuilder::create();
+        family->add(text);
+        builder->extend(move(*family), kind);
+        if (with_color)
+            builder->add(color);
+        return builder->build();
+    };
+    auto generic = make_cascade(FamilyKind::Generic, true);
+    auto named = make_cascade(FamilyKind::Named, true);
+    auto outline_only = make_cascade(FamilyKind::Generic, false);
+    EXPECT(!generic->equals(*named));
+    constexpr u32 grin = 0x1f600;
+    auto normal = Gfx::emoji_presentation_for_code_point(grin, {});
+    auto emoji = Gfx::emoji_presentation_for_code_point(grin, 0xfe0f);
+    auto outline = Gfx::emoji_presentation_for_code_point(grin, 0xfe0e);
+    for (auto lookup : { Gfx::FontCascadeList::Lookup::Live, Gfx::FontCascadeList::Lookup::Frozen }) {
+        EXPECT_EQ(&generic->font_for_code_point(grin, normal, lookup), color.ptr());
+        EXPECT_EQ(&generic->font_for_code_point(grin, outline, lookup), text.ptr());
+        EXPECT_EQ(&named->font_for_code_point(grin, normal, lookup), text.ptr());
+        EXPECT_EQ(&named->font_for_code_point(grin, emoji, lookup), color.ptr());
+        EXPECT_EQ(&outline_only->font_for_code_point(grin, normal, lookup), text.ptr());
+    }
+}
+
 // A regular text font is not an emoji font.
 TEST_CASE(text_font_is_not_emoji_font)
 {
@@ -300,6 +334,14 @@ TEST_CASE(code_point_fallback_searches_the_fallback_fonts_of_the_base_family)
     auto base_font = MUST(Gfx::SystemFontMatcher::load(*base))->font(10.5f);
     auto fallback_font = MUST(Gfx::SystemFontMatcher::load(*fallback))->font(10.5f);
     EXPECT_APPROXIMATE_WITH_ERROR(fallback_font->width(u"\u2024"sv), base_font->width(u"A"sv), 0.1f);
+}
+
+TEST_CASE(code_point_fallback_finds_a_glyph_for_historic_site)
+{
+    auto match = Gfx::SystemFontMatcher::match_code_point(0x26ec, "Arial"sv, 400, Gfx::FontWidth::Normal, 0, false);
+    EXPECT(match.has_value());
+    if (match.has_value())
+        EXPECT(has_glyph_for(*MUST(Gfx::SystemFontMatcher::load(*match))->font(24), 0x26ec));
 }
 
 TEST_CASE(code_point_fallback_in_text_presentation_avoids_the_color_emoji_font)
@@ -674,4 +716,47 @@ TEST_CASE(frozen_cascade_comparison_includes_fallback_fonts)
     };
     EXPECT(!build(first_font)->equals(*build(second_font)));
     EXPECT(build(first_font)->equals(*build(first_font)));
+}
+
+TEST_CASE(system_fallback_applies_variations_and_synthesis_on_each_lookup)
+{
+    Gfx::clear_system_fallback_font_cache();
+    auto last_resort = load_text_font(16);
+    auto make_cascade = [&](bool allow_style, float angle, float weight) {
+        auto builder = Gfx::FontCascadeListBuilder::create();
+        builder->add(last_resort, { { 'a', 'a' } });
+        builder->set_last_resort_font(last_resort);
+        Gfx::FontCascadeListBuilder::SystemFallbackRequest request {
+            .point_size = 12,
+            .weight = 400,
+            .width = Gfx::FontWidth::Normal,
+            .slope = 2,
+            .shape_features = {},
+            .oblique_angle = angle,
+            .allows_style_synthesis = allow_style,
+        };
+        request.variations.set_weight(weight);
+        builder->set_system_fallback_request(move(request));
+        return builder->build();
+    };
+
+    auto oblique = make_cascade(true, -20, 450);
+    auto upright = make_cascade(false, -20, 450);
+    auto heavier = make_cascade(true, -20, 630);
+    EXPECT(!oblique->equals(*upright));
+    EXPECT(!oblique->equals(*heavier));
+
+    for (auto lookup : { Gfx::FontCascadeList::Lookup::Frozen, Gfx::FontCascadeList::Lookup::Live }) {
+        for (auto code_point : { 0x65e5u, 0x41u }) {
+            auto const& font = oblique->font_for_code_point(code_point, {}, lookup);
+            if (&font == last_resort.ptr())
+                continue;
+            EXPECT_EQ(font.variation_settings().axes.get(Gfx::FourCC("wght")).value_or(0), 450.0f);
+            EXPECT_EQ(heavier->font_for_code_point(code_point, {}, lookup).variation_settings().axes.get(Gfx::FourCC("wght")).value_or(0), 630.0f);
+            EXPECT_EQ(upright->font_for_code_point(code_point, {}, lookup).synthesis().oblique_angle, 0.0f);
+            auto const& face = font.typeface();
+            if (face.slope() == 0 && !face.description().has_axis(Gfx::FourCC("ital").to_u32()) && !face.description().has_axis(Gfx::FourCC("slnt").to_u32()))
+                EXPECT_EQ(font.synthesis().oblique_angle, -20.0f);
+        }
+    }
 }

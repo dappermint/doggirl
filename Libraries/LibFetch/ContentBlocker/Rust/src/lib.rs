@@ -14,10 +14,14 @@ mod rust_demangle;
 mod rust_panic;
 
 use crate::rust_panic::abort_on_panic;
+use adblock::resources::MimeType;
+use adblock::resources::Resource;
+use adblock::resources::ResourceType;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[repr(C)]
+#[derive(Default)]
 pub struct ContentBlockerString {
     data: *mut u8,
     length: usize,
@@ -339,6 +343,34 @@ fn has_generic_cosmetic_selectors_for_url(
         )
 }
 
+fn redirect_resources() -> [Resource; 6] {
+    fn resource(name: &str, aliases: &[&str], mime: MimeType, content: &str) -> Resource {
+        Resource {
+            name: name.to_owned(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+            kind: ResourceType::Mime(mime),
+            content: content.to_owned(),
+            dependencies: Vec::new(),
+            permission: Default::default(),
+        }
+    }
+
+    const TRANSPARENT_GIF: &str = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+    [
+        resource(
+            "noop.js",
+            &["noopjs", "abp-resource:blank-js"],
+            MimeType::ApplicationJavascript,
+            "",
+        ),
+        resource("noop.txt", &["nooptext"], MimeType::TextPlain, ""),
+        resource("noop.html", &["noopframe"], MimeType::TextHtml, ""),
+        resource("noop.css", &[], MimeType::TextCss, ""),
+        resource("empty", &[], MimeType::TextPlain, ""),
+        resource("1x1.gif", &["1x1-transparent.gif"], MimeType::ImageGif, TRANSPARENT_GIF),
+    ]
+}
+
 /// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null where the rules are not UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut ContentBlockerEngine {
@@ -349,7 +381,8 @@ pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut C
 
         let mut filter_set = adblock::lists::FilterSet::new(false);
         filter_set.add_filter_list(rules.to_string(), adblock::lists::ParseOptions::default());
-        let engine = adblock::engine::Engine::new_with_filter_set(filter_set);
+        let mut engine = adblock::engine::Engine::new_with_filter_set(filter_set);
+        engine.use_resources(redirect_resources());
         let generic_selector_list_rules = GenericSelectorListRules::from_rules(rules);
         let engine = ContentBlockerEngine {
             engine,
@@ -370,33 +403,77 @@ pub unsafe extern "C" fn rust_content_blocker_free(engine: *mut ContentBlockerEn
     });
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct ContentBlockerResult {
+    blocked: bool,
+    rewritten_url: ContentBlockerString,
+    redirect: ContentBlockerString,
+}
+
+fn network_request(
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> Option<adblock::request::Request> {
+    adblock::request::Request::new(
+        as_str(url)?,
+        as_str(source_url)?,
+        as_str(request_type)?,
+        as_str(method)?,
+    )
+    .ok()
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_content_blocker_matches(
+pub extern "C" fn rust_content_blocker_csp_directives(
     engine: Option<&ContentBlockerEngine>,
     url: ak::Span<'_, u8>,
     source_url: ak::Span<'_, u8>,
     request_type: ak::Span<'_, u8>,
-) -> bool {
+    method: ak::Span<'_, u8>,
+) -> ContentBlockerString {
     abort_on_panic(|| {
         let Some(engine) = engine else {
-            return false;
+            return ContentBlockerString::default();
         };
-        let Some(url) = as_str(url) else {
-            return false;
+        let Some(request) = network_request(url, source_url, request_type, method) else {
+            return ContentBlockerString::default();
         };
-        let Some(source_url) = as_str(source_url) else {
-            return false;
+        string_to_ffi(engine.engine.get_csp_directives(&request).unwrap_or_default())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_check(
+    engine: Option<&ContentBlockerEngine>,
+    url: ak::Span<'_, u8>,
+    source_url: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>,
+    method: ak::Span<'_, u8>,
+) -> ContentBlockerResult {
+    abort_on_panic(|| {
+        let Some(engine) = engine else {
+            return ContentBlockerResult::default();
         };
-        let Some(request_type) = as_str(request_type) else {
-            return false;
+        let Some(request) = network_request(url, source_url, request_type, method) else {
+            return ContentBlockerResult::default();
         };
 
-        // The content blocker interface does not currently provide the request method.
-        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, "") else {
-            return false;
-        };
-
-        engine.engine.check_network_request(&request).should_block()
+        let result = engine.engine.check_network_request(&request);
+        if result.should_block() {
+            ContentBlockerResult {
+                blocked: true,
+                redirect: string_to_ffi(result.redirect.unwrap_or_default()),
+                ..Default::default()
+            }
+        } else {
+            ContentBlockerResult {
+                rewritten_url: string_to_ffi(result.rewritten_url.unwrap_or_default()),
+                ..Default::default()
+            }
+        }
     })
 }
 
@@ -456,7 +533,7 @@ pub extern "C" fn rust_content_blocker_has_generic_cosmetic_selectors(
 }
 
 /// # Safety
-/// - `data` and `length` must match a string returned by `rust_content_blocker_cosmetic_css`
+/// - `data` and `length` must match a string returned by the content blocker
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length: usize) {
     abort_on_panic(|| {
@@ -464,4 +541,36 @@ pub unsafe extern "C" fn rust_content_blocker_free_string(data: *mut u8, length:
             drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, length)) });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redirect_resources;
+    use adblock::engine::Engine;
+    use adblock::lists::FilterSet;
+    use adblock::request::Request;
+
+    #[test]
+    fn redirect_resource_names_and_mime_types() {
+        for (name, mime) in [
+            ("noopjs", "application/javascript"),
+            ("noopframe", "text/html"),
+            ("nooptext", "text/plain"),
+            ("empty", "text/plain"),
+            ("noop.css", "text/css"),
+            ("1x1-transparent.gif", "image/gif"),
+        ] {
+            let mut filters = FilterSet::new(false);
+            filters.add_filter_list(format!("||example.com^$xhr,redirect={name}"), Default::default());
+            let mut engine = Engine::new_with_filter_set(filters);
+            engine.use_resources(redirect_resources());
+            let request =
+                Request::new("https://example.com/", "https://example.com/", "xmlhttprequest", "GET").unwrap();
+            let result = engine.check_network_request(&request);
+            assert!(result.should_block());
+            let data = result.redirect.unwrap();
+            let body = data.strip_prefix(&format!("data:{mime};base64,")).unwrap();
+            assert_eq!(body.is_empty(), mime != "image/gif");
+        }
+    }
 }

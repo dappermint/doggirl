@@ -185,6 +185,7 @@ impl RenderState {
                 has_deferred_element_style_inputs: engine.has_deferred_element_style_inputs(),
                 has_size_containers_needing_evaluation_after_layout: engine
                     .has_size_containers_needing_evaluation_after_layout(),
+                may_have_styles_decided_by_size_containers: engine.may_have_styles_decided_by_size_containers(),
             },
             arena: ArenaFacts {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
@@ -352,6 +353,7 @@ pub(crate) struct EngineFacts {
     pub(crate) has_pending_style_update: bool,
     pub(crate) has_deferred_element_style_inputs: bool,
     pub(crate) has_size_containers_needing_evaluation_after_layout: bool,
+    pub(crate) may_have_styles_decided_by_size_containers: bool,
 }
 
 /// What the arena answers of itself as a job or a frame leaves it, which a write to the engine or the arena may move (see
@@ -507,8 +509,9 @@ impl ArenaChange {
             Self::Layout(change) => (false, change.may_move_facts()),
             Self::Style(change) => (change.may_move_facts(), change.may_move_facts()),
             Self::Engine(write) => (write.may_move_facts(), write.may_move_facts()),
-            Self::DetachForRemoval(_)
-            | Self::ReinheritAnonymousDescendants(_)
+            // Detaching boxes may pin or release style records but stages no style input.
+            Self::DetachForRemoval(_) => (false, true),
+            Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
             | Self::RefreshFirstLetterStyles
             | Self::Rule { .. } => (true, true),

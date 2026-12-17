@@ -118,6 +118,10 @@ impl WebSocketWebRequest {
                 document_url,
                 document_namespace_id,
                 document_local_id,
+                request_body_form_data: None,
+                request_body_bytes: None,
+                request_body_size: 0,
+                request_body_error: None,
             }),
             WebSocketWebRequestStep::BeforeSendHeaders => server.post_to_control(messages::WebRequestWillSendHeaders {
                 client_id,
@@ -146,6 +150,7 @@ impl WebSocketWebRequest {
                 status_code: SWITCHING_PROTOCOLS,
                 response_headers: to_wire_headers(headers),
                 from_cache: false,
+                takes_supplied_credentials: false,
             }),
         };
         if !is_sent {

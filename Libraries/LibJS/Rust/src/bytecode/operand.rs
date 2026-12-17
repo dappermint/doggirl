@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::layout::executable::WIDE_NAME_INDEX_MARK;
+
 /// Why the length of the encoded instruction at some offset cannot be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstructionLengthError {
@@ -12,7 +14,10 @@ pub enum InstructionLengthError {
 }
 
 /// The last slot of a cache table, which all the sites past it share. It never remembers anything.
-pub const UNCACHED_SITE: u32 = u16::MAX as u32;
+pub const UNCACHED_SITE: u16 = u16::MAX - 1;
+
+/// What an optional cache index field holds if it holds none.
+pub const NO_CACHE_INDEX: u16 = u16::MAX;
 
 /// Every operand of a list can need a low temporary when spilling wide slots. Leave room for those and the other
 /// operands of the instruction.
@@ -32,18 +37,14 @@ pub(crate) enum DisposableResourceKind {
     AsyncDispose = 1,
 }
 
-/// A cache index as an instruction holds it. `u32::MAX` means none, which stays all bits set.
+/// A cache index as an instruction holds it. `u32::MAX` means none.
 #[inline]
 pub fn narrow_index(index: u32) -> u16 {
     if index == u32::MAX {
-        return u16::MAX;
+        return NO_CACHE_INDEX;
     }
     u16::try_from(index).expect("cache indices fit in 16 bits")
 }
-
-/// The first value of a name table index field that is not an index itself. From there up to `NO_NAME_INDEX`, the field
-/// holds how many bytes back from it the index is, in the WideNameIndices right before the instruction.
-pub const WIDE_NAME_INDEX_MARK: u16 = 0xff00;
 
 /// What an optional name table index field holds if it holds none.
 pub const NO_NAME_INDEX: u16 = u16::MAX;
@@ -255,17 +256,8 @@ pub struct EnvironmentCoordinate {
 }
 
 impl EnvironmentCoordinate {
-    pub const INVALID: u32 = 0xFFFF_FFFE;
-
     /// Whether an instruction can hold the coordinate. Bindings past it are looked up by name.
     pub fn fits_in_instruction(&self) -> bool {
         self.hops <= u32::from(u8::MAX) && self.index <= u32::from(u16::MAX)
-    }
-
-    pub fn empty() -> Self {
-        Self {
-            hops: Self::INVALID,
-            index: Self::INVALID,
-        }
     }
 }

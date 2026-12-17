@@ -112,6 +112,7 @@ public:
     void send_text_through_ui_process(Utf16String const&);
     void send_key_through_ui_process(Utf16String const& key_name, WebIDL::UnsignedShort modifiers);
     void grant_transient_activation();
+    void set_blocks_pop_ups(bool);
     void click_through_ui_process(double x, double y, GC::Ref<WebIDL::Promise>);
     void perform_actions(Utf16String const&, GC::Ref<WebIDL::Promise>);
     String web_element_reference(DOM::Element&);
@@ -119,7 +120,10 @@ public:
     void mouse_event_through_ui_process(Bindings::MouseEventThroughUIProcessType, double x, double y, Bindings::MouseEventThroughUIProcessOptions const&, GC::Ref<WebIDL::Promise>);
     void wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase, Bindings::WheelTicks const&, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise>);
     void send_key(HTML::HTMLElement&, Utf16String const&, WebIDL::UnsignedShort modifiers, WebIDL::UnsignedLong repeat_count);
+    String data_list_suggestions();
+    void choose_data_list_suggestion(WebIDL::UnsignedLong index);
     String select_picker_items();
+    GC::Ref<Geometry::DOMRect> last_select_picker_anchor();
     void choose_select_picker_item(Utf16String const& label);
     WebIDL::UnsignedLong select_picker_item_id(Utf16String const& label);
     WebIDL::UnsignedLongLong select_picker_request_id();
@@ -331,6 +335,7 @@ public:
     String extension_popup_state();
     GC::Ref<WebIDL::Promise> extension_popup_state_change(Utf16String const& state);
     GC::Ref<WebIDL::Promise> load_test_extension(Utf16String const& name);
+    GC::Ref<WebIDL::Promise> answer_next_extension_permission_prompt(Utf16String const& id, Utf16String const& answer);
     GC::Ref<WebIDL::Promise> unload_extension(Utf16String const& id);
     GC::Ref<WebIDL::Promise> forget_extension_and_load_again(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_uninstall_url(Utf16String const& id);
@@ -338,18 +343,21 @@ public:
     GC::Ref<WebIDL::Promise> start_extension_background_page(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_request_held_at_start();
     GC::Ref<WebIDL::Promise> no_extension_event_waits_for_request(Utf16String const& url);
+    GC::Ref<WebIDL::Promise> change_history_for_testing(Utf16String const& action, Utf16String const& json);
     GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);
     GC::Ref<WebIDL::Promise> report_window_for_testing(Utf16String const& report);
     GC::Ref<WebIDL::Promise> window_request_for_testing();
     GC::Ref<WebIDL::Promise> answer_window_request_for_testing(Utf16String const& answer);
+    GC::Ref<WebIDL::Promise> hold_tab_placement_for_testing();
+    GC::Ref<WebIDL::Promise> release_tab_placement_for_testing(Utf16String const& tab_id);
     GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> hold_before_unload_prompts(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> wait_for_before_unload_prompt(Utf16String const& origin);
     GC::Ref<WebIDL::Promise> answer_before_unload_prompt(Utf16String const& origin, bool accept);
     GC::Ref<WebIDL::Promise> extension_menu_items_for_testing(Utf16String const& context);
-    GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id);
+    GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id, u32 modifiers);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);
@@ -414,6 +422,7 @@ public:
     size_t active_timer_count(HTML::Window&);
     Vector<i32> active_timer_ids(HTML::Window&);
     WebIDL::UnsignedLongLong task_queue_length();
+    GC::Ptr<DOM::Node> active_favicon();
     Utf16String canvas_color_scheme();
     Vector<String> image_request_urls(DOM::Document const&) const;
     WebIDL::ExceptionOr<JsonObject> image_animation_state_for_url(Utf16String const& url);

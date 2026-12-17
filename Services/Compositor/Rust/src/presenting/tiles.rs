@@ -23,8 +23,7 @@ use libcompositing_rust::display_list::replay::ScrollbarPart;
 use libcompositing_rust::display_list::summary::LiveContent;
 use libcompositing_rust::display_list::tile_keys::{ContentHash, SurfaceOfMedia, TileCoverage};
 use libcompositing_rust::display_list::tiles::{
-    CellRange, TILE_BORDER_IN_DEVICE_PIXELS, TILE_HEIGHT_IN_DEVICE_PIXELS, TILE_WIDTH_IN_DEVICE_PIXELS, TileCoord,
-    entries_within, with_tile_border,
+    CellRange, SIZE_OF_TILE_SURFACE, TileCoord, entries_within, with_tile_border,
 };
 use libgfx_rust::{Color, IntRect, IntSize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,10 +35,6 @@ const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_millis
 // Keep a pool of spare tile surfaces for smooth scrolling: as many as hold the pixels of the tiles the layers hold, so
 // that a frame which rasters every tile anew makes no surface, and always this few.
 const SPARE_SURFACE_COUNT_KEPT_OVER_PIXEL_BUDGET: usize = 4;
-const SIZE_OF_TILE_SURFACE: IntSize = IntSize {
-    width: TILE_WIDTH_IN_DEVICE_PIXELS + 2 * TILE_BORDER_IN_DEVICE_PIXELS,
-    height: TILE_HEIGHT_IN_DEVICE_PIXELS + 2 * TILE_BORDER_IN_DEVICE_PIXELS,
-};
 
 fn rect_surface_of_tile_holds(part_of_cell: IntRect) -> IntRect {
     with_tile_border(TileCoord::of_pixel(part_of_cell.x, part_of_cell.y).cell_rect())
@@ -195,6 +190,25 @@ impl PooledTile {
             TilePixels::Surface { surface, .. } => Some(surface),
             TilePixels::OneColor(_) => None,
         }
+    }
+
+    fn raster_surface(&self) -> &Rc<PaintingSurface> {
+        self.surface()
+            .expect("a tile to raster has a surface")
+            .painting_surface()
+    }
+
+    fn raster_directly(&self, raster: &RasterHost, clear_color: Color, replay: impl FnOnce(&Rc<PaintingSurface>)) {
+        let surface = self.raster_surface();
+        let rect_surface_holds = rect_surface_of_tile_holds(self.held_part_of_cell);
+        let state = surface
+            .target_state()
+            .translated(-rect_surface_holds.x as f32, -rect_surface_holds.y as f32)
+            .clipped(with_tile_border(self.held_part_of_cell));
+        surface.with_target_state(state, || {
+            raster.clear(surface, clear_color);
+            replay(surface);
+        });
     }
 
     fn coverage(&self) -> TileCoverage {
@@ -931,16 +945,10 @@ impl LayerTiles {
             };
         }
 
-        let pooled_surface_and_rect_to_raster = |tile_pool: &TilePool, tile: &TileShownInFrame| {
-            let pooled = tile_pool
+        let pooled_tile = |tile: &TileShownInFrame| {
+            self.pool
                 .get(&tile.content_hash)
-                .expect("a tile to raster is in the pool");
-            let surface = pooled.surface().expect("a tile to raster has a surface");
-            TileRasterTarget {
-                surface: surface.painting_surface().clone(),
-                rect_in_layer_space: with_tile_border(pooled.held_part_of_cell),
-                rect_surface_holds: rect_surface_of_tile_holds(pooled.held_part_of_cell),
-            }
+                .expect("a tile to raster is in the pool")
         };
         let bounds_held_by = |tile_pool: &TilePool, tiles: &[&TileShownInFrame]| {
             tiles
@@ -963,20 +971,13 @@ impl LayerTiles {
             let largest_raster_margin_if_every_one_is_known = batch_tiles.iter().try_fold(0i32, |largest, tile| {
                 Some(largest.max(tile.raster_margin_in_device_pixels?))
             });
-            let was_rastered = if largest_raster_margin_if_every_one_is_known == Some(0) && batch_tiles.len() == 1 {
-                let TileRasterTarget {
-                    surface,
-                    rect_in_layer_space,
-                    rect_surface_holds,
-                } = pooled_surface_and_rect_to_raster(&self.pool, batch_tiles[0]);
-                let state = surface
-                    .target_state()
-                    .translated(-rect_surface_holds.x as f32, -rect_surface_holds.y as f32)
-                    .clipped(rect_in_layer_space);
-                surface.with_target_state(state, || {
-                    raster.clear(&surface, clear_color);
-                    replay_tiles(&surface, &batch_tiles, headroom);
-                });
+            let was_rastered = if largest_raster_margin_if_every_one_is_known == Some(0) {
+                // Each tile can be replayed independently when no backdrop filter reads past its cell.
+                for &tile in &batch_tiles {
+                    pooled_tile(tile).raster_directly(raster, clear_color, |surface| {
+                        replay_tiles(surface, &[tile], headroom);
+                    });
+                }
                 true
             } else {
                 // A backdrop filter reading by an unknown reach needs every shown tile of the layer replayed.
@@ -995,10 +996,6 @@ impl LayerTiles {
                     scratch_rect_in_space = scratch_rect_in_space.intersected(rastered_within);
                 }
                 scratch_rect_in_space = scratch_rect_in_space.united(bounds_held_by(&self.pool, &batch_tiles));
-                let target_tiles: Vec<TileRasterTarget> = batch_tiles
-                    .iter()
-                    .map(|tile| pooled_surface_and_rect_to_raster(&self.pool, tile))
-                    .collect();
                 let scratch = raster_scratch_surface_of_size(
                     &mut self.raster_scratch_surfaces[pixel_range as usize],
                     env,
@@ -1010,7 +1007,7 @@ impl LayerTiles {
                     replay_into_scratch_and_copy_into_tiles(
                         raster,
                         scratch,
-                        &target_tiles,
+                        batch_tiles.iter().copied().map(pooled_tile),
                         scratch_rect_in_space,
                         clear_color,
                         &|target| {
@@ -1078,10 +1075,10 @@ fn raster_scratch_surface_of_size(
     raster_scratch_surface.clone()
 }
 
-fn replay_into_scratch_and_copy_into_tiles(
+fn replay_into_scratch_and_copy_into_tiles<'a>(
     raster: &RasterHost,
     scratch: &Rc<PaintingSurface>,
-    target_tiles: &[TileRasterTarget],
+    target_tiles: impl Iterator<Item = &'a PooledTile>,
     scratch_rect_in_space: IntRect,
     clear_color: Color,
     replay: &dyn Fn(&Rc<PaintingSurface>),
@@ -1091,16 +1088,13 @@ fn replay_into_scratch_and_copy_into_tiles(
         .target_state()
         .translated(-scratch_rect_in_space.x as f32, -scratch_rect_in_space.y as f32);
     scratch.with_target_state(state, || replay(scratch));
-    for target in target_tiles {
+    for tile in target_tiles {
+        let rect_in_layer_space = with_tile_border(tile.held_part_of_cell);
         raster.draw_surface(
-            &target.surface,
+            tile.raster_surface(),
             scratch,
-            target
-                .rect_in_layer_space
-                .translated(-scratch_rect_in_space.x, -scratch_rect_in_space.y),
-            target
-                .rect_in_layer_space
-                .translated(-target.rect_surface_holds.x, -target.rect_surface_holds.y),
+            rect_in_layer_space.translated(-scratch_rect_in_space.x, -scratch_rect_in_space.y),
+            rect_in_surface_of_tile(tile.held_part_of_cell, rect_in_layer_space),
             SurfaceBlend::Source,
             SurfaceSampling::Nearest,
         );
@@ -1222,12 +1216,6 @@ fn held_tile_lies_in_shown_rect_at_unshown_cell(
             .is_err()
 }
 
-struct TileRasterTarget {
-    surface: Rc<PaintingSurface>,
-    rect_in_layer_space: IntRect,
-    rect_surface_holds: IntRect,
-}
-
 struct TileToRaster {
     shown_tile_index: usize,
     raster_cause_for_overlay: Option<RasterCause>,
@@ -1254,6 +1242,7 @@ mod tests {
     use super::*;
     use crate::surfaces::painting_surface::testing::surface_for_testing;
     use libcompositing_rust::display_list::layers::{CompositingIdentity, LayerIndex, LayerPresentation};
+    use libcompositing_rust::display_list::tiles::TILE_BORDER_IN_DEVICE_PIXELS;
     use libgfx_rust::AffineTransform;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
@@ -1441,6 +1430,12 @@ mod tests {
         assert!(take_surface_of_spare_tile(&mut pool, &mut spare_tiles, |_| true).is_none());
         assert_eq!(pool.len(), 2);
         drop(lease_of_least_recently_held);
+    }
+
+    #[test]
+    fn a_whole_cell_and_its_border_fill_the_tile_surface() {
+        let cell = TileCoord::new(-1, 1).cell_rect();
+        assert_eq!(size_of(rect_surface_of_tile_holds(cell)), SIZE_OF_TILE_SURFACE);
     }
 
     #[test]

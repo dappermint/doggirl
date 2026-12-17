@@ -921,24 +921,38 @@ impl DocumentHost {
     /// queued since may have moved what `holds` says they read.
     fn facts_where(&self, holds: impl FnOnce(Moves) -> bool) -> Option<StateFacts> {
         let facts = self.facts.get()?;
-        let mut moves = self.changes.moves();
-        // NB: What the host wrote of its elements and has yet to publish moves the engine's facts as a queued write does.
-        moves.engine_facts |= self.engine_memo.has_unpublished_writes();
-        (!self.in_job.get() && holds(moves)).then_some(facts)
+        (!self.in_job.get() && holds(self.changes.moves())).then_some(facts)
     }
 
     /// The facts of the style engine, where the host knows them: it wrote nothing that may move them since its last job
     /// or frame left them, and none runs. A write to the layout boxes alone leaves them known.
     pub(crate) fn known_engine_facts(&self) -> Option<EngineFacts> {
-        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+        // Unpublished element writes can change the engine's facts, but not the selectors, layout or row identities.
+        self.known_engine_facts_ignoring_unpublished_writes()
+            .filter(|_| !self.engine_memo.has_unpublished_writes())
     }
 
     /// The facts of the style engine as the host's last job or frame left it, ignoring unpublished writes in
     /// `engine_memo` (which the caller inspects separately).
     pub(crate) fn known_engine_facts_ignoring_unpublished_writes(&self) -> Option<EngineFacts> {
-        let facts = self.facts.get()?;
-        let moves = self.changes.moves();
-        (!self.in_job.get() && !moves.engine_facts).then_some(facts.engine)
+        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+    }
+
+    /// Consumes any style input still deferred for an element whose identity is retiring.
+    pub(crate) fn consume_element_style_input(&self, node: StyleNodeID) {
+        use crate::css::style::boundary::StyleChange;
+
+        // Unpublished element writes cannot defer an input ahead of this write. A held write,
+        // however, may join the queue after one the host has not seen applied yet.
+        if !self.changes.holds_style.get()
+            && !self.changes.sets_writes_aside()
+            && self
+                .known_engine_facts_ignoring_unpublished_writes()
+                .is_some_and(|facts| !facts.has_deferred_element_style_inputs)
+        {
+            return;
+        }
+        self.queue_change(ArenaChange::Style(StyleChange::ConsumeElementStyleInput { node }));
     }
 
     /// The facts of the arena, where the host knows them: it wrote nothing that may move them since its last job or
@@ -2140,6 +2154,48 @@ mod tests {
         crate::painting::paint_changes::render_state_clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
+    }
+
+    #[test]
+    fn only_consume_an_input_that_may_have_been_deferred() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        host.queue_change(ArenaChange::Style(StyleChange::UnlinkStyleNodeFromDomOrder {
+            node,
+            parent: None,
+        }));
+        let queued = host.changes.len();
+        host.consume_element_style_input(node);
+        assert_eq!(host.changes.len(), queued);
+
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+
+        record_input(&host, node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(state.engine_mut().has_deferred_element_style_input(node));
+        });
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+    }
+
+    #[test]
+    fn a_held_style_write_can_defer_an_input_before_it_is_consumed() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        assert!(host.take_queued_changes_for_flight(true).is_empty());
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        begin_drain(&host);
+        host.end_style_drain();
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
     }
 
     #[test]

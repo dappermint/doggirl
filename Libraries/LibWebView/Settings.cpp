@@ -70,6 +70,7 @@ static constexpr auto VERTICAL_TABS_EXPANDED_WIDTH_KEY = "verticalTabsExpandedWi
 static constexpr auto EVERYTHING_IN_SIDEBAR_KEY = "everythingInSidebar"sv;
 static constexpr auto DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY = "discardHiddenTabsAfterMinutes"sv;
 static constexpr auto TAB_PROCESSES_KEY = "tabProcesses"sv;
+static constexpr auto KEEP_SPARE_WEB_CONTENT_PROCESS_KEY = "keepSpareWebContentProcess"sv;
 
 static constexpr auto BROWSING_BEHAVIOR_KEY = "browsingBehavior"sv;
 static constexpr auto ENABLE_AUTOSCROLL_KEY = "enableAutoscroll"sv;
@@ -220,6 +221,14 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
     },
     {
+        .id = ConfigVariableID::AllowUnsignedExtensions,
+        .name = "extensions.allow_unsigned"sv,
+        .title = "Allow unsigned extensions"sv,
+        .description = "You’ll need to confirm each installation. Turn this off and restart Ladybird to block unsigned extensions."sv,
+        .default_value = false,
+        .array_element_type = {},
+    },
+    {
         .id = ConfigVariableID::OfferToTrustSelfSignedCertificates,
         .name = "security.certificates.offer_to_trust_self_signed"sv,
         .title = "Offer to trust self-signed certificates"sv,
@@ -236,6 +245,16 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
         .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
     },
+#if defined(AK_OS_MACOS)
+    {
+        .id = ConfigVariableID::IgnorePointerInBackgroundWindows,
+        .name = "ui.window.ignore_pointer_in_background_windows"sv,
+        .title = "Ignore the pointer in background windows"sv,
+        .description = "Stops background windows showing changes to hovered elements when the cursor moves, and prevents clicks that bring the window forward from activating anything. Disable this to allow interaction with windows in the background."sv,
+        .default_value = true,
+        .array_element_type = {},
+    },
+#endif
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,
@@ -941,6 +960,7 @@ JsonValue Settings::serialize_json() const
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
     tab_settings.set(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, m_tab_settings.discard_hidden_tabs_after_minutes);
     tab_settings.set(TAB_PROCESSES_KEY, tab_processes_to_string(m_tab_settings.tab_processes));
+    tab_settings.set(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY, m_tab_settings.keep_spare_web_content_process);
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
 
     JsonObject browsing_behavior;
@@ -1488,6 +1508,8 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
         if (auto parsed_tab_processes = tab_processes_from_string(*tab_processes); parsed_tab_processes.has_value())
             tab_settings.tab_processes = *parsed_tab_processes;
     }
+    if (auto keep_spare_web_content_process = settings.as_object().get_bool(KEEP_SPARE_WEB_CONTENT_PROCESS_KEY); keep_spare_web_content_process.has_value())
+        tab_settings.keep_spare_web_content_process = *keep_spare_web_content_process;
 
     return tab_settings;
 }

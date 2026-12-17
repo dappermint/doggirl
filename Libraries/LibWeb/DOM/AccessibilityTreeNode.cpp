@@ -174,13 +174,6 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
     }
 }
 
-static Gfx::IntRect bounding_client_rect_of(Element const& element)
-{
-    CSSPixelRect rect;
-    RustFFI::rust_dom_element_bounding_client_rect(&element, &rect);
-    return rect.to_type<int>();
-}
-
 // The viewport-relative box a node reports. A display:contents element has no layout node, so getBoundingClientRect()
 // gives it an empty rect while its children are laid out in its parent's box; the union of its child elements' boxes
 // stands in — the way Blink (AXNodeObject::GetRelativeBounds) and Gecko (LocalAccessible::BoundsInAppUnits) build it.
@@ -188,8 +181,11 @@ static Gfx::IntRect bounding_client_rect_of(Element const& element)
 // nearest laid-out ancestor's box — which is known to contain all of it — is reported instead.
 static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element const& element)
 {
+    if (element.document().layout_is_known_stale())
+        const_cast<Document&>(element.document()).update_layout(UpdateLayoutReason::InspectAccessibilityTree);
+
     if (element.layout_node(read))
-        return bounding_client_rect_of(element);
+        return element.bounding_client_rect_assuming_layout_clean().to_type<int>();
 
     Gfx::IntRect united;
     bool has_bare_text = false;
@@ -212,7 +208,7 @@ static Gfx::IntRect accessibility_bounds(Layout::BegunRead const& read, Element 
 
     for (auto ancestor = element.parent_element(); ancestor; ancestor = ancestor->parent_element()) {
         if (ancestor->layout_node(read))
-            return bounding_client_rect_of(*ancestor);
+            return ancestor->bounding_client_rect_assuming_layout_clean().to_type<int>();
     }
     return united;
 }

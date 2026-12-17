@@ -40,6 +40,7 @@
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
@@ -196,8 +197,8 @@ ViewImplementation::~ViewImplementation()
 
     reset_spell_checking();
 
-    if (m_remote_layer_id.has_value())
-        Application::the().destroy_remote_layer(*m_remote_layer_id);
+    if (m_page_host)
+        m_page_host->remove_view(*this);
 
     // NB: WebDriver BiDi may activate another top-level traversable, which must not be this one that is going away.
     if (!m_window_handle.is_empty() && is_exposed_to_webdriver()) {
@@ -622,67 +623,19 @@ void ViewImplementation::server_did_present_frame_in_remote_layer(Badge<WebConte
     did_present_frame_in_remote_layer(size, device_pixel_ratio);
 }
 
-void ViewImplementation::set_hosts_remote_layer(bool hosts_remote_layer)
+Optional<Web::CompositorContextId> ViewImplementation::compositor_context_id_of_display_page() const
 {
-    if (m_hosts_remote_layer == hosts_remote_layer)
-        return;
-    m_hosts_remote_layer = hosts_remote_layer;
-
-    if (!hosts_remote_layer) {
-        if (auto remote_layer_id = exchange(m_remote_layer_id, {}); remote_layer_id.has_value()) {
-            Application::the().destroy_remote_layer(*remote_layer_id);
-            did_create_remote_layer({});
-        }
-        return;
-    }
-
-    auto remote_layer = Application::the().create_remote_layer();
-    if (!remote_layer.has_value()) {
-        did_create_remote_layer({});
-        return;
-    }
-    m_remote_layer_id = remote_layer->id;
-    update_remote_layer_fit();
-    Application::the().show_context_in_remote_layer(remote_layer->id, page().compositor_context_id());
-    did_create_remote_layer(remote_layer->host_handle);
+    if (!m_top_level_traversable)
+        return {};
+    auto display_page = m_top_level_traversable->display_page();
+    if (!display_page)
+        return {};
+    return display_page->compositor_context_id();
 }
 
 void ViewImplementation::take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)> callback)
 {
     Application::the().take_frame_snapshot(page().compositor_context_id(), move(callback));
-}
-
-ViewImplementation* ViewImplementation::find_view_showing_remote_layer(u64 remote_layer_id)
-{
-    for (auto& [_, view] : all_views()) {
-        if (view->m_remote_layer_id == remote_layer_id)
-            return view;
-    }
-    return nullptr;
-}
-
-void ViewImplementation::begin_synchronized_resize(u64 token)
-{
-    if (m_remote_layer_id.has_value())
-        Application::the().begin_synchronized_resize(*m_remote_layer_id, token);
-}
-
-void ViewImplementation::await_synchronized_resize_frame(u64 token, Gfx::IntSize size)
-{
-    if (!m_remote_layer_id.has_value()) {
-        did_hold_synchronized_resize_frame(token);
-        return;
-    }
-    Application::the().await_synchronized_resize_frame(*m_remote_layer_id, token, size);
-}
-
-void ViewImplementation::commit_synchronized_resize(u64 token)
-{
-    if (!m_remote_layer_id.has_value()) {
-        did_commit_synchronized_resize(token);
-        return;
-    }
-    Application::the().commit_synchronized_resize(*m_remote_layer_id, token);
 }
 
 void ViewImplementation::set_scales_frames_to_fit(bool scales_frames_to_fit)
@@ -693,27 +646,8 @@ void ViewImplementation::set_scales_frames_to_fit(bool scales_frames_to_fit)
     m_scales_frames_to_fit = scales_frames_to_fit;
     if (has_traversable())
         Application::the().update_compositor_context_scales_frames_to_fit(page().compositor_context_id(), scales_frames_to_fit);
-    update_remote_layer_fit();
-}
-
-// The Compositor fits the frames into the view itself, for a view that scales them to fit.
-void ViewImplementation::update_remote_layer_fit()
-{
-    if (!m_remote_layer_id.has_value())
-        return;
-    Optional<Gfx::IntSize> fit_within;
-    if (m_scales_frames_to_fit && !viewport_size().is_empty())
-        fit_within = viewport_size().to_type<int>();
-    Application::the().set_remote_layer_fit(*m_remote_layer_id, fit_within);
-}
-
-void ViewImplementation::recreate_remote_layer_after_compositor_reconnect(Badge<WebContentClient>)
-{
-    if (!m_hosts_remote_layer)
-        return;
-    m_hosts_remote_layer = false;
-    m_remote_layer_id = {};
-    set_hosts_remote_layer(true);
+    if (m_page_host)
+        m_page_host->fit_of_view_changed({}, *this);
 }
 
 void ViewImplementation::release_backing_store(i32 bitmap_id)
@@ -3847,7 +3781,7 @@ void ViewImplementation::file_picker_closed(Vector<Web::HTML::SelectedFile> sele
     target->async_file_picker_closed(move(selected_files));
 }
 
-void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
+void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (another_page_awaits(m_select_dropdown_page, requesting_page)) {
         requesting_page.async_select_dropdown_closed(page_request_id, {});
@@ -3864,7 +3798,7 @@ void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebC
     m_select_dropdown_page = requesting_page;
     m_select_dropdown_page_request_id = page_request_id;
     if (on_request_select_dropdown)
-        on_request_select_dropdown(m_select_dropdown_request_id, to_widget_position(content_position), minimum_width / device_pixel_ratio(), static_cast<float>(item_font_size / device_pixel_ratio()), move(items));
+        on_request_select_dropdown(m_select_dropdown_request_id, { to_widget_position(select_rect.location()), select_rect.size() }, static_cast<float>(item_font_size / device_pixel_ratio()), move(items));
 }
 
 void ViewImplementation::did_close_select_dropdown(Badge<WebContentPage>, WebContentPage& closing_page)
@@ -4252,7 +4186,8 @@ Gfx::IntRect ViewImplementation::rect_fitting_frame(Gfx::IntSize frame_size, Gfx
 void ViewImplementation::handle_resize()
 {
     page().async_set_viewport(viewport_size(), m_device_pixel_ratio, m_is_fullscreen);
-    update_remote_layer_fit();
+    if (m_page_host)
+        m_page_host->fit_of_view_changed({}, *this);
 
     // The page forwards its new size to the compositor once it has laid it out. Until then, scaling frames to fit needs
     // the compositor to keep presenting them whole at the size they were laid out for.
@@ -4766,6 +4701,8 @@ void ViewImplementation::prepare_page_for_tab(WebContentPage& page)
     else if (ExtensionTabs::is_tab(*this))
         page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Tab, view_id(), ExtensionTabs::window_id_of(*this));
     Application::the().update_compositor_context_scales_frames_to_fit(page.compositor_context_id(), m_scales_frames_to_fit);
+    if (m_page_host)
+        m_page_host->view_prepared_page({}, page);
     page.async_set_viewport(viewport_size(), m_device_pixel_ratio, m_is_fullscreen);
     Application::the().update_compositor_viewport(page.compositor_context_id(), viewport_size().to_type<int>(), m_device_pixel_ratio);
 }
@@ -4833,9 +4770,8 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
 
     auto compositor_context_id = page.compositor_context_id();
     Application::the().update_compositor_context_scales_frames_to_fit(compositor_context_id, m_scales_frames_to_fit);
-    // The remote layer goes on showing the outgoing page's last frame until the page presents its first one.
-    if (m_remote_layer_id.has_value())
-        Application::the().show_context_in_remote_layer(*m_remote_layer_id, compositor_context_id);
+    if (m_page_host)
+        m_page_host->display_page_of_view_changed({}, *this);
     Application::the().update_compositor_viewport(compositor_context_id, viewport_size().to_type<int>(), m_device_pixel_ratio);
     Application::the().update_compositor_context_visibility(compositor_context_id, traversable().system_visibility_state());
     Application::the().update_compositor_context_presents_from_cpu_memory(compositor_context_id, m_presents_from_cpu_memory);
@@ -5473,6 +5409,7 @@ NonnullRefPtr<Core::Promise<Empty>> ViewImplementation::reset_state_for_testing(
     // automatic rendering before acknowledging the reset.
     traversable().append_history_queue_steps([this](NonnullRefPtr<Core::Promise<Empty>> promise) {
         m_pending_test_state_reset_queue_promise = move(promise);
+        select_dropdown_closed(m_select_dropdown_request_id, {});
         page().reset_state_for_testing();
     });
     return *m_pending_test_state_reset;

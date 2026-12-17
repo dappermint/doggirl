@@ -75,5 +75,23 @@
             const nodes = [...text.childNodes].map(node => JSON.stringify(node.data)).join(" + ");
             println(`${wordBreak} ${nodes}: ${JSON.stringify(softWrapOpportunities(text))}`);
         }
+
+        // A preserved space counts toward the width of the word before it.
+        text.style.wordBreak = "normal";
+        text.style.whiteSpace = "break-spaces";
+        text.style.overflowWrap = "break-word";
+        text.style.width = "120px";
+        for (const content of ["a b cc d e fg h", "a b d ef g h i j", "a b c  d e f g h", "a b c d abcdefgh a b c"]) {
+            text.textContent = content;
+            println(`break-spaces ${JSON.stringify(softWrapOpportunities(text))}`);
+        }
+
+        text.style.overflowWrap = "normal";
+        for (const whiteSpace of ["normal", "pre-wrap"]) {
+            text.style.whiteSpace = whiteSpace;
+            text.textContent = "a b cc d e fg h i jk";
+            // The six letters and spaces fit, with the next space collapsed or hanging at the line end.
+            println(`${whiteSpace} lines: ${text.offsetHeight / 20}`);
+        }
     });
 </script>

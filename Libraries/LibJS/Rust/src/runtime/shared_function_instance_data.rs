@@ -14,7 +14,7 @@ use libgc_api::Trace;
 
 pub use crate::ast::FunctionKind;
 use crate::bytecode::executable::{Executable, TemplateObjectCache};
-use crate::bytecode::executable_data::{FunctionSfdMetadata, PendingSharedFunctionData, PrecompiledFunction};
+use crate::bytecode::executable_data::{FunctionSfdMetadata, PendingSharedFunctionData};
 use crate::bytecode::flushing::{self, FlushLayer};
 use crate::compile::FunctionPayload;
 use crate::compile::SharedFunctionDescription;
@@ -31,7 +31,7 @@ use crate::layout::function_object::{CallEnvironmentTemplate, FUNCTION_ENVIRONME
 pub use crate::layout::function_object::{SharedFunctionInstanceData, asm_call_metadata};
 use crate::layout::member::NullableMember;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::environment_shape::{EnvironmentShape, EnvironmentShapeCache};
+use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::property_key::PropertyKey;
@@ -70,106 +70,17 @@ pub enum ClassFieldInitializerName {
     Empty,
 }
 
-/// What a function's executable is made from when it is first called, which only one thing can be at a time. A
-/// function keeps its payload once it compiled, which it compiles from again if its executable gets flushed.
-enum CompileInput {
-    None,
-    /// The function's source and its row there, which its tree is parsed from.
-    Unparsed(Arc<FunctionPayload>),
-    /// Freshly compiled bytecode.
-    PrecompiledBytecode(Box<PrecompiledInput>),
-}
-
-/// Bytecode compiled ahead of the first call, and the payload it was compiled from, if the function has one.
-struct PrecompiledInput {
-    precompiled: Arc<PrecompiledFunction>,
-    payload: Option<Arc<FunctionPayload>>,
-}
-
-/// A CompileInput in one word: the pointer, with what it points at in its lowest bits.
-struct CompileInputSlot(Cell<*mut ()>);
-
-// NB: The pointers in a slot leave room for its tag.
-const _: () = assert!(
-    align_of::<FunctionPayload>() > CompileInputSlot::TAG_MASK
-        && align_of::<PrecompiledInput>() > CompileInputSlot::TAG_MASK
-);
-
-impl CompileInputSlot {
-    const TAG_MASK: usize = 0b11;
-    const TAG_UNPARSED: usize = 1;
-    const TAG_PRECOMPILED_BYTECODE: usize = 2;
-
-    fn new(input: CompileInput) -> Self {
-        let slot = Self(Cell::new(core::ptr::null_mut()));
-        slot.set(input);
-        slot
-    }
-
-    fn set(&self, input: CompileInput) {
-        drop(self.take());
-        self.0.set(match input {
-            CompileInput::None => core::ptr::null_mut(),
-            CompileInput::Unparsed(payload) => Self::tagged(Arc::into_raw(payload).cast_mut(), Self::TAG_UNPARSED),
-            CompileInput::PrecompiledBytecode(input) => {
-                Self::tagged(Box::into_raw(input), Self::TAG_PRECOMPILED_BYTECODE)
-            }
-        });
-    }
-
-    fn tagged<T>(pointer: *mut T, tag: usize) -> *mut () {
-        pointer.cast::<()>().map_addr(|address| address | tag)
-    }
-
-    fn take(&self) -> CompileInput {
-        let word = self.0.replace(core::ptr::null_mut());
-        let pointer = word.map_addr(|address| address & !Self::TAG_MASK);
-        // SAFETY: set() made the word from a reference of the type its tag says, which this takes over now that the
-        //         word is gone from the slot.
-        unsafe {
-            match word.addr() & Self::TAG_MASK {
-                Self::TAG_UNPARSED => CompileInput::Unparsed(Arc::from_raw(pointer.cast())),
-                Self::TAG_PRECOMPILED_BYTECODE => CompileInput::PrecompiledBytecode(Box::from_raw(pointer.cast())),
-                _ => CompileInput::None,
-            }
-        }
-    }
-}
-
-impl CompileInputSlot {
-    /// Whether the input is the payload of the function, which it compiled from at least once.
-    fn is_unparsed(&self) -> bool {
-        self.0.get().addr() & Self::TAG_MASK == Self::TAG_UNPARSED
-    }
-}
-
-impl Drop for CompileInputSlot {
-    fn drop(&mut self) {
-        drop(self.take());
-    }
-}
-
-/// The names of the parameters of a function with a simple parameter list that has any.
-struct ParameterNames {
-    /// The name each argument index of a mapped arguments object maps to, which is empty where a later parameter has
-    /// the same name.
-    mapped_argument_names: Rc<[Utf16FlyString]>,
-    /// The names of the parameters without the ones that repeat, in the order the bindings of the parameters are
-    /// created in the function environment.
-    parameter_binding_names: Rc<[Utf16FlyString]>,
-}
-
 /// The parts of the shared data of a function that few functions need.
 #[derive(Default, Trace)]
 struct SharedFunctionInstanceDataRareData {
+    /// Only functions with parameters aliased by a mapped arguments object need these names.
+    #[gc(untraced)]
+    mapped_argument_names: OnceCell<Box<[Utf16FlyString]>>,
     /// Owns the source text if it is not simply a range of the source code the function was parsed from, as for
     /// dynamically created functions via the Function constructor, or once something asked for it.
     #[gc(untraced)]
     source_text_owner: RefCell<Utf16String>,
     class_field_initializer_name: GcRefCell<ClassFieldInitializerName>, // [[ClassFieldInitializerName]]
-    /// Functions with parameter expressions may have a separate var environment.
-    var_environment_bindings_count: Cell<u32>,
-    var_environment_shape: NullableMember<EnvironmentShape>,
     /// What the last executable of the function left for the next one, while its code is flushed.
     flushed_code: GcRefCell<Option<Box<FlushedCode>>>,
     /// How often the function was compiled again after a flush, in each `FlushLayer`.
@@ -198,21 +109,19 @@ pub struct SharedFunctionInstanceDataStorage {
     source_text_offset: Cell<u32>,
     source_text_length: Cell<u32>, // [[SourceText]]
 
+    /// What the function compiles from when it is first called, and again if its executable gets flushed.
     #[gc(untraced)]
-    parameter_names: OnceCell<Box<ParameterNames>>,
-    #[gc(untraced)]
-    compile_input: CompileInputSlot,
+    payload: Cell<Option<Arc<FunctionPayload>>>,
     #[gc(
         owned = "the rare data is the shared data's own, which only the mutator changes, and only its destructor frees"
     )]
     rare_data: OnceCell<Box<SharedFunctionInstanceDataRareData>>,
 
-    function_environment_bindings_count: Cell<u32>,
     function_environment_shape: NullableMember<EnvironmentShape>,
 }
 
 // NB: Every function has these bytes.
-const _: () = assert!(size_of::<SharedFunctionInstanceData>() == 88);
+const _: () = assert!(size_of::<SharedFunctionInstanceData>() == 80);
 
 /// The most properties that constructions make room for ahead (the largest inline capacity of plain objects).
 const MAX_CONSTRUCT_RESERVE: u32 = 16;
@@ -280,56 +189,28 @@ unsafe impl Trace for CallEnvironmentTemplate {
 /// OPTIMIZATION: Precompute the argument indices that alias parameter bindings. Only the last occurrence of each
 ///               parameter name is eligible; each arguments object also limits the mapping to its argument count.
 ///               https://tc39.es/ecma262/#sec-createmappedargumentsobject
-fn parameter_names_of(parameter_names: &[Utf16FlyString]) -> Option<Box<ParameterNames>> {
-    if parameter_names.is_empty() {
-        return None;
-    }
+fn mapped_argument_names(parameter_names: &[Utf16FlyString]) -> Box<[Utf16FlyString]> {
     // OPTIMIZATION: Going through a few names beats a hash set of them.
     const MAXIMUM_PARAMETERS_TO_SCAN: usize = 8;
     if parameter_names.len() <= MAXIMUM_PARAMETERS_TO_SCAN {
         let has_repeated_name =
             (1..parameter_names.len()).any(|index| parameter_names[..index].contains(&parameter_names[index]));
         if !has_repeated_name {
-            let names: Rc<[Utf16FlyString]> = parameter_names.into();
-            return Some(Box::new(ParameterNames {
-                mapped_argument_names: names.clone(),
-                parameter_binding_names: names,
-            }));
+            return parameter_names.into();
         }
     }
     let mut seen_names = HashSet::with_capacity(parameter_names.len());
     let mut mapped_names: Vec<Utf16FlyString> = vec![Utf16FlyString::default(); parameter_names.len()];
-    let mut has_repeated_name = false;
 
     for index in (0..parameter_names.len()).rev() {
         let name = &parameter_names[index];
         // OPTIMIZATION: A hash set avoids scanning later parameters for every name.
         if !seen_names.insert(name) {
-            has_repeated_name = true;
             continue;
         }
         mapped_names[index] = name.clone();
     }
-    let mapped_argument_names: Rc<[Utf16FlyString]> = mapped_names.into();
-
-    // NB: Without repeated names, both lists are the parameter names.
-    let parameter_binding_names = if has_repeated_name {
-        let mut seen_names = HashSet::with_capacity(parameter_names.len());
-        let mut names: Vec<Utf16FlyString> = Vec::with_capacity(parameter_names.len());
-        for name in parameter_names {
-            if seen_names.insert(name) {
-                names.push(name.clone());
-            }
-        }
-        names.into()
-    } else {
-        mapped_argument_names.clone()
-    };
-
-    Some(Box::new(ParameterNames {
-        mapped_argument_names,
-        parameter_binding_names,
-    }))
+    mapped_names.into_boxed_slice()
 }
 
 impl SharedFunctionInstanceData {
@@ -343,7 +224,6 @@ impl SharedFunctionInstanceData {
         strict: bool,
         is_arrow_function: bool,
         has_simple_parameter_list: bool,
-        parameter_names_for_mapped_arguments: Vec<Utf16FlyString>,
         payload: Option<Arc<FunctionPayload>>,
     ) -> Self {
         // NB: initialize_after_construction()
@@ -373,11 +253,8 @@ impl SharedFunctionInstanceData {
                 source_code: Cell::new(None),
                 source_text_offset: Cell::new(0),
                 source_text_length: Cell::new(0),
-                parameter_names: parameter_names_of(&parameter_names_for_mapped_arguments)
-                    .map_or_else(OnceCell::new, OnceCell::from),
-                compile_input: CompileInputSlot::new(payload.map_or(CompileInput::None, CompileInput::Unparsed)),
+                payload: Cell::new(payload),
                 rare_data: OnceCell::new(),
-                function_environment_bindings_count: Cell::new(0),
                 function_environment_shape: NullableMember::null(),
             },
         }
@@ -452,7 +329,6 @@ impl SharedFunctionInstanceData {
                 enclosing_strict || flags & function_flag::STRICT != 0,
                 is_arrow,
                 flags & function_flag::SIMPLE_PARAMETERS != 0,
-                Vec::new(),
                 Some(payload),
             )
         });
@@ -474,10 +350,7 @@ impl SharedFunctionInstanceData {
         shared
     }
 
-    /// vm.heap().allocate<SharedFunctionInstanceData>(vm, kind, name, function_length, formal_parameter_count, strict,
-    /// is_arrow_function, has_simple_parameter_list, parameter_names_for_mapped_arguments, NoSharedFunctionDataList {},
-    /// nullptr): shared data that has nothing to compile, such as the wrapper of a module with top-level await, whose
-    /// executable the caller sets.
+    /// Shared data whose executable the caller supplies, as for the wrapper of a module with top-level await.
     #[allow(clippy::too_many_arguments)]
     pub fn create_without_compile_input(
         vm: &Vm,
@@ -488,7 +361,6 @@ impl SharedFunctionInstanceData {
         strict: bool,
         is_arrow_function: bool,
         has_simple_parameter_list: bool,
-        parameter_names_for_mapped_arguments: Vec<Utf16FlyString>,
     ) -> Gc<SharedFunctionInstanceData> {
         let shared = vm.heap().allocate(|defer| {
             Self::new(
@@ -500,7 +372,6 @@ impl SharedFunctionInstanceData {
                 strict,
                 is_arrow_function,
                 has_simple_parameter_list,
-                parameter_names_for_mapped_arguments,
                 None,
             )
         });
@@ -509,7 +380,7 @@ impl SharedFunctionInstanceData {
     }
 
     /// Creates the shared data of one of the functions an executable declares, from what the frontend kept for it: its
-    /// description, its class field initializer name and the bytecode it may have compiled already.
+    /// description and its class field initializer name.
     pub fn create_from_pending_shared_function_data(
         vm: &Vm,
         pending: &PendingSharedFunctionData,
@@ -520,9 +391,6 @@ impl SharedFunctionInstanceData {
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
-        }
-        if let Some(precompiled) = &pending.precompiled_function {
-            shared.set_precompiled_bytecode_executable(precompiled.clone());
         }
         shared
     }
@@ -538,9 +406,6 @@ impl SharedFunctionInstanceData {
         if let Some(field) = &pending.class_field_initializer_name {
             let (name, is_private) = &**field;
             shared.set_class_field_initializer_name_from_utf16(&name.to_utf16(), *is_private);
-        }
-        if let Some(precompiled) = pending.precompiled_function {
-            shared.set_precompiled_bytecode_executable(precompiled);
         }
         shared
     }
@@ -619,14 +484,16 @@ impl SharedFunctionInstanceData {
         source_code
     }
 
-    pub fn clear_compile_inputs(&self) {
-        self.storage.compile_input.set(CompileInput::None);
+    pub fn clear_payload(&self) {
+        self.storage.payload.set(None);
     }
 
     /// Records what scope analysis found out about the function's body, as rust_sfd_set_metadata does.
     pub fn set_metadata(&self, metadata: &FunctionSfdMetadata) {
-        if let Some(parameter_names) = parameter_names_of(&metadata.parameter_names) {
-            let _ = self.storage.parameter_names.set(parameter_names);
+        if !metadata.parameter_names.is_empty() {
+            self.rare_data()
+                .mapped_argument_names
+                .get_or_init(|| mapped_argument_names(&metadata.parameter_names));
         }
         self.set_uses_this(metadata.uses_this);
         self.set_metadata_bit(
@@ -634,36 +501,25 @@ impl SharedFunctionInstanceData {
             metadata.this_value_needs_environment_resolution,
         );
         self.set_function_environment_needed(metadata.function_environment_needed);
-        self.storage
-            .function_environment_bindings_count
-            .set(metadata.function_environment_bindings_count);
-        if metadata.var_environment_bindings_count != 0 || self.storage.rare_data.get().is_some() {
-            self.rare_data()
-                .var_environment_bindings_count
-                .set(metadata.var_environment_bindings_count);
+        // The shared data and any existing call template survive a bytecode flush.
+        if let Some(layout) = &metadata.function_environment_layout {
+            if let Some(shape) = self.function_environment_shape() {
+                debug_assert_eq!(shape.storage.flags, layout.flags);
+                debug_assert!(shape.storage.names.iter().eq(layout.names.iter()));
+            } else {
+                let shape = EnvironmentShape::create(Vm::of_cell(self), layout);
+                self.storage.function_environment_shape.set(Some(shape));
+            }
         }
         self.set_metadata_bit(asm_call_metadata::CONTAINS_DIRECT_CALL_TO_EVAL, metadata.contains_eval);
     }
 
-    /// Keeps bytecode the frontend compiled ahead of the first call, as rust_sfd_set_precompiled_bytecode_executable
-    /// does.
-    pub fn set_precompiled_bytecode_executable(&self, precompiled: Arc<PrecompiledFunction>) {
-        self.set_metadata(&precompiled.metadata);
-        let payload = match self.storage.compile_input.take() {
-            CompileInput::Unparsed(payload) => Some(payload),
-            CompileInput::None | CompileInput::PrecompiledBytecode(_) => None,
-        };
-        self.storage
-            .compile_input
-            .set(CompileInput::PrecompiledBytecode(Box::new(PrecompiledInput {
-                precompiled,
-                payload,
-            })));
-    }
-
     /// Whether the function's executable can be flushed, as the function can compile its code again.
     pub fn can_flush_code(&self) -> bool {
-        self.storage.compile_input.is_unparsed()
+        let payload = self.storage.payload.take();
+        let has_payload = payload.is_some();
+        self.storage.payload.set(payload);
+        has_payload
     }
 
     /// How often the function was compiled again after its code was flushed in `layer`.
@@ -714,9 +570,8 @@ impl SharedFunctionInstanceData {
         );
         self.set_executable(None);
         // NB: The retained code only costs memory once no executable shares it, which forget_retained_code() checks.
-        if let CompileInput::Unparsed(payload) = self.storage.compile_input.take() {
+        if let Some(payload) = self.payload() {
             payload.forget_retained_code(executable.code());
-            self.storage.compile_input.set(CompileInput::Unparsed(payload));
         }
     }
 
@@ -799,16 +654,10 @@ impl SharedFunctionInstanceData {
     /// the same name.
     pub fn mapped_argument_names(&self) -> &[Utf16FlyString] {
         self.storage
-            .parameter_names
+            .rare_data
             .get()
-            .map_or(&[], |names| &names.mapped_argument_names)
-    }
-
-    pub fn parameter_binding_names(&self) -> &[Utf16FlyString] {
-        self.storage
-            .parameter_names
-            .get()
-            .map_or(&[], |names| &names.parameter_binding_names)
+            .and_then(|data| data.mapped_argument_names.get())
+            .map_or(&[], Box::as_ref)
     }
 
     pub fn strict(&self) -> bool {
@@ -928,48 +777,18 @@ impl SharedFunctionInstanceData {
     }
 
     pub fn function_environment_bindings_count(&self) -> usize {
-        self.storage.function_environment_bindings_count.get() as usize
+        self.function_environment_shape().map_or(0, |shape| shape.size())
     }
 
-    pub fn var_environment_bindings_count(&self) -> usize {
-        self.storage
-            .rare_data
-            .get()
-            .map_or(0, |rare_data| rare_data.var_environment_bindings_count.get() as usize)
-    }
-
-    /// Where the function environments of calls to the function find their shape.
-    pub fn function_environment_shape_cache(&self) -> EnvironmentShapeCache {
-        EnvironmentShapeCache::FunctionEnvironment(Gc::from_ref(self))
-    }
-
-    /// Where the separate var environments of calls to the function find their shape.
-    pub fn var_environment_shape_cache(&self) -> EnvironmentShapeCache {
-        EnvironmentShapeCache::VarEnvironment(Gc::from_ref(self))
-    }
-
-    pub(crate) fn function_environment_shape_slot(&self) -> &NullableMember<EnvironmentShape> {
-        &self.storage.function_environment_shape
-    }
-
-    pub(crate) fn var_environment_shape_slot(&self) -> &NullableMember<EnvironmentShape> {
-        &self.rare_data().var_environment_shape
+    pub fn function_environment_shape(&self) -> Option<Gc<EnvironmentShape>> {
+        self.storage.function_environment_shape.get()
     }
 
     /// The payload the function compiles from, if it has one.
-    #[cfg(feature = "jit")]
     pub(crate) fn payload(&self) -> Option<Arc<FunctionPayload>> {
-        match self.storage.compile_input.take() {
-            CompileInput::Unparsed(payload) => {
-                let clone = payload.clone();
-                self.storage.compile_input.set(CompileInput::Unparsed(payload));
-                Some(clone)
-            }
-            input => {
-                self.storage.compile_input.set(input);
-                None
-            }
-        }
+        let payload = self.storage.payload.take();
+        self.storage.payload.set(payload.clone());
+        payload
     }
 
     /// RustIntegration::compile_function(): the function's executable, from the bytecode compiled ahead of time if
@@ -982,28 +801,12 @@ impl SharedFunctionInstanceData {
     ) -> ThrowCompletionOr<Gc<Executable>> {
         let source_code = shared_data.source_code();
 
-        let payload = match shared_data.storage.compile_input.take() {
-            CompileInput::PrecompiledBytecode(input) => {
-                let PrecompiledInput { precompiled, payload } = *input;
-                if let Some(payload) = payload {
-                    shared_data.storage.compile_input.set(CompileInput::Unparsed(payload));
-                }
-                // NB: This stays the only reference to the code if nothing else holds the function.
-                let executable = Arc::try_unwrap(precompiled)
-                    .map_or_else(|shared| shared.executable.clone(), |unique| unique.executable);
-                return Ok(Executable::create_with_source_code(
-                    vm,
-                    executable,
-                    source_code.as_ref(),
-                ));
-            }
-            CompileInput::Unparsed(payload) => payload,
-            CompileInput::None => panic!("a function that was not compiled yet knows how to compile"),
-        };
+        let payload = shared_data
+            .payload()
+            .expect("a function that was not compiled yet knows how to compile");
         let started = shared_data.has_flushed_code().then(std::time::Instant::now);
         let precompiled =
             crate::compile::compile_function(&payload, builtin_abstract_operations_enabled, vm.native_stack_limit());
-        shared_data.storage.compile_input.set(CompileInput::Unparsed(payload));
         let Ok(precompiled) = precompiled else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::CallStackSizeExceeded, &[]);
         };

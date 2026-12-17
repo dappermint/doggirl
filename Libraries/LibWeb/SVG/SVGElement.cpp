@@ -49,6 +49,7 @@ struct SVGElement::RareData final : DOM::Element::RareData {
         visitor.visit(corresponding_element);
     }
 
+    Array<Utf16FlyString, 3> referenced_marker_ids;
     GC::Ptr<SVGElement> corresponding_element;
 
     // https://svgwg.org/svg2-draft/struct.html#TermElementInstance
@@ -133,6 +134,9 @@ static ReadonlySpan<NamedPropertyID> attribute_style_properties()
         NamedPropertyID(CSS::PropertyID::Height, { SVG::TagNames::foreignObject, SVG::TagNames::image, SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::symbol, SVG::TagNames::use }),
         NamedPropertyID(CSS::PropertyID::ImageRendering),
         NamedPropertyID(CSS::PropertyID::LetterSpacing),
+        NamedPropertyID(CSS::PropertyID::MarkerEnd),
+        NamedPropertyID(CSS::PropertyID::MarkerMid),
+        NamedPropertyID(CSS::PropertyID::MarkerStart),
         NamedPropertyID(CSS::PropertyID::Mask),
         NamedPropertyID(CSS::PropertyID::MaskType),
         NamedPropertyID(CSS::PropertyID::Opacity),
@@ -639,9 +643,10 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
     if (local_name.is_one_of(AttributeNames::viewBox, AttributeNames::preserveAspectRatio) && !namespace_.has_value())
         set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGViewBoxChange);
 
-    // NB: The boxes that reference a <mask> or <clipPath> are laid out by its area and coordinate systems.
+    // NB: The boxes that reference a <mask>, <clipPath> or <marker> are laid out by its area and coordinate systems.
     if ((is<SVGMaskElement>(*this) && local_name.is_one_of(AttributeNames::maskUnits, AttributeNames::maskContentUnits, AttributeNames::x, AttributeNames::y, AttributeNames::width, AttributeNames::height))
-        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits))
+        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits)
+        || (is_svg_marker_element() && local_name.is_one_of(AttributeNames::markerWidth, AttributeNames::markerHeight, AttributeNames::markerUnits, AttributeNames::refX, AttributeNames::refY, AttributeNames::orient, AttributeNames::viewBox, AttributeNames::preserveAspectRatio)))
         mark_resource_box_referencing_elements_for_layout_update();
 
     if (old_value != value) {
@@ -687,9 +692,20 @@ bool SVGElement::describes_svg_paint_resource() const
     return false;
 }
 
+void SVGElement::set_referenced_marker_ids(Array<Utf16FlyString, 3> const& ids)
+{
+    if (!rare_data() && ids == Array<Utf16FlyString, 3> {})
+        return;
+    auto& previous = static_cast<RareData&>(ensure_rare_data()).referenced_marker_ids;
+    if (ids != previous) {
+        document().update_svg_marker_references({}, *this, previous, ids);
+        previous = ids;
+    }
+}
+
 bool SVGElement::is_resource_element() const
 {
-    return is_svg_gradient_element() || is_svg_pattern_element() || is_svg_clip_path_element() || is_svg_mask_element() || is_svg_filter_element();
+    return is_svg_marker_element() || is_svg_gradient_element() || is_svg_pattern_element() || is_svg_clip_path_element() || is_svg_mask_element() || is_svg_filter_element();
 }
 
 bool SVGElement::is_referenceable_in_display_none_subtree() const
@@ -762,23 +778,20 @@ void SVGElement::children_changed(ChildrenChangedMetadata const& metadata)
     note_svg_paint_resource_description_may_have_changed();
 }
 
+bool SVGElement::is_use_element_shadow_root(DOM::Node const& node)
+{
+    auto const* shadow_root = as_if<DOM::ShadowRoot>(node);
+    return shadow_root && is<SVGUseElement>(shadow_root->host());
+}
+
 void SVGElement::update_use_elements_that_reference_this()
 {
-    auto const& use_elements = document().svg_use_elements();
-    if (use_elements.is_empty()
-        || is<SVGUseElement>(this)
-        // If this does not have an id it cannot be referenced, no point in notifying use elements.
-        || !id().has_value()
-        // An unconnected node cannot have valid references.
-        // This also prevents searches for elements that are in the process of being constructed - as clones.
-        || !this->is_connected()
-        // If this element is in a shadow root, it already represents a clone and is not itself referenced.
-        || is<DOM::ShadowRoot>(this->root())) {
-
+    if (document().svg_use_elements().is_empty() || !is_connected() || !id().has_value() || is<SVGUseElement>(this) || is_use_element_shadow_root(root()))
         return;
-    }
 
     for (auto& use_element : document().svg_use_elements()) {
+        if (&use_element.root() != &root())
+            continue;
         if (document().readiness() != HTML::DocumentReadyState::Loading)
             use_element.svg_element_changed(*this);
         else
@@ -810,13 +823,9 @@ void SVGElement::invalidate_element_instances(ElementInstancesToInvalidate eleme
 void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
 {
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
+    set_referenced_marker_ids({});
     note_svg_paint_resource_description_may_have_changed();
     set_is_inside_svg_paint_resource(is_svg_paint_resource_root(*this));
-
-    auto is_use_element_shadow_root = [](Node& node) {
-        auto* shadow_root = as_if<DOM::ShadowRoot>(node);
-        return shadow_root && shadow_root->host() && is<SVGUseElement>(*shadow_root->host());
-    };
 
     if (auto* data = static_cast<RareData*>(rare_data()); data && data->corresponding_element && !is_use_element_shadow_root(root())) {
         static_cast<RareData&>(*data->corresponding_element->rare_data()).element_instances.remove(*this);
@@ -830,7 +839,8 @@ void SVGElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor,
     if (is_use_element_shadow_root(old_root) || is_use_element_shadow_root(root()))
         return;
 
-    remove_from_use_element_that_reference_this();
+    if (!root().is_shadow_root())
+        remove_from_use_element_that_reference_this(old_root);
     invalidate_element_instances(ElementInstancesToInvalidate::InDocument);
 
     // A <mask>, <clipPath>, or <pattern> referenced via url(#id) is laid out as a resource box attached to the
@@ -898,17 +908,14 @@ void SVGElement::mark_resource_box_referencing_elements_for_layout_update()
         weak_referencing_element->set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGResourceElementAttributeChange);
 }
 
-void SVGElement::remove_from_use_element_that_reference_this()
+void SVGElement::remove_from_use_element_that_reference_this(DOM::Node const& old_root)
 {
     if (document().svg_use_elements().is_empty() || is<SVGUseElement>(this) || !id().has_value()) {
         return;
     }
 
     for (auto& use_element : document().svg_use_elements()) {
-        // Use elements that are part of the same subtree removal may still be registered, since removal hooks run
-        // after the subtree has been detached. They are no longer reachable from the document and should not be
-        // notified.
-        if (!use_element.root().is_document())
+        if (&use_element.root() != &old_root)
             continue;
         use_element.svg_element_removed(*this);
     }

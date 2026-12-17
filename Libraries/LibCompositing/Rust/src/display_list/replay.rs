@@ -9,9 +9,10 @@ use crate::display_list::builder::{
 };
 use crate::display_list::commands::{
     ClipMode, ClipNodeIndex, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
-    DisplayListPaintStyleType, DrawCompositedContext, DrawIsolatedGroup, DrawRepeatedTile, EffectNodeIndex, FillPath,
-    FillRect, FillRectWithRoundedCorners, InlineClipKind, LayerColorFilter, OptionalFloatRect, PaintCaret,
-    PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer, SpatialNodeIndex, StrokePath,
+    DisplayListPaintStyleType, DrawCompositedContext, DrawGlyphRun, DrawIsolatedGroup, DrawRepeatedTile,
+    EffectNodeIndex, FillPath, FillRect, FillRectWithRoundedCorners, InlineClipKind, LayerColorFilter,
+    OptionalFloatRect, PaintCaret, PaintScrollBar, PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer,
+    SpatialNodeIndex, StrokePath, command_types_played_as_recorded,
 };
 use crate::display_list::depth_sorted_plan::{
     DepthSortedReplayPlan, DepthSortedReplayStep, build_depth_sorted_replay_plan,
@@ -21,11 +22,14 @@ use crate::display_list::effect_geometry::{
     nearest_effects_at_or_above_where,
 };
 use crate::display_list::nested_records::{holds_nested_records, span_bytes};
-use crate::display_list::placement::{CompositeClipPath, enclosing_int_rect_within_extent_limit, is_finite_rect};
+use crate::display_list::placement::{
+    CompositeClipPath, enclosing_int_rect_within_extent_limit, is_finite_rect, translation_if_only_translates,
+};
+use crate::display_list::raster_caches::{RasterCaches, byte_size_of_raster};
 use crate::display_list::storage::{ChunkIndexInList, DisplayListStorage, ListSpan};
 use crate::host::{
-    CanvasAtStart, CompositedContextDraw, PresentedScrollbar, ResolvedFillRect, ResolvedFillRectWithRoundedCorners,
-    SurfaceDraw, TileRaster, VectorImagePlacement,
+    CanvasAtStart, CompositedContextDraw, RasterDraw, ResolvedFillRect, ResolvedFillRectWithRoundedCorners,
+    ResolvedStrokeRect, SurfaceDraw,
 };
 use crate::visual_context::queries::TreeCullingScratch;
 use crate::visual_context::world_transforms::bounds_of_projected_rect_if_corners_in_front_of_eye;
@@ -38,10 +42,12 @@ use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect,
-    FloatVector3, IntRect, IntSize, MaskKind, WindingRule, affine_to_matrix,
+    FloatVector3, GlyphRunOrientation, IntPoint, IntRect, IntSize, MaskKind, WindingRule, affine_to_matrix,
+    enclosed_int_rect, enclosing_int_rect,
 };
 use std::cell::{OnceCell, RefCell};
 use std::hash::Hasher;
+use std::rc::Rc;
 
 /// Paints what a raster holds through the painter of the raster, from the canvas that the raster starts with.
 pub type PaintRaster<'a, Painter> = &'a mut dyn FnMut(&mut Painter, CanvasAtStart);
@@ -50,6 +56,8 @@ pub type PaintRaster<'a, Painter> = &'a mut dyn FnMut(&mut Painter, CanvasAtStar
 /// sees the visual context tree, the scroll offsets or the scrollbars of the frame. The replay asks it nothing of its
 /// canvas, see `ReplayCanvas`.
 pub trait ReplayPainter {
+    type Raster;
+
     fn set_matrix(&mut self, matrix: &FloatMatrix4x4);
     fn push_clip(&mut self, clip: &ReplayClip);
     fn push_clip_path(&mut self, path: &Path, winding_rule: WindingRule);
@@ -60,31 +68,25 @@ pub trait ReplayPainter {
     fn push_clip_path_bytes(&mut self, path_bytes: &[u8], winding_rule: WindingRule, mode: ClipMode);
     /// Plays one command as it was recorded. `payload` starts with the command struct, whose spans point into it.
     fn play_command(&mut self, command_type: DisplayListCommandType, payload: &[u8]);
+    fn draw_glyph_run(&mut self, payload: &[u8], lcd_antialiased: bool);
     fn fill_rect(&mut self, fill: &ResolvedFillRect);
     fn fill_rect_with_rounded_corners(&mut self, fill: &ResolvedFillRectWithRoundedCorners);
-    fn paint_scrollbar(&mut self, scrollbar: &PresentedScrollbar);
+    fn stroke_rect(&mut self, stroke: &ResolvedStrokeRect);
     fn draw_composited_context(&mut self, draw: &CompositedContextDraw);
-    /// Plays a command that draws with a raster of `tile`: one that repeats the tile, or one that paints a path with a
-    /// pattern. A painter that holds no raster of the tile makes one, of the size of the tile scaled by its raster
-    /// scale, and has `paint_tile` paint the tile through a painter of that raster.
-    fn play_command_with_tile(
+    fn paints_on_gpu(&self) -> bool;
+    fn make_raster(
+        &mut self,
+        size: IntSize,
+        start: CanvasAtStart,
+        paint: PaintRaster<'_, Self>,
+    ) -> Option<Self::Raster>;
+    fn draw_raster(&mut self, raster: &Self::Raster, draw: &RasterDraw);
+    fn play_command_with_raster(
         &mut self,
         command_type: DisplayListCommandType,
         payload: &[u8],
-        tile: &TileRaster,
-        paint_tile: PaintRaster<'_, Self>,
+        raster: Option<&Self::Raster>,
     );
-    /// Draws a vector image from a raster of its records, where the painter keeps such rasters and can show the image
-    /// from one. A painter that has to make the raster has `paint_image` paint the records through a painter of that
-    /// raster, which it only does where `may_make_raster`: a raster of some records can differ from replaying them.
-    /// Answers whether nothing is left to draw of the image: it was drawn from a raster, or none of it shows.
-    /// Otherwise the replay paints the records in place.
-    fn draw_vector_image_from_raster(
-        &mut self,
-        placement: &VectorImagePlacement,
-        may_make_raster: bool,
-        paint_image: PaintRaster<'_, Self>,
-    ) -> bool;
     /// Draws pixels of a surface of the compositor under the canvas's matrix and clip.
     fn draw_surface(&mut self, draw: &SurfaceDraw);
 
@@ -107,6 +109,15 @@ struct CanvasLevel {
     /// Pixels of the canvas outside of which the clips leave nothing, or None where nothing bounds them. They can hold
     /// more than the clips leave, never less.
     clip_bounds: Option<FloatRect>,
+    draws_onto_lcd_text_target: bool,
+}
+
+fn layer_draws_its_content_onto_the_canvas_below(layer: &ReplayLayer) -> bool {
+    let changes_its_content = layer.opacity < 1.0
+        || layer.blend_mode != CompositingAndBlendingOperator::Normal
+        || layer.filter_bytes_size != 0
+        || layer.color_filter != LayerColorFilter::None;
+    layer.backdrop_filter_bytes_size != 0 && !changes_its_content && !layer.is_masked
 }
 
 /// A painter, with the matrix of its canvas and bounds of its clip, which the replay works out from the canvas that the
@@ -114,24 +125,25 @@ struct CanvasLevel {
 /// the painter. Every call that changes the matrix or the clip goes through here. Draws go to `painter`.
 pub struct ReplayCanvas<'p, Painter: ReplayPainter + ?Sized> {
     pub painter: &'p mut Painter,
+    rasters: &'p mut RasterCaches<Painter::Raster>,
     level: CanvasLevel,
     saved: Vec<CanvasLevel>,
+    opaque_text_background: IntRect,
 }
 
 impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
-    pub fn new(painter: &'p mut Painter, start: CanvasAtStart) -> Self {
-        Self::with_levels(painter, start, Vec::new())
-    }
-
-    fn with_levels(painter: &'p mut Painter, start: CanvasAtStart, saved: Vec<CanvasLevel>) -> Self {
+    pub fn new(start: CanvasAtStart, painter: &'p mut Painter, rasters: &'p mut RasterCaches<Painter::Raster>) -> Self {
         Self {
             painter,
+            rasters,
             level: CanvasLevel {
                 matrix: start.matrix,
                 draw_space: None,
                 clip_bounds: Some(start.clip_bounds.to_float()),
+                draws_onto_lcd_text_target: start.allows_lcd_text,
             },
-            saved,
+            saved: Vec::new(),
+            opaque_text_background: IntRect::default(),
         }
     }
 
@@ -258,12 +270,66 @@ impl<'p, Painter: ReplayPainter + ?Sized> ReplayCanvas<'p, Painter> {
         self.save();
         // SAFETY: The replay hands a painter filter bytes that outlive the call.
         self.grow_by_reach_of(unsafe { ak::slice_from_raw_parts(layer.filter_bytes, layer.filter_bytes_size) });
-        self.painter.push_layer(layer);
+        let draws_content_onto_canvas_below = layer_draws_its_content_onto_the_canvas_below(layer);
+        if !draws_content_onto_canvas_below {
+            self.level.draws_onto_lcd_text_target = false;
+        }
+        self.painter.push_layer(&ReplayLayer {
+            draws_content_onto_canvas_below,
+            ..*layer
+        });
+    }
+
+    fn push_plain_layer_unless_over_opaque_text_background(&mut self, layer: &ReplayLayer) {
+        if self.opaque_text_background.is_empty() {
+            self.push_layer(layer);
+        } else {
+            self.push_transform(&AffineTransform::identity());
+        }
     }
 
     pub fn pop(&mut self) {
         self.restore();
         self.painter.pop();
+    }
+
+    fn fill_rect_remembering_opaque_text_background(&mut self, fill: &ResolvedFillRect) {
+        self.painter.fill_rect(fill);
+        if fill.color.alpha() == 255
+            && fill.opacity >= 1.0
+            && fill.corner_radius == 0.0
+            && fill.compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
+            && self.saved.is_empty()
+            && self.level.draws_onto_lcd_text_target
+            && let Some(translation) = translation_if_only_translates(&self.level.matrix.flattened())
+        {
+            // This fill passed through only the compositor's damage clip, which also clips the text. Store the fill's
+            // bounds independent of that clip so partial repaints use the same edging.
+            let whole_pixels = enclosed_int_rect(fill.rect.translated(translation.x, translation.y));
+            if self.opaque_text_background.is_empty() || whole_pixels.contains_rect(self.opaque_text_background) {
+                self.opaque_text_background = whole_pixels;
+            }
+        }
+    }
+
+    fn draws_glyph_run_with_lcd_antialiasing(&self, run: &DrawGlyphRun) -> bool {
+        if self.opaque_text_background.is_empty()
+            || run.stroke_width != 0.0
+            || run.orientation != GlyphRunOrientation::Horizontal
+            || !self.level.draws_onto_lcd_text_target
+        {
+            return false;
+        }
+        translation_if_only_translates(&self.level.matrix.flattened()).is_some_and(|translation| {
+            let glyphs_and_two_pixels_around = run
+                .glyph_bounding_rect
+                .to_float()
+                .inflated(4.0, 4.0)
+                .translated(translation.x, translation.y);
+            self.opaque_text_background
+                .to_float()
+                .contains_rect(glyphs_and_two_pixels_around)
+        })
     }
 
     /// The vertices are in pixels of the canvas, which the matrix leaves as they are until the clip is popped.
@@ -473,6 +539,60 @@ pub(crate) fn scrollbar_presented_by_frame(
     }
 }
 
+/// A scrollbar as it is painted, somewhere between its thin and its expanded geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentedScrollbar {
+    pub gutter_rect: FloatRect,
+    pub thumb_rect: FloatRect,
+    pub thumb_color: Color,
+    pub thumb_outline_color: Color,
+    pub track_color: Color,
+    pub opacity: f32,
+}
+
+fn paint_scrollbar<Painter: ReplayPainter + ?Sized>(painter: &mut Painter, scrollbar: &PresentedScrollbar) {
+    let opacity = scrollbar.opacity;
+    if opacity <= 0.0 {
+        return;
+    }
+    let lies_on_whole_pixels = |rect: FloatRect| {
+        [rect.x, rect.y, rect.right(), rect.bottom()]
+            .iter()
+            .all(|edge| *edge == edge.round())
+    };
+    if scrollbar.track_color.alpha() != 0 {
+        painter.fill_rect(&ResolvedFillRect {
+            rect: scrollbar.gutter_rect,
+            corner_radius: 0.0,
+            color: scrollbar.track_color,
+            opacity,
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            anti_aliased: !lies_on_whole_pixels(scrollbar.gutter_rect),
+        });
+    }
+    let thumb = scrollbar.thumb_rect;
+    if thumb.is_empty() {
+        return;
+    }
+    let corner_radius = (thumb.right() - thumb.x) / 2.0;
+    painter.fill_rect(&ResolvedFillRect {
+        rect: thumb,
+        corner_radius,
+        color: scrollbar.thumb_color,
+        opacity,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        // A thumb that is growing or shrinking has edges between pixels.
+        anti_aliased: !lies_on_whole_pixels(thumb),
+    });
+    painter.stroke_rect(&ResolvedStrokeRect {
+        rect: scrollbar.thumb_rect,
+        corner_radius,
+        color: scrollbar.thumb_outline_color,
+        opacity,
+        line_width: 1.0,
+    });
+}
+
 /// The scrollbar with nothing to paint but `part`.
 fn only_part_of_scrollbar(mut scrollbar: PresentedScrollbar, part: ScrollbarPart) -> PresentedScrollbar {
     match part {
@@ -577,22 +697,19 @@ fn aliased_clip_to(rect: FloatRect) -> ReplayClip {
 /// the axes then land on the pixel grid, as rects of whole pixels drawn outside of an image do, where rounding along a
 /// chain of transforms would leave slivers of antialiasing.
 fn replay_vector_image_in_place<'t, Painter: ReplayPainter + ?Sized>(
-    placement: &VectorImagePlacement,
+    command: &PaintVectorImage,
     records: &'t [u8],
     context: &RecordsContext<'_, 't>,
     canvas: &mut ReplayCanvas<'_, Painter>,
 ) {
-    let rect = placement.rect;
-    let (recorded_width, recorded_height) = (
-        placement.recorded_size.width as f32,
-        placement.recorded_size.height as f32,
-    );
+    let rect = command.rect;
+    let (recorded_width, recorded_height) = (command.recorded_size.width as f32, command.recorded_size.height as f32);
     let has_size = recorded_width > 0.0 && recorded_height > 0.0;
     let canvas_matrix = canvas.matrix();
     let m = &canvas_matrix.elements;
     let has_no_perspective = m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0;
 
-    if placement.apply_force_dark {
+    if command.apply_force_dark {
         // NB: Without bounds the layer would span the whole clip. A pixel of margin holds the rounded rect.
         let bounds_with_a_pixel_of_margin =
             has_no_perspective
@@ -658,13 +775,224 @@ fn replay_vector_image_in_place<'t, Painter: ReplayPainter + ?Sized>(
         canvas.pop();
     }
     canvas.pop();
-    if placement.apply_force_dark {
+    if command.apply_force_dark {
         canvas.pop();
     }
 }
 
-/// Plays a command that draws with a raster of `tile`, whose records are replayed where the painter has to make the
-/// raster.
+struct VectorImageRasterPlacement {
+    raster_bounds: IntRect,
+    draws_pixel_exact: bool,
+    device_rect: FloatRect,
+    raster_to_device_pixels: AffineTransform,
+    device_to_raster_pixels: AffineTransform,
+}
+
+impl VectorImageRasterPlacement {
+    fn new(canvas_matrix: &FloatMatrix4x4, command: &PaintVectorImage, raster_scale: i32) -> Option<Self> {
+        let m = &canvas_matrix.elements;
+        let has_no_perspective = m[3][0] == 0.0 && m[3][1] == 0.0 && m[3][3] == 1.0;
+        let canvas_to_device_pixels = canvas_matrix.extract_2d_affine();
+        let scales_by_positive_factors_and_translates = has_no_perspective
+            && canvas_to_device_pixels.b() == 0.0
+            && canvas_to_device_pixels.c() == 0.0
+            && canvas_to_device_pixels.a() > 0.0
+            && canvas_to_device_pixels.d() > 0.0;
+        if !scales_by_positive_factors_and_translates || command.rect.is_empty() || command.recorded_size.is_empty() {
+            return None;
+        }
+        let raster_bounds = IntRect::new(
+            0,
+            0,
+            command.recorded_size.width * raster_scale,
+            command.recorded_size.height * raster_scale,
+        );
+        let device_rect = canvas_to_device_pixels.map_rect(command.rect);
+        let (snapped_left, snapped_top) = (device_rect.x.round(), device_rect.y.round());
+        let snapped_device_rect = FloatRect::new(
+            snapped_left,
+            snapped_top,
+            device_rect.right().round() - snapped_left,
+            device_rect.bottom().round() - snapped_top,
+        );
+        const PIXEL_EXACT_EPSILON: f32 = 1.0 / 64.0;
+        let draws_pixel_exact = (device_rect.x - snapped_device_rect.x).abs() <= PIXEL_EXACT_EPSILON
+            && (device_rect.y - snapped_device_rect.y).abs() <= PIXEL_EXACT_EPSILON
+            && snapped_device_rect.width == raster_bounds.width as f32
+            && snapped_device_rect.height == raster_bounds.height as f32;
+        let device_rect = if draws_pixel_exact {
+            snapped_device_rect
+        } else {
+            device_rect
+        };
+        if device_rect.is_empty() {
+            return None;
+        }
+        let raster_to_device_pixels = AffineTransform::new(
+            device_rect.width / raster_bounds.width as f32,
+            0.0,
+            0.0,
+            device_rect.height / raster_bounds.height as f32,
+            device_rect.x,
+            device_rect.y,
+        );
+        Some(Self {
+            raster_bounds,
+            draws_pixel_exact,
+            device_rect,
+            raster_to_device_pixels,
+            device_to_raster_pixels: raster_to_device_pixels.inverse()?,
+        })
+    }
+
+    fn visible_rect_in_raster_pixels(&self, visible_device_rect: IntRect) -> Option<IntRect> {
+        let visible = visible_device_rect.to_float().intersected(self.device_rect);
+        if visible.is_empty() {
+            return None;
+        }
+        let visible =
+            enclosing_int_rect(self.device_to_raster_pixels.map_rect(visible)).intersected(self.raster_bounds);
+        (!visible.is_empty()).then_some(visible)
+    }
+
+    fn draw(&self, visible_rect_in_raster_pixels: IntRect, raster_rect: IntRect, apply_force_dark: bool) -> RasterDraw {
+        RasterDraw {
+            source_rect: visible_rect_in_raster_pixels.translated(-raster_rect.x, -raster_rect.y),
+            destination_rect: self
+                .raster_to_device_pixels
+                .map_rect(visible_rect_in_raster_pixels.to_float()),
+            filtered: !self.draws_pixel_exact,
+            apply_force_dark,
+        }
+    }
+}
+
+/// Rasterize the records of SVG images, which stay the same for as long as the image's id does, at the resolution they
+/// were recorded at times the raster scale the replay gives, and reuse the snapshots.
+/// The first paint of an image rasterizes only the visible portion, so images replaced every frame do not paint
+/// clipped content. Later cache misses rasterize small images whole, so scrolled or sliced images hit one raster.
+/// NB: Use this path from the first paint. Direct replay and a cached raster can produce different pixels,
+///     especially when a screenshot targets a CPU bitmap while the cached raster is rendered on the GPU.
+///     The number of previous paints must not change how the image is rendered.
+/// Images with live content, or under rotated/skewed/mirrored transforms, are left to the replay, which paints their
+/// records in place. Near-integer placements at the raster's resolution avoid filtering; other placements resample.
+/// Answers whether nothing is left to draw of the image.
+fn draw_vector_image_from_raster<'t, Painter: ReplayPainter + ?Sized>(
+    command: &PaintVectorImage,
+    records: &'t [u8],
+    context: &RecordsContext<'_, 't>,
+    canvas: &mut ReplayCanvas<'_, Painter>,
+) -> bool {
+    if !canvas.painter.paints_on_gpu() {
+        return false;
+    }
+    let canvas_matrix = canvas.matrix();
+    let raster_scale = raster_scale_to_show(
+        &canvas_matrix,
+        command.rect.width,
+        command.rect.height,
+        command.recorded_size,
+    );
+    let Some(placement) = VectorImageRasterPlacement::new(&canvas_matrix, command, raster_scale) else {
+        return false;
+    };
+    let Some(visible_rect_in_raster_pixels) = placement.visible_rect_in_raster_pixels(canvas.visible_rect()) else {
+        return true;
+    };
+    let image_id = command.vector_image_id.0;
+    let draw = |raster_rect| placement.draw(visible_rect_in_raster_pixels, raster_rect, command.apply_force_dark);
+    if let Some((raster, raster_rect)) =
+        canvas
+            .rasters
+            .vector_images
+            .raster_holding(image_id, raster_scale, visible_rect_in_raster_pixels)
+    {
+        canvas.painter.draw_raster(&raster, &draw(raster_rect));
+        return true;
+    }
+    if command.requires_direct_replay {
+        return false;
+    }
+
+    const MAX_WHOLE_IMAGE_RASTER_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_WHOLE_IMAGE_RASTER_DIMENSION: i32 = 16384;
+    const MAX_RASTER_BYTES: usize = 128 * 1024 * 1024;
+    let raster_bounds = placement.raster_bounds;
+    let rasterizes_whole_image = canvas.rasters.vector_images.has_raster_at_scale(image_id, raster_scale)
+        && byte_size_of_raster(raster_bounds.width, raster_bounds.height) <= MAX_WHOLE_IMAGE_RASTER_BYTES
+        && raster_bounds.width <= MAX_WHOLE_IMAGE_RASTER_DIMENSION
+        && raster_bounds.height <= MAX_WHOLE_IMAGE_RASTER_DIMENSION;
+    let raster_rect = if rasterizes_whole_image {
+        raster_bounds
+    } else {
+        visible_rect_in_raster_pixels
+    };
+    if byte_size_of_raster(raster_rect.width, raster_rect.height) > MAX_RASTER_BYTES
+        || !canvas.rasters.vector_images.reserve(raster_rect)
+    {
+        return false;
+    }
+    let raster_size = IntSize {
+        width: raster_rect.width,
+        height: raster_rect.height,
+    };
+    let rasters = &mut *canvas.rasters;
+    let raster = canvas.painter.make_raster(
+        raster_size,
+        canvas_at_start_of_raster(
+            raster_size,
+            raster_scale,
+            IntPoint {
+                x: -raster_rect.x,
+                y: -raster_rect.y,
+            },
+        ),
+        &mut |painter_of_raster, start| {
+            replay_records(
+                records,
+                context,
+                &mut ReplayCanvas::new(start, painter_of_raster, rasters),
+            );
+        },
+    );
+    // NB: When the raster can't be allocated, the replay paints the records in place instead.
+    let Some(raster) = rasters
+        .vector_images
+        .finish_reserved(image_id, raster_scale, raster_rect, raster)
+    else {
+        return false;
+    };
+    canvas.painter.draw_raster(&raster, &draw(raster_rect));
+    true
+}
+
+/// The canvas of a raster that nothing clips, where what is drawn is scaled and then moved by `translation`.
+fn canvas_at_start_of_raster(raster_size: IntSize, scale: i32, translation: IntPoint) -> CanvasAtStart {
+    let mut matrix = FloatMatrix4x4::identity();
+    matrix.elements[0][0] = scale as f32;
+    matrix.elements[1][1] = scale as f32;
+    matrix.elements[0][3] = translation.x as f32;
+    matrix.elements[1][3] = translation.y as f32;
+    // NB: Text in a raster is drawn without LCD antialiasing, as what the raster is drawn over is not known here.
+    CanvasAtStart {
+        matrix,
+        clip_bounds: IntRect::new(0, 0, raster_size.width, raster_size.height),
+        allows_lcd_text: false,
+    }
+}
+
+/// A raster of tile records that a command repeats, or that a pattern paints with. A raster with a cache key stays the
+/// same for as long as the key does.
+struct TileRaster {
+    cache_key: Option<u64>,
+    size: IntSize,
+    /// How many raster pixels the tile has for each pixel of `size`: a power of two, at which the raster has a pixel
+    /// for each pixel of the canvas that shows it.
+    raster_scale: i32,
+}
+
+/// Plays a command that draws with a raster of `tile`, whose records are replayed where the replay holds no raster of
+/// the tile.
 fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
     header: &DisplayListCommandHeader,
     payload: &'t [u8],
@@ -673,17 +1001,40 @@ fn play_command_with_tile<'t, Painter: ReplayPainter + ?Sized>(
     context: &RecordsContext<'_, 't>,
     canvas: &mut ReplayCanvas<'_, Painter>,
 ) {
-    let tile_frame = context.frame.without_scroll_offsets();
-    let tile_context = RecordsContext {
-        tree: context.tree,
-        frame: &tile_frame,
-        scrollbar_part: context.scrollbar_part,
+    let raster_size = IntSize {
+        width: tile.size.width * tile.raster_scale,
+        height: tile.size.height * tile.raster_scale,
     };
+    let cached_raster = tile
+        .cache_key
+        .and_then(|key| canvas.rasters.repeated_tiles.raster(key, raster_size));
+    let raster = cached_raster.or_else(|| {
+        let tile_frame = context.frame.without_scroll_offsets();
+        let tile_context = RecordsContext {
+            tree: context.tree,
+            frame: &tile_frame,
+            scrollbar_part: context.scrollbar_part,
+        };
+        let rasters = &mut *canvas.rasters;
+        let raster = Rc::new(canvas.painter.make_raster(
+            raster_size,
+            canvas_at_start_of_raster(raster_size, tile.raster_scale, IntPoint::default()),
+            &mut |tile_painter, start| {
+                replay_records(
+                    tile_records,
+                    &tile_context,
+                    &mut ReplayCanvas::new(start, tile_painter, rasters),
+                );
+            },
+        )?);
+        if let Some(key) = tile.cache_key {
+            rasters.repeated_tiles.keep(key, raster_size, raster.clone());
+        }
+        Some(raster)
+    });
     canvas
         .painter
-        .play_command_with_tile(header.command_type, payload, tile, &mut |tile_painter, start| {
-            replay_records(tile_records, &tile_context, &mut ReplayCanvas::new(tile_painter, start));
-        });
+        .play_command_with_raster(header.command_type, payload, raster.as_deref());
 }
 
 /// Plays a command that fills or strokes a path, with a raster of the tile of its pattern where it paints with one.
@@ -709,10 +1060,9 @@ fn play_path_command<'t, Painter: ReplayPainter + ?Sized>(
     }
     // NB: The paint style maps the pattern's raster by its tile size.
     let tile = TileRaster {
-        key: 0,
+        cache_key: None,
         size: tile_size,
         raster_scale: 1,
-        cacheable: false,
     };
     let tile_records = span_bytes(payload, paint_style.pattern_tile);
     play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
@@ -734,11 +1084,18 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 tree.sampled_background_color(command.background_color_animation_effect)
                     .unwrap_or(command.color)
             };
-            canvas.painter.fill_rect(&ResolvedFillRect {
-                rect: command.rect,
+            canvas.fill_rect_remembering_opaque_text_background(&ResolvedFillRect {
+                rect: command.rect.to_float(),
+                corner_radius: 0.0,
                 color,
+                opacity: 1.0,
                 compositing_and_blending_operator: command.compositing_and_blending_operator,
+                anti_aliased: true,
             });
+        }
+        DisplayListCommandType::DrawGlyphRun => {
+            let lcd_antialiased = canvas.draws_glyph_run_with_lcd_antialiasing(&read_command::<DrawGlyphRun>(payload));
+            canvas.painter.draw_glyph_run(payload, lcd_antialiased);
         }
         DisplayListCommandType::FillRectWithRoundedCorners => {
             let command = read_command::<FillRectWithRoundedCorners>(payload);
@@ -759,27 +1116,39 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
         DisplayListCommandType::PaintCaret => {
             let command = read_command::<PaintCaret>(payload);
             if caret_is_visible_at_time(&command, context.frame.time_ns) {
-                canvas.painter.play_command(header.command_type, payload);
+                canvas.painter.fill_rect(&ResolvedFillRect {
+                    rect: command.rect.to_float(),
+                    corner_radius: 0.0,
+                    color: command.color,
+                    opacity: 1.0,
+                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                    anti_aliased: true,
+                });
             }
         }
         DisplayListCommandType::PaintScrollBar => {
             let command = read_command::<PaintScrollBar>(payload);
             let scrollbar =
                 scrollbar_presented_by_frame(context.frame.scrollbars, context.frame.scroll_offsets, &command);
-            canvas.painter.paint_scrollbar(&match context.scrollbar_part {
-                Some(part) => only_part_of_scrollbar(scrollbar, part),
-                None => scrollbar,
-            });
+            paint_scrollbar(
+                canvas.painter,
+                &match context.scrollbar_part {
+                    Some(part) => only_part_of_scrollbar(scrollbar, part),
+                    None => scrollbar,
+                },
+            );
         }
         DisplayListCommandType::DrawCompositedContext => {
             let command = read_command::<DrawCompositedContext>(payload);
             let mut dst_rect = command.dst_rect;
             // Where it does not snap, the fractional origin keeps the raster phase of surrounding content.
-            let origin_snaps_to_device_pixels = command.snap_origin_if_untransformed
+            let snaps_to_device_pixels = command.snap_origin_if_untransformed
                 && tree.translations_snap_to_device_pixels(command.spatial_node_index);
-            if origin_snaps_to_device_pixels {
+            if snaps_to_device_pixels {
                 dst_rect.x = dst_rect.x.round();
                 dst_rect.y = dst_rect.y.round();
+                dst_rect.width = dst_rect.width.round();
+                dst_rect.height = dst_rect.height.round();
             }
             let Some(resolved_context) = context.frame.composited_contexts.resolve(
                 command.child_context_id.0,
@@ -844,49 +1213,14 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 command.tile_size,
             );
             let tile = TileRaster {
-                key: tile_raster_cache_key(tile_records, command.tile_size, raster_scale),
+                cache_key: Some(tile_raster_cache_key(tile_records, command.tile_size, raster_scale)),
                 size: command.tile_size,
                 raster_scale,
-                cacheable: true,
             };
             play_command_with_tile(header, payload, &tile, tile_records, context, canvas);
         }
-        DisplayListCommandType::FillPath => {
-            let command = read_command::<FillPath>(payload);
-            play_path_command(
-                command.paint_kind,
-                &command.paint_style,
-                header,
-                payload,
-                context,
-                canvas,
-            );
-        }
-        DisplayListCommandType::StrokePath => {
-            let command = read_command::<StrokePath>(payload);
-            play_path_command(
-                command.paint_kind,
-                &command.paint_style,
-                header,
-                payload,
-                context,
-                canvas,
-            );
-        }
         DisplayListCommandType::PaintVectorImage => {
             let command = read_command::<PaintVectorImage>(payload);
-            let placement = VectorImagePlacement {
-                vector_image_id: command.vector_image_id.0,
-                rect: command.rect,
-                recorded_size: command.recorded_size,
-                raster_scale: raster_scale_to_show(
-                    &canvas.matrix(),
-                    command.rect.width,
-                    command.rect.height,
-                    command.recorded_size,
-                ),
-                apply_force_dark: command.apply_force_dark,
-            };
             let records = span_bytes(payload, command.records);
             let vector_image_frame = context.frame.without_scroll_offsets_or_scrollbars();
             let vector_image_context = RecordsContext {
@@ -894,22 +1228,65 @@ fn play_record_resolving_frame_state<'t, Painter: ReplayPainter + ?Sized>(
                 frame: &vector_image_frame,
                 scrollbar_part: context.scrollbar_part,
             };
-            let nothing_is_left_to_draw = canvas.painter.draw_vector_image_from_raster(
-                &placement,
-                !command.requires_direct_replay,
-                &mut |painter_of_raster, start| {
-                    replay_records(
-                        records,
-                        &vector_image_context,
-                        &mut ReplayCanvas::new(painter_of_raster, start),
-                    );
-                },
-            );
-            if !nothing_is_left_to_draw {
-                replay_vector_image_in_place(&placement, records, &vector_image_context, canvas);
+            if !draw_vector_image_from_raster(&command, records, &vector_image_context, canvas) {
+                replay_vector_image_in_place(&command, records, &vector_image_context, canvas);
             }
         }
-        _ => canvas.painter.play_command(header.command_type, payload),
+        // The backdrop filter is applied by the layer of the effect the command records under.
+        DisplayListCommandType::BackdropFilterRegion => {}
+        command_type @ command_types_played_as_recorded!() => match command_type {
+            DisplayListCommandType::FillPath => {
+                let command = read_command::<FillPath>(payload);
+                play_path_command(
+                    command.paint_kind,
+                    &command.paint_style,
+                    header,
+                    payload,
+                    context,
+                    canvas,
+                );
+            }
+            DisplayListCommandType::StrokePath => {
+                let command = read_command::<StrokePath>(payload);
+                play_path_command(
+                    command.paint_kind,
+                    &command.paint_style,
+                    header,
+                    payload,
+                    context,
+                    canvas,
+                );
+            }
+            _ => canvas.painter.play_command(command_type, payload),
+        },
+        DisplayListCommandType::DeclareMaskContent
+        | DisplayListCommandType::CompositorWheelHitTestTarget
+        | DisplayListCommandType::CompositorWheelHitTestTargetWithCornerRadii
+        | DisplayListCommandType::CompositorMainThreadWheelEventRegion
+        | DisplayListCommandType::CompositorScrollbar
+        | DisplayListCommandType::CompositorBlockingWheelEventRegion
+        | DisplayListCommandType::CompositorNestedContextWheelRegion => {
+            unreachable!("the replay skips declarations of mask content and compositor metadata")
+        }
+        DisplayListCommandType::Canvas2DFillPath
+        | DisplayListCommandType::Canvas2DStrokePath
+        | DisplayListCommandType::Canvas2DFillRect
+        | DisplayListCommandType::Canvas2DStrokeRect
+        | DisplayListCommandType::Canvas2DDrawGlyphRuns
+        | DisplayListCommandType::Canvas2DClearRect
+        | DisplayListCommandType::Canvas2DDrawImageFrame
+        | DisplayListCommandType::Canvas2DDrawCanvas
+        | DisplayListCommandType::Canvas2DDrawVideoFrame
+        | DisplayListCommandType::Canvas2DSetTransform
+        | DisplayListCommandType::Canvas2DSave
+        | DisplayListCommandType::Canvas2DRestore
+        | DisplayListCommandType::Canvas2DClipPath
+        | DisplayListCommandType::Canvas2DReset
+        | DisplayListCommandType::Canvas2DClearCanvas
+        | DisplayListCommandType::Canvas2DPutImageFrame
+        | DisplayListCommandType::Canvas2DPutPixels => {
+            unreachable!("validation keeps the commands of the canvas 2D stream out of a display list")
+        }
     }
 }
 
@@ -1139,7 +1516,6 @@ fn replay_layer_of(
     ReplayLayer {
         opacity: effects.opacity,
         blend_mode: effects.blend_mode,
-        can_draw_directly_for_lcd_text: false,
         filter_bytes,
         filter_bytes_size,
         backdrop_filter_bytes,
@@ -1152,6 +1528,7 @@ fn replay_layer_of(
         content_bounds: OptionalFloatRect::from(content_bounds),
         color_filter: LayerColorFilter::None,
         is_masked: false,
+        draws_content_onto_canvas_below: false,
     }
 }
 
@@ -1159,7 +1536,6 @@ fn plain_layer_of_bounds(content_bounds: Option<FloatRect>) -> ReplayLayer {
     ReplayLayer {
         opacity: 1.0,
         blend_mode: libgfx_rust::CompositingAndBlendingOperator::Normal,
-        can_draw_directly_for_lcd_text: false,
         filter_bytes: std::ptr::null(),
         filter_bytes_size: 0,
         backdrop_filter_bytes: std::ptr::null(),
@@ -1172,6 +1548,7 @@ fn plain_layer_of_bounds(content_bounds: Option<FloatRect>) -> ReplayLayer {
         content_bounds: OptionalFloatRect::from(content_bounds),
         color_filter: LayerColorFilter::None,
         is_masked: false,
+        draws_content_onto_canvas_below: false,
     }
 }
 
@@ -1663,10 +2040,11 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                                 }
                                 // The canvas fill was recorded before this group. Where it painted opaque pixels,
                                 // the painter can blend text directly into them.
-                                layer.can_draw_directly_for_lcd_text = self.selection.allows_lcd_text
-                                    && tree.root_isolation_effect == Some(effect)
-                                    && !effects.needs_layer();
-                                self.canvas.push_layer(&layer);
+                                if tree.root_isolation_effect == Some(effect) && !effects.needs_layer() {
+                                    self.canvas.push_plain_layer_unless_over_opaque_text_background(&layer);
+                                } else {
+                                    self.canvas.push_layer(&layer);
+                                }
                                 if self.effect_isolates_content_from_filtered_backdrop(effect) {
                                     self.canvas.push_layer(&plain_layer_of_bounds(content_bounds));
                                 }
@@ -1877,17 +2255,16 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
     }
 }
 
-/// Replays the list into a painter whose canvas has `start` as it begins.
+/// Replays the list into `canvas`.
 pub fn replay_display_list<Painter: ReplayPainter + ?Sized>(
     tree: &VisualContextTree,
     display_list: &DisplayListStorage,
     root_group_color: Color,
     frame: &ReplayFrame<'_>,
     selection: ReplaySelection<'_>,
-    start: CanvasAtStart,
-    painter: &mut Painter,
+    canvas: ReplayCanvas<'_, Painter>,
 ) {
-    let mut driver = ReplayDriver::new(tree, display_list, root_group_color, frame, selection, start, painter);
+    let mut driver = ReplayDriver::new(tree, display_list, root_group_color, frame, selection, canvas);
     driver.execute();
     driver.return_scratch_storage();
 }
@@ -1899,10 +2276,9 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
         root_group_color: Color,
         frame: &'a ReplayFrame<'a>,
         selection: ReplaySelection<'a>,
-        start: CanvasAtStart,
-        painter: &'a mut Painter,
+        canvas: ReplayCanvas<'a, Painter>,
     ) -> Self {
-        let replay_base_matrix = start.matrix;
+        let replay_base_matrix = canvas.matrix();
         let mut scratch = take_replay_scratch_storage();
         let (effects_left_to_composite, clips_left_to_composite) =
             effects_and_clips_left_to_composite_around(tree, selection.composited_effect);
@@ -1926,7 +2302,10 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
             frame,
             root_group_color,
             selection,
-            canvas: ReplayCanvas::with_levels(painter, start, scratch.canvas_levels),
+            canvas: ReplayCanvas {
+                saved: scratch.canvas_levels,
+                ..canvas
+            },
             world: WorldTransformsWorkedOutAsRead::new(
                 tree,
                 frame.scroll_offsets,
@@ -2014,8 +2393,8 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
     ) {
         let filtered = target_to_surface.is_some()
             || !matrix_translates_by_whole_device_pixels(&self.canvas_matrix_of_raster_pixels);
-        self.draw_at_raster_pixels_inside_innermost_effect(clips, target_rect, target_to_surface, |painter| {
-            painter.draw_surface(&SurfaceDraw {
+        self.draw_at_raster_pixels_inside_innermost_effect(clips, target_rect, target_to_surface, |canvas| {
+            canvas.painter.draw_surface(&SurfaceDraw {
                 surface,
                 source_rect,
                 target_rect,
@@ -2033,11 +2412,14 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         clips: CompositeClipsOfRaster<'_>,
         rect_to_surface: Option<FloatMatrix4x4>,
     ) {
-        self.draw_at_raster_pixels_inside_innermost_effect(clips, rect, rect_to_surface, |painter| {
-            painter.fill_rect(&ResolvedFillRect {
-                rect,
+        self.draw_at_raster_pixels_inside_innermost_effect(clips, rect, rect_to_surface, |canvas| {
+            canvas.fill_rect_remembering_opaque_text_background(&ResolvedFillRect {
+                rect: rect.to_float(),
+                corner_radius: 0.0,
                 color,
+                opacity: 1.0,
                 compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                anti_aliased: true,
             });
         });
     }
@@ -2049,7 +2431,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
         clips: CompositeClipsOfRaster<'_>,
         drawn_rect: IntRect,
         drawn_to_raster_pixels: Option<FloatMatrix4x4>,
-        draw: impl FnOnce(&mut Painter),
+        draw: impl FnOnce(&mut ReplayCanvas<'_, Painter>),
     ) {
         self.return_to_innermost_entered_effect();
         self.driver
@@ -2099,7 +2481,7 @@ impl<Painter: ReplayPainter + ?Sized> CompositingInsideEffects<'_, '_, Painter> 
             });
             self.driver.canvas.set_matrix(&matrix, None);
         }
-        draw(self.driver.canvas.painter);
+        draw(&mut self.driver.canvas);
         for _ in 0..pushed_clip_count {
             self.driver.canvas.pop();
         }
@@ -2171,21 +2553,19 @@ pub enum CompositedInto {
     },
 }
 
-/// Composites rasters of the frame into the painter's surface, which is what `composited_into` says, through
-/// `composite`, which draws them at the matrix of `start` and enters effects as a replay of the list under that matrix
-/// would, outside the root isolation layer, which the surface stands for.
-#[allow(clippy::too_many_arguments)]
+/// Composites rasters of the frame into the surface of `canvas`, which is what `composited_into` says, through
+/// `composite`, which draws them at the starting matrix of `canvas` and enters effects as a replay of the list under
+/// that matrix would, outside the root isolation layer, which the surface stands for.
 pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
     tree: &VisualContextTree,
     display_list: &DisplayListStorage,
     root_group_color: Color,
     frame: &ReplayFrame<'_>,
     composited_into: CompositedInto,
-    start: CanvasAtStart,
-    painter: &mut Painter,
+    canvas: ReplayCanvas<'_, Painter>,
     composite: impl FnOnce(&mut CompositingInsideEffects<'_, '_, Painter>),
 ) {
-    let canvas_matrix_of_raster_pixels = start.matrix;
+    let canvas_matrix_of_raster_pixels = canvas.matrix();
     let (composited_effect, frame_edge_backdrop_blurs_mirror_at) = match composited_into {
         CompositedInto::SurfaceOfFrame => (None, None),
         CompositedInto::SurfaceOfPrecompositedEffect {
@@ -2204,8 +2584,7 @@ pub fn composite_inside_effects<Painter: ReplayPainter + ?Sized>(
             frame_edge_backdrop_blurs_mirror_at,
             ..ReplaySelection::default()
         },
-        start,
-        painter,
+        canvas,
     );
     let mut compositing = CompositingInsideEffects {
         driver: &mut driver,
@@ -2331,11 +2710,10 @@ mod tests {
         base_matrix: FloatMatrix4x4,
         clip_bounds: IntRect,
         layer_content_bounds: Vec<Option<FloatRect>>,
-        layers_that_can_draw_directly_for_lcd_text: Vec<bool>,
         backdrop_base_colors: Vec<Color>,
         masked_layers_starting_with_backdrop: Vec<bool>,
         run_record_sizes: Vec<usize>,
-        filled_rects: Vec<IntRect>,
+        filled_rects: Vec<FloatRect>,
     }
 
     impl RecordingPainter {
@@ -2345,7 +2723,6 @@ mod tests {
                 base_matrix: translation_matrix(100.0, 200.0, 0.0),
                 clip_bounds: IntRect::new(i32::MIN / 2, i32::MIN / 2, i32::MAX, i32::MAX),
                 layer_content_bounds: Vec::new(),
-                layers_that_can_draw_directly_for_lcd_text: Vec::new(),
                 backdrop_base_colors: Vec::new(),
                 masked_layers_starting_with_backdrop: Vec::new(),
                 run_record_sizes: Vec::new(),
@@ -2357,6 +2734,7 @@ mod tests {
             CanvasAtStart {
                 matrix: self.base_matrix,
                 clip_bounds: self.clip_bounds,
+                allows_lcd_text: false,
             }
         }
 
@@ -2368,6 +2746,8 @@ mod tests {
     }
 
     impl ReplayPainter for RecordingPainter {
+        type Raster = ();
+
         fn set_matrix(&mut self, matrix: &FloatMatrix4x4) {
             self.events.push(PainterEvent::SetMatrix(*matrix));
         }
@@ -2380,8 +2760,6 @@ mod tests {
         fn push_layer(&mut self, layer: &ReplayLayer) {
             self.events.push(PainterEvent::PushLayer(layer.opacity));
             self.layer_content_bounds.push(layer.content_bounds.get());
-            self.layers_that_can_draw_directly_for_lcd_text
-                .push(layer.can_draw_directly_for_lcd_text);
             if layer.backdrop_filter_bytes_size != 0 {
                 self.backdrop_base_colors.push(layer.backdrop_base_color);
             }
@@ -2401,27 +2779,26 @@ mod tests {
         fn push_clip_path_bytes(&mut self, _path_bytes: &[u8], _winding_rule: WindingRule, _mode: ClipMode) {}
 
         fn play_command(&mut self, _command_type: DisplayListCommandType, _payload: &[u8]) {}
+        fn draw_glyph_run(&mut self, _payload: &[u8], _lcd_antialiased: bool) {}
         fn fill_rect(&mut self, fill: &ResolvedFillRect) {
             self.filled_rects.push(fill.rect);
         }
         fn fill_rect_with_rounded_corners(&mut self, _fill: &ResolvedFillRectWithRoundedCorners) {}
-        fn paint_scrollbar(&mut self, _scrollbar: &PresentedScrollbar) {}
+        fn stroke_rect(&mut self, _stroke: &ResolvedStrokeRect) {}
         fn draw_composited_context(&mut self, _draw: &CompositedContextDraw) {}
-        fn play_command_with_tile(
+        fn paints_on_gpu(&self) -> bool {
+            false
+        }
+        fn make_raster(&mut self, _size: IntSize, _start: CanvasAtStart, _paint: PaintRaster<'_, Self>) -> Option<()> {
+            None
+        }
+        fn draw_raster(&mut self, _raster: &(), _draw: &RasterDraw) {}
+        fn play_command_with_raster(
             &mut self,
             _command_type: DisplayListCommandType,
             _payload: &[u8],
-            _tile: &TileRaster,
-            _paint_tile: PaintRaster<'_, Self>,
+            _raster: Option<&()>,
         ) {
-        }
-        fn draw_vector_image_from_raster(
-            &mut self,
-            _placement: &VectorImagePlacement,
-            _may_make_raster: bool,
-            _paint_image: PaintRaster<'_, Self>,
-        ) -> bool {
-            true
         }
         fn draw_surface(&mut self, _draw: &SurfaceDraw) {}
 
@@ -2544,7 +2921,7 @@ mod tests {
                 frame: &frame,
                 scrollbar_part: None,
             },
-            &mut ReplayCanvas::new(painter, start),
+            &mut ReplayCanvas::new(start, painter, &mut RasterCaches::default()),
         );
     }
 
@@ -2579,8 +2956,7 @@ mod tests {
             Color::TRANSPARENT,
             &ReplayFrame::unscrolled(0),
             ReplaySelection::default(),
-            painter.start(),
-            painter,
+            ReplayCanvas::new(painter.start(), painter, &mut RasterCaches::default()),
         );
     }
 
@@ -2602,8 +2978,7 @@ mod tests {
             Color::TRANSPARENT,
             &ReplayFrame::unscrolled(0),
             selection,
-            painter.start(),
-            &mut painter,
+            ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
         );
         painter
             .events
@@ -2686,8 +3061,7 @@ mod tests {
                     record_spans: spans,
                     ..Default::default()
                 },
-                painter.start(),
-                &mut painter,
+                ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
             );
             painter
                 .events
@@ -2788,43 +3162,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_the_plain_root_layer_of_an_lcd_presentation_can_draw_directly() {
-        let mut tree = identity_tree();
-        let root = effect_under(&mut tree, effects(1.0), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
-        tree.root_isolation_effect = Some(root);
-        let nested = effect_under(&mut tree, effects(0.5), root, ClipNodeIndex::NONE);
-        let runs = [root, nested].map(|effect| {
-            run(
-                VISUAL_VIEWPORT_NODE_INDEX,
-                context_of(ClipNodeIndex::NONE, effect),
-                visible_bounds(),
-            )
-        });
-
-        let white = Color::from_rgb(255, 255, 255);
-        for (color, allows_lcd_text, expected) in [
-            (white, true, [true, false]),
-            (white, false, [false, false]),
-            (Color::TRANSPARENT, true, [true, false]),
-        ] {
-            let mut painter = RecordingPainter::new();
-            replay_display_list(
-                &tree,
-                &list_of_runs(&runs),
-                color,
-                &ReplayFrame::unscrolled(0),
-                ReplaySelection {
-                    allows_lcd_text,
-                    ..Default::default()
-                },
-                painter.start(),
-                &mut painter,
-            );
-            assert_eq!(painter.layers_that_can_draw_directly_for_lcd_text, expected);
-        }
-    }
-
     fn append_group_holding_a_fill(builder: &mut crate::display_list::builder::DisplayListBuilder, rect: IntRect) {
         let group = builder.begin_group::<DrawIsolatedGroup>(Vec::new());
         builder.append(&fill(rect, Color::default()), &[], ContextRef::default());
@@ -2859,7 +3196,7 @@ mod tests {
             .filter(|event| matches!(event, PainterEvent::PushLayer(_)))
             .count();
         assert_eq!(layers_pushed_for_groups, 1);
-        assert_eq!(painter.filled_rects, vec![visible]);
+        assert_eq!(painter.filled_rects, vec![visible.to_float()]);
     }
 
     #[test]
@@ -2869,7 +3206,7 @@ mod tests {
         builder.append(&fill(clipped_away, Color::default()), &[], ContextRef::default());
         let mut painter = RecordingPainter::new().clipping_x_999_away();
         replay_test_records(builder.bytes(), &mut painter);
-        assert_eq!(painter.filled_rects, vec![clipped_away]);
+        assert_eq!(painter.filled_rects, vec![clipped_away.to_float()]);
     }
 
     #[test]
@@ -3417,8 +3754,7 @@ mod tests {
             Color::TRANSPARENT,
             &ReplayFrame::unscrolled(0),
             CompositedInto::SurfaceOfFrame,
-            painter.start(),
-            &mut painter,
+            ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
             |compositing| {
                 compositing.enter_effect(mask_drawing_backdrop);
                 compositing.leave_effect();
@@ -3484,8 +3820,7 @@ mod tests {
             white,
             &ReplayFrame::unscrolled(0),
             ReplaySelection::default(),
-            painter.start(),
-            &mut painter,
+            ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
         );
         assert_eq!(painter.backdrop_base_colors, vec![white, Color::TRANSPARENT]);
     }
@@ -3512,8 +3847,7 @@ mod tests {
                     composites_nothing_left_out,
                     ..ReplaySelection::default()
                 },
-                painter.start(),
-                &mut painter,
+                ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
             );
             painter.events.iter().any(|event| matches!(event, PainterEvent::Run(_)))
         };
@@ -3547,8 +3881,7 @@ mod tests {
                 composited_effect: Some(composited_box),
                 ..ReplaySelection::default()
             },
-            painter.start(),
-            &mut painter,
+            ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
         );
         // The composited box and the root isolation layer get plain layers standing in for theirs, and only the other
         // box reads a backdrop.
@@ -3668,8 +4001,7 @@ mod tests {
                 ..ReplayFrame::unscrolled(0)
             },
             ReplaySelection::default(),
-            painter.start(),
-            &mut painter,
+            ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
         );
         assert_eq!(
             painter.events,
@@ -3740,8 +4072,7 @@ mod tests {
                 Color::TRANSPARENT,
                 &ReplayFrame::unscrolled(0),
                 CompositedInto::SurfaceOfFrame,
-                painter.start(),
-                &mut painter,
+                ReplayCanvas::new(painter.start(), &mut painter, &mut RasterCaches::default()),
                 |compositing| {
                     let plan = compositing.depth_sorted_plan_of_planes(planes);
                     for step in plan.steps {

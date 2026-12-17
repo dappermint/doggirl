@@ -148,6 +148,7 @@ let
       everythingInSidebar = false;
       discardHiddenTabsAfterMinutes = 60;
       tabProcesses = "perSite";
+      keepSpareWebContentProcess = true;
     };
     browsingBehavior = {
       enableAutoscroll = true;
@@ -260,7 +261,9 @@ let
       splitDownloadsWithoutValidators = false;
       restartStalledConnections = true;
       disableHighDynamicRangeSurfaces = false;
+      allowUnsignedExtensions = true;
       offerToTrustSelfSignedCertificates = true;
+      ignorePointerInBackgroundWindows = false;
       updateCheckIntervalMinutes = 120;
     };
     bookmarks = [
@@ -585,6 +588,7 @@ in
         assert settings["tabs"]["horizontalTabSize"] == "medium"
         assert settings["tabs"]["verticalTabsExpandedWidth"] == 260
         assert settings["tabs"]["tabProcesses"] == "perSite"
+        assert settings["tabs"]["keepSpareWebContentProcess"] is True
         assert settings["searchEngine"]["engine"] == "SearXNG"
         assert len(settings["searchEngine"]["custom"]) == 2
         assert settings["autoplay"]["policy"] == "block-audio-and-video"
@@ -613,6 +617,8 @@ in
             "dnssec": True,
         }
         assert set(settings["configVariables"].keys()) == set(cpp_config_vars)
+        assert settings["configVariables"]["extensions.allow_unsigned"] is True
+        assert settings["configVariables"]["ui.window.ignore_pointer_in_background_windows"] is False
         assert settings["configVariables"]["updates.check_interval_minutes"] == 120
         assert settings["x-custom-test-key"] == {"enabled": True}
 

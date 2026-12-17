@@ -16,7 +16,7 @@ use super::dom_tree_relations::{
     PreviousSiblings, arrived_element_at_or_after, arrived_element_at_or_before, dom_order_link_of, relations_of,
     tree_scope_of,
 };
-use super::engine_calls::{EngineWrite, TextArrival};
+use super::engine_calls::EngineWrite;
 use super::host_atoms;
 use super::index::{AttributeFact, StyleAtomID};
 use super::projection_writes::ElementArrivalFacts;
@@ -33,30 +33,6 @@ use crate::html::custom_states;
 use crate::html::directionality;
 use crate::render_state::{ArenaChange, DocumentHost};
 use crate::stage::MainThread;
-
-/// A text node of an arriving subtree, and its identity and what it is beyond the characters it holds.
-pub(crate) struct ArrivingText {
-    pub(crate) text: NodeRef,
-    pub(crate) node: StyleNodeID,
-    pub(crate) is_in_user_agent_shadow_tree: bool,
-    pub(crate) is_password_input: bool,
-}
-
-/// Writes each text node of an arriving subtree, with the characters it holds, in one write.
-pub(crate) fn stage_text_arrivals(host: &DocumentHost, main_thread: &MainThread<'_>, texts: &[ArrivingText]) {
-    let texts: Box<[TextArrival]> = texts
-        .iter()
-        .map(|text| TextArrival {
-            node: text.node,
-            data: text.text.read(main_thread).data().to_utf16_string(),
-            is_in_user_agent_shadow_tree: text.is_in_user_agent_shadow_tree,
-            is_password_input: text.is_password_input,
-        })
-        .collect();
-    if !texts.is_empty() {
-        host.queue_change(ArenaChange::Engine(EngineWrite::TextArrivals(texts)));
-    }
-}
 
 /// The host of the style engine that tracks the tree `node` is connected in, and the identity the engine gave the node,
 /// where it gave it one.
@@ -366,7 +342,7 @@ fn stage_local_feature(host: &DocumentHost, is_published: bool, delta: &FfiLocal
         return false;
     }
     let memo = host.engine_memo();
-    let first = !memo.has_unpublished_writes();
+    let first = !memo.has_unpublished_element_writes();
     memo.projection.borrow_mut().writes().record_ffi_local_feature(delta);
     first
 }
@@ -452,8 +428,13 @@ pub(crate) fn record_element_emptiness(element: NodeRef, is_empty: bool) {
         });
 }
 
-/// Publishes the directionality `element` now has, where its initial features are published.
-pub(crate) fn record_element_directionality(main_thread: &mut MainThread<'_>, element: NodeRef) {
+/// Publishes and returns the directionality of an element whose initial features are published.
+/// Where the caller just published its parent's directionality, inherit that atom directly.
+pub(super) fn record_element_directionality(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    parent: Option<StyleAtomID>,
+) -> Option<StyleAtomID> {
     let host = match element.is_connected() {
         true => element.document_core().style_engine_host(),
         false => None,
@@ -462,20 +443,27 @@ pub(crate) fn record_element_directionality(main_thread: &mut MainThread<'_>, el
         .element_core()
         .is_some_and(|core| core.flags() & ELEMENT_INITIAL_STYLE_FEATURES_PENDING == 0);
     let (Some(host), Some(node), true) = (host, element.style_node_id(), published) else {
-        return;
+        return None;
     };
-    let name = match directionality::directionality(main_thread, element) {
-        DIRECTIONALITY_RTL => "rtl",
-        _ => "ltr",
+    let intern = |direction| {
+        let name = match direction {
+            DIRECTIONALITY_RTL => "rtl",
+            _ => "ltr",
+        };
+        let name = ak::Utf16FlyString::from_utf8(name);
+        // SAFETY: The name is live for the call.
+        unsafe { host_atoms::intern(host, name.raw_identity()) }
     };
-    let name = ak::Utf16FlyString::from_utf8(name);
-    // SAFETY: The name is live for the call.
-    let atom = unsafe { host_atoms::intern(host, name.raw_identity()) };
+    let atom = match parent {
+        Some(parent) => directionality::directionality_unless_from_parent(main_thread, element).map_or(parent, intern),
+        None => intern(directionality::directionality(main_thread, element)),
+    };
     host.engine_memo()
         .projection
         .borrow_mut()
         .writes()
         .set_element_directionality(node, atom);
+    Some(atom)
 }
 
 /// Publishes the custom states `element` is now in, where its initial features are published.

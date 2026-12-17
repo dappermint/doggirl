@@ -40,17 +40,6 @@ HTMLTextAreaElement::HTMLTextAreaElement(DOM::RustMadePrefix prefix)
 
 HTMLTextAreaElement::~HTMLTextAreaElement() = default;
 
-// `:user-valid` and `:user-invalid` turn on the first time the user has interacted with the
-// control, which no attribute and no value says. The style engine is told what the element now
-// holds rather than asking.
-void HTMLTextAreaElement::set_user_validity(bool flag)
-{
-    if (has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY) == flag)
-        return;
-    set_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY, flag);
-    CSS::Invalidation::invalidate_style_after_validity_change(*this);
-}
-
 void HTMLTextAreaElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
@@ -123,10 +112,6 @@ void HTMLTextAreaElement::run_text_area_step(DOM::RustFFI::TextAreaStep step)
         dispatch_event(input_event);
         return;
     }
-    case DOM::RustFFI::TextAreaStep::ForgetUndoHistory:
-        if (document().has_editing_history())
-            DOM::RustFFI::rust_editing_history_forget_steps_for(this);
-        return;
     case DOM::RustFFI::TextAreaStep::UpdateLayoutForHardWrap:
         document().update_layout_if_needed_for_node(*m_text_node, DOM::UpdateLayoutReason::HTMLTextAreaElementHardWrap);
         return;
@@ -161,12 +146,6 @@ WebIDL::UnsignedLong HTMLTextAreaElement::rows() const
             return *rows;
     }
     return 2;
-}
-
-EventResult HTMLTextAreaElement::handle_return_key(Utf16FlyString const& input_type)
-{
-    handle_insert(input_type, Utf16String::from_code_point(0x0A)); // Avoid the platform codepoint
-    return EventResult::Handled;
 }
 
 bool HTMLTextAreaElement::is_focusable() const

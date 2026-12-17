@@ -135,14 +135,13 @@ fn generate_instruction_dump_from_bytes(
         writeln!(w, "            dumper.begin_instruction(\"{}\");", op.name)?;
 
         for (index, f) in op.fields.iter().enumerate() {
-            if f.name == "m_length"
-                || f.name == "m_cache"
+            let ty = f.ty.trim();
+            if (f.name == "m_cache" && ty != "EnvironmentCoordinate")
                 || op.array.as_ref().is_some_and(|array| array.count_field_index == index)
             {
                 continue;
             }
 
-            let ty = f.ty.trim();
             let rname = rust_field_name(&f.name);
             if f.is_array {
                 let array = op.array.as_ref().expect("Flap validates the trailing array");
@@ -152,8 +151,6 @@ fn generate_instruction_dump_from_bytes(
                     "Operand" => "append_operand_list",
                     "Optional<Operand>" => "append_optional_operand_list",
                     "Value" => "append_value_list",
-                    "Label" => "append_label_list",
-                    "Optional<Label>" => "append_optional_label_list",
                     _ => continue,
                 };
                 writeln!(w, "            if {count} != 0 {{")?;
@@ -182,14 +179,6 @@ fn generate_instruction_dump_from_bytes(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_label(\"{rname}\", {rname}.0));"
                 )?,
-                "Optional<Label>" => {
-                    writeln!(w, "            if let Some({rname}) = {rname} {{")?;
-                    writeln!(
-                        w,
-                        "                dumper.append_piece(|dumper| dumper.append_label(\"{rname}\", {rname}.0));"
-                    )?;
-                    writeln!(w, "            }}")?;
-                }
                 "PropertyKeyTableIndex" => {
                     writeln!(
                         w,
@@ -203,47 +192,10 @@ fn generate_instruction_dump_from_bytes(
                     )?;
                 }
                 "Optional<IdentifierTableIndex>" => {
-                    let mut property_key_field = None;
-                    let mut property_operand_field = None;
-                    for other in &op.fields {
-                        if other.ty.trim() == "PropertyKeyTableIndex" {
-                            property_key_field = Some(rust_field_name(&other.name));
-                            break;
-                        }
-                        if other.ty.trim() == "Operand" && other.name == "m_property" {
-                            property_operand_field = Some(rust_field_name(&other.name));
-                            break;
-                        }
-                    }
-
                     writeln!(w, "            if let Some({rname}) = {rname} {{")?;
-                    if let Some(property_key_field) = property_key_field {
-                        writeln!(w, "                dumper.append(\" \\u{{1b}}[37;1m(\");")?;
-                        writeln!(w, "                dumper.append_identifier_plain({rname}.0);")?;
-                        writeln!(w, "                dumper.append(\".\");")?;
-                        writeln!(
-                            w,
-                            "                dumper.append_property_key_plain({property_key_field}.0);"
-                        )?;
-                        writeln!(w, "                dumper.append(\")\\u{{1b}}[0m\");")?;
-                    } else if let Some(property_operand_field) = property_operand_field {
-                        writeln!(w, "                dumper.append(\" \\u{{1b}}[37;1m(\");")?;
-                        writeln!(w, "                dumper.append_identifier_plain({rname}.0);")?;
-                        writeln!(w, "                dumper.append(\"[\\u{{1b}}[0m\");")?;
-                        writeln!(
-                            w,
-                            "                dumper.append_operand(\"\", {property_operand_field});"
-                        )?;
-                        writeln!(w, "                dumper.append(\"\\u{{1b}}[37;1m])\\u{{1b}}[0m\");")?;
-                    } else if op.name == "GetLength" {
-                        writeln!(w, "                dumper.append(\" \\u{{1b}}[37;1m(\");")?;
-                        writeln!(w, "                dumper.append_identifier_plain({rname}.0);")?;
-                        writeln!(w, "                dumper.append(\".length)\\u{{1b}}[0m\");")?;
-                    } else {
-                        writeln!(w, "                dumper.append(\" \\u{{1b}}[37;1m(\");")?;
-                        writeln!(w, "                dumper.append_identifier_plain({rname}.0);")?;
-                        writeln!(w, "                dumper.append(\")\\u{{1b}}[0m\");")?;
-                    }
+                    writeln!(w, "                dumper.append(\" \\u{{1b}}[37;1m(\");")?;
+                    writeln!(w, "                dumper.append_identifier_plain({rname}.0);")?;
+                    writeln!(w, "                dumper.append(\")\\u{{1b}}[0m\");")?;
                     writeln!(w, "            }}")?;
                 }
                 "StringTableIndex" => writeln!(
@@ -258,6 +210,10 @@ fn generate_instruction_dump_from_bytes(
                     )?;
                     writeln!(w, "            }}")?;
                 }
+                "EnvironmentCoordinate" => writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_binding_name_quoted());"
+                )?,
                 "bool" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_bool(\"{rname}\", {rname}));"
@@ -265,6 +221,14 @@ fn generate_instruction_dump_from_bytes(
                 "PutKind" => writeln!(
                     w,
                     "            dumper.append_piece(|dumper| dumper.append_put_kind(\"{rname}\", {rname}));"
+                )?,
+                "ArgumentsKind" => writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_arguments_kind(\"{rname}\", {rname}));"
+                )?,
+                "GetIteratorMode" => writeln!(
+                    w,
+                    "            dumper.append_piece(|dumper| dumper.append_get_iterator_mode(\"{rname}\", {rname}));"
                 )?,
                 "ArithFeedbackIndex"
                 | "ValueFeedbackIndex"
@@ -367,11 +331,7 @@ fn generate_visit_labels_from_bytes(
     writeln!(w, "    match opcode {{")?;
 
     for (i, op) in ops.iter().enumerate() {
-        let label_fields: Vec<&Field> = op
-            .fields
-            .iter()
-            .filter(|f| f.ty == "Label" || f.ty == "Optional<Label>")
-            .collect();
+        let label_fields: Vec<&Field> = op.fields.iter().filter(|f| f.ty == "Label").collect();
         if label_fields.is_empty() {
             continue;
         }
@@ -379,14 +339,7 @@ fn generate_visit_labels_from_bytes(
         generate_field_reads(&mut w, op, READER)?;
         for f in label_fields {
             let rname = rust_field_name(&f.name);
-            if f.ty == "Label" {
-                writeln!(w, "            visitor({rname}.0);")?;
-            } else {
-                writeln!(
-                    w,
-                    "            if let Some({rname}) = {rname} {{ visitor({rname}.0); }}"
-                )?;
-            }
+            writeln!(w, "            visitor({rname}.0);")?;
         }
         writeln!(w, "        }}")?;
     }

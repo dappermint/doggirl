@@ -17,7 +17,7 @@ use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
     CanonicalIndexMode, canonical_numeric_index_string, is_compatible_property_descriptor,
 };
-use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::PropertyAttributes;
@@ -37,6 +37,12 @@ pub struct StringObject {
 pub static STRING_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     initialize: StringObject::initialize,
     internal_get_own_property: StringObject::internal_get_own_property,
+    // StringGetOwnProperty exposes one property per UTF-16 code unit. We don't need the
+    // substring to know it's there. Higher indices can still be ordinary properties.
+    has_own_index: Some(|object, key| {
+        (key.as_number() as usize) < as_string_object(object).string.length_in_utf16_code_units()
+            || object.storage_has(key)
+    }),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number(),
     internal_define_own_property: StringObject::internal_define_own_property,
     internal_own_property_keys: StringObject::internal_own_property_keys,
@@ -186,22 +192,23 @@ impl StringObject {
     }
 
     // 10.4.3.1 [[GetOwnProperty]] ( P ), https://tc39.es/ecma262/#sec-string-exotic-objects-getownproperty-p
-    #[allow(clippy::unnecessary_wraps, reason = "[[GetOwnProperty]] can throw for other objects")]
     fn internal_get_own_property(
         object: &Object,
         vm: &Vm,
         property_key: &PropertyKey,
     ) -> ThrowCompletionOr<Option<PropertyDescriptor>> {
-        // 1. Let desc be OrdinaryGetOwnProperty(S, P).
-        let descriptor = object.ordinary_get_own_property(vm, property_key).must();
-
-        // 2. If desc is not undefined, return desc.
-        if descriptor.is_some() {
-            return Ok(descriptor);
+        // OPTIMIZATION: [[DefineOwnProperty]] only checks compatibility for a string's indices.
+        //               It never installs an ordinary property for one, so the two lookups are disjoint.
+        // 3. Return StringGetOwnProperty(S, P).
+        if property_key.is_number()
+            && let Some(descriptor) = as_string_object(object).string_get_own_property(vm, property_key)
+        {
+            return Ok(Some(descriptor));
         }
 
-        // 3. Return StringGetOwnProperty(S, P).
-        Ok(as_string_object(object).string_get_own_property(vm, property_key))
+        // 1. Let desc be OrdinaryGetOwnProperty(S, P).
+        // 2. If desc is not undefined, return desc.
+        object.ordinary_get_own_property(vm, property_key)
     }
 
     // 10.4.3.2 [[DefineOwnProperty]] ( P, Desc ), https://tc39.es/ecma262/#sec-string-exotic-objects-defineownproperty-p-desc

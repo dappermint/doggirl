@@ -1975,6 +1975,7 @@ name = "libgc_api"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "indexmap",
  "libgc_api_macros",
 ]
 
@@ -2338,6 +2339,7 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "encoding_rs",
+ "indexmap",
  "ladybird_allocator",
  "libaudio_rust",
  "libcompositing_rust",
@@ -2379,7 +2381,6 @@ name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
  "ak",
- "ladybird_build_support",
 ]
 
 [[package]]
@@ -2416,6 +2417,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libweb_rust_ffi_headers"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "ladybird_build_support",
+ "serde_json",
+]
+
+[[package]]
 name = "libwebcommon_rust"
 version = "0.1.0"
 dependencies = [
@@ -2441,6 +2451,7 @@ name = "libwebview_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "base64",
  "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
@@ -3261,6 +3272,7 @@ dependencies = [
  "libhttp_rust",
  "libipc_rust",
  "liburl_rust",
+ "libwebcommon_rust",
  "libwebsocket_rust",
  "rustc-demangle",
  "serde_json",

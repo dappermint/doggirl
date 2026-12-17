@@ -42,6 +42,8 @@ struct ObservedEvents {
     bool before_send_headers { false };
     bool headers_received { false };
     bool finished { false };
+    // The match patterns of the URLs of the requests whose body an onBeforeRequest listener reads, or of more URLs.
+    Vector<String> request_body_url_patterns;
 
     bool operator==(ObservedEvents const&) const = default;
 };
@@ -80,6 +82,8 @@ RequestFrame frame_of_document(WebContentPage const&, Web::HTML::CrossProcessId 
 // Whether the request of the RequestServer client is of a document in the background page of an extension.
 bool is_request_of_background_page(int client_id, Optional<u64> page_id);
 Optional<u64> child_id_of_client(int client_id);
+// The extension whose pages or workers the process of the RequestServer client runs, if any.
+RefPtr<Extension> extension_of_client(int client_id);
 
 // A process of a session that is not private asks for the file of an extension that the request is for, which the
 // extension's own blocking listeners may cancel first. The requester is the page, worker or navigation that asks.
@@ -93,8 +97,9 @@ void will_start_request(RefPtr<BrowsingSession> const&, int client_id, DecisionI
 void will_send_headers(RefPtr<BrowsingSession> const&, DecisionID, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
 
 // The headers of the response to the request, with the ID that the Hub gave it if it saw it before, arrived, and the
-// response waits for the decision.
-void headers_received(RefPtr<BrowsingSession> const&, DecisionID, ExtensionWebRequest, Requests::RequestControlClient::DecideWebRequest);
+// response waits for the decision. takes_supplied_credentials: whether RequestServer sends the request again with
+// credentials that listeners of onAuthRequired supply, which it decides by the rules of Fetch.
+void headers_received(RefPtr<BrowsingSession> const&, DecisionID, ExtensionWebRequest, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest);
 
 // The request, with the ID that the Hub gave it if it saw it before, finished, failed with the error, or was stopped by
 // its client, while RequestServer waited for the decision with the ID, if any.
@@ -113,6 +118,19 @@ void requester_did_close(ResourceRequesterID);
 // The extension unloads, so the requests that wait for its blocking listeners go on as if it had none, and what it
 // answered no longer counts. listeners_may_have_changed() is for once it is gone.
 void extension_did_unload(Extension const&);
+// Waits no longer for the answers that the extension may no longer give, as its permissions changed, and the requests
+// that wait for none any more go on. An answer that comes later is ignored.
+void extension_permissions_did_change(Extension const&);
+
+// A command of a filter of webRequest.filterResponseData() of the document of the page, with the ID that the document
+// gave it, see web_extensions/response_filters.rs: 0 attaches it to the request with the ID that the argument is, for
+// which the document has a blocking delivery that it did not answer yet.
+void did_control_response_filter(WebContentPage&, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data);
+
+// The RequestServer with the ID started, whose response body filters the Hub reaches through its control client, or
+// went away.
+void request_server_did_start(u64 server_id, Requests::RequestControlClient&);
+void request_server_went_away(u64 server_id);
 
 // The document of the page answered an event with the token. Returns false if the token is not that of a webRequest
 // event.

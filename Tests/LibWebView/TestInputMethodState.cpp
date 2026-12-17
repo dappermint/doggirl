@@ -197,5 +197,46 @@ TEST_CASE(input_method_state)
     view->run_javascript("document.querySelector('input').type = 'password'"_string);
     wait_for_state([&](auto const& state) { return state.is_sensitive && state.text_before_cursor.is_empty(); });
 
+    // Email and number fields take text input, with no surrounding text as their selection API does not apply. An
+    // input that holds no text does not.
+    view->load_html("<!DOCTYPE html><input type=\"checkbox\"><input type=\"number\" value=\"12\"><input type=\"email\" value=\"a@b\">"sv);
+    Core::EventLoop::current().spin_until([&]() { return loads_finished >= 11; });
+    view->run_javascript("document.querySelectorAll('input')[0].focus()"_string);
+    wait_for_state([&](auto const& state) { return !state.is_enabled; });
+    view->run_javascript("document.querySelectorAll('input')[1].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Decimal; });
+    VERIFY(observed_state.text_before_cursor.is_empty());
+    view->run_javascript("document.querySelectorAll('input')[0].focus()"_string);
+    wait_for_state([&](auto const& state) { return !state.is_enabled; });
+    view->run_javascript("document.querySelectorAll('input')[2].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Email; });
+    VERIFY(observed_state.text_before_cursor.is_empty());
+
+    // A valid inputmode, in any case, overrides what the type suggests. An invalid one leaves it.
+    view->load_html("<!DOCTYPE html><input inputmode=\"none\"><input type=\"url\" inputmode=\"NUMERIC\"><input type=\"url\" inputmode=\"bogus\"><div contenteditable inputmode=\"tel\">x</div>"sv);
+    Core::EventLoop::current().spin_until([&]() { return loads_finished >= 12; });
+    view->run_javascript("document.querySelectorAll('input')[0].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::None; });
+    view->run_javascript("document.querySelectorAll('input')[1].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Numeric; });
+    view->run_javascript("document.querySelectorAll('input')[2].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::URL; });
+    view->run_javascript("document.querySelector('div').focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Telephone; });
+
+    // A change of the inputmode of the focused area pushes fresh state with no input event.
+    view->run_javascript("document.querySelector('div').inputMode = 'none'"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::None; });
+    view->run_javascript("document.querySelector('div').removeAttribute('inputmode')"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Text; });
+
+    // So does a change of whether the focused field is read-only.
+    view->run_javascript("document.querySelectorAll('input')[1].focus()"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled && state.input_mode == Web::HTML::InputMode::Numeric; });
+    view->run_javascript("document.querySelectorAll('input')[1].readOnly = true"_string);
+    wait_for_state([&](auto const& state) { return !state.is_enabled; });
+    view->run_javascript("document.querySelectorAll('input')[1].readOnly = false"_string);
+    wait_for_state([&](auto const& state) { return state.is_enabled; });
+
     outln("PASS: every input-method state change notified the view");
 }

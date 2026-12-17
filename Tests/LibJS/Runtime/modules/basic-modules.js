@@ -290,6 +290,10 @@ describe("in- and exports", () => {
         expectModulePassed("./namespace-re-export-entry.mjs");
     });
 
+    test("namespace reads see the current values of bindings", () => {
+        expectModulePassed("./namespace-live-bindings.mjs");
+    });
+
     test("import variable before import statement behaves as undefined and non mutable variable", () => {
         expectModulePassed("./accessing-var-import-before-decl.mjs");
     });
@@ -304,6 +308,16 @@ describe("in- and exports", () => {
 
     test("can have top level using declarations which trigger at the end of running a module", () => {
         expectModulePassed("./top-level-dispose.mjs");
+    });
+
+    test("module evaluation waits for asynchronous disposal before resolving the import", () => {
+        let order = null;
+        import("./top-level-async-dispose.mjs").then(module => {
+            order = module.order;
+            order.push("imported");
+        });
+        runQueuedPromiseJobs();
+        expect(order).toEqual(["body", "before await", "queued", "after await", "sync", "imported"]);
     });
 
     test("default export of parenthesized named class expression", () => {
@@ -392,6 +406,7 @@ describe("scoping in modules", () => {
         expect(result.constantAssignmentThrows).toBeTrue();
         expect(result.classValues).toEqual([22, 3, 1]);
         expect(result.importedValues).toEqual([true, "object"]);
+        expect(result.bindingsByName).toEqual([11, 22, 3, "function", true, "object"]);
         expect(result.default).toBe("11,22");
     });
 
@@ -401,6 +416,19 @@ describe("scoping in modules", () => {
         expect(result.incrementThisValue).toBeUndefined();
         expect(result.valuesAfterIncrement).toEqual([1, 1, "number", "default value", true]);
         expect(result.assignmentThrows).toBeTrue();
+        expect(result.readBeforeInitializationThrows).toBeTrue();
+        expect(result.readAlias()).toBeTrue();
+    });
+
+    test("eval reads live imports by name and cannot assign to them", () => {
+        const result = expectModulePassed("./imported-bindings.mjs");
+        expect(result.errorsBeforeInitialization).toEqual(["ReferenceError", "TypeError"]);
+        const read = result.evaluateInModule("() => [counter, source.counter, nestedNamespace.passed, alias]");
+        expect(read()).toEqual([1, 1, true, true]);
+        expect(result.evaluateInModule("increment()")).toBeUndefined();
+        expect(() => result.evaluateInModule("counter = 10")).toThrow(TypeError);
+        expect(() => result.evaluateInModule("source = null")).toThrow(TypeError);
+        expect(read()).toEqual([2, 2, true, true]);
     });
 
     test("module-level bindings stay reachable across top-level await", () => {

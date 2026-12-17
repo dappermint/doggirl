@@ -11,8 +11,7 @@
 //! last time (from the executable's object shape cache), or the realm's
 //! empty object shape. An object literal with such a shape already has every
 //! property it gets, so its `InitObjectLiteralProperty` instructions become
-//! `InitializeNamed` stores to the offsets the cache recorded, and its
-//! `CacheObjectShape` does nothing, as the cache already has a shape.
+//! `InitializeNamed` stores to the offsets the cache recorded.
 //!
 //! Nothing but the literal's own instructions can see its object before the
 //! literal is complete (the object is only in the literal's destination
@@ -97,14 +96,6 @@ impl GraphBuilder<'_, '_> {
         let value = self.read(src)?;
         self.emit(Op::InitializeNamed { offset }, &[object, value], None);
         Ok(true)
-    }
-
-    /// Builds `CacheObjectShape` of an object literal allocated with its
-    /// cached shape, which has nothing to do. Returns false, having built
-    /// nothing, otherwise.
-    pub(super) fn try_build_cache_object_shape(&mut self, object: Operand, cache: u32) -> Result<bool, CompileFailure> {
-        let object = self.read(object)?;
-        Ok(self.literal_allocated_with_cache_shape(object, cache).is_some())
     }
 }
 
@@ -224,40 +215,41 @@ impl GraphBuilder<'_, '_> {
 }
 
 impl GraphBuilder<'_, '_> {
-    /// Builds `CreateLexicalEnvironment` of the compiled function as an
-    /// `AllocateEnvironment` that becomes the frame's lexical environment, if
-    /// its shape cache has a template for environments with `capacity`
-    /// bindings. Returns false, having built nothing, otherwise.
-    pub(super) fn try_build_create_lexical_environment(
+    /// Both environment instructions allocate the same record. CreateVariableEnvironment
+    /// takes its parent from the frame and replaces both of the frame's environments.
+    pub(super) fn try_build_create_environment(
         &mut self,
         dst: Operand,
-        parent: Operand,
-        capacity: u32,
-        shape_cache: u32,
+        parent: Option<Operand>,
+        layout: u32,
     ) -> Result<bool, CompileFailure> {
         if self.function.is_virtual() {
             return Ok(false);
         }
         let Some(template) = self.snapshot[self.function.executable.lexical_environment_templates]
-            .get(shape_cache as usize)
+            .get(layout as usize)
             .and_then(Option::as_ref)
         else {
             return Ok(false);
         };
-        if template.binding_count != capacity {
-            return Ok(false);
-        }
         if let Some(shape) = template.shape {
             self.embed(shape);
         }
-        let parent = self.read(parent)?;
-        let environment = self.emit(
-            Op::AllocateEnvironment { shape_cache, capacity },
-            &[parent],
-            Some(Repr::Tagged),
-        );
-        let address = self.emit(Op::SetLexicalEnvironment, &[environment], Some(Repr::Pointer));
+        let set_variable_environment = parent.is_none();
+        let (parent, install) = match parent {
+            Some(parent) => (self.read(parent)?, Op::SetLexicalEnvironment),
+            None => {
+                let address = self.frame_field(FrameField::LexicalEnvironment)?;
+                let parent = self.emit(Op::BoxCell, &[address], Some(Repr::Tagged));
+                (parent, Op::SetLexicalAndVariableEnvironment)
+            }
+        };
+        let environment = self.emit(Op::AllocateEnvironment { layout }, &[parent], Some(Repr::Tagged));
+        let address = self.emit(install, &[environment], Some(Repr::Pointer));
         self.frame.set_field(FrameField::LexicalEnvironment, address);
+        if set_variable_environment {
+            self.frame.set_field(FrameField::VariableEnvironment, address);
+        }
         self.write(dst, environment)?;
         Ok(true)
     }
@@ -296,7 +288,6 @@ mod tests {
                     shape_cache_index: 0,
                     property_slot: 1,
                 },
-                Instruction::CacheObjectShape { object: r(5), cache: 0 },
                 Instruction::NewObject {
                     dst: r(6),
                     cache: NO_OBJECT_SHAPE_CACHE,
@@ -361,25 +352,21 @@ mod tests {
     }
 
     #[test]
-    fn lexical_environments_with_a_template_are_allocated_in_place() {
+    fn environments_with_a_template_are_allocated_in_place() {
         const SHAPE: CellId = CellId::from_address(0x3000);
         let program = assemble(|_| {
             vec![
                 Instruction::Enter,
-                Instruction::GetLexicalEnvironment { dst: r(5) },
+                Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
                 Instruction::CreateLexicalEnvironment {
                     dst: r(6),
                     parent: r(5),
-                    capacity: 2,
-                    shape_cache: 0,
-                    is_catch_environment: false,
+                    layout: 0,
                 },
                 Instruction::CreateLexicalEnvironment {
                     dst: r(7),
                     parent: r(6),
-                    capacity: 1,
-                    shape_cache: 1,
-                    is_catch_environment: false,
+                    layout: 1,
                 },
                 Instruction::Return { value: r(7) },
             ]
@@ -389,15 +376,14 @@ mod tests {
         let template = crate::snapshot::LexicalEnvironmentTemplateSnapshot {
             allocator: 0x5000,
             cell_size: 88,
-            words: snapshot.add(&[0; 9]),
+            words: snapshot.add(&[0; 11]),
             slots: crate::snapshot::List::default(),
-            binding_count: 2,
-            inline_binding_values: true,
+            inline_values_offset: 72,
             binding_values_offset: 48,
             outer_offset: 16,
             shape: Some(SHAPE),
         };
-        // NB: Cache 1 has no template.
+        // NB: Layout 1 has no template.
         snapshot.executables[0].lexical_environment_templates = snapshot.add(&[Some(template), None]);
         let graph = crate::builder::build_graph(&snapshot, crate::test_zone()).unwrap();
         let ops = graph
@@ -408,17 +394,19 @@ mod tests {
             .filter(|op| {
                 matches!(
                     op,
-                    Op::AllocateEnvironment { .. } | Op::SetLexicalEnvironment | Op::CallSlowPath { .. }
+                    Op::AllocateEnvironment { .. }
+                        | Op::SetLexicalEnvironment
+                        | Op::SetLexicalAndVariableEnvironment
+                        | Op::CallSlowPath { .. }
                 )
             })
             .collect::<Vec<_>>();
         assert_eq!(
             ops,
             vec![
-                Op::AllocateEnvironment {
-                    shape_cache: 0,
-                    capacity: 2
-                },
+                Op::AllocateEnvironment { layout: 0 },
+                Op::SetLexicalAndVariableEnvironment,
+                Op::AllocateEnvironment { layout: 0 },
                 Op::SetLexicalEnvironment,
                 Op::CallSlowPath {
                     opcode: crate::bytecode::OpCode::CreateLexicalEnvironment,

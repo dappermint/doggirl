@@ -47,6 +47,8 @@ pub(crate) mod box_fact {
     pub(crate) const INLINE_OUTSIDE_BEFORE_BLOCKIFICATION: u32 = 1 << 8;
     /// The display is table-internal or a caption.
     pub(crate) const TABLE_NON_ROOT: u32 = 1 << 9;
+    pub(crate) const RENDERED_LEGEND: u32 = 1 << 10;
+    pub(crate) const HAS_RENDERED_LEGEND: u32 = 1 << 11;
     /// The box has a style of its own, which a text node lacks.
     pub(crate) const HAS_STYLE: u32 = 1 << 12;
     pub(crate) const LIST_STYLE_POSITION_INSIDE: u32 = 1 << 13;
@@ -940,6 +942,13 @@ impl PlanTree {
     #[inline]
     pub(crate) fn node(&self, slot: NodeSlotId) -> PlannedBox<'_> {
         self.box_at(self.locate(slot))
+    }
+
+    /// Like `node`, also reporting whether this is a row of the arena the plan stands in for.
+    #[inline]
+    pub(crate) fn node_and_is_stand_in(&self, slot: NodeSlotId) -> (PlannedBox<'_>, bool) {
+        let at = self.locate(slot);
+        (self.box_at(at), at.0 == STAND_INS)
     }
 
     /// The box of the row at `(position, offset)`, see [`Self::locate`].

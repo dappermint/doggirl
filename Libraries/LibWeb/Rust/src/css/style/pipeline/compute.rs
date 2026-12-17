@@ -6,6 +6,7 @@
 
 //! The engine's computation of one element's style from the winners its cascade decided.
 
+use super::super::element_declarations::ElementDeclarations;
 use super::super::process_style::{InitialGroupsInputs, SharedInitialGroups};
 use super::super::publication::pseudo_kind;
 use super::super::*;
@@ -13,11 +14,16 @@ use super::cascade::Winner;
 use super::drive::{self, drive_font_metric};
 use super::winner_store::{self, WinnerDeclaration, WinnerStore, WinnerValue, shorthand_longhand_data};
 use crate::css::computed_longhand_table::FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS;
-use crate::css::computed_values::{GroupValueLayout, GroupValues, GroupValuesWriter, StyleGroupMasks};
+use crate::css::computed_values::{
+    GroupValueLayout, GroupValues, GroupValuesWriter, StyleGroupMasks, font_group_carries_longhand,
+};
 use crate::css::style::input_types::StyleEnvironment;
 use crate::css::style_compute::RootFontReads;
 use crate::css::style_value::ShorthandPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
+
+/// The declarations an element contributes to the cascade, indexed by source.
+type ElementDeclarationBlocks<'a> = [Option<ElementDeclarations<'a>>; ElementDeclarationKind::COUNT];
 
 /// Root-relative computation reads these inputs independently of its inheritance parent.
 /// Bitwise keys keep equality exact without using an invalidation generation as a substitute
@@ -181,6 +187,7 @@ impl RetainedState {
     ) -> Result<ComputedInitialStyle, Box<font_resolution::FontRequest>> {
         let subject = DriveSubject {
             target: computed::ComputedStyleTarget::new(root, u8::MAX),
+            font_language: bridge::GenericFontLanguage::Default,
             parent: None,
             facts: 0,
         };
@@ -270,6 +277,7 @@ impl RetainedState {
         use crate::css::table_group_builder::group_index;
         let subject = DriveSubject {
             target: computed::ComputedStyleTarget::new(root, u8::MAX),
+            font_language: bridge::GenericFontLanguage::Default,
             parent: None,
             facts: 0,
         };
@@ -475,17 +483,9 @@ impl RetainedState {
         };
 
         // Which winners compute directly, with their values, and which need the drive.
-        let element_declarations = [
-            ElementDeclarationKind::InlineStyle,
-            ElementDeclarationKind::PresentationalHint,
-            ElementDeclarationKind::SvgPresentationAttribute,
-        ]
-        .map(|kind| {
-            match declared_only {
-                Some(own) => Some(own.declarations.declarations(kind)),
-                None => self.element_declarations.declarations(node, kind),
-            }
-            .map(|declarations| (kind, declarations))
+        let element_declarations = ElementDeclarationKind::ALL.map(|kind| match declared_only {
+            Some(own) => Some(own.declarations.declarations(kind)),
+            None => self.element_declarations.declarations(node, kind),
         });
         let parent_values = ParentValues {
             longhands: parent_longhands,
@@ -520,95 +520,94 @@ impl RetainedState {
         // A winner that needs nothing but its value absolutized against the element's context, with
         // what it computes against known from how it was written, is applied directly without going
         // through `classify_winner`, even when other winners on the same element need classification.
-        let takes_no_drive = parent_view.is_some()
-            && !pseudo_kind::is_highlight(target_pseudo_kind)
+        let can_take_plain_values = !pseudo_kind::is_highlight(target_pseudo_kind)
             && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0);
-        let mut is_plain = takes_no_drive;
+        let is_select = !is_pseudo_element
+            && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0;
+        let may_revert_native_appearance = !cascade.native_appearance_sources().is_empty()
+            && (is_select && winners.iter().any(|winner| cascade.disables_native_appearance(winner))
+                || !winners.iter().any(|winner| {
+                    winner.property == prop::APPEARANCE
+                        && matches!(
+                            self.declarations_of(&element_declarations, winner.source)
+                                .written(winner.index)
+                                .data(),
+                            StyleValueData::Keyword {
+                                keyword: crate::css::style_compute::keyword::AUTO
+                            }
+                        )
+                }));
+        let mut is_plain = can_take_plain_values;
         let mut plain_dependencies = 0_u32;
-        let mut current_block: Option<(
-            WinnerSource,
-            crate::css::style::element_declarations::ElementDeclarations<'_>,
-        )> = None;
-        let mut rolls_back = false;
-        for (position, &winner) in winners.iter().enumerate() {
-            let Winner {
-                property,
-                source,
-                index,
-                ..
-            } = winner;
-            // NB: A block's winners come one after another.
-            if current_block.is_none_or(|(held, _)| held != source) {
-                current_block = Some((
-                    source,
-                    match source {
-                        WinnerSource::Rule(rule) => {
-                            crate::css::style::element_declarations::ElementDeclarations::of_parts(
-                                self.rules.declared_properties_of(rule),
-                                self.rules.written_values_of(rule),
-                                self.rules.written_value_checks_of(rule),
-                            )
-                        }
-                        WinnerSource::Element(kind) => {
-                            let (_, declarations) = element_declarations
-                                .iter()
-                                .flatten()
-                                .find(|(declarations_kind, _)| *declarations_kind == kind)
-                                .expect("the style engine answers every row");
-                            *declarations
-                        }
-                    },
-                ));
-            }
-            let (_, block) = current_block.expect("the block was just taken");
-            let checks = block.checks(index);
-            let declaration = *block
-                .declared_property(index)
-                .expect("the style engine answers every row");
-            let written = block.written(index);
-            if checks.is_plain()
-                && declaration.operator() == CascadeOperator::Declared
-                && !is_quirk_inherit(property, written)
-            {
-                let prepared = checks.dependencies();
-                let value = match checks.is_shorthand() {
-                    true => {
-                        shorthand_longhand_data(property, written.data()).expect("the style engine answers every row")
-                    }
-                    false => written,
-                };
-                decided.easy.push((
+        let mut current_block: Option<(WinnerSource, ElementDeclarations<'_>)> = None;
+        let mut rolls_back = may_revert_native_appearance;
+        if !may_revert_native_appearance {
+            for (position, &winner) in winners.iter().enumerate() {
+                let Winner {
                     property,
-                    std::borrow::Cow::Borrowed(value),
-                    Some(winner_store::unpack_dependencies(prepared)),
-                    checks.known_computation(),
-                ));
-                decided.direct_inheritance.push((property, false));
-                decided.reads.environment_reads |= property_environment_reads(property);
-                plain_dependencies |= prepared & winner_store::DEPENDENCY_BITS;
-                if !is_plain {
-                    decided.deciding.push(winner);
-                    decided.substituted.push(None);
+                    source,
+                    index,
+                    ..
+                } = winner;
+                // NB: A block's winners come one after another.
+                if current_block.is_none_or(|(held, _)| held != source) {
+                    current_block = Some((source, self.declarations_of(&element_declarations, source)));
                 }
-                continue;
+                let (_, block) = current_block.expect("the block was just taken");
+                let checks = block.checks(index);
+                let declaration = *block
+                    .declared_property(index)
+                    .expect("the style engine answers every row");
+                let written = block.written(index);
+                if checks.is_plain()
+                    && declaration.operator() == CascadeOperator::Declared
+                    && !is_quirk_inherit(property, written)
+                {
+                    let prepared = checks.dependencies();
+                    let value = match checks.is_shorthand() {
+                        true => {
+                            shorthand_longhand_data(property, written.data()).expect("the style engine answers every row")
+                        }
+                        false => written,
+                    };
+                    decided.easy.push((
+                        property,
+                        std::borrow::Cow::Borrowed(value),
+                        Some(winner_store::unpack_dependencies(prepared)),
+                        if can_take_plain_values {
+                            checks.known_computation()
+                        } else {
+                            Default::default()
+                        },
+                    ));
+                    decided.direct_inheritance.push((property, false));
+                    decided.reads.environment_reads |= property_environment_reads(property);
+                    plain_dependencies |= prepared & winner_store::DEPENDENCY_BITS;
+                    if !is_plain {
+                        decided.substituted.push(None);
+                    }
+                    continue;
+                }
+                if is_plain {
+                    is_plain = false;
+                    decided.substituted.resize_with(position, || None);
+                }
+                let classified =
+                    self.classify_winner_with(declaration, written, checks, custom_properties, property, quirks_color);
+                if classified.rolls_back() {
+                    rolls_back = true;
+                    break;
+                }
+                let known = if can_take_plain_values
+                    && !checks.waits_on_substitution()
+                    && declaration.operator() == CascadeOperator::Declared
+                {
+                    checks.known_computation()
+                } else {
+                    Default::default()
+                };
+                decided.take(winner, classified, &defaulting, known);
             }
-            if is_plain {
-                is_plain = false;
-                decided.deciding.extend_from_slice(&winners[..position]);
-                decided.substituted.resize(position, None);
-            }
-            let classified =
-                self.classify_winner_with(declaration, written, checks, custom_properties, property, quirks_color);
-            if classified.rolls_back() {
-                rolls_back = true;
-                break;
-            }
-            let known = if !checks.waits_on_substitution() && declaration.operator() == CascadeOperator::Declared {
-                checks.known_computation()
-            } else {
-                Default::default()
-            };
-            decided.take(winner, classified, &defaulting, known);
         }
         if !rolls_back && plain_dependencies != 0 {
             let dependencies = winner_store::unpack_dependencies(plain_dependencies);
@@ -625,6 +624,7 @@ impl RetainedState {
                 &element_declarations,
                 custom_properties,
                 &defaulting,
+                is_select,
                 quirks_color,
             );
         }
@@ -655,14 +655,8 @@ impl RetainedState {
             }
             alike
         });
-        let winners = match is_plain {
-            true => winners,
-            false => &deciding[..],
-        };
-        let mut groups = 0_u32;
-        for winner in winners {
-            groups |= moved_longhand_groups(winner.property);
-        }
+        // Only a rollback can drop or reorder winners or replace one with a lower declaration.
+        let winners = if rolls_back { &deciding[..] } else { winners };
         // A drive evaluates the box inputs itself, so with a drive they are the drive's.
         // A zoom scales the computed values of longhands the element does not declare, such as the
         // font size it inherits or the initial widths of its borders, so an element declaring one
@@ -673,10 +667,12 @@ impl RetainedState {
         // https://drafts.csswg.org/css-color-adjust-1/#color-scheme-effect
         // The root's initial values, such as the `canvastext` of color, resolve against the color
         // scheme it uses, which the initial values the seed holds were not computed under.
-        let drives_everything = parent_view.is_none()
-            || pseudo_kind::is_highlight(target_pseudo_kind)
-            || winners.iter().any(|winner| winner.property == prop::ZOOM)
-            || parent_longhands.is_some_and(|longhands| longhands.effective_zoom() != 1.0);
+        let mut drives_everything = !can_take_plain_values;
+        let mut groups = 0_u32;
+        for winner in winners {
+            groups |= StyleGroupMasks::get().moved_longhand_groups(winner.property);
+            drives_everything |= winner.property == prop::ZOOM;
+        }
         // A drive of every longhand computes the color scheme and the widths of borders it does
         // not declare against the document's environment.
         if drives_everything {
@@ -684,6 +680,21 @@ impl RetainedState {
         }
         // The used line height the font group holds reads a line-height computing natively.
         if !native_font.is_empty() {
+            groups |= 1 << group_index::FONT;
+        }
+        let parent_family = parent_view.as_ref().and_then(|view| {
+            crate::css::computed_value_views::ComputedValuesView::of(view.payloads)
+                .font()
+                .font_family
+                .data()
+        });
+        if cfg!(target_os = "macos")
+            && let Some((parent, _)) = parent
+            && self.projection.facts(node).map(|facts| facts.language())
+                != self.projection.facts(parent).map(|facts| facts.language())
+            && self.generic_font_language(node).for_family(parent_family)
+                != self.generic_font_language(parent).for_family(parent_family)
+        {
             groups |= 1 << group_index::FONT;
         }
         // The document element builds every group, its font group against the document's initial
@@ -705,13 +716,8 @@ impl RetainedState {
                 == 0;
         // NB: A font size inherited across a change from `font-family: monospace` to another family,
         //     and a keyword font size in that family, are recascaded, which only a drive does.
-        let parent_font_family_is_monospace = parent_view.as_ref().is_some_and(|view| {
-            crate::css::computed_value_views::ComputedValuesView::of(view.payloads)
-                .font()
-                .font_family
-                .data()
-                .is_some_and(crate::css::style_compute::font_family_is_monospace)
-        });
+        let parent_font_family_is_monospace =
+            parent_family.is_some_and(crate::css::style_compute::font_family_is_monospace);
         let declared_font_value = |property: u16| {
             native_font
                 .iter()
@@ -772,7 +778,7 @@ impl RetainedState {
         let mut select = |property: u16, groups: &mut u32| {
             let index = usize::from(property - FIRST_LONGHAND_PROPERTY_ID);
             selected[index / 64] |= 1 << (index % 64);
-            *groups |= moved_longhand_groups(property);
+            *groups |= StyleGroupMasks::get().moved_longhand_groups(property);
         };
         for &property in &hard {
             select(property, &mut groups);
@@ -833,11 +839,10 @@ impl RetainedState {
             initial.dependency_flags,
         );
         match overrides_of_seed {
-            Some(overrides) => writer.inherit(seeds[1], overrides.into_iter()),
+            Some(overrides) => writer.inherit(overrides.into_iter()),
             None => {
                 let parent_longhands = parent_longhands.expect("the style engine answers every row");
                 writer.inherit(
-                    seeds[1],
                     crate::css::computed_values::GroupValueLayout::inherited_longhands()
                         .filter_map(|property| Some((property, parent_longhands.handle(property)?.clone())))
                         .chain(parent_longhands.inherited_overrides(parent_overlay)),
@@ -874,6 +879,9 @@ impl RetainedState {
         // A container-relative length never computes directly, so only a drive resolves one.
         let mut container_units = 0;
         let (length, font, author_disables_native_appearance) = if runs_drive {
+            if substituted.len() < winners.len() {
+                substituted.resize(winners.len(), None);
+            }
             let store = WinnerStore::new(
                 winners
                     .iter()
@@ -921,6 +929,7 @@ impl RetainedState {
             }
             let subject = DriveSubject {
                 target: computed::ComputedStyleTarget::of_pseudo_element(node, target_pseudo_element),
+                font_language: self.generic_font_language(node),
                 parent: parent.map(|(parent, _)| parent),
                 facts,
             };
@@ -1029,22 +1038,14 @@ impl RetainedState {
                 unreachable!("the style engine answers every row");
             }
             // NB: None of these winners reverts, so each is the cascaded value of its property.
-            let author_disables_native_appearance = !appearance_is_none(&writer)
-                && winners.iter().any(|winner| {
-                    crate::css::style_compute::property_disables_native_appearance(winner.property)
-                        && matches!(
-                            cascade.priority_of(winner.source, winner.important).cascade_origin(),
-                            crate::css::cascaded_properties::CascadeOrigin::Author
-                                | crate::css::cascaded_properties::CascadeOrigin::AuthorPresentationalHint
-                        )
-                });
+            let author_disables_native_appearance =
+                !appearance_is_none(&writer) && winners.iter().any(|winner| cascade.disables_native_appearance(winner));
             (length, font, author_disables_native_appearance)
         };
         // https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
         // A select's appearance in the devolved state, as well as its appearance when the computed value of its
         // 'appearance' property is 'menulist-button', is that of a drop-down box.
-        let is_menulist_button_select = !is_pseudo_element
-            && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0
+        let is_menulist_button_select = is_select
             && matches!(
                 writer.get(prop::APPEARANCE).map(RetainedStyleValueData::data),
                 Some(StyleValueData::Keyword { keyword })
@@ -1056,10 +1057,7 @@ impl RetainedState {
         // a quirks-mode body or table cell, so it reads which margins those are. Only a quirks-mode document
         // records them, so they split no style groups anywhere else.
         if self.document_style_computation_inputs.in_quirks_mode {
-            let (writing_mode, direction) = crate::css::style_compute::writing_mode_and_direction_of(
-                writer.get(prop::WRITING_MODE),
-                writer.get(prop::DIRECTION),
-            );
+            let (writing_mode, direction) = writer.bits().inherited.bits.flow();
             writer.set_user_agent_margin_sides(user_agent_margin_sides(
                 winners,
                 |winner| cascade.priority_of(winner.source, winner.important),
@@ -1070,7 +1068,9 @@ impl RetainedState {
         let required_moved = crate::css::style_compute::REQUIRED_DRIVER_INPUTS
             .iter()
             .filter(|&&property| writer.moved_from_seed(property, seeded_bits))
-            .fold(0, |groups, &property| groups | moved_longhand_groups(property));
+            .fold(0, |groups, &property| {
+                groups | StyleGroupMasks::get().moved_longhand_groups(property)
+            });
         let (values, mut flags, dependency_flags) = writer.finish(&seeds);
         // NB: The flags keep the cascaded font size, which the monospace recascade of a
         //     descendant reads, as a drive's table does.
@@ -1167,7 +1167,7 @@ impl RetainedState {
         let mut assembled: smallvec::SmallVec<[GroupLookup<'_>; 4]> = smallvec::SmallVec::new();
         let group_inputs = std::cell::OnceCell::new();
         // The groups the cache had, which hold the element's values.
-        let mut found_holding = 0_u32;
+        let mut holding = 0_u32;
         let mut payloads = [std::ptr::null(); group_index::COUNT];
         let mut borrowed = crate::css::computed_values::BorrowedGroups::default();
         for (group, payload) in payloads.iter_mut().enumerate() {
@@ -1213,7 +1213,7 @@ impl RetainedState {
                     },
                     Some(payload) => {
                         crate::css::computed_values::retain_group_payload(group, payload);
-                        found_holding |= 1 << group;
+                        holding |= 1 << group;
                         payload
                     }
                     None => {
@@ -1249,16 +1249,20 @@ impl RetainedState {
                     true => parent_payload,
                     false => initial_payloads[group],
                 };
-                match values.hold_the_seed(group, shared) && borrowed.note_if_of_a_set(group) {
-                    true => {}
-                    false => crate::css::computed_values::retain_group_payload(group, shared),
+                // A shared group that holds its own seed already has the values that put_into would put in it.
+                let holds_seed = values.hold_the_seed(group, shared);
+                if holds_seed {
+                    holding |= 1 << group;
+                }
+                if !holds_seed || !borrowed.note_if_of_a_set(group) {
+                    crate::css::computed_values::retain_group_payload(group, shared);
                 }
                 shared
             };
         }
         // SAFETY: Each payload is a live payload of its group holding a reference for the element,
         //         but the borrowed ones, whose values are the very values the element holds.
-        unsafe { values.put_into(&mut payloads, found_holding) };
+        unsafe { values.put_into(&mut payloads, holding) };
         if self.process_style.verifies_reads {
             Self::verify_value_built_groups(
                 &values,
@@ -1425,46 +1429,14 @@ impl RetainedState {
 
     /// The declaration at `index` of the block `source` names, with its written value and checks.
     #[inline]
-    fn declaration_of<'a>(
+    fn declarations_of<'a>(
         &'a self,
-        element_declarations: &[Option<(
-            ElementDeclarationKind,
-            crate::css::style::element_declarations::ElementDeclarations<'a>,
-        )>; 3],
+        element_declarations: &ElementDeclarationBlocks<'a>,
         source: WinnerSource,
-        index: usize,
-    ) -> (
-        crate::css::declaration_block::DeclarationEntry,
-        &'a RetainedStyleValueData,
-        WrittenValueChecks,
-    ) {
+    ) -> ElementDeclarations<'a> {
         match source {
-            WinnerSource::Rule(rule) => (
-                *self
-                    .rules
-                    .declared_properties_of(rule)
-                    .get(index)
-                    .expect("the style engine answers every row"),
-                self.rules
-                    .written_values_of(rule)
-                    .get(index)
-                    .expect("the style engine answers every row"),
-                self.rules.written_value_checks(rule, index),
-            ),
-            WinnerSource::Element(kind) => {
-                let (_, declarations) = element_declarations
-                    .iter()
-                    .flatten()
-                    .find(|(declarations_kind, _)| *declarations_kind == kind)
-                    .expect("the style engine answers every row");
-                (
-                    *declarations
-                        .declared_property(index)
-                        .expect("the style engine answers every row"),
-                    declarations.written(index),
-                    declarations.checks(index),
-                )
-            }
+            WinnerSource::Rule(rule) => self.rules.declarations_of(rule),
+            WinnerSource::Element(kind) => element_declarations[kind.index()].expect("a winner has a declaration"),
         }
     }
 
@@ -1478,61 +1450,48 @@ impl RetainedState {
         decided: &mut DecidedWinners<'_, 'a>,
         winners: &[Winner],
         cascade: &dyn CascadeBelow,
-        element_declarations: &[Option<(
-            ElementDeclarationKind,
-            crate::css::style::element_declarations::ElementDeclarations<'a>,
-        )>; 3],
+        element_declarations: &ElementDeclarationBlocks<'a>,
         custom_properties: super::custom_properties::CustomPropertyStores<'_>,
         defaulting: &WinnerDefaulting<'_>,
+        is_select: bool,
         quirks_color: Option<&RetainedStyleValueData>,
     ) {
         use crate::css::property_metadata::property_id as prop;
-        use crate::css::style_compute::{
-            initial_value_handle, keyword, writing_mode_and_direction_of, writing_mode_from_specified_keyword,
-        };
+        use crate::css::style_compute::{keyword, writing_mode_from_specified_keyword};
 
         decided.easy.clear();
         decided.hard.clear();
         decided.native_font.clear();
         decided.direct_inheritance.clear();
         decided.substituted.clear();
-        decided.deciding.clear();
         decided.keyword_aliases.clear();
         *decided.reads = ElementWinnerReads::default();
         // Each winner's classification, with the declaration it decides with and, where it rolled
         // back below a revert, the place of that declaration and of the revert.
         let mut resolved: Vec<(_, _, Option<RolledBack>)> = Vec::with_capacity(winners.len());
         let mut rolled_below = false;
-        let initial_flow = writing_mode_and_direction_of(
-            Some(initial_value_handle(prop::WRITING_MODE)),
-            Some(initial_value_handle(prop::DIRECTION)),
-        );
-        let inherited_flow = writing_mode_and_direction_of(
-            Some(
-                defaulting
-                    .parent
-                    .value(prop::WRITING_MODE)
-                    .unwrap_or_else(|| initial_value_handle(prop::WRITING_MODE)),
-            ),
-            Some(
-                defaulting
-                    .parent
-                    .value(prop::DIRECTION)
-                    .unwrap_or_else(|| initial_value_handle(prop::DIRECTION)),
-            ),
-        );
+        let initial_flow = crate::css::computed_value_types::InheritedBits::INITIAL.flow();
+        let inherited_flow = defaulting.parent.flow().unwrap_or(initial_flow);
         let mut flow = inherited_flow;
         // Resolve the mapping before searching the lower cascade for either half of a logical pair.
-        let is_flow = |property| matches!(property, prop::WRITING_MODE | prop::DIRECTION);
-        let flow_winners = winners
+        let native_sources = cascade.native_appearance_sources();
+        let mut skip_native_layer = true;
+        let is_input = |property| matches!(property, prop::WRITING_MODE | prop::DIRECTION | prop::APPEARANCE);
+        let inputs = winners
             .iter()
             .enumerate()
-            .filter(|(_, winner)| is_flow(winner.property));
-        let other_winners = winners
+            .filter(|(_, winner)| is_input(winner.property));
+        let others = winners
             .iter()
             .enumerate()
-            .filter(|(_, winner)| !is_flow(winner.property));
-        for (position, &winner) in flow_winners.chain(other_winners) {
+            .filter(|(_, winner)| !is_input(winner.property));
+        let can_devolve = is_select && !native_sources.is_empty();
+        let affects_appearance = |winner: &Winner| {
+            can_devolve && crate::css::style_compute::property_disables_native_appearance(winner.property)
+        };
+        let appearance_inputs = others.clone().filter(|(_, winner)| affects_appearance(winner));
+        let remaining = others.filter(|(_, winner)| !affects_appearance(winner));
+        for (position, &winner) in inputs.chain(appearance_inputs).chain(remaining) {
             let target_property = winner.property;
             let counterpart = logical_counterpart(target_property, flow.0, flow.1);
             // https://drafts.csswg.org/css-cascade-5/#default
@@ -1563,9 +1522,14 @@ impl RetainedState {
                     .append(&mut classified.reads.custom_properties);
                 decided.reads.reads_unnamed_custom_properties |= classified.reads.unnamed_custom_properties;
                 decided.reads.substitution_reads |= classified.reads.substitution;
-                let Some(operator @ (CascadeOperator::Revert | CascadeOperator::RevertLayer)) =
-                    classified.cascade_operator()
-                else {
+                let operator = if skip_native_layer && native_sources.contains(&source) {
+                    CascadeOperator::RevertLayer
+                } else if let Some(
+                    operator @ (CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule),
+                ) = classified.cascade_operator()
+                {
+                    operator
+                } else {
                     break Some(classified);
                 };
                 reverted.push((
@@ -1574,7 +1538,7 @@ impl RetainedState {
                 ));
                 // What the property rolls back to is decided by declarations the winners do not name.
                 decided.reads.element_dependent = true;
-                match cascade.winner_below(target_property, counterpart, &reverted) {
+                match cascade.winner_below(target_property, counterpart, &mut reverted) {
                     Some((lower_priority, lower)) => (priority, winner) = (Some(lower_priority), lower),
                     // Nothing below declares the property, which is undeclared and computes as the
                     // element's seed holds it.
@@ -1590,9 +1554,10 @@ impl RetainedState {
                              ..
                          }| {
                             counterpart == Some(other)
-                                && reverted[0]
-                                    .0
-                                    .reverts_past(reverted[0].1, &cascade.priority_of(other_source, other_important))
+                                && reverted.iter().any(|(reverting, operator)| {
+                                    reverting
+                                        .reverts_past(*operator, &cascade.priority_of(other_source, other_important))
+                                })
                         },
                     ) =>
                     {
@@ -1622,9 +1587,9 @@ impl RetainedState {
                     }
                 }
             };
-            let flow_keyword = classified
+            let input_keyword = classified
                 .as_ref()
-                .filter(|_| is_flow(target_property))
+                .filter(|_| is_input(target_property))
                 .map(|classified| classified.value.value())
                 .and_then(RetainedStyleValueData::optional_data)
                 .and_then(|value| match value {
@@ -1632,21 +1597,47 @@ impl RetainedState {
                     _ => None,
                 });
             match target_property {
+                prop::APPEARANCE => {
+                    let appearance = match input_keyword {
+                        Some(keyword::INHERIT) => {
+                            defaulting
+                                .parent
+                                .value(prop::APPEARANCE)
+                                .and_then(|value| match value.data() {
+                                    StyleValueData::Keyword { keyword } => Some(*keyword),
+                                    _ => None,
+                                })
+                        }
+                        other => other,
+                    };
+                    skip_native_layer = match appearance {
+                        None | Some(keyword::NONE | keyword::INITIAL | keyword::UNSET) => true,
+                        Some(keyword::MENULIST_BUTTON) => is_select,
+                        _ => false,
+                    };
+                }
                 prop::WRITING_MODE => {
-                    flow.0 = match flow_keyword {
+                    flow.0 = match input_keyword {
                         Some(keyword::INITIAL) => initial_flow.0,
                         Some(keyword) => writing_mode_from_specified_keyword(keyword).unwrap_or(inherited_flow.0),
                         None => inherited_flow.0,
                     };
                 }
                 prop::DIRECTION => {
-                    flow.1 = match flow_keyword {
+                    flow.1 = match input_keyword {
                         Some(keyword::INITIAL) => initial_flow.1,
                         Some(keyword) => {
                             crate::css::style_compute::keyword_to_direction(keyword).unwrap_or(inherited_flow.1)
                         }
                         None => inherited_flow.1,
                     };
+                }
+                _ if can_devolve
+                    && classified.is_some()
+                    && cascade.disables_native_appearance(&winner)
+                    && !decided.reads.undeclared_by_revert.contains(&target_property) =>
+                {
+                    skip_native_layer = true;
                 }
                 _ => {}
             }
@@ -1663,7 +1654,7 @@ impl RetainedState {
             let rolled_back = priority.map(|priority| RolledBack {
                 place: (priority, winner.index),
                 revert: (reverted[0].0, winners[position].index),
-                operator: reverted[0].1,
+                reverts: reverted.clone(),
             });
             rolled_below |= rolled_back.is_some();
             resolved.push((winner, classified, rolled_back));
@@ -1695,7 +1686,10 @@ impl RetainedState {
                         !rolled
                             && logical_counterpart(places[position].0, flow.0, flow.1) == Some(property)
                             && rolled_back.revert > counterpart
-                            && rolled_back.revert.0.reverts_past(rolled_back.operator, &counterpart.0)
+                            && rolled_back
+                                .reverts
+                                .iter()
+                                .any(|(reverting, operator)| reverting.reverts_past(*operator, &counterpart.0))
                     }) =>
                 {
                     rolled_back.revert
@@ -1712,6 +1706,7 @@ impl RetainedState {
         }
         for (winner, classified, _) in resolved {
             if let Some(classified) = classified {
+                decided.deciding.push(winner);
                 decided.take(winner, classified, defaulting, Default::default());
             }
         }
@@ -1722,17 +1717,19 @@ impl RetainedState {
     /// of a longhand the engine computes directly, the value's external dependencies.
     fn classify_winner<'a>(
         &'a self,
-        element_declarations: &[Option<(
-            ElementDeclarationKind,
-            crate::css::style::element_declarations::ElementDeclarations<'a>,
-        )>; 3],
+        element_declarations: &ElementDeclarationBlocks<'a>,
         custom_properties: super::custom_properties::CustomPropertyStores<'_>,
         property: u16,
         source: WinnerSource,
         index: usize,
         quirks_color: Option<&RetainedStyleValueData>,
     ) -> ClassifiedWinner<'a> {
-        let (declaration, written, checks) = self.declaration_of(element_declarations, source, index);
+        let block = self.declarations_of(element_declarations, source);
+        let declaration = *block
+            .declared_property(index)
+            .expect("the style engine answers every row");
+        let written = block.written(index);
+        let checks = block.checks(index);
         self.classify_winner_with(declaration, written, checks, custom_properties, property, quirks_color)
     }
 
@@ -1899,9 +1896,12 @@ impl RetainedState {
         let prepared = checks.dependencies();
         let dependencies =
             (prepared & winner_store::DEPENDENCIES_COMPUTED != 0).then(|| winner_store::unpack_dependencies(prepared));
-        let computation = match value
-            .optional_data()
-            .is_some_and(|data| crate::css::style_compute::value_computes_directly(property, data, dependencies))
+        // A plain declaration has already passed value_computes_directly() when its
+        // written value was prepared, even if another winner needs a full computation.
+        let computation = match checks.is_plain()
+            || value
+                .optional_data()
+                .is_some_and(|data| crate::css::style_compute::value_computes_directly(property, data, dependencies))
         {
             true => WinnerComputation::Direct(dependencies),
             false => WinnerComputation::Full,
@@ -1956,6 +1956,7 @@ impl RetainedState {
         let request = engine_sample::font_resolution_request(
             |property| values.get(property),
             inputs,
+            self.generic_font_language(node),
             || self.font_feature_values_scope(node),
         );
         let Some(resolved) = self.resolved_font(request) else {
@@ -2473,8 +2474,7 @@ struct DecidedWinners<'l, 'a> {
     direct_inheritance: &'l mut smallvec::SmallVec<[(u16, bool); 24]>,
     /// What each winner substituted to, where its value waited on substitution.
     substituted: &'l mut smallvec::SmallVec<[Option<RetainedStyleValueData>; 24]>,
-    /// The winners that decide anything, with what each substituted to where its value waited
-    /// on substitution.
+    /// The declarations deciding the cascade after a rollback. Empty for an unchanged cascade.
     deciding: &'l mut smallvec::SmallVec<[Winner; 24]>,
     /// The logical aliases declared with a CSS-wide keyword that compute directly, with the
     /// physical longhand each computes as and whether it takes the parent's value.
@@ -2534,12 +2534,7 @@ impl WinnerDefaulting<'_> {
         {
             return None;
         }
-        self.parent
-            .value(prop::WRITING_MODE)
-            .zip(self.parent.value(prop::DIRECTION))
-            .map(|(writing_mode, direction)| {
-                crate::css::style_compute::writing_mode_and_direction_of(Some(writing_mode), Some(direction))
-            })
+        self.parent.flow()
     }
 }
 
@@ -2551,6 +2546,19 @@ struct ParentValues<'a> {
 }
 
 impl<'a> ParentValues<'a> {
+    /// The flow inherited from the parent, including any animations it hands down.
+    fn flow(self) -> Option<(u8, u8)> {
+        use crate::css::property_metadata::property_id as prop;
+        let longhands = self.longhands?;
+        if self.overlay.is_none() {
+            return Some(longhands.flow());
+        }
+        Some(crate::css::style_compute::writing_mode_and_direction_of(
+            self.value(prop::WRITING_MODE),
+            self.value(prop::DIRECTION),
+        ))
+    }
+
     /// A parent's computed value: its record's, or its table's with the animated value it hands
     /// down where its animations compose.
     fn value(self, property: u16) -> Option<&'a RetainedStyleValueData> {
@@ -2575,10 +2583,8 @@ impl<'a> DecidedWinners<'_, 'a> {
         let ClassifiedWinner {
             value,
             computation,
-            reads,
+            mut reads,
         } = classified;
-        let mut custom_properties = reads.custom_properties;
-        self.reads.custom_property_reads.append(&mut custom_properties);
         self.reads.reads_unnamed_custom_properties |= reads.unnamed_custom_properties;
         self.reads.substitution_reads |= reads.substitution;
         let property = winner.property;
@@ -2604,6 +2610,14 @@ impl<'a> DecidedWinners<'_, 'a> {
             self.reads.reads_parent_font_metric_lengths |= is_font_size || line_height_reads;
         }
         self.reads.environment_reads |= reads.environment | property_environment_reads(property);
+        // The first winner that reads custom properties already owns a list we can keep.
+        if !reads.custom_properties.is_empty() {
+            if self.reads.custom_property_reads.is_empty() {
+                self.reads.custom_property_reads = reads.custom_properties;
+            } else {
+                self.reads.custom_property_reads.append(&mut reads.custom_properties);
+            }
+        }
         let written = value.value();
         // https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
         // A CSS-wide keyword's computed value is the initial value or the parent's computed
@@ -2700,7 +2714,6 @@ impl<'a> DecidedWinners<'_, 'a> {
             )),
             (WinnerComputation::Full, None) => self.hard.push(property),
         }
-        self.deciding.push(winner);
         self.substituted.push(value.into_substituted());
     }
 }
@@ -2712,7 +2725,7 @@ impl ClassifiedWinner<'_> {
     fn rolls_back(&self) -> bool {
         matches!(
             self.cascade_operator(),
-            Some(CascadeOperator::Revert | CascadeOperator::RevertLayer)
+            Some(CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule)
         )
     }
 
@@ -2858,16 +2871,28 @@ fn depends_on_element(dependencies: Option<crate::css::style_compute::ExternalVa
 /// What the engine's cascade of an element holds below its winners, for a winner whose substitution
 /// produces `revert` or `revert-layer`.
 pub(in crate::css::style) trait CascadeBelow {
+    fn native_appearance_sources(&self) -> &[WinnerSource];
+
+    fn disables_native_appearance(&self, winner: &Winner) -> bool {
+        use crate::css::cascaded_properties::CascadeOrigin;
+        crate::css::style_compute::property_disables_native_appearance(winner.property)
+            && matches!(
+                self.priority_of(winner.source, winner.important).cascade_origin(),
+                CascadeOrigin::Author | CascadeOrigin::AuthorPresentationalHint
+            )
+    }
+
     /// The priority of the block a winner of the cascade came from.
     fn priority_of(&self, source: WinnerSource, important: bool) -> CascadePriority;
 
     /// The highest declaration of `property` or its mapped counterpart that none of the reverting declarations,
-    /// at their priorities with the keywords they substituted to, roll back past, with its priority.
+    /// at their priorities with the keywords they substituted to, roll back past, with its priority. The reverting
+    /// declarations the lookup meets on the way are added to `reverted`.
     fn winner_below(
         &self,
         property: u16,
         counterpart: Option<u16>,
-        reverted: &[(CascadePriority, CascadeOperator)],
+        reverted: &mut smallvec::SmallVec<[(CascadePriority, CascadeOperator); 2]>,
     ) -> Option<(CascadePriority, Winner)>;
 
     /// The own declarations of an element no rule reaches, which its winners name in place of
@@ -2902,7 +2927,9 @@ impl ResolvedWinnerValue<'_> {
 struct RolledBack {
     place: (CascadePriority, usize),
     revert: (CascadePriority, usize),
-    operator: CascadeOperator,
+    /// Every revert the property rolled back below, from the winner's down, as the counterpart may be rolled back past
+    /// by one below the winner's.
+    reverts: smallvec::SmallVec<[(CascadePriority, CascadeOperator); 2]>,
 }
 
 /// The logical or physical counterpart of `property` in the element's resolved writing mode and direction.
@@ -2928,6 +2955,7 @@ fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option
 pub(in crate::css::style) struct DriveSubject {
     /// What is being driven, element or pseudo-element.
     pub(in crate::css::style) target: computed::ComputedStyleTarget,
+    pub(in crate::css::style) font_language: bridge::GenericFontLanguage,
     /// The flat-tree parent the element inherits from; the document element has none and
     /// inherits from the initial values.
     pub(in crate::css::style) parent: Option<StyleNodeID>,
@@ -3010,44 +3038,6 @@ fn property_feeds_box_type_transformation(property: u16) -> bool {
     )
 }
 
-/// Whether a longhand's new value would start an animation or a transition in the C++
-/// computation, register anchor names there, or feed the counter-style environment identity it
-/// resolves.
-/// The longhands the drive's font resolution selects a font by, which its request carries.
-fn font_resolution_selects_by(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    matches!(
-        property,
-        prop::FONT_FAMILY
-            | prop::FONT_STYLE
-            | prop::FONT_WEIGHT
-            | prop::FONT_WIDTH
-            | prop::FONT_OPTICAL_SIZING
-            | prop::FONT_SIZE_ADJUST
-            | prop::FONT_SYNTHESIS_WEIGHT
-            | prop::FONT_SYNTHESIS_STYLE
-            | prop::FONT_SYNTHESIS_SMALL_CAPS
-    )
-}
-
-/// The computed style groups a moved longhand reaches. One the font group carries feeds no group of
-/// its own and reaches every value the font feeds, through the font group: a delta moving it is
-/// driven in full, as is one moving a longhand no registered group names.
-fn moved_longhand_groups(property: u16) -> u32 {
-    use crate::css::table_group_builder::group_index;
-    // NB: The computation writes a longhand the bits beside the groups hold into the bits
-    //     themselves: it reaches only the groups other than the one its readers see it in.
-    if crate::css::computed_values::StyleBitField::of(property).is_some() {
-        return StyleGroupMasks::get().dependencies(property)
-            & !crate::css::computed_values::computed_group_output_mask(property).unwrap_or(0);
-    }
-    match StyleGroupMasks::get().dependencies(property) {
-        0 if font_group_carries_longhand(property) => 1 << group_index::FONT,
-        0 => (1 << crate::css::table_group_builder::group_index::COUNT) - 1,
-        groups => groups,
-    }
-}
-
 /// Whether what `property_id` is declared with, where its value computes directly, computes without
 /// a drive and without a logical mapping.
 fn longhand_takes_plain_values(property: u16) -> bool {
@@ -3055,32 +3045,9 @@ fn longhand_takes_plain_values(property: u16) -> bool {
     computes_directly(property)
         && !computes_in_font_phases(property)
         && table_row_bits(property) & LOGICAL_ALIAS_BIT == 0
-        && moved_longhand_groups(property) & (1 << crate::css::table_group_builder::group_index::FONT) == 0
-}
-
-/// The font-phase longhands the font group carries without a group binding of their own.
-fn font_group_carries_longhand(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    font_resolution_selects_by(property)
-        || matches!(
-            property,
-            prop::FONT_FEATURE_SETTINGS
-                | prop::FONT_KERNING
-                | prop::FONT_LANGUAGE_OVERRIDE
-                | prop::FONT_PALETTE
-                | prop::FONT_VARIANT_ALTERNATES
-                | prop::FONT_VARIANT_CAPS
-                | prop::FONT_VARIANT_EAST_ASIAN
-                | prop::FONT_VARIANT_EMOJI
-                | prop::FONT_VARIANT_LIGATURES
-                | prop::FONT_VARIANT_NUMERIC
-                | prop::FONT_VARIANT_POSITION
-                | prop::FONT_VARIATION_SETTINGS
-                | prop::MATH_DEPTH
-                | prop::MATH_SHIFT
-                | prop::MATH_STYLE
-                | prop::TEXT_RENDERING
-        )
+        && StyleGroupMasks::get().moved_longhand_groups(property)
+            & (1 << crate::css::table_group_builder::group_index::FONT)
+            == 0
 }
 
 /// Static checks attached to the original declaration spelling at input preparation, in one word:

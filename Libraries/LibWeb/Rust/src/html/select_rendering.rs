@@ -419,7 +419,7 @@ fn update_option_list_box_label(main_thread: &mut MainThread<'_>, option: NodeRe
     }
 
     let root = hooks::create_user_agent_shadow_root(main_thread, option, false);
-    let label_text = create_text(main_thread, option.document(), text);
+    let label_text = create_text(main_thread, option, text);
     append(main_thread, root, label_text);
 }
 
@@ -465,7 +465,7 @@ fn update_option_label_sizer_text(main_thread: &mut MainThread<'_>, option: Node
         return;
     }
     let row = element_factory::create_html_element(main_thread, option.document(), CreatedElementName::Div);
-    let new_text = create_text(main_thread, option.document(), text);
+    let new_text = create_text(main_thread, option, text);
     label_sizer_text_member.set(Some(new_text.pointer()));
     append(main_thread, row, new_text);
     append(main_thread, label_sizer, row);
@@ -769,6 +769,15 @@ pub struct ShowPickerException {
     pub message: &'static str,
 }
 
+fn meets_focusable_area_rendering_requirements(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
+    hooks::select_step(
+        main_thread,
+        select,
+        SelectStep::MeetsFocusableAreaRenderingRequirements,
+        None,
+    )
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
 pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> Result<(), ShowPickerException> {
     // The showPicker() method steps are:
@@ -801,12 +810,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 4. If this is a select element, and this is not being rendered, then throw a "NotSupportedError" DOMException.
     // NB: This treats an element outside a display: none subtree as being rendered, without forcing layout.
-    if !hooks::select_step(
-        main_thread,
-        select,
-        SelectStep::MeetsFocusableAreaRenderingRequirements,
-        None,
-    ) {
+    if !meets_focusable_area_rendering_requirements(main_thread, select) {
         return Err(ShowPickerException {
             name: "NotSupportedError",
             message: "Element is not being rendered",
@@ -818,13 +822,22 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
     Ok(())
 }
 
+pub(crate) fn handle_dropdown_mousedown(main_thread: &mut MainThread<'_>, select: NodeRef) {
+    if !select::renders_as_list_box(main_thread, select)
+        && !select::has_flag(select, SELECT_IS_OPEN)
+        && meets_focusable_area_rendering_requirements(main_thread, select)
+    {
+        show_the_picker_if_applicable(main_thread, select);
+    }
+}
+
 /// The activation behavior of select elements.
 pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, select: NodeRef, event: EventRef, _: bool) {
     // NB: A list box shows its options in place, and is interacted with there.
     if select::renders_as_list_box(main_thread, select) {
         return;
     }
-    if event.is_trusted() {
+    if event.is_trusted() && !crate::dom::dispatch::is_mouse_pointer_event(main_thread, event) {
         show_the_picker_if_applicable(main_thread, select);
     }
 }

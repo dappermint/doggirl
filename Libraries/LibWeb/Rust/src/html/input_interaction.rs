@@ -30,6 +30,7 @@ use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::editing::history::forget_steps_for;
 use crate::html::form::blocks_implicit_submission;
 use crate::html::form::implicitly_submit_form;
 use crate::html::form_owner::default_button;
@@ -43,8 +44,12 @@ use crate::html::input_shadow_tree;
 use crate::html::input_state;
 use crate::html::input_state::type_state;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
+use crate::html::text_control::SELECTION_DIRECTION_NONE;
+use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
+use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::set_the_selection_range;
 use crate::html::text_control::set_user_validity;
 use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
@@ -164,7 +169,7 @@ pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'
 }
 
 /// What the Enter key does in `input`, an input element.
-fn handle_return_key(main_thread: &mut MainThread<'_>, input: NodeRef) {
+pub(crate) fn handle_return_key(main_thread: &mut MainThread<'_>, input: NodeRef) {
     // NB: Without a default button, only a field that blocks implicit submission submits its form on Enter.
     if let Some(form) = form_owner(input)
         && (default_button(form).is_some() || blocks_implicit_submission(type_state(input)))
@@ -291,6 +296,29 @@ pub(crate) fn focus_update_steps_commit_changes(main_thread: &mut MainThread<'_>
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_did_choose_data_list_suggestion(
+    input: &NodeCell,
+    caret: u32,
+    value_changed: bool,
+) {
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+    if value_changed {
+        forget_steps_for(&mut main_thread, input);
+    }
+    set_the_selection_range(
+        &mut main_thread,
+        input,
+        Some(caret),
+        Some(caret),
+        SELECTION_DIRECTION_NONE,
+        SelectionSource::Ui,
+    );
+    text_control_core(&input).set(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT, true);
+    set_has_uncommitted_changes(input, true);
+    set_user_validity(&mut main_thread, input, true);
+}
+
 /// See [`commit_pending_changes`], for C++.
 ///
 /// # Safety
@@ -313,18 +341,6 @@ pub unsafe extern "C" fn rust_html_input_commit_changes_that_lost_focus(input: &
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     did_lose_focus(&mut main_thread, input);
-}
-
-/// See [`handle_return_key`], for C++.
-///
-/// # Safety
-///
-/// The element must be a live input element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_handle_return_key(input: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
-    handle_return_key(&mut main_thread, input);
 }
 
 /// See [`step_for_user_interaction`], for C++.

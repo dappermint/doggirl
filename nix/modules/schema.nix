@@ -459,6 +459,12 @@ let
             default = "perOrigin";
             description = "WebContent process model ('perTab', 'perOrigin', or 'perSite').";
           };
+
+          keepSpareWebContentProcess = mkOption {
+            type = types.bool;
+            default = false;
+            description = "Keep a spare WebContent process pre-launched so the next new tab opens faster.";
+          };
         };
       };
       default = { };

@@ -169,24 +169,6 @@ static void release_d3d_texture(void* context)
     texture->unref();
 }
 
-ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
-{
-    auto size = texture->size();
-    GrD3DTextureResourceInfo info(nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON, DXGI_FORMAT_R8G8B8A8_UNORM,
-        /* sampleCount */ 1, /* levelCount */ 1, /* sampleQualityLevel */ 0);
-    // NOTE: The positional resource argument of GrD3DTextureResourceInfo would adopt our reference, so attach it with retain() instead.
-    info.fResource.retain(texture->resource());
-    auto render_target = GrBackendRenderTargets::MakeD3D(size.width(), size.height(), info);
-    // Note, we're implicitly giving Skia a reference to the texture. It will eventually be released by the callback function,
-    // which is guaranteed to be invoked even if wrapping fails.
-    texture->ref();
-    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), render_target, origin_to_sk_origin(origin),
-        kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr, release_d3d_texture, texture.ptr());
-    if (!surface)
-        return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
-}
-
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
 {
     auto size = texture->size();
@@ -468,6 +450,47 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
         surface_impl.premultiplied_snapshot_source_id = snapshot->uniqueID();
     }
     return surface_impl.premultiplied_snapshot;
+}
+
+bool PaintingSurface::draw_into(SkCanvas& canvas, IntRect const& source_rect, IntRect const& target_rect, bool filtered, SkPaint const& paint) const
+{
+    auto const& surface_impl = impl();
+    auto& surface = *surface_impl.surface;
+    auto src = to_skia_rect(source_rect);
+    auto dst = to_skia_rect(target_rect);
+    auto const& matrix = canvas.getTotalMatrix();
+    bool can_draw_at_offset = !filtered && source_rect.size() == target_rect.size() && matrix.isTranslate();
+
+    // Let Skia sample the surface's texture directly when possible. This avoids keeping a backup copy of a
+    // wrapped texture for a snapshot and lets Skia order the read before any subsequent writes.
+    bool can_draw_surface = surface.recordingContext()
+        && !surface_impl.is_drawn_outside_skia
+        && !surface_impl.holds_unpremultiplied_pixels
+        && canvas.recordingContext() == surface.recordingContext()
+        && canvas.getSurface() != &surface;
+    if (can_draw_surface && can_draw_at_offset && SkScalarIsInt(matrix.getTranslateX()) && SkScalarIsInt(matrix.getTranslateY())) {
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        surface.draw(&canvas, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+        return true;
+    }
+
+    auto image = sk_image_snapshot<sk_sp<SkImage>>();
+    if (!image)
+        return false;
+    if (filtered) {
+        SkCanvas::ImageSetEntry tile(image, src, dst, 1.0f, SkCanvas::kNone_QuadAAFlags);
+        canvas.experimental_DrawEdgeAAImageSet(&tile, 1, nullptr, nullptr, SkSamplingOptions { SkFilterMode::kLinear }, &paint, SkCanvas::kFast_SrcRectConstraint);
+    } else if (can_draw_at_offset && !image->isTextureBacked()) {
+        // On the CPU, drawing the whole image clipped to the target rect lets Skia copy the pixels instead of
+        // sampling them one by one through a shader when the source rect starts inside the tile's border.
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        canvas.drawImage(image, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+    } else {
+        canvas.drawImageRect(image, src, dst, {}, &paint, SkCanvas::kStrict_SrcRectConstraint);
+    }
+    return true;
 }
 
 void PaintingSurface::set_holds_unpremultiplied_pixels()

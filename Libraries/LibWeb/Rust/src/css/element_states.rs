@@ -33,7 +33,7 @@ use crate::html::gauges::{MeterValueState, meter_values};
 use crate::html::input::{InputRangeState, range_state};
 use crate::html::input_state::{
     INPUT_FACT_CHECKED_APPLIES, INPUT_FACT_PLACEHOLDER_APPLIES, INPUT_FACT_READONLY_APPLIES,
-    INPUT_FACT_REQUIRED_APPLIES, INPUT_FACT_SUPPORTS_A_PICKER, facts, type_state,
+    INPUT_FACT_REQUIRED_APPLIES, facts, supports_a_picker, type_state,
 };
 use crate::html::option::selectedness;
 use crate::html::presentational_hints::has_attribute;
@@ -124,7 +124,7 @@ fn matches_indeterminate(main_thread: &MainThread<'_>, element: NodeRef) -> bool
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-write
-fn matches_read_write(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+fn matches_read_write(main_thread: &MainThread<'_>, element: NodeRef, disabled: impl FnOnce() -> bool) -> bool {
     // The :read-write pseudo-class must match any element falling into one of the following categories, which for the
     // purposes of Selectors are thus considered user-alterable: [SELECTORS]
     // - input elements to which the readonly attribute applies, and that are mutable (i.e. that do not have the
@@ -132,11 +132,11 @@ fn matches_read_write(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     if is(element, NodeClassId::HTMLInputElement) {
         return facts(type_state(element)) & INPUT_FACT_READONLY_APPLIES != 0
             && !has(main_thread, element, "readonly")
-            && !is_disabled_form_control(main_thread, element);
+            && !disabled();
     }
     // - textarea elements that do not have a readonly attribute, and that are not disabled
     if is(element, NodeClassId::HTMLTextAreaElement) {
-        return !has(main_thread, element, "readonly") && !is_disabled_form_control(main_thread, element);
+        return !has(main_thread, element, "readonly") && !disabled();
     }
     // - elements that are editing hosts or editable and are neither input elements nor textarea elements
     is_editable_or_editing_host(main_thread, element)
@@ -171,8 +171,7 @@ fn matches_open(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     }
     // - input elements that support a picker and whose pickers are open
     if is(element, NodeClassId::HTMLInputElement) {
-        return facts(type_state(element)) & INPUT_FACT_SUPPORTS_A_PICKER != 0
-            && text_control_core(&element).has(INPUT_PICKER_IS_OPEN);
+        return text_control_core(&element).has(INPUT_PICKER_IS_OPEN) && supports_a_picker(main_thread, element);
     }
     false
 }
@@ -197,20 +196,18 @@ fn matches_checked(element: NodeRef) -> Option<bool> {
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-enabled
-fn matches_enabled(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+fn can_match_enabled(element: NodeRef) -> bool {
     // The :enabled pseudo-class must match any button, input, select, textarea, optgroup, option, fieldset element, or
     // form-associated custom element that is not actually disabled.
     let class = element.class_id();
-    (class.is_a(NodeClassId::HTMLButtonElement)
+    class.is_a(NodeClassId::HTMLButtonElement)
         || class.is_a(NodeClassId::HTMLInputElement)
         || class.is_a(NodeClassId::HTMLSelectElement)
         || class.is_a(NodeClassId::HTMLTextAreaElement)
         || class.is_a(NodeClassId::HTMLOptGroupElement)
         || class.is_a(NodeClassId::HTMLOptionElement)
         || class.is_a(NodeClassId::HTMLFieldSetElement)
-        || (class.is_a(NodeClassId::HTMLElement)
-            && crate::html::form_owner::is_form_associated_custom_element(element)))
-        && !is_actually_disabled(main_thread, element)
+        || (class.is_a(NodeClassId::HTMLElement) && crate::html::form_owner::is_form_associated_custom_element(element))
 }
 
 /// https://html.spec.whatwg.org/multipage/semantics-other.html#selector-placeholder-shown
@@ -556,9 +553,13 @@ pub(crate) fn arrival_states(
     }
     let is_control = questions & QUESTIONS_CONTROL != 0;
 
+    // Checking for a disabled fieldset can walk all the way to the root. For inputs and
+    // textareas :read-write asks the same question as :enabled and :disabled.
+    let disabled = is_control && is_actually_disabled(main_thread, element);
+
     // Read-write is what the editing hosts answer, so it is asked of everything too.
     let read_write = (is_control || may_be_editable_or_editing_host(main_thread, element))
-        && matches_read_write(main_thread, element);
+        && matches_read_write(main_thread, element, || disabled);
     set(FfiStateFact::ReadWrite, read_write);
     set(FfiStateFact::ReadOnly, !read_write);
 
@@ -580,16 +581,17 @@ pub(crate) fn arrival_states(
         asks |= ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD;
     }
     if is_control {
-        set(FfiStateFact::Checked, matches_checked(element) == Some(true));
-        set(FfiStateFact::Disabled, is_actually_disabled(main_thread, element));
-        set(FfiStateFact::Enabled, matches_enabled(main_thread, element));
+        let checked = matches_checked(element);
+        set(FfiStateFact::Checked, checked == Some(true));
+        set(FfiStateFact::Unchecked, checked == Some(false));
+        set(FfiStateFact::Disabled, disabled);
+        set(FfiStateFact::Enabled, !disabled && can_match_enabled(element));
         set(FfiStateFact::Indeterminate, matches_indeterminate(main_thread, element));
         set(FfiStateFact::Open, matches_open(main_thread, element));
         set(
             FfiStateFact::PlaceholderShown,
             matches_placeholder_shown(main_thread, element),
         );
-        set(FfiStateFact::Unchecked, matches_checked(element) == Some(false));
 
         let form_associated = is_form_associated_element(element);
         if form_associated || is(element, NodeClassId::HTMLOptionElement) {
@@ -664,7 +666,7 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         StateFact::Checked => matches_checked(element) == Some(true),
         StateFact::Unchecked => matches_checked(element) == Some(false),
         StateFact::Disabled => is_actually_disabled(main_thread, element),
-        StateFact::Enabled => matches_enabled(main_thread, element),
+        StateFact::Enabled => can_match_enabled(element) && !is_actually_disabled(main_thread, element),
         StateFact::Indeterminate => matches_indeterminate(main_thread, element),
         StateFact::Open => matches_open(main_thread, element),
         StateFact::PlaceholderShown => matches_placeholder_shown(main_thread, element),
@@ -695,8 +697,11 @@ pub(crate) fn element_matches_state(main_thread: &MainThread<'_>, element: NodeR
         StateFact::Link => matches_link(main_thread, element),
         StateFact::Optional => required_state(main_thread, element) == RequiredState::Optional,
         StateFact::Required => required_state(main_thread, element) == RequiredState::Required,
-        StateFact::ReadOnly => !matches_read_write(main_thread, element),
-        StateFact::ReadWrite => matches_read_write(main_thread, element),
+        StateFact::ReadOnly | StateFact::ReadWrite => {
+            let read_write =
+                matches_read_write(main_thread, element, || is_disabled_form_control(main_thread, element));
+            read_write == matches!(fact, StateFact::ReadWrite)
+        }
         StateFact::UserInvalid => user_validity_state(main_thread, element) == ValidityState::Invalid,
         StateFact::UserValid => user_validity_state(main_thread, element) == ValidityState::Valid,
         StateFact::Visited => matches_visited(),

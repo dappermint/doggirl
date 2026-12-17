@@ -113,9 +113,9 @@ impl Range {
     }
 }
 
-struct Ranges<'a> {
+struct Ranges<'a, 'd> {
     graph: &'a Graph<'a>,
-    dominators: &'a Dominators<'a>,
+    dominators: &'a Dominators<'d>,
     /// The block of each phi.
     phi_blocks: &'a ZoneMap<'a, NodeId, BlockId>,
     /// The ranges of entering counters that checks added where they enter
@@ -124,7 +124,7 @@ struct Ranges<'a> {
     known: ZoneMap<'a, NodeId, Option<Range>>,
 }
 
-impl Ranges<'_> {
+impl Ranges<'_, '_> {
     fn of(&mut self, value: NodeId) -> Option<Range> {
         if let Some(range) = self.assumed.get(&value) {
             return Some(*range);
@@ -527,12 +527,6 @@ fn entering_counters<'w>(
     entering
 }
 
-#[cfg(test)]
-pub fn run(graph: &mut Graph, work: &Zone) {
-    let mut dominators = CachedDominators::new_in(work);
-    run_with_dominators(graph, work, &mut dominators);
-}
-
 pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut CachedDominators) -> bool {
     let mut phi_blocks = ZoneMap::new_in(work);
     let mut checks = ZoneVec::new_in(work);
@@ -706,13 +700,12 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
     let mut guard_nodes = ZoneVec::new_in(work);
     for (value, bound) in guards.iter().copied() {
         let count = graph.typed_constant(u64::from((bound as i32).cast_unsigned()), Repr::Int32);
-        let (frame_state, pc) = (graph.node(value).frame_state, graph.node(value).pc);
+        let frame_state = graph.node(value).frame_state;
         let guard = graph.add_node(Node {
             op: Op::CheckBounds,
             inputs: graph.list(&[value, count]),
             repr: Some(Repr::Int32),
             frame_state,
-            pc,
         });
         let block = graph
             .blocks
@@ -737,7 +730,6 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
                 Op::Int32WrappingBinary { op: BinaryOp::Add },
                 &[value, offset],
                 Some(Repr::Int32),
-                graph.node(shift).pc,
             );
             let body = &mut graph.blocks[block.index()].body;
             let position = body
@@ -758,6 +750,6 @@ pub fn run_with_dominators(graph: &mut Graph, work: &Zone, dominators: &mut Cach
     for (guard, value) in guard_nodes.iter().copied() {
         graph.nodes[guard.index()].inputs[0] = value;
     }
-    super::edit::remove_nodes(graph, &removed);
+    super::edit::remove_body_nodes(graph, &removed);
     !passing.is_empty() || !scaled.is_empty() || !exact.is_empty()
 }

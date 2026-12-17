@@ -19,7 +19,7 @@ use crate::css::selector::{
     AttributeCaseType, AttributeMatchType, AttributeSelector, Combinator, CompoundRef, NamespaceType,
     PseudoClassSelector, PseudoClassType, Selector, SelectorListView, SimpleSelector,
 };
-use crate::css::selector_arena::{IdOrClass, Nesting};
+use crate::css::selector_arena::{ComponentRef, IdOrClass, Nesting, SimpleView};
 use smallvec::SmallVec;
 
 type Answer<S> = Result<bool, <S as SelectorSubject>::Incomplete>;
@@ -475,12 +475,13 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         context: MatchContext<'_>,
     ) -> Result<Walk, S::Incomplete> {
         let compound = at.first_compound();
+        debug_assert!(compound.left() == at.left());
         if !self.matches_compound_components(&compound, node, context)?
             || self.is_outside_the_default_namespace(&compound, is_subject, node, context)?
         {
             return Ok(Walk::RestartFromLaterSibling);
         }
-        self.walk_left_of(at, leading, node, context)
+        self.walk_left_of(compound.left(), leading, node, context)
     }
 
     /// Whether `node` is outside the default namespace that constrains `compound`, the subject compound where
@@ -528,19 +529,19 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         Ok(self.subject.features(row).namespace_is(namespace))
     }
 
-    /// Whether what is left of the first compound of `at`, matched at `node`, matches: the compound left of it, or for
+    /// Whether what is left of the compound matched at `node` matches: the compound left of it, or for
     /// the leftmost compound of a relative selector, the anchor of the `:has()` being answered.
     ///
     /// NB: A failure tells how far back a walk has to go, so that a walk up or back across elements does not try
     ///     again what an inner walk already tried.
     fn walk_left_of(
         &mut self,
-        at: Selector<'_>,
+        left: Option<(Combinator, Selector<'_>)>,
         leading: Option<Combinator>,
         node: S::Node,
         context: MatchContext<'_>,
     ) -> Result<Walk, S::Incomplete> {
-        let (combinator, left_compounds) = match at.left() {
+        let (combinator, left_compounds) = match left {
             Some((combinator, left)) if !left.is_relative_anchor() => (combinator, Some(left)),
             Some((combinator, _)) => (leading.unwrap_or(combinator), None),
             None => (leading.unwrap_or(Combinator::None), None),
@@ -910,30 +911,24 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             row = Some(fetched);
             Ok(fetched)
         };
-        let mut deferred: SmallVec<[crate::css::selector_arena::SimpleView<'_>; 2]> = SmallVec::new();
+        let mut deferred: SmallVec<[ComponentRef<'_>; 2]> = SmallVec::new();
         for view in simple_selectors.views() {
             let answer = match view {
-                crate::css::selector_arena::SimpleView::Id(name) => {
-                    row_of(self).map(|row| self.has_id_in(row, name, context))
-                }
-                crate::css::selector_arena::SimpleView::Class(name) => {
-                    row_of(self).map(|row| self.has_class_in(row, name, context))
-                }
-                crate::css::selector_arena::SimpleView::TagName(name) => {
-                    match self.is_in_namespace_of(&name, node, context) {
-                        Ok(true) => row_of(self).map(|row| self.has_local_name_in(row, &name, context)),
-                        other => other,
-                    }
-                }
-                crate::css::selector_arena::SimpleView::PseudoClass {
+                SimpleView::Id(name) => row_of(self).map(|row| self.has_id_in(row, name, context)),
+                SimpleView::Class(name) => row_of(self).map(|row| self.has_class_in(row, name, context)),
+                SimpleView::TagName(name) => match self.is_in_namespace_of(&name, node, context) {
+                    Ok(true) => row_of(self).map(|row| self.has_local_name_in(row, &name, context)),
+                    other => other,
+                },
+                SimpleView::PseudoClass {
                     kind,
                     is_search_text_filter,
                     ..
                 } if is_bare_pseudo_class(kind, is_search_text_filter) => {
                     self.matches_bare_pseudo_class(kind, node, context)
                 }
-                other => {
-                    deferred.push(other);
+                SimpleView::Other(component) | SimpleView::PseudoClass { component, .. } => {
+                    deferred.push(component);
                     continue;
                 }
             };
@@ -945,8 +940,8 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
             }
         }
         if !deferred.is_empty() {
-            for view in deferred {
-                let simple = &view.decode();
+            for component in &deferred {
+                let simple = &component.decode();
                 match decided(simple) {
                     DecodedTest::Run => {}
                     DecodedTest::Holds => continue,
@@ -1350,25 +1345,16 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 ));
             }
         }
-        if let Some(of) = position.of
-            && !self.matches_any(of, node, context)?
-        {
-            return Ok(false);
-        }
-        // An index among the siblings `of S` matches is remembered by the list, as each sibling is counted once.
-        let of_key = match self.bindings.matching_host_argument {
-            false => position.of.and_then(SelectorListView::identity),
-            true => None,
-        };
-        if let Some(key) = of_key
-            && self.subject.remembers_of_indices()
-            && let Some(index) = self.of_index(key, position, node, context)?
-        {
-            return Ok(super::selector::matches_an_plus_b(
-                position.step,
-                position.offset,
-                index,
-            ));
+        if let Some(of) = position.of {
+            if !self.bindings.matching_host_argument
+                && self.subject.remembers_of_indices(&self.bindings)
+                && let Some(key) = of.identity()
+            {
+                return self.matches_filtered_position(position, of, key, node, context);
+            }
+            if !self.matches_any(of, node, context)? {
+                return Ok(false);
+            }
         }
         let subject_row = match position.of_type {
             true => Some(self.subject.row(node)?),
@@ -1389,14 +1375,6 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
                 (None, Some(of)) => self.matches_any(of, sibling, context)?,
                 (None, None) => true,
             };
-            // A matching sibling with its index remembered counts every matching sibling beyond it.
-            if counts
-                && let Some(key) = of_key
-                && let Some(remembered) = self.subject.of_index_of(key, position.from_end, sibling)
-            {
-                index += remembered;
-                break;
-            }
             index += i64::from(counts);
             // A test with no step names one position, which no sibling further away can bring the count back to.
             if position.step == 0 && index > i64::from(position.offset) {
@@ -1414,9 +1392,6 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         if position.of_type {
             self.subject.row(node)?;
         }
-        if let Some(key) = of_key {
-            self.subject.record_of_index(key, position.from_end, node, index);
-        }
         Ok(super::selector::matches_an_plus_b(
             position.step,
             position.offset,
@@ -1424,32 +1399,47 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         ))
     }
 
-    /// The index of `node`, which matches the `of S` list `key` names, among its inclusive siblings that match it,
-    /// counted from the end: one less than that of the nearest earlier sibling matching it, when that is remembered.
-    /// None for a count from the start, which the walk back finds.
-    fn of_index(
+    /// Siblings can be tested in either order. Remember the positions of all the
+    /// matches on the way to an edge or a position we already know.
+    fn matches_filtered_position(
         &mut self,
-        key: super::selector_evaluation::SelectorListKey,
         position: Position<'_>,
+        of: SelectorListView<'_>,
+        key: super::selector_evaluation::SelectorListKey,
         node: S::Node,
         context: MatchContext<'_>,
-    ) -> Result<Option<i64>, S::Incomplete> {
-        let Some(of) = position.of.filter(|_| position.from_end) else {
-            return Ok(None);
-        };
+    ) -> Answer<S> {
         let tree = self.subject.tree();
-        let mut sibling = tree.previous_sibling(node);
-        while let Some(current) = sibling {
-            if self.matches_any(of, current, context)? {
-                let index = self.subject.of_index_of(key, true, current).map(|later| later - 1);
-                if let Some(index) = index {
-                    self.subject.record_of_index(key, true, node, index);
-                }
-                return Ok(index);
+        let mut pending = SmallVec::<[S::Node; 8]>::new();
+        let mut current = Some(node);
+        let mut index = 0;
+        while let Some(sibling) = current {
+            if let Some(known) = self.subject.of_index_of(key, position.from_end, sibling) {
+                index = known;
+                break;
             }
-            sibling = tree.previous_sibling(current);
+            if self.matches_any(of, sibling, context)? {
+                pending.push(sibling);
+                if position.step == 0 && pending.len() as i64 > i64::from(position.offset) {
+                    return Ok(false);
+                }
+            } else if sibling == node {
+                return Ok(false);
+            }
+            current = match position.from_end {
+                true => tree.next_sibling(sibling),
+                false => tree.previous_sibling(sibling),
+            };
         }
-        Ok(None)
+        for &sibling in pending.iter().rev() {
+            index += 1;
+            self.subject.record_of_index(key, position.from_end, sibling, index);
+        }
+        Ok(super::selector::matches_an_plus_b(
+            position.step,
+            position.offset,
+            index,
+        ))
     }
 }
 
@@ -1544,14 +1534,14 @@ pub(crate) fn relative_axis(selector: Selector<'_>) -> (super::selector::Relativ
     let mut later_descends = false;
     let mut current = selector;
     let leading = loop {
-        let combinator = current.first_compound().combinator;
         match current.left() {
-            Some((_, left)) if !left.is_relative_anchor() => {
+            Some((combinator, left)) if !left.is_relative_anchor() => {
                 later_descends |= descends(combinator);
                 first_later = Some(combinator);
                 current = left;
             }
-            _ => break combinator,
+            Some((combinator, _)) => break combinator,
+            None => break Combinator::None,
         }
     };
     match leading {
@@ -1795,7 +1785,7 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
     ) -> Answer<S> {
         let context = entry.context(document);
         self.bindings.matched_scope_root = None;
-        Ok(self.walk_left_of(entry.selector, None, node, context)? == Walk::Matched)
+        Ok(self.walk_left_of(entry.selector.left(), None, node, context)? == Walk::Matched)
     }
 
     /// Whether `node` matches the first compound of `compound`, a compound of the selector of `entry` or of one
@@ -1819,10 +1809,8 @@ impl<S: SelectorSubject> SelectorEvaluator<S> {
         let first = compound.first_compound();
         // NB: Only a compound starting with a pseudo-element, which the first component's kind tells
         //     without decoding it, describes another element than its own.
-        let may_lead_with_a_pseudo_element = matches!(
-            first.simple_selectors.views().next(),
-            Some(crate::css::selector_arena::SimpleView::Other(_))
-        );
+        let may_lead_with_a_pseudo_element =
+            matches!(first.simple_selectors.views().next(), Some(SimpleView::Other(_)));
         let simple_selectors = match may_lead_with_a_pseudo_element.then(|| compound_target(&first)) {
             Some(CompoundTarget::Slotted {
                 argument: Some(argument),

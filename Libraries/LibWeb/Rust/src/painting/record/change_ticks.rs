@@ -195,15 +195,20 @@ impl LayoutNodeArena {
         self.paintable_rows.paint_generations.everything_changed_at
     }
 
-    fn stamp(&mut self, row: NodeSlotId, stamp: impl FnOnce(&mut PaintChangeStamps, PaintGeneration)) {
+    // A caller has already established that the row is populated. Return whether any stamp changed.
+    fn stamp(&mut self, row: NodeSlotId, stamp: impl FnOnce(&mut PaintChangeStamps, PaintGeneration)) -> bool {
         let current = self.paintable_rows.paint_generations.generation_writes_stamp_with;
         let index = row.slot_index() as usize;
-        let mut stamps = self.paint_change_stamps(row);
-        stamp(&mut stamps, current);
-        self.paintable_rows
-            .paint_change_stamps
-            .set(index, stamps)
-            .expect("a populated row has stamps");
+        debug_assert!(self.paintable_row_is_populated(row));
+        let stamps = &mut self.paintable_rows.paint_change_stamps;
+        let previous = *stamps.get(index).expect("a populated row has stamps");
+        let mut changed = previous;
+        stamp(&mut changed, current);
+        if changed == previous {
+            return false;
+        }
+        stamps.set(index, changed).expect("a populated row has stamps");
+        true
     }
 
     pub(crate) fn note_paint_change(&mut self, row: NodeSlotId, change: RowPaintChange) {
@@ -254,13 +259,11 @@ impl LayoutNodeArena {
     // Producers that read what is below them, such as an SVG root or a snap container's scroll metadata, learn of a
     // change below them from this stamp. The walk stops at the first ancestor stamped so in this generation.
     fn stamp_paint_ancestors_as_changed_below(&mut self, row: NodeSlotId) {
-        let current = self.paintable_rows.paint_generations.generation_writes_stamp_with;
         let mut current_row = row;
         while let Some(ancestor) = self.paint_ancestor_for_change_stamps(current_row) {
-            if self.paint_change_stamps(ancestor).changed_below_at == current {
+            if !self.stamp(ancestor, |stamps, current| stamps.changed_below_at = current) {
                 break;
             }
-            self.stamp(ancestor, |stamps, current| stamps.changed_below_at = current);
             current_row = ancestor;
         }
     }
@@ -428,6 +431,25 @@ mod tests {
     }
 
     #[test]
+    fn repainting_a_row_after_moving_it_stamps_its_new_parent_in_the_same_generation() {
+        let mut arena = LayoutNodeArena::new();
+        let root = populated_child(&mut arena, NodeSlotId::INVALID);
+        let first = populated_child(&mut arena, root);
+        let second = populated_child(&mut arena, root);
+        let child = populated_child(&mut arena, first);
+        let as_of = arena.take_paint_generation();
+
+        arena.note_paint_change(child, RowPaintChange::DRAWING);
+        assert!(arena.paint_change_stamps(first).changes_since(as_of).below);
+        assert!(!arena.paint_change_stamps(second).changes_since(as_of).below);
+
+        arena.remove_child(first, child);
+        arena.insert_child(second, child, NodeSlotId::INVALID);
+        arena.note_paint_change(child, RowPaintChange::DRAWING);
+        assert!(arena.paint_change_stamps(second).changes_since(as_of).below);
+    }
+
+    #[test]
     fn readers_keep_their_own_generation() {
         let mut arena = LayoutNodeArena::new();
         let root = populated_child(&mut arena, NodeSlotId::INVALID);
@@ -452,6 +474,25 @@ mod tests {
                 .row_or_anything_below_it_changed_since(as_of)
         );
         assert_ne!(arena.paintable_rows.hit_test_items_stamp, hit_test_items_stamp);
+    }
+
+    #[test]
+    fn a_change_in_scrollable_overflow_also_keeps_the_rows_other_paint_changes() {
+        let mut arena = LayoutNodeArena::new();
+        let root = populated_child(&mut arena, NodeSlotId::INVALID);
+        let scroller = populated_child(&mut arena, root);
+        let child = populated_child(&mut arena, scroller);
+
+        for (had, has) in [(false, true), (true, true), (true, false)] {
+            let as_of = arena.take_paint_generation();
+            arena.note_scrollable_overflow_change(scroller, had, has, RowPaintChange::ORDER);
+            let changes = arena.paint_change_stamps(scroller).changes_since(as_of);
+            assert!(changes.order && changes.inputs && changes.scroll_metadata);
+            assert!(arena.paint_change_stamps(root).changes_since(as_of).below);
+            let child_changes = arena.paint_change_stamps(child).changes_since(as_of);
+            assert_eq!(child_changes.scroll_metadata, had != has);
+            assert!(!child_changes.inputs);
+        }
     }
 
     #[test]

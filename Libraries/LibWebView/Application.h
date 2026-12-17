@@ -23,6 +23,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Forward.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Handle.h>
 #include <LibCore/Timer.h>
 #include <LibDatabase/Forward.h>
 #include <LibDevTools/DevToolsDelegate.h>
@@ -111,6 +112,15 @@ public:
     static RequestServerOptions const& request_server_options() { return the().m_request_server_options; }
     static WebContentOptions& web_content_options() { return the().m_web_content_options; }
 
+    struct HelperProcessPaths {
+        Vector<ByteString> paths;
+        Optional<int> first_path_fd;
+
+        Optional<int> executable_fd_for(size_t index) const { return index == 0 ? first_path_fd : Optional<int> {}; }
+    };
+    ErrorOr<HelperProcessPaths> helper_process_paths(StringView name) const;
+    void clear_helper_executables_for_testing();
+
     SpellChecker* spell_checker() { return m_spell_checker.ptr(); }
 
     // Going through history, the application can have a reason to keep what was typed to reach a page.
@@ -151,12 +161,29 @@ public:
 
     // Installs the extension in the packed file at the path, which the user picked, once the user accepts the prompt
     // that this has the UI show. Nothing is copied into the profile for good or loaded before then.
-    void begin_extension_install(StringView path);
+    enum class ExtensionInstallSource {
+        File,
+        Installed,
+    };
+    void begin_extension_install(StringView source, ExtensionInstallSource = ExtensionInstallSource::File);
     void answer_extension_install(u64 request_id, bool accepted);
     // Enables, disables or removes an extension that the user installed, which loads or unloads it at once. What cannot
     // take effect at once, as in a browser that does not own the profile, does at the next start, which the UI tells.
     void set_installed_extension_enabled(StringView id, bool enabled);
     void remove_installed_extension(StringView id);
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
+    // Grants the extension the optional permissions, as JSON that permissions.request() made in the document of the
+    // page, once the user accepts the prompt that this has the UI show, and resolves the request with whether they were
+    // granted. One prompt shows at a time.
+    void request_extension_permissions(Extension&, WebContentPage&, Web::HTML::CrossProcessId document_id, u64 request_id, String const& permissions_json);
+    void answer_extension_permission_prompt(u64 request_id, bool accepted);
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/remove
+    // Returns false if the change could not be kept, which then changes nothing.
+    bool remove_extension_permissions(Extension&, String const& permissions_json);
+    // The next permission prompt of the extension with the ID is answered so, "allow" or "deny", rather than shown, or
+    // with "hold" waits for no answer, without being shown.
+    void answer_next_extension_permission_prompt_for_testing(String extension_id, StringView answer);
 
     // Opens the popup of the toolbar button of the extension with the ID, as part of the tab of the view, and closes the
     // one that the tab had open. See ExtensionPopup.h.
@@ -230,6 +257,7 @@ public:
     virtual Vector<String> platform_preferred_languages() const { return {}; }
     // The GPU the platform presents on, which the compositor paints on too, so that it can share its frames without a copy.
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const { return {}; }
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const { return {}; }
     // The DRM format modifiers the platform can present frames in that are shared from that GPU, or empty if it does
     // not say.
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const { return {}; }
@@ -241,6 +269,11 @@ public:
     // Asks the user whether to install the extension, which the UI answers with answer_extension_install(). A browser
     // without a UI installs nothing.
     virtual void show_extension_install_prompt(ExtensionInstallPrompt const&);
+    // Asks the user whether an extension gets the optional permissions that it requested, which the UI answers with
+    // answer_extension_permission_prompt(). A browser without a UI grants nothing.
+    virtual void show_extension_permission_prompt(ExtensionPermissionPrompt const&);
+    // Takes away the prompt that the request ID names, whose answer is no longer wanted.
+    virtual void close_extension_permission_prompt(u64) { }
     // Tells the user what became of an install or another change to the installed extensions, or why it failed.
     virtual void show_extension_notice(String const& title, String const& text);
     // Has the UI ask the user for a packed extension to install.
@@ -370,6 +403,7 @@ public:
     void update_compositor_ui_overlays(Web::CompositorContextId, Compositing::UIOverlays const&);
     void update_compositor_high_dynamic_range_surfaces();
     void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
+    void notify_compositor_display_refreshed(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
     void update_compositor_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
     void update_compositor_context_scales_frames_to_fit(Web::CompositorContextId, bool);
@@ -381,7 +415,10 @@ public:
     // None where the Compositor offers no remote layers, or is gone.
     Optional<RemoteLayer> create_remote_layer();
     void destroy_remote_layer(u64 remote_layer_id);
-    void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>);
+    // A remote layer shows one of the contexts that belong to it, and keeps the frame it shows until that context
+    // presents one.
+    void set_remote_layer_of_context(Web::CompositorContextId, Optional<u64> remote_layer_id);
+    void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
@@ -507,11 +544,6 @@ public:
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
 
-    // Called by the UI when it turns out it cannot present GPU textures shared by the Compositor
-    // (e.g. importing a shared Direct3D texture failed), so the Compositor falls back to
-    // CPU-shared backing stores.
-    void notify_compositor_gpu_presentation_unavailable();
-
     // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
     struct CompositorGpuDevice {
         Optional<Gfx::GpuDeviceIdentity> identity;
@@ -573,6 +605,7 @@ protected:
     Main::Arguments& arguments() { return m_arguments; }
 
     bool has_spare_web_content_process() const { return m_spare_web_content_process; }
+    bool keeps_spare_web_content_process() const;
 
 private:
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
@@ -738,6 +771,13 @@ private:
 
     Main::Arguments m_arguments;
     OwnPtr<Core::StatsLog> m_stats_log;
+#if defined(AK_OS_LINUX)
+    struct HelperExecutable {
+        Vector<ByteString> paths;
+        Core::Handle handle;
+    };
+    HashMap<StringView, HelperExecutable> m_helper_executables;
+#endif
     BrowserOptions m_browser_options;
     Optional<Core::Process> m_cpu_profiler_process;
     OwnPtr<Core::File> m_cpu_profiler_control_socket;
@@ -775,6 +815,33 @@ private:
     bool m_content_blocker_list_update_had_success { false };
 
     OwnPtr<ExtensionRegistry> m_extension_registry;
+    // The permission prompt that the user has yet to answer, and the request that it answers.
+    struct PendingExtensionPermissionPrompt {
+        u64 prompt_id { 0 };
+        NonnullRefPtr<Extension> extension;
+        NonnullRefPtr<WebContentPage> page;
+        Web::HTML::CrossProcessId document_id;
+        u64 request_id { 0 };
+        String permissions_json;
+        // Whether the UI shows it, rather than a test answering it.
+        bool is_shown { false };
+        // Whether the page is a toolbar popup, which closes as the shown prompt takes the focus.
+        bool is_of_popup { false };
+        bool outlives_its_page() const { return is_shown && is_of_popup; }
+    };
+    Vector<PendingExtensionPermissionPrompt> m_pending_extension_permission_prompts;
+    u64 m_next_extension_permission_prompt_id { 1 };
+    enum class ExtensionPermissionAnswerForTesting : u8 {
+        Allow,
+        Deny,
+        Hold,
+    };
+    HashMap<String, ExtensionPermissionAnswerForTesting> m_next_extension_permission_answers_for_testing;
+    // Answers no to the prompts that wait for an answer and meet the condition, and takes them away.
+    void deny_extension_permission_prompts_if(Function<bool(PendingExtensionPermissionPrompt const&)> const&);
+    bool extension_permissions_did_change(Extension&, String const& permissions_json, StringView event_name);
+    // Uninstall URLs of extensions that stopped for a removal that is not done yet, by extension ID.
+    HashMap<String, String> m_uninstall_urls_of_removed_extensions;
     // Whether the extensions that load now do so as the browser starts.
     bool m_loads_extensions_at_start { false };
     bool m_network_prediction_enabled { true };
@@ -822,7 +889,6 @@ private:
     u64 m_compositor_presentation_id { 0 };
     // IDs are never reused, so one from before a Compositor restart names no layer of the new process.
     u64 m_next_remote_layer_id { 1 };
-    bool m_reported_compositor_gpu_presentation_unavailable { false };
     // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;

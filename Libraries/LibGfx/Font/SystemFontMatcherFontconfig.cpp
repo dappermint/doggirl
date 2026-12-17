@@ -11,6 +11,7 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibCore/Resource.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/GlobalFontConfig.h>
 #include <LibGfx/Font/SystemFontMatcher.h>
@@ -265,13 +266,14 @@ bool code_point_match_depends_on_base_family()
     return false;
 }
 
-Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+static bool covers_code_point(FcPattern* font, u32 code_point)
 {
-    auto covers_code_point = [code_point](FcPattern* font) {
-        FcCharSet* char_set = nullptr;
-        return FcPatternGetCharSet(font, FC_CHARSET, 0, &char_set) == FcResultMatch && FcCharSetHasChar(char_set, code_point);
-    };
+    FcCharSet* char_set = nullptr;
+    return FcPatternGetCharSet(font, FC_CHARSET, 0, &char_set) == FcResultMatch && FcCharSetHasChar(char_set, code_point);
+}
 
+static Optional<SystemFontMatch> match_installed_code_point(u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+{
     // OPTIMIZATION: A page can need fallback for hundreds of code points, and a match with the code point in the
     //               pattern scores every font of the system each time. Only the fonts that cover the code point can
     //               win, and among those coverage ranks them all alike, so matching just them without the code point
@@ -292,13 +294,20 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weigh
         for (auto const& font : system_fonts(config)) {
             if (!FcCharSetHasChar(font.char_set, code_point))
                 continue;
+#ifdef AK_OS_LINUX
+            if (prefer_color_emoji) {
+                FcBool color = FcFalse;
+                if (FcPatternGetBool(font.pattern, FC_COLOR, 0, &color) != FcResultMatch || !color)
+                    continue;
+            }
+#endif
             FcPatternReference(font.pattern);
             FcFontSetAdd(candidates.get(), font.pattern);
         }
         if (candidates.get()->nfont == 0)
             return {};
         OwnedPattern first { FcFontSetMatch(config, sets, 1, pattern, &result) };
-        if (first.get() && covers_code_point(first.get()))
+        if (first.get() && covers_code_point(first.get(), code_point))
             first_file = matched_file(first.get());
     }
     if (auto match = loadable_match(first_file); match.has_value())
@@ -315,7 +324,7 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weigh
         {
             MutexLocker locker(fontconfig_mutex());
             OwnedPattern prepared { FcFontRenderPrepare(config, pattern, fonts.get()->fonts[i]) };
-            if (!prepared.get() || !covers_code_point(prepared.get()))
+            if (!prepared.get() || !covers_code_point(prepared.get(), code_point))
                 continue;
             file = matched_file(prepared.get());
         }
@@ -323,6 +332,38 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weigh
             return match;
     }
     return {};
+}
+
+#ifdef AK_OS_LINUX
+static Optional<MatchedFile> bundled_emoji_font(u32 code_point)
+{
+    MutexLocker locker(fontconfig_mutex());
+    static NeverDestroyed<OwnedFontSet> fonts { [] {
+        OwnedFontSet set { FcFontSetCreate() };
+        auto resource = Core::Resource::load_from_uri("resource://ladybird/Noto-COLRv1.ttf"sv);
+        if (!resource.is_error()) {
+            auto path = resource.value()->filesystem_path().to_byte_string();
+            FcFileScan(set.get(), nullptr, nullptr, nullptr, fontconfig_string(path.characters()), FcTrue);
+        }
+        return set;
+    }() };
+    if (fonts->get()->nfont == 0 || !covers_code_point(fonts->get()->fonts[0], code_point))
+        return {};
+    return matched_file(fonts->get()->fonts[0]);
+}
+#endif
+
+Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+{
+    auto match = match_installed_code_point(code_point, weight, width, slope, prefer_color_emoji);
+#ifdef AK_OS_LINUX
+    if (!match.has_value() && prefer_color_emoji) {
+        if (auto bundled = loadable_match(bundled_emoji_font(code_point)); bundled.has_value())
+            return bundled;
+        return match_installed_code_point(code_point, weight, width, slope, false);
+    }
+#endif
+    return match;
 }
 
 Optional<Utf16FlyString> resolve_family(StringView family, u16 weight, u8 slope)

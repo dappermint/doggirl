@@ -55,7 +55,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::FlyStringSlot;
 use crate::runtime::array::Array;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
-use crate::runtime::environment_shape::{EnvironmentShape, EnvironmentShapeCache};
+use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::shape::ShapeKey;
@@ -284,8 +284,8 @@ struct MonomorphicData {
 struct UncacheableData(MonomorphicData);
 
 // SAFETY: Nothing writes the entry, so threads only ever read it: monomorphic_data() does not hand it out, so neither
-//         do first_entry_slot(), entries() and entry_slots_for_shape(), update(), forget_entries() and
-//         remove_dead_entries() skip the caches that share it, and clear() does not free it.
+//         do first_entry_slot(), entries() and entry_slots_for_shape(), update() and remove_dead_entries() skip the
+//         caches that share it, and clear() does not free it.
 unsafe impl Sync for UncacheableData {}
 
 static UNCACHEABLE_DATA: UncacheableData = UncacheableData(MonomorphicData {
@@ -351,15 +351,6 @@ fn megamorphic_slot_for_shape(data: &MegamorphicData, shape: Gc<Shape>, key: u64
     Some(&data.primary_entries[megamorphic_primary_index(shape, key)])
         .filter(is_for_shape)
         .or_else(|| Some(&data.secondary_entries[megamorphic_secondary_index(shape, key)]).filter(is_for_shape))
-}
-
-/// Notes for the JIT hints that `cache` learned a shape or moved to another tier (see `jit::hints`).
-#[inline(always)]
-fn note_feedback_change(cache: &PropertyLookupCache) {
-    #[cfg(feature = "jit")]
-    crate::jit::hints::note_cache_change_of_running_executable(cache);
-    #[cfg(not(feature = "jit"))]
-    let _ = cache;
 }
 
 fn insert_megamorphic_entry(data: &MegamorphicData, entry: &PropertyLookupCacheEntryData) {
@@ -499,12 +490,18 @@ impl PropertyLookupCache {
         &[]
     }
 
-    /// The entries that may be for `shape` and `key` (see PropertyLookupCacheEntry::key; 0 for named accesses),
-    /// borrowed in place for the cache-only fast paths. Callers check each entry's shape and key. A megamorphic cache
-    /// finds the one for the shape and key and moves it first, where the interpreter looks. The returned slice must
-    /// not be held across anything that may update the cache.
+    /// The entries for `shape` and `key` (see PropertyLookupCacheEntry::key; 0 for named accesses). A megamorphic cache
+    /// finds the one for them and moves it first, where the interpreter looks. The entries must not be held across
+    /// anything that may update the cache.
+    #[inline(always)]
+    pub fn entry_slots_for_shape(&self, shape: Gc<Shape>, key: u64) -> impl Iterator<Item = &PropertyLookupCacheEntry> {
+        self.entry_slots_that_may_match(shape, key).iter().filter(move |entry| {
+            // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
+            (key == 0 || entry.key.get() == key) && entry.shape_key() == Some(ShapeKey::of(shape))
+        })
+    }
     #[inline]
-    pub fn entry_slots_for_shape(&self, shape: Gc<Shape>, key: u64) -> &[PropertyLookupCacheEntry] {
+    fn entry_slots_that_may_match(&self, shape: Gc<Shape>, key: u64) -> &[PropertyLookupCacheEntry] {
         let Some(data) = self.megamorphic_data() else {
             return self.entries();
         };
@@ -558,7 +555,6 @@ impl PropertyLookupCache {
                 if data.keyed_misses.get() > MAX_KEYED_MEGAMORPHIC_MISSES {
                     self.clear();
                     self.data.set(PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA);
-                    note_feedback_change(self);
                     return;
                 }
             }
@@ -574,7 +570,6 @@ impl PropertyLookupCache {
                 }),
                 0,
             );
-            note_feedback_change(self);
             return;
         }
 
@@ -582,7 +577,6 @@ impl PropertyLookupCache {
             let old_entry = data.entry.get();
             if old_entry.entry_type == PropertyLookupCacheEntryType::Empty {
                 data.entry.set(new_entry);
-                note_feedback_change(self);
                 return;
             }
             if old_entry.has_same_cache_key_as(&new_entry) {
@@ -597,7 +591,6 @@ impl PropertyLookupCache {
             new_data.entries[1].set(old_entry);
             self.clear();
             self.set_data(new_data, POLYMORPHIC_DATA_TAG);
-            note_feedback_change(self);
             return;
         }
 
@@ -614,13 +607,11 @@ impl PropertyLookupCache {
             && entries[entries.len() - 1].entry_type.get() != PropertyLookupCacheEntryType::Empty
         {
             self.move_full_polymorphic_entries_to_megamorphic_tier(&new_entry);
-            note_feedback_change(self);
             return;
         }
 
         if insertion_index == entries.len() {
             insertion_index = entries.len() - 1;
-            note_feedback_change(self);
         }
 
         for index in (1..=insertion_index).rev() {
@@ -690,19 +681,6 @@ impl PropertyLookupCache {
         self.clear();
         self.set_data(new_data, MEGAMORPHIC_DATA_TAG);
         true
-    }
-
-    /// Forgets the entries, but keeps the storage of a monomorphic cache, whose next entry then takes the place of the
-    /// empty one.
-    pub fn forget_entries(&self) {
-        if self.is_uncacheable() {
-            return;
-        }
-        if let Some(data) = self.monomorphic_data() {
-            data.entry.set(PropertyLookupCacheEntryData::default());
-            return;
-        }
-        self.clear();
     }
 
     pub fn clear(&self) {
@@ -1481,7 +1459,7 @@ struct ExecutableRareData {
     template_object_caches: ThinSlice<Gc<TemplateObjectCache>>,
     object_property_iterator_caches: ThinSlice<ObjectPropertyIteratorCache>,
     class_blueprints: ThinSlice<ClassBlueprint>,
-    environment_shape_caches: ThinSlice<NullableMember<EnvironmentShape>>,
+    environment_shapes: ThinSlice<NullableMember<EnvironmentShape>>,
     /// Whether LIBJS_JIT=dump-feedback printed the executable's feedback already.
     has_dumped_feedback: Cell<bool>,
 }
@@ -1530,7 +1508,7 @@ impl ExternalMemorySize for Executable {
             0
         };
         let cache_data_size =
-            self.head.property_lookup_caches.len().min(UNCACHED_SITE as usize) * size_of::<MonomorphicData>();
+            self.head.property_lookup_caches.len().min(usize::from(UNCACHED_SITE)) * size_of::<MonomorphicData>();
         code_size + self.tables_memory_size() + cache_data_size + size_of_val(self.call_caches())
     }
 }
@@ -1710,7 +1688,7 @@ impl Executable {
         shared_function_data: BlockSlice<Gc<SharedFunctionInstanceData>>,
         _defer_gc: &DeferGc<'_>,
     ) -> Self {
-        let cache_counts = &code.cache_counts();
+        let cache_counts = &code.cache_counts;
         let property_lookup_caches = tables.slice((0..cache_counts.property_lookup).map(|index| {
             if index == UNCACHED_SITE {
                 PropertyLookupCache::new_uncacheable()
@@ -1784,7 +1762,7 @@ impl Executable {
         // NB: The code compiles the same every time, so it creates as many functions and has as many template objects.
         let flushed_code = flushed_code.filter(|flushed_code| {
             let fits = flushed_code.shared_function_data.len() == data.shared_function_data.len()
-                && flushed_code.template_object_caches.len() == data.cache_counts().template_object as usize;
+                && flushed_code.template_object_caches.len() == data.template_object_cache_count() as usize;
             debug_assert!(fits, "flushed code compiles to the same functions and template objects");
             fits
         });
@@ -1859,14 +1837,14 @@ impl Executable {
 
     /// The bytes of the tables that an executable of `code` has from the start.
     fn size_of_tables(code: &ExecutableData) -> usize {
-        let cache_counts = &code.cache_counts();
+        let cache_counts = &code.cache_counts;
         SliceBlock::room_for::<Gc<SharedFunctionInstanceData>>(code.shared_function_data.len())
             + SliceBlock::room_for::<PropertyKey>(code.property_key_table.len())
             + SliceBlock::room_for::<Value>(code.constants.len())
-            + SliceBlock::room_for::<PropertyLookupCache>(cache_counts.property_lookup as usize)
-            + SliceBlock::room_for::<GlobalVariableCache>(cache_counts.global_variable as usize)
-            + SliceBlock::room_for::<Cell<EnvironmentCoordinate>>(cache_counts.environment_coordinate as usize)
-            + SliceBlock::room_for::<ObjectShapeCache>(cache_counts.object_shape as usize)
+            + SliceBlock::room_for::<PropertyLookupCache>(cache_counts.property_lookup.into())
+            + SliceBlock::room_for::<GlobalVariableCache>(cache_counts.global_variable.into())
+            + SliceBlock::room_for::<Cell<EnvironmentCoordinate>>(cache_counts.environment_coordinate.into())
+            + SliceBlock::room_for::<ObjectShapeCache>(cache_counts.object_shape.into())
     }
 
     fn build(
@@ -1890,12 +1868,16 @@ impl Executable {
         let constants = tables.slice(data.constants.iter().map(|constant| constant_value(vm, constant)));
         let template_object_caches: ThinSlice<Gc<TemplateObjectCache>> = match template_object_caches {
             Some(caches) => caches.iter().copied().collect(),
-            None => (0..data.cache_counts().template_object)
+            None => (0..data.template_object_cache_count())
                 .map(|_| TemplateObjectCache::create(vm))
                 .collect(),
         };
-        let object_property_iterator_caches = data.cache_counts().object_property_iterator;
-        let environment_shape_caches = data.cache_counts().environment_shape;
+        let object_property_iterator_caches = data.object_property_iterator_cache_count();
+        let environment_shapes: ThinSlice<NullableMember<EnvironmentShape>> = data
+            .environment_layouts()
+            .iter()
+            .map(|layout| NullableMember::new(layout.as_ref().map(|layout| EnvironmentShape::create(vm, layout))))
+            .collect();
 
         let mut executable =
             Self::new_with_code(data, tables, constants, property_keys, shared_function_data, defer_gc);
@@ -1908,9 +1890,8 @@ impl Executable {
         if !template_object_caches.is_empty() {
             executable.rare_data_mut().template_object_caches = template_object_caches;
         }
-        if environment_shape_caches != 0 {
-            executable.rare_data_mut().environment_shape_caches =
-                (0..environment_shape_caches).map(|_| NullableMember::null()).collect();
+        if !environment_shapes.is_empty() {
+            executable.rare_data_mut().environment_shapes = environment_shapes;
         }
         if object_property_iterator_caches != 0 {
             executable.rare_data_mut().object_property_iterator_caches = (0..object_property_iterator_caches)
@@ -2067,6 +2048,10 @@ impl Executable {
         &self.code.identifier_table
     }
 
+    pub fn binding_names(&self) -> &[crate::bytecode::operand::IdentifierTableIndex] {
+        self.code.binding_names()
+    }
+
     pub fn string_table(&self) -> &[Utf16FlyString] {
         self.code.string_table()
     }
@@ -2111,6 +2096,19 @@ impl Executable {
 
     pub fn argument_variable_names(&self) -> &[Utf16FlyString] {
         &self.code.variable_names[self.local_variable_metadata().len()..]
+    }
+
+    /// The name of the local or argument in frame slot `slot`, if it is one.
+    pub fn variable_name_of(&self, slot: usize) -> Option<&Utf16FlyString> {
+        let local_index_base = self.local_index_base() as usize;
+        if (local_index_base..self.registers_and_locals_count() as usize).contains(&slot) {
+            return self.local_variable_names().get(slot - local_index_base);
+        }
+        let argument_index_base = self.argument_index_base() as usize;
+        if slot >= argument_index_base {
+            return self.argument_variable_names().get(slot - argument_index_base);
+        }
+        None
     }
 
     /// Whether the code at the bytecode offset `pc` is strict.
@@ -2309,7 +2307,7 @@ impl Executable {
         }
         let property_lookup_cache_count =
             u32::try_from(self.head.property_lookup_caches.len()).expect("property lookup cache indices are 16-bit");
-        let cache_counts = self.code.cache_counts();
+        let cache_counts = &self.code.cache_counts;
         let slot_counts = FeedbackSlotCounts {
             arith: cache_counts.arith_feedback,
             value: cache_counts.value_feedback,
@@ -2373,23 +2371,18 @@ impl Executable {
         self.jit.get_or_init(Box::default)
     }
 
-    fn environment_shape_caches(&self) -> &[NullableMember<EnvironmentShape>] {
+    fn environment_shapes(&self) -> &[NullableMember<EnvironmentShape>] {
         self.rare_data
             .get()
-            .map_or(&[], |rare_data| &rare_data.environment_shape_caches)
+            .map_or(&[], |rare_data| &rare_data.environment_shapes)
     }
 
-    pub fn environment_shape_cache_count(&self) -> u32 {
-        u32::try_from(self.environment_shape_caches().len()).expect("the cache count fits in u32")
+    pub fn environment_shape_count(&self) -> u32 {
+        u32::try_from(self.environment_shapes().len()).expect("the shape count fits in u32")
     }
 
-    pub fn environment_shape_cache(&self, index: u32) -> EnvironmentShapeCache {
-        assert!((index as usize) < self.environment_shape_caches().len());
-        EnvironmentShapeCache::Executable(Gc::from_ref(self), index)
-    }
-
-    pub(crate) fn environment_shape_cache_slot(&self, index: u32) -> &NullableMember<EnvironmentShape> {
-        &self.environment_shape_caches()[index as usize]
+    pub fn environment_shape(&self, index: u32) -> Option<Gc<EnvironmentShape>> {
+        self.environment_shapes()[index as usize].get()
     }
 
     pub fn name(&self) -> Utf16FlyString {
@@ -2414,24 +2407,14 @@ impl Executable {
         self.head.registers_and_locals_and_constants_count.get()
     }
 
-    pub fn dump(&self) {
-        let mut output = self.dump_to_builder();
-        // warnln("{}", output.string_view());
-        output.push(b'\n');
-        let _ = std::io::stderr().write_all(&output);
-    }
-
-    /// The StringBuilder dump() builds before it writes it to the standard error.
-    fn dump_to_builder(&self) -> Vec<u8> {
+    pub fn dump(&self, function: Option<&SharedFunctionInstanceData>) {
         let mut output = Vec::new();
-
         dump_header(&mut output, self);
-        dump_metadata(&mut output, self);
+        dump_metadata(&mut output, self, function);
         output.push(b'\n');
         dump_bytecode(&mut output, self);
-
-        output.push(b'\n');
-        output
+        output.extend_from_slice(b"\n\n");
+        let _ = std::io::stderr().write_all(&output);
     }
 }
 
@@ -2510,7 +2493,7 @@ fn dump_header(output: &mut Vec<u8>, executable: &Executable) {
     output.push(b'\n');
 }
 
-fn dump_metadata(output: &mut Vec<u8>, executable: &Executable) {
+fn dump_metadata(output: &mut Vec<u8>, executable: &Executable, function: Option<&SharedFunctionInstanceData>) {
     const GREEN: &str = "\x1b[32m";
     const YELLOW: &str = "\x1b[33m";
     const BLUE: &str = "\x1b[34m";
@@ -2537,42 +2520,92 @@ fn dump_metadata(output: &mut Vec<u8>, executable: &Executable) {
         output.push(b'\n');
     }
 
+    fn dump_environment(output: &mut Vec<u8>, shape: Option<Gc<EnvironmentShape>>) {
+        use crate::layout::environment::{
+            BINDING_FLAG_INITIALIZED_TO_UNDEFINED, BINDING_FLAG_MUTABLE, BINDING_FLAG_STRICT,
+        };
+        let Some(shape) = shape else {
+            output.extend_from_slice(b" (empty)\n");
+            return;
+        };
+        if shape.is_catch_environment() {
+            output.extend_from_slice(b" (catch)");
+        }
+        output.push(b'\n');
+        for index in 0..shape.size() {
+            let flags = shape.binding_flags(index);
+            let kind = if flags & BINDING_FLAG_MUTABLE != 0 {
+                "Mutable"
+            } else if flags & BINDING_FLAG_STRICT != 0 {
+                "StrictImmutable"
+            } else {
+                "Immutable"
+            };
+            let _ = write!(output, "    {YELLOW}[{index}]{RESET} {CYAN}`");
+            Utf16View::of_fly_string(shape.binding_name(index)).append_as_wtf8_to(output);
+            let _ = write!(output, "`{RESET} {kind} = ");
+            append_constant(
+                output,
+                if flags & BINDING_FLAG_INITIALIZED_TO_UNDEFINED != 0 {
+                    Value::UNDEFINED
+                } else {
+                    Value::EMPTY
+                },
+            );
+            output.push(b'\n');
+        }
+    }
+
+    if let Some(function) = function.filter(|function| function.function_environment_needed()) {
+        let _ = write!(output, "  {GREEN}Function environment{RESET}:");
+        dump_environment(output, function.function_environment_shape());
+    }
+    for (index, shape) in executable.environment_shapes().iter().enumerate() {
+        let _ = write!(output, "  {GREEN}Environment layout {index}{RESET}:");
+        dump_environment(output, shape.get());
+    }
+
     if !executable.head.constants.is_empty() {
         let _ = writeln!(output, "  {GREEN}Constants{RESET}:");
         for (i, &value) in executable.head.constants.iter().enumerate() {
             output.extend_from_slice(b"    ");
             let _ = write!(output, "{YELLOW}[{i}]{RESET} = ");
             output.extend_from_slice(CYAN.as_bytes());
-            if value.is_empty() {
-                output.extend_from_slice(b"<Empty>");
-            } else if value.is_boolean() {
-                let _ = write!(output, "Bool({})", value.as_bool());
-            } else if value.is_int32() {
-                let _ = write!(output, "Int32({})", value.as_i32());
-            } else if value.is_double() {
-                output.extend_from_slice(b"Double(");
-                append_double_formatted_like_ak(output, value.as_f64());
-                output.push(b')');
-            } else if value.is_bigint() {
-                output.extend_from_slice(b"BigInt(");
-                Utf16View::of_string(&value.as_bigint().to_utf16_string()).append_as_wtf8_to(output);
-                output.push(b')');
-            } else if value.is_string() {
-                output.extend_from_slice(b"String(\"");
-                Utf16View::of_string(&value.as_string().utf16_string()).append_as_wtf8_to(output);
-                output.extend_from_slice(b"\")");
-            } else if value.is_undefined() {
-                output.extend_from_slice(b"Undefined");
-            } else if value.is_null() {
-                output.extend_from_slice(b"Null");
-            } else {
-                output.extend_from_slice(b"Value(");
-                append_value_formatted_like_ak(output, value);
-                output.push(b')');
-            }
+            append_constant(output, value);
             output.extend_from_slice(RESET.as_bytes());
             output.push(b'\n');
         }
+    }
+}
+
+/// A constant with the name of its type, as dumps show it.
+pub(crate) fn append_constant(output: &mut Vec<u8>, value: Value) {
+    if value.is_empty() {
+        output.extend_from_slice(b"<Empty>");
+    } else if value.is_boolean() {
+        let _ = write!(output, "Bool({})", value.as_bool());
+    } else if value.is_int32() {
+        let _ = write!(output, "Int32({})", value.as_i32());
+    } else if value.is_double() {
+        output.extend_from_slice(b"Double(");
+        append_double_formatted_like_ak(output, value.as_f64());
+        output.push(b')');
+    } else if value.is_bigint() {
+        output.extend_from_slice(b"BigInt(");
+        Utf16View::of_string(&value.as_bigint().to_utf16_string()).append_as_wtf8_to(output);
+        output.push(b')');
+    } else if value.is_string() {
+        output.extend_from_slice(b"String(\"");
+        Utf16View::of_string(&value.as_string().utf16_string()).append_as_wtf8_to(output);
+        output.extend_from_slice(b"\")");
+    } else if value.is_undefined() {
+        output.extend_from_slice(b"Undefined");
+    } else if value.is_null() {
+        output.extend_from_slice(b"Null");
+    } else {
+        output.extend_from_slice(b"Value(");
+        append_value_formatted_like_ak(output, value);
+        output.push(b')');
     }
 }
 
@@ -2679,7 +2712,7 @@ unsafe impl Trace for ExecutableRareData {
             cache.data.trace(visitor);
         }
         self.class_blueprints.trace(visitor);
-        self.environment_shape_caches.trace(visitor);
+        self.environment_shapes.trace(visitor);
     }
 }
 

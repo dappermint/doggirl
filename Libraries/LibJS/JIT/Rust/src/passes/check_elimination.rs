@@ -236,7 +236,7 @@ pub fn run_checked(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) -> boo
         || !decisions.removed.is_empty()
         || !decisions.assumptions.is_empty();
     decisions.replacements.apply(graph);
-    edit::remove_nodes(graph, &decisions.removed);
+    edit::remove_body_nodes(graph, &decisions.removed);
     for node in decisions.assumptions.drain_all() {
         graph.nodes[node.index()].op = Op::AssumeValid;
         graph.nodes[node.index()].inputs.clear();
@@ -614,18 +614,7 @@ fn visit_block<'f>(
     // A branch on values alone goes the way a branch on the same values
     // went before.
     if let Op::Branch { .. } = graph.node(control).op {
-        let mut inputs = decisions.inputs.take();
-        inputs.clear();
-        inputs.extend(
-            graph
-                .node(control)
-                .inputs
-                .iter()
-                .map(|input| decisions.value(graph, *input)),
-        );
-        let undecided = visit_value_branch(graph, control, &inputs, facts, decisions, edges);
-        decisions.inputs = inputs;
-        let Some(undecided) = undecided else {
+        let Some(undecided) = visit_value_branch(graph, control, facts, decisions, edges) else {
             return;
         };
         facts = undecided;
@@ -671,24 +660,32 @@ fn visit_block<'f>(
     decisions.possible = possible;
 }
 
-/// The edges of the branch `control` on values alone, its `inputs` as the
-/// analysis knows them: it goes the way a branch on the same values went
-/// before. Gives `facts` back where it is no such branch.
+/// The edges of the branch `control` on values alone. It goes the way a
+/// branch on the same values went before. Gives `facts` back where it
+/// is no such branch.
 fn visit_value_branch<'f>(
     graph: &Graph,
     control: NodeId,
-    inputs: &[NodeId],
     mut facts: Facts<'f>,
     decisions: &mut Decisions,
     edges: &mut Edges<'f>,
 ) -> Option<Facts<'f>> {
+    let branch = graph.node(control);
     let Op::Branch {
         condition,
         if_true,
         if_false,
-    } = graph.node(control).op
+    } = branch.op
     else {
         return Some(facts);
+    };
+    // A branch key describes at most two inputs.
+    let resolve = |value| decisions.value(graph, value);
+    let inputs: &[NodeId] = match &branch.inputs[..] {
+        [] => &[],
+        &[input] => &[resolve(input)],
+        &[left, right] => &[resolve(left), resolve(right)],
+        _ => return Some(facts),
     };
     // NB: A value of a known kind is no empty value (like a binding that
     //     is initialized, which a store of it checks).
@@ -880,6 +877,7 @@ fn visit_node_with_inputs(
         Op::LoadNamed { .. }
         | Op::LoadDirectGetter { .. }
         | Op::LoadGlobalBinding { .. }
+        | Op::LoadImmutableEnvironmentBinding { .. }
         | Op::LoadEnvironmentBinding { .. }
         | Op::LoadElementsLength
         | Op::LoadElementsCapacity
@@ -1027,7 +1025,7 @@ fn loaded_location(graph: &Graph, decisions: &Decisions, load: NodeId) -> Option
             immutable: descriptor.field.immutable,
         },
         Op::LoadGlobalBinding { environment, index } => Location::GlobalBinding { environment, index },
-        Op::LoadEnvironmentBinding { index } => Location::Binding {
+        Op::LoadEnvironmentBinding { index } | Op::LoadImmutableEnvironmentBinding { index } => Location::Binding {
             environment: input(0),
             index,
         },

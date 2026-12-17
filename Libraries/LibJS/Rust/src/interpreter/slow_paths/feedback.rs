@@ -17,7 +17,6 @@ use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::embedding::host::host_object::host_class_of;
-use crate::interpreter::runtime_functions::SlowPathControl;
 use crate::interpreter::vm::Vm;
 use crate::jit::code::CompileState;
 use crate::layout::cell::CellHeader;
@@ -43,20 +42,6 @@ fn record_for_running_executable(vm: &Vm, record: impl FnOnce(&ExecutableFeedbac
     }
 }
 
-/// Like record_for_running_executable(), for a `record` that returns whether it changed feedback that the JIT reads,
-/// which the JIT hints note (see `jit::hints::stamp()`).
-fn record_change_for_running_executable(vm: &Vm, record: impl FnOnce(&ExecutableFeedback) -> bool) {
-    record_for_running_executable(vm, |feedback| {
-        let changed = record(feedback);
-        #[cfg(feature = "jit")]
-        if changed {
-            crate::jit::hints::stamp(&vm.current_executable());
-        }
-        #[cfg(not(feature = "jit"))]
-        let _ = changed;
-    });
-}
-
 /// Stores `value` in the bucket of value feedback slot `slot` of the running executable.
 pub fn record_value(vm: &Vm, slot: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
@@ -64,39 +49,11 @@ pub fn record_value(vm: &Vm, slot: u16, value: Value) {
     });
 }
 
-/// Records the value a slow path produced, if it continues in the frame it was called from, and passes its control
-/// word on.
-pub fn record_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    slot: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_value(vm, slot, value());
-    }
-    control
-}
-
 /// Stores `value` in the value bucket of the site of property lookup cache `cache` of the running executable.
 pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
     });
-}
-
-/// Records the value a slow path of an instruction with a property lookup cache produced, if it continues in the
-/// frame it was called from, and passes its control word on.
-pub fn record_cache_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    cache: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_cache_value(vm, cache, value());
-    }
-    control
 }
 
 /// Stores `value` in the value bucket of the call site with call feedback slot `slot` of the running executable.
@@ -108,32 +65,16 @@ pub fn record_call_value(vm: &Vm, slot: u16, value: Value) {
     });
 }
 
-/// Records the value a call slow path produced, if it continues in the frame it was called from, and passes its
-/// control word on.
-pub fn record_call_value_after(
-    vm: &Vm,
-    control: SlowPathControl,
-    slot: u16,
-    value: impl FnOnce() -> Value,
-) -> SlowPathControl {
-    if control.continues_in_frame() {
-        record_call_value(vm, slot, value());
-    }
-    control
-}
-
 /// Records a callee of the call site with call feedback slot `slot`, and `flags`.
 pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
-    record_change_for_running_executable(vm, |feedback| {
+    record_for_running_executable(vm, |feedback| {
         let call = &feedback.call()[usize::from(slot)];
-        let mut changed = false;
         if callee.is_cell() {
             let target = callee.as_cell();
             if call.target() != Some(target) {
                 match call.target() {
                     None => {
                         call.target.set(Some(target));
-                        changed = true;
                     }
                     Some(first) => {
                         flags |= call_feedback_flags::POLYMORPHIC;
@@ -147,31 +88,36 @@ pub fn record_call(vm: &Vm, slot: u16, callee: Value, mut flags: u8) {
                 }
             }
         }
-        let old_flags = call.flags.get();
-        call.flags.set(old_flags | flags);
-        changed || (old_flags | flags) != old_flags
+        call.flags.set(call.flags.get() | flags);
     });
 }
 
 /// ORs `bits` into keyed feedback slot `slot`.
 pub fn record_keyed_bits(vm: &Vm, slot: u16, bits: u32) {
-    record_change_for_running_executable(vm, |feedback| {
+    record_for_running_executable(vm, |feedback| {
         let keyed = &feedback.keyed()[usize::from(slot)];
-        let old_bits = keyed.bits.get();
-        keyed.bits.set(old_bits | bits);
-        (old_bits | bits) != old_bits
+        keyed.bits.set(keyed.bits.get() | bits);
     });
 }
 
 /// Records the key and element kinds of a keyed access of `property` on `base`.
 pub fn record_keyed(vm: &Vm, slot: u16, base: Value, property: Value) {
-    record_change_for_running_executable(vm, |feedback| {
-        let keyed = &feedback.keyed()[usize::from(slot)];
-        let old_bits = keyed.bits.get();
-        let new_bits = old_bits | keyed_bits(vm, keyed, base, property);
-        keyed.bits.set(new_bits);
-        new_bits != old_bits
+    record_for_running_executable(vm, |feedback| {
+        record_keyed_access(vm, &feedback.keyed()[usize::from(slot)], base, property);
     });
+}
+
+/// Records the access and the result of a GetByValue, like record_keyed() and record_cache_value().
+pub fn record_get_by_value(vm: &Vm, instruction: &op::GetByValue, values: &op::GetByValueValues) {
+    record_for_running_executable(vm, |feedback| {
+        feedback.record_cache_value(u32::from(instruction.cache), values.dst.0);
+        let keyed = &feedback.keyed()[usize::from(instruction.keyed_feedback)];
+        record_keyed_access(vm, keyed, values.base, values.property);
+    });
+}
+
+fn record_keyed_access(vm: &Vm, keyed: &KeyedFeedback, base: Value, property: Value) {
+    keyed.bits.set(keyed.bits.get() | keyed_bits(vm, keyed, base, property));
 }
 
 /// The keyed feedback bits of an access of `property` on `base`, noting a string or symbol key as the last key.
@@ -262,14 +208,7 @@ pub fn record_forwarded_call(
     if call_feedback.target() != Some(callee) {
         return;
     }
-    let changed = call_feedback.record_forwarded_call(target, forwarding, argument_count);
-    // NB: The feedback is that of the executable of `frame`, which is not the running one for a call from native code.
-    #[cfg(feature = "jit")]
-    if changed {
-        crate::jit::hints::stamp(&executable);
-    }
-    #[cfg(not(feature = "jit"))]
-    let _ = changed;
+    call_feedback.record_forwarded_call(target, forwarding, argument_count);
 }
 
 /// record_forwarded_call() for the call that the running frame, the frame the interpreter's call fast path built for a

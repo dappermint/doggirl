@@ -29,9 +29,11 @@ Exception handlers:
   [   7 ..   18] => handler block2
 
 
-$a8524459 using-declaration-non-local-env.js:1:19
+$b7cd8726 using-declaration-non-local-env.js:1:19
   Registers: 10
   Blocks:    4
+  Environment layout 0:
+    [0] `x` StrictImmutable = <Empty>
   Constants:
     [0] = Undefined
     [1] = Int32(0)
@@ -40,28 +42,27 @@ $a8524459 using-declaration-non-local-env.js:1:19
 block0:
   [   0] Enter
   [   1] GetLexicalEnvironment dst:reg4
-  [   3] CreateLexicalEnvironment dst:reg5, parent:reg4, capacity:1, is_catch_environment:false
-  [   f] CreateVariable `x`, is_immutable:true, is_strict:true
-  [  15] NewDisposableResourceStack dst:reg6
+  [   3] CreateLexicalEnvironment dst:reg5, parent:reg4, layout:0
+  [   a] NewDisposableResourceStack dst:reg6
 
 block1:
-  [  17] NewObject dst:reg9
-  [  1b] AddDisposableResource stack:reg6, value:reg9, hint:0
-  [  22] InitializeLexicalBinding `x`, src:reg9
-  [  29] NewFunction dst:reg9, shared_function_data_index:0
-  [  2e] Call call_feedback:0, dst:reg9, callee:reg9, this_value:Undefined
-  [  35] Mov dst:reg7, src:Int32(0)
-  [  38] Jump target:block3
+  [   c] NewObject dst:reg9
+  [  10] AddDisposableResource stack:reg6, value:reg9, hint:0
+  [  17] InitializeLexicalBinding `x`, src:reg9
+  [  1c] NewFunction dst:reg9, shared_function_data_index:0
+  [  21] Call call_feedback:0, dst:reg9, callee:reg9, this_value:Undefined
+  [  28] Mov dst:reg7, src:Int32(0)
+  [  2b] Jump target:block3
 
 block2:
-  [  3d] Catch value_feedback:0, dst:reg8
-  [  41] SetLexicalEnvironment environment:reg5
-  [  43] Mov dst:reg7, src:Int32(1)
+  [  30] Catch value_feedback:0, dst:reg8
+  [  34] SetLexicalEnvironment environment:reg5
+  [  36] Mov dst:reg7, src:Int32(1)
 
 block3:
-  [  46] DisposeResources stack:reg6, completion_type:reg7, completion_value:reg8
-  [  4a] SetLexicalEnvironment environment:reg4
-  [  4c] End value:Undefined
+  [  39] DisposeResources stack:reg6, completion_type:reg7, completion_value:reg8
+  [  3d] SetLexicalEnvironment environment:reg4
+  [  3f] End value:Undefined
 
 Exception handlers:
-  [  17 ..   3d] => handler block2
+  [   c ..   30] => handler block2

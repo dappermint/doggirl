@@ -111,20 +111,12 @@ pub(super) fn finish_table_fixup(host: &mut TreeBuilderHost<'_>, plan: &SubtreeP
 }
 
 /// What committing the plan of a child list planned again (see `list_unit.rs`) is told of the list: the anonymous boxes
-/// of the plan that boxes the list had took over, by the box that took each over, the boxes the list had that hold new
-/// boxes now, the list's own box among them, and the boxes the list kept.
+/// of the plan that boxes the list had took over, by the box that took each over, the set of boxes that took them
+/// over, and the boxes the list kept.
 pub(super) struct UnitCommit<'a> {
     pub(super) taken_over: &'a HashMap<NodeSlotId, NodeSlotId>,
-    pub(super) root: NodeSlotId,
-    pub(super) taken_old_parents: &'a HashSet<NodeSlotId>,
+    pub(super) reused_wrappers: &'a HashSet<NodeSlotId>,
     pub(super) kept: &'a dyn Fn(NodeSlotId) -> bool,
-}
-
-impl UnitCommit<'_> {
-    #[inline]
-    pub(super) fn is_old_parent(&self, slot: NodeSlotId) -> bool {
-        slot == self.root || (!self.taken_old_parents.is_empty() && self.taken_old_parents.contains(&slot))
-    }
 }
 
 /// Gives the rows of the planned boxes below `root`, which the plan made and linked, what the builder's own steps give
@@ -192,6 +184,10 @@ pub(super) fn commit_plan(
             commit_row_one_by_one(host, state, root, row, unit, &mut one_by_one);
         }
     });
+    if one_by_one.new_children_of_root > 1 {
+        host.arena_mut()
+            .note_children_attached_to_built_parent(root, one_by_one.new_children_of_root - 1);
+    }
     host.arena_mut()
         .note_planned_style_may_have_facts(plan.style_may_have_facts());
     // NB: The texts of the generated content go to their rows once the boxes they are in are stamped.
@@ -209,6 +205,8 @@ pub(super) fn commit_plan(
     plan.for_each_plan(&mut |plan| remove_generated_items(host, &plan.content.removed_items));
     let RowsCommittedOneByOne {
         elements_cleared_by_their_backdrop: _,
+        wrapper_styles: _,
+        new_children_of_root: _,
         rows_derived_on_commit,
         absolutely_positioned_rows,
     } = one_by_one;
@@ -227,10 +225,8 @@ pub(super) fn commit_plan(
     // The rows the walk left to the commit to derive, which it attaches in pre-order once their parents have their
     // styles, and the boxes absolutely positioned rows escape, once the boxes above them know whether they contain
     // them.
-    let parent_is_planned = |parent: NodeSlotId| match unit {
-        Some(unit) => !unit.is_old_parent(parent),
-        None => parent != root,
-    };
+    let parent_is_planned =
+        |parent: NodeSlotId| parent != root && unit.is_none_or(|unit| !unit.reused_wrappers.contains(&parent));
     for subtree_root in rows_derived_on_commit {
         let mut slot = subtree_root;
         loop {
@@ -286,8 +282,12 @@ pub(super) fn commit_plan(
 /// What committing rows one by one collects for after the rows are committed.
 #[derive(Default)]
 struct RowsCommittedOneByOne {
+    /// The anonymous block style derived from each parent style record in this plan.
+    /// The rows that took the styles keep them pinned until after the walk.
+    wrapper_styles: HashMap<u64, u64>,
     /// The elements a top layer member's backdrop, which goes before it, cleared the pseudo-element boxes of.
     elements_cleared_by_their_backdrop: Vec<StyleNodeID>,
+    new_children_of_root: u32,
     rows_derived_on_commit: Vec<NodeSlotId>,
     absolutely_positioned_rows: Vec<NodeSlotId>,
 }
@@ -322,7 +322,8 @@ fn commit_row_one_by_one(
             let kind = host.data(slot).kind.get();
             if row.facts & box_fact::STAMPED_BY_BUILDER != 0 {
                 let taken = host.arena_mut().allocate_preallocated_row(slot);
-                let stamped = host.create_element_box(element, kind, record);
+                let stamped =
+                    host.create_element_box(element, kind, record, row.facts & box_fact::RENDERED_LEGEND != 0);
                 assert_eq!(stamped, slot, "the builder stamps the row the plan made");
                 host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
                 if row.facts & box_fact::OWNS_CONTENT_REPLACEMENT_IMAGE != 0 {
@@ -448,6 +449,9 @@ fn commit_row_one_by_one(
                 .into_slot();
             assert_eq!(wrapper, slot, "the builder stamps the row the plan made");
             host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
+            if row.facts & box_fact::RENDERED_LEGEND != 0 {
+                host.mark_rendered_legend(slot);
+            }
             // NB: The wrapper took over the table's outer properties, which the table's box no longer has.
             let host_calls = host.host_calls();
             host.arena_mut()
@@ -476,14 +480,20 @@ fn commit_row_one_by_one(
         OneByOneRowSource::AnonymousWrapper { style_parent } => {
             let kind = host.data(slot).kind.get();
             let taken = host.arena_mut().allocate_preallocated_row(slot);
-            let wrapper = host
-                .create_anonymous_box(
-                    style_parent,
+            let parent = host.arena().node_style_record(style_parent);
+            let derived = if let Some(&record) = one_by_one.wrapper_styles.get(&parent) {
+                host.arena_mut()
+                    .with_style_engine(|engine| DerivedStyleRecord::pin(engine, record))
+            } else {
+                let derived = host.arena_mut().derive_anonymous_style_record(
+                    parent,
                     AnonymousStyleKind::Wrapper,
                     AnonymousStyleOverrides::default(),
-                    kind,
-                )
-                .into_slot();
+                );
+                one_by_one.wrapper_styles.insert(parent, derived.record);
+                derived
+            };
+            let wrapper = host.create_anonymous_box_with_style(derived, kind).into_slot();
             assert_eq!(wrapper, slot, "the builder stamps the row the plan made");
             host.arena_mut().give_back_planned_row(slot, taken, !derived_on_commit);
         }
@@ -509,10 +519,18 @@ fn commit_row_one_by_one(
         }
         return;
     }
-    let parent_is_planned = match unit {
-        Some(unit) => !unit.is_old_parent(parent_slot),
-        None => parent_slot != root,
-    };
+    let parent_is_planned = parent_slot != root && unit.is_none_or(|unit| !unit.reused_wrappers.contains(&parent_slot));
+    if !parent_is_planned {
+        // The first child makes the root's and its ancestors' committed geometry stale.
+        // No layout pass runs or changes that ancestry during commit. Account for the
+        // rest of these structural changes in a single walk after committing the rows.
+        if parent_slot == root {
+            one_by_one.new_children_of_root += 1;
+        }
+        if parent_slot != root || one_by_one.new_children_of_root == 1 {
+            host.arena_mut().note_children_attached_to_built_parent(parent_slot, 1);
+        }
+    }
     if host.arena_mut().note_planned_child_attached_with_derived_facts(
         parent_slot,
         slot,

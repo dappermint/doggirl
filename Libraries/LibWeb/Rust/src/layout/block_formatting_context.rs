@@ -50,7 +50,7 @@ struct BlockLevelBoxOutcome {
     cells: used_values::RootInputCells,
     collapses_through: bool,
     is_invisible_for_line_clamp: bool,
-    can_break_inside: bool,
+    has_unbreakable_lines: bool,
     broken_inside: Option<BrokenInside>,
     /// The baselines the box gives its containing block, relative to the containing block's content box.
     baselines_in_containing_block: DerivedBaselines,
@@ -263,7 +263,7 @@ struct UnplacedBlockLevelBox {
 /// The floats and margins of a block formatting context before finding where lines break changes them.
 pub(crate) struct StateBeforeFindingLineBreaks {
     float_count: usize,
-    bands: SmallVec<[FloatBand; 4]>,
+    bands: FloatBands,
     lowest_left_margin_edge: Option<CssPixels>,
     lowest_right_margin_edge: Option<CssPixels>,
     margin_state: BlockMarginState,
@@ -458,11 +458,6 @@ impl FragmentationState {
             last_child_allowing_break_before: None,
         }
     }
-}
-
-struct FloatAvoidanceProbe {
-    opportunity: Option<CssPixels>,
-    content_inline_size: Option<CssPixels>,
 }
 
 /// The sides whose floats the `clear` of a box names, or on which a scan of boxes found floats.
@@ -1198,6 +1193,10 @@ fn lay_out_in_flow_child_ahead(pass: LayoutPass<'_>, job: InFlowChildJob) -> Opt
                 None,
             );
             let flow = BlockFormattingContext::new(&run, root_cells, None, None);
+            // An in-flow job can lose all its work, e.g. if the box turns out to have zero
+            // height. Starting more such jobs inside it and again when retrying it in order
+            // can double the work at each level of nesting.
+            flow.can_start_in_flow_jobs.set(false);
             flow.block_offset_of_current_block_container
                 .set(Some(CssPixels::default()));
             let containing_block_position_in_root = FfiCssPixelPoint {
@@ -1368,6 +1367,8 @@ pub(crate) struct FloatBand {
     pub(crate) right_intrusion: Option<CssPixels>,
 }
 
+type FloatBands = SmallVec<[FloatBand; 4]>;
+
 impl FloatBand {
     /// The first band of a flow, which starts above every position in the flow and which no float touches until one is
     /// placed at its start.
@@ -1376,6 +1377,26 @@ impl FloatBand {
             block_start: CssPixels::from_raw(i32::MIN),
             ..Self::default()
         }
+    }
+
+    /// The first band covers even the smallest offset. Each boundary after that at or
+    /// before `block_offset` advances the index of the band containing it by one.
+    fn index_at(bands: &[Self], block_offset: CssPixels) -> usize {
+        bands[1..].partition_point(|band| band.block_start <= block_offset)
+    }
+
+    /// Return the index of the band starting at `block_start`, splitting its band if needed.
+    fn ensure_boundary(bands: &mut FloatBands, block_start: CssPixels) -> usize {
+        let index = Self::index_at(bands, block_start);
+        if bands[index].block_start == block_start {
+            return index;
+        }
+        let band = Self {
+            block_start,
+            ..bands[index]
+        };
+        bands.insert(index + 1, band);
+        index + 1
     }
 }
 
@@ -1429,6 +1450,7 @@ impl LaidOutOutsideMarker {
 
 // https://www.w3.org/TR/css-display/#block-formatting-context
 pub(crate) struct BlockFormattingContext<'pass> {
+    pub(super) fieldset_subgrid_parent: Option<&'pass grid_formatting_context::SubgridParent<'pass>>,
     run: FormattingContextRun<'pass>,
     /// The cells of the run's root, in the frame its contents are laid out in. The root does not change while its
     /// contents are laid out.
@@ -1443,6 +1465,8 @@ pub(crate) struct BlockFormattingContext<'pass> {
     parent_last_placed_in: Cell<Option<(Node, bool)>>,
     /// The margin states of the block containers whose contents this flow is laying out, the innermost last.
     margin_states: RefCell<Vec<BlockMarginState>>,
+    /// The adjustment for the last box we measured, until any margin state changes.
+    last_margin_adjustment: Cell<Option<(Node, CssPixels)>>,
     /// The outside markers of the list items whose first line box is yet to be laid out.
     outside_marker_line: Cell<Option<OutsideMarkerLine>>,
     /// The block size of the line box that the outside marker of the root creates, where its contents hold no line
@@ -1450,7 +1474,7 @@ pub(crate) struct BlockFormattingContext<'pass> {
     outside_marker_line_box_block_size_of_root: Cell<Option<CssPixels>>,
     floats: RefCell<Vec<FloatingBox>>,
     deferred_float_sides: Cell<u8>,
-    bands: RefCell<SmallVec<[FloatBand; 4]>>,
+    bands: RefCell<FloatBands>,
     lowest_left_margin_edge: Cell<Option<CssPixels>>,
     lowest_right_margin_edge: Cell<Option<CssPixels>>,
     lowest_floating_descendant_bottom_margin_edge: Cell<Option<CssPixels>>,
@@ -1458,6 +1482,8 @@ pub(crate) struct BlockFormattingContext<'pass> {
     /// again with it: the floats beside the box are those beside all of it.
     laid_out_block_size_of_box_avoiding_floats: Cell<Option<(Node, CssPixels)>>,
     float_reads: Cell<FloatReads>,
+    /// Whether this walk can still lay out children of this flow ahead of their placement.
+    can_start_in_flow_jobs: Cell<bool>,
     /// The in-flow children laid out ahead of the walks over them that are in progress, by slot.
     in_flow_children_laid_out_ahead: RefCell<HashMap<u32, InFlowChildLaidOutAhead>>,
     /// Whether the flow takes back the placement of each clean child it places from its kept layout, lays the child out
@@ -1646,6 +1672,28 @@ impl<'pass> formatting_context::FormattingContextAlgorithm<'pass> for BlockForma
     }
 }
 
+pub(super) fn measure_fieldset_block_start_border(
+    pass: LayoutPass<'_>,
+    shape: formatting_context::ChildRunShape,
+    legend: Node,
+) -> CssPixels {
+    RunState::with_root(pass, shape.node, shape.root_containing_block, None, |state, pass| {
+        let run = FormattingContextRun::new(
+            state,
+            shape.node,
+            pass,
+            formatting_context::RunMode::Measure,
+            false,
+            None,
+        );
+        let flow = BlockFormattingContext::new(&run, shape.key.root_cells, None, None);
+        let fieldset = flow.root_block_container();
+        let available_space = shape.key.input.available_space;
+        let child_input = flow.child_layout_input(fieldset, shape.key.input, available_space);
+        flow.layout_fieldset_legend(fieldset, legend, child_input).1
+    })
+}
+
 impl<'pass> BlockFormattingContext<'pass> {
     pub(crate) fn new(
         run: &FormattingContextRun<'pass>,
@@ -1661,12 +1709,14 @@ impl<'pass> BlockFormattingContext<'pass> {
         let clamped_content_is_scrollable_overflow =
             is_line_clamp_container && computed_continue == continue_value::_WEBKIT_LEGACY;
         Self {
+            fieldset_subgrid_parent: None,
             run: run.clone(),
             root_cells,
             previous_line_data: previous_line_data
                 .filter(|_| !aligns_content_in_block_axis(&NodeFacts::new(&run.pass, run.box_))),
             block_offset_of_current_block_container: Cell::new(None),
             children_stamp: Cell::new(None),
+            last_margin_adjustment: Cell::new(None),
             margin_states: RefCell::new(vec![BlockMarginState::of_flow_root(run.box_).ignoring_quirky_margins(
                 NodeFacts::new(&run.pass, run.box_).ignores_quirky_margins_at_its_edges(),
             )]),
@@ -1681,6 +1731,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             lowest_floating_descendant_bottom_margin_edge: Cell::new(None),
             laid_out_block_size_of_box_avoiding_floats: Cell::new(None),
             float_reads: Cell::new(FloatReads::default()),
+            can_start_in_flow_jobs: Cell::new(true),
             in_flow_children_laid_out_ahead: RefCell::new(HashMap::default()),
             verifies_reused_layouts: cfg!(debug_assertions) || run.pass.arena().verifies_reused_layouts(),
             clean_children_to_check: RefCell::new(Vec::new()),
@@ -1839,8 +1890,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         })
     }
 
+    fn margin_states_mut(&self) -> std::cell::RefMut<'_, Vec<BlockMarginState>> {
+        self.last_margin_adjustment.set(None);
+        self.margin_states.borrow_mut()
+    }
+
     fn margin_state_mut(&self) -> std::cell::RefMut<'_, BlockMarginState> {
-        std::cell::RefMut::map(self.margin_states.borrow_mut(), |states| {
+        std::cell::RefMut::map(self.margin_states_mut(), |states| {
             states
                 .last_mut()
                 .expect("the flow of the run's root has a margin state")
@@ -1848,12 +1904,12 @@ impl<'pass> BlockFormattingContext<'pass> {
     }
 
     fn enter_margin_state_of_contents(&self, contents: BlockMarginState) {
-        self.margin_states.borrow_mut().push(contents);
+        self.margin_states_mut().push(contents);
     }
 
     /// Leaves the margin state of the contents of `block_container`, and returns what they left in it.
     fn leave_margin_state_of_contents(&self, block_container: Node) -> BlockMarginState {
-        let mut states = self.margin_states.borrow_mut();
+        let mut states = self.margin_states_mut();
         assert!(states.len() > 1, "the flow of the run's root keeps its margin state");
         let contents = states.pop().expect("a block container's contents have a margin state");
         debug_assert!(contents.block_container == block_container);
@@ -1958,7 +2014,7 @@ impl<'pass> BlockFormattingContext<'pass> {
     /// Takes out the top margin group of the innermost margin state, whose margins collapse into the block-start margin
     /// of its block container, and returns it with that margin, collapsed with the margins before the container.
     fn resolve_own_top_margin_group(&self) -> (TopMarginGroup, CssPixels) {
-        let mut states = self.margin_states.borrow_mut();
+        let mut states = self.margin_states_mut();
         let [.., enclosing, contents] = states.as_mut_slice() else {
             panic!("a block container's contents have a margin state of their own");
         };
@@ -2255,8 +2311,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         containing_block_inline_size
     }
 
-    fn box_should_avoid_floats_because_it_establishes_fc(&self, node: Node) -> bool {
-        box_avoids_floats_because_it_establishes_formatting_context(&self.run.pass, node)
+    fn box_should_avoid_floats_because_it_establishes_fc(&self, child: ChildSizedHere<'_>) -> bool {
+        // Replaced boxes and boxes establishing a formatting context both have a run
+        // of their own. A child laid out in this flow can overlap floats.
+        if child.cells_laid_out_here().is_some() {
+            return false;
+        }
+        box_avoids_floats_because_it_establishes_formatting_context(&self.run.pass, child.node)
     }
 
     /// The definite inline space left for this box after the float bands that intrude at its position are subtracted,
@@ -2273,7 +2334,7 @@ impl<'pass> BlockFormattingContext<'pass> {
     ) -> Option<CssPixels> {
         let node = sized_child.node;
         if !matches!(available_space.inline_size, AvailableSize::Definite(_))
-            || !self.box_should_avoid_floats_because_it_establishes_fc(node)
+            || !self.box_should_avoid_floats_because_it_establishes_fc(sized_child)
         {
             return None;
         }
@@ -2468,7 +2529,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         if depends_on_percentage_block_size || self.own_style_takes_in_block_size_of_containing_block(node) {
             held = held.with(SizeHeld::TAKES_IN_BLOCK_SIZE_OF_CONTAINING_BLOCK);
         }
-        let avoids_floats = self.box_should_avoid_floats_because_it_establishes_fc(node);
+        let avoids_floats = self.box_should_avoid_floats_because_it_establishes_fc(sized_child);
         if avoids_floats {
             held = held.with(SizeHeld::SEALED);
         }
@@ -3073,21 +3134,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         automatic_block_size.get()
     }
 
-    fn band_index_at(&self, block_offset: CssPixels) -> usize {
-        let bands = self.bands.borrow();
-        assert!(!bands.is_empty());
-        let mut index = 0;
-        for (candidate, band) in bands.iter().enumerate().skip(1) {
-            if band.block_start > block_offset {
-                break;
-            }
-            index = candidate;
-        }
-        index
-    }
-
     fn band_at(&self, block_offset: CssPixels) -> FloatBand {
-        self.bands.borrow()[self.band_index_at(block_offset)]
+        let bands = self.bands.borrow();
+        bands[FloatBand::index_at(&bands, block_offset)]
     }
 
     fn note_float_read_from(&self, block_position_in_root: CssPixels) {
@@ -3110,10 +3159,9 @@ impl<'pass> BlockFormattingContext<'pass> {
 
     pub(crate) fn next_float_band_block_start_after(&self, block_offset_in_root: CssPixels) -> Option<CssPixels> {
         self.note_float_read_from(block_offset_in_root);
-        self.bands
-            .borrow()
-            .iter()
-            .find(|band| band.block_start > block_offset_in_root)
+        let bands = self.bands.borrow();
+        bands
+            .get(FloatBand::index_at(&bands, block_offset_in_root) + 1)
             .map(|band| band.block_start)
     }
 
@@ -3141,16 +3189,13 @@ impl<'pass> BlockFormattingContext<'pass> {
     fn merged_band(&self, block_start_in_root: CssPixels, block_end_in_root: CssPixels) -> FloatBand {
         self.note_float_read_from(block_start_in_root);
         let bands = self.bands.borrow();
-        assert!(!bands.is_empty());
-        let first_index = self.band_index_at(block_start_in_root);
+        let first = FloatBand::index_at(&bands, block_start_in_root);
+        let mut merged = bands[first];
         if block_end_in_root <= block_start_in_root {
-            return bands[first_index];
+            return merged;
         }
-        let mut merged = FloatBand {
-            block_start: block_start_in_root,
-            ..FloatBand::default()
-        };
-        for band in bands.iter().skip(first_index) {
+        merged.block_start = block_start_in_root;
+        for band in &bands[first + 1..] {
             if band.block_start >= block_end_in_root {
                 break;
             }
@@ -3230,25 +3275,6 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
     }
 
-    fn ensure_band_boundary(&self, block_start: CssPixels) {
-        let mut bands = self.bands.borrow_mut();
-        assert!(!bands.is_empty());
-        for index in 0..bands.len() {
-            if bands[index].block_start == block_start {
-                return;
-            }
-            if bands[index].block_start > block_start {
-                let mut band = bands[index - 1];
-                band.block_start = block_start;
-                bands.insert(index, band);
-                return;
-            }
-        }
-        let mut band = *bands.last().unwrap();
-        band.block_start = block_start;
-        bands.push(band);
-    }
-
     fn add_float_to_bands(&self, floating_box: FloatingBox) {
         let pending_adjustment =
             self.block_offset_adjustment_from_pending_ancestor_block_start_margins(floating_box.box_);
@@ -3272,16 +3298,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         if margin_box_rect.width <= CssPixels::default() {
             return;
         }
-        self.ensure_band_boundary(block_start);
-        self.ensure_band_boundary(block_end);
+        let mut bands = self.bands.borrow_mut();
+        let start = FloatBand::ensure_boundary(&mut bands, block_start);
+        let end = FloatBand::ensure_boundary(&mut bands, block_end);
         let intrusion = floating_box.inline_intrusion_into_root(self.root_cells.content_inline_size);
-        for band in self.bands.borrow_mut().iter_mut() {
-            if band.block_start < block_start {
-                continue;
-            }
-            if band.block_start >= block_end {
-                break;
-            }
+        for band in &mut bands[start..end] {
             if floating_box.side == FloatSide::Left {
                 band.left_intrusion = band.left_intrusion.max(Some(intrusion));
             } else {
@@ -3545,23 +3566,25 @@ impl<'pass> BlockFormattingContext<'pass> {
             true,
         );
         let content_sizes_asked_for_before = self.run.state.content_sizes_asked_for();
-        let mut probe = FloatAvoidanceProbe {
-            opportunity,
-            content_inline_size: self.resolve_root_inline_metrics_and_content_size(
-                sized_child,
-                available_space,
-                input.containing_block_constraints,
-                opportunity,
-            ),
-        };
-        let content_block_offset = self.avoid_float_intrusions(
+        let mut content_inline_size = self.resolve_root_inline_metrics_and_content_size(
             sized_child,
             available_space,
             input.containing_block_constraints,
-            content_block_offset,
-            containing_block_rect_in_root_now,
-            &mut probe,
+            opportunity,
         );
+        // Only a box with a definite opportunity tries to find a better one below the floats.
+        let content_block_offset = if opportunity.is_some() {
+            self.avoid_float_intrusions(
+                sized_child,
+                available_space,
+                input.containing_block_constraints,
+                content_block_offset,
+                containing_block_rect_in_root_now,
+                &mut content_inline_size,
+            )
+        } else {
+            content_block_offset
+        };
         let facts = self.facts(node);
         let mut forced_by_table_wrapper = false;
         if let Some(forced) = input.sizing.forced_table_box_border_box_inline_size.get()
@@ -3572,11 +3595,11 @@ impl<'pass> BlockFormattingContext<'pass> {
             //     that size (see TableFormattingContext::used_table_inline_size).
             let metrics = self.metrics_of(sized_child);
             let offsets = metrics.border_box_left(false) + metrics.border_box_right(false);
-            probe.content_inline_size = Some((forced - offsets).max(CssPixels::default()));
+            content_inline_size = Some((forced - offsets).max(CssPixels::default()));
             forced_by_table_wrapper = true;
         }
-        if let Some(content_inline_size) = probe.content_inline_size {
-            let avoids_floats = opportunity.is_some() || probe.opportunity.is_some();
+        if let Some(content_inline_size) = content_inline_size {
+            let avoids_floats = opportunity.is_some();
             let follows_layout_input = !forced_by_table_wrapper
                 && self.inline_size_follows_layout_input(
                     sized_child,
@@ -3608,9 +3631,8 @@ impl<'pass> BlockFormattingContext<'pass> {
                 "a block-level table wrapper arrives at its run with the inline size its parent resolved for it"
             );
         }
-        let content_inline_size = probe
-            .content_inline_size
-            .unwrap_or_else(|| self.metrics_of(sized_child).content_inline_size());
+        let content_inline_size =
+            content_inline_size.unwrap_or_else(|| self.metrics_of(sized_child).content_inline_size());
         let content_inline_offset = self.compute_normal_flow_inline_offset(
             sized_child,
             available_space,
@@ -3631,14 +3653,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         constraints: ContainingBlockConstraints,
         mut content_block_offset: CssPixels,
         containing_block_rect_in_root: CssPixelRect,
-        probe: &mut FloatAvoidanceProbe,
+        content_inline_size: &mut Option<CssPixels>,
     ) -> CssPixels {
         let node = sized_child.node;
-        if !matches!(available_space.inline_size, AvailableSize::Definite(_))
-            || !self.box_should_avoid_floats_because_it_establishes_fc(node)
-        {
-            return content_block_offset;
-        }
         let alignment = self.prefixed_block_alignment(node);
         // https://drafts.csswg.org/css2/#floats
         // If necessary, implementations should clear the said element by placing it below any preceding floats, but may
@@ -3647,9 +3664,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             let metrics = self.metrics_of(sized_child);
             let (border_box_block_size, block_size_is_unresolved) =
                 self.block_extent_of_box_avoiding_floats(sized_child);
-            let candidate_border_box_inline_size = probe
-                .content_inline_size
-                .unwrap_or_else(|| metrics.content_inline_size())
+            let candidate_border_box_inline_size = content_inline_size.unwrap_or_else(|| metrics.content_inline_size())
                 + metrics.border_box_left(false)
                 + metrics.border_box_right(false);
             let border_box_block_offset_in_root =
@@ -3706,19 +3721,29 @@ impl<'pass> BlockFormattingContext<'pass> {
             };
             // Deliberately re-run inline sizing after every band descent,
             // without committing: only the winning candidate is committed.
-            probe.opportunity = self.float_reduced_inline_opportunity(sized_child, available_space, position, true);
-            probe.content_inline_size = self.resolve_root_inline_metrics_and_content_size(
+            let opportunity = self.float_reduced_inline_opportunity(sized_child, available_space, position, true);
+            *content_inline_size = self.resolve_root_inline_metrics_and_content_size(
                 sized_child,
                 available_space,
                 constraints,
-                probe.opportunity,
+                opportunity,
             );
         }
         content_block_offset
     }
 
     pub(crate) fn block_offset_adjustment_from_pending_ancestor_block_start_margins(&self, node: Node) -> CssPixels {
-        self.block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(node, None)
+        // A line asks about floats several times at the same position in the flow.
+        // Its block container keeps the same adjustment even across lines until a margin changes.
+        if let Some((previous, adjustment)) = self.last_margin_adjustment.get()
+            && previous == node
+        {
+            return adjustment;
+        }
+        let adjustment = self
+            .block_offset_adjustment_from_pending_ancestor_block_start_margins_where_innermost_group_holds(node, None);
+        self.last_margin_adjustment.set(Some((node, adjustment)));
+        adjustment
     }
 
     /// As [`Self::block_offset_adjustment_from_pending_ancestor_block_start_margins`], with
@@ -4362,7 +4387,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let metrics = self.metrics_of(sized_child);
         let alignment = self.prefixed_block_alignment(node);
         let available_inline_size = available_space.inline_size.to_px_or_zero();
-        let space = if self.box_should_avoid_floats_because_it_establishes_fc(node) {
+        let space = if self.box_should_avoid_floats_because_it_establishes_fc(sized_child) {
             let uses_whole_line = alignment.is_some()
                 || self.box_avoiding_floats_is_placed_from_right(node)
                 || matches!(
@@ -4630,6 +4655,24 @@ impl<'pass> BlockFormattingContext<'pass> {
             + marker_metrics.border_box_bottom(marker_metrics.uses_collapsing_borders_model())
     }
 
+    pub(super) fn subgrid_parent_for_fieldset_content(
+        &self,
+        child: Node,
+    ) -> Option<grid_formatting_context::SubgridParent<'pass>> {
+        let parent = self.fieldset_subgrid_parent?;
+        if self.facts(self.run.box_).fieldset_content_wrapper() != Some(child) {
+            return None;
+        }
+        let cells = &self.root_cells;
+        let edges = geometry::Sides {
+            top: cells.margin_box_top(false) + self.block_offset_of_current_block_container.get().unwrap_or_default(),
+            right: cells.margin_right + cells.border_box_right(false),
+            bottom: cells.margin_box_bottom(false),
+            left: cells.margin_left + cells.border_box_left(false),
+        };
+        Some(parent.for_fieldset_content(self.run.pass.frame, edges))
+    }
+
     /// Lays out the contents of `node`, a child with a formatting context of its own, and returns its layout.
     fn layout_inside(
         &self,
@@ -4793,7 +4836,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             cells,
             collapses_through: laid_out.collapses_through,
             is_invisible_for_line_clamp: laid_out.fragment_facts.show.is_invisible_for_line_clamp,
-            can_break_inside: self.box_can_break_inside(node, laid_out.has_unbreakable_lines),
+            has_unbreakable_lines: laid_out.has_unbreakable_lines,
             broken_inside: laid_out.broken_inside,
             baselines_in_containing_block,
             margin_box_block_end: laid_out.margin_box_block_end,
@@ -4827,21 +4870,13 @@ impl<'pass> BlockFormattingContext<'pass> {
         let containing_line_box_fragment = interrupted_inline_content.and_then(|interrupted| interrupted.line);
 
         if facts.is_absolutely_positioned() {
+            // Only a run that builds fragments needs to register the static position.
+            self.run.fragments?;
+            debug_assert!(!facts.is_leading_static_position_marker());
             // The static position sits where the next in-flow box would be placed, so the
             // collapsed margin pending from preceding siblings applies to it as well.
-            let pending_margin = self.margin_state().pending_margin_for_next_box();
-            // NB: An originally-inline absolutely positioned box never reaches this path; the tree
-            //     builder keeps out-of-flow boxes in inline context, where static position markers
-            //     pin them at their exact flow position.
-            self.register_contained_abspos_child(
-                node,
-                pending_margin
-                    + self
-                        .block_offset_of_current_block_container
-                        .get()
-                        .expect("a block container flow cursor is active"),
-                block_container,
-            );
+            let block_offset = self.flow_position() + self.margin_state().pending_margin_for_next_box();
+            self.register_contained_abspos_child(node, block_offset, block_container);
             return None;
         }
 
@@ -4865,7 +4900,9 @@ impl<'pass> BlockFormattingContext<'pass> {
             node,
             input.containing_block_constraints,
         ));
-        let sized_child = if formatting_context::formatting_context_type_created_by_box(facts).is_some() {
+        let has_independent_formatting_context =
+            formatting_context::formatting_context_type_created_by_box(facts).is_some();
+        let sized_child = if has_independent_formatting_context {
             ChildSizedHere::ahead_of_its_run(node, &cells_of_child)
         } else {
             ChildSizedHere::laid_out_in(node, &cells_of_child)
@@ -5020,7 +5057,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let block_size_is_definite_from_aspect_ratio =
             self.resolve_block_size_known_ahead_of_contents(sized_child, &input);
 
-        if formatting_context::formatting_context_type_created_by_box(facts).is_none() && !facts.is_block_container() {
+        if !has_independent_formatting_context && !facts.is_block_container() {
             // Keep the C++ behavior: diagnose and skip this unsupported box after its
             // vertical metrics have been resolved.
             ak::warnln!("FIXME: Block-level box is not BlockContainer but does not create formatting context");
@@ -5100,7 +5137,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let avoids_floats = flow_places_box
             && self.has_floating_boxes()
             && matches!(available_space.inline_size, AvailableSize::Definite(_))
-            && self.box_should_avoid_floats_because_it_establishes_fc(node);
+            && self.box_should_avoid_floats_because_it_establishes_fc(sized_child);
         let laid_out = loop {
             let inside_layout_input = LayoutInput {
                 available_space,
@@ -5222,8 +5259,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let available_space = input.available_space;
         let facts = self.facts(node);
         let style = self.style(node);
-        let independent_type = formatting_context::formatting_context_type_created_by_box(facts);
-        let has_independent_formatting_context = independent_type.is_some();
+        // We set aside cells ahead of a child's run exactly when it has a formatting
+        // context of its own. A child laid out ahead of the walk is always in this flow.
+        let has_independent_formatting_context = sized_child.cells_laid_out_here().is_none();
         let block_offset = self
             .block_offset_of_current_block_container
             .get()
@@ -5299,7 +5337,19 @@ impl<'pass> BlockFormattingContext<'pass> {
         // inline size being definite (aspect-ratio transfer), which an
         // independent run only commits in its prelude — so independent
         // children resolve these pre-body block sizes there instead.
-        if !has_independent_formatting_context {
+        // OPTIMIZATION: With initial block sizes on a normal box the contents alone decide
+        // its block size. There is nothing to resolve up front or transfer from the inline axis.
+        let sizes_to_contents = !has_independent_formatting_context
+            && sizing_context::is_plain_auto(style.height())
+            && sizing_context::is_plain_auto(style.min_height())
+            && style.max_height().is_none()
+            && !facts.document_in_quirks_mode()
+            && !facts.has_auto_content_box_size()
+            && !facts.has_preferred_aspect_ratio()
+            && facts.default_preferred_width().is_none()
+            && !style.display().is_table_inside()
+            && !style.display().is_flex_inside();
+        if !has_independent_formatting_context && !sizes_to_contents {
             self.resolve_block_size_before_contents(
                 sized_child,
                 available_space_for_block_size_resolution,
@@ -5511,7 +5561,26 @@ impl<'pass> BlockFormattingContext<'pass> {
 
         // An independent run resolved its automatic block size in its own epilogue; same-flow children still resolve
         // here.
-        if !has_independent_formatting_context {
+        if sizes_to_contents {
+            let size = self.compute_automatic_block_size_for_block_level_element(
+                sized_child,
+                self.metrics_of(sized_child)
+                    .available_inner_space_or_constraints_from(available_space_for_block_size_resolution),
+                input.containing_block_constraints,
+                None,
+                summary_of_children_laid_out_in_this_flow.as_ref(),
+            );
+            let resolved = sizing_context::ResolvedBlockSize {
+                content_block_size: size,
+                makes_block_size_definite: false,
+                follows_layout_input: false,
+            };
+            self.update_cells_of(sized_child, |cells| resolved.apply_to_cells(cells));
+            // The setter can still clamp a saturated size even without CSS min/max constraints.
+            if self.metrics_of(sized_child).content_block_size != size {
+                self.margin_state_mut().box_last_in_flow_child_margin_bottom_collapsed = false;
+            }
+        } else if !has_independent_formatting_context {
             self.resolve_block_size_after_contents(
                 sized_child,
                 available_space_for_block_size_resolution,
@@ -5715,8 +5784,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             margins_after_clearance,
         } = unplaced;
         let node = sized_child.node;
-        let has_independent_formatting_context =
-            formatting_context::formatting_context_type_created_by_box(self.facts(node)).is_some();
+        let has_independent_formatting_context = laid_out_box_handed_back_by_its_run.is_some();
         let margins_collapse_through_without_clearance = !has_independent_formatting_context
             && self.margins_collapse_through(sized_child, false, summary_of_children_laid_out_in_this_flow.as_ref());
         // NB: Clearance separates the margins of a box, whatever its contents left of theirs.
@@ -7009,7 +7077,7 @@ impl<'pass> BlockFormattingContext<'pass> {
             self.resolve_block_size_known_ahead_of_contents(sized_child, child_input);
             let available_space = child_input.available_space;
             let opportunity_beside_no_floats = (matches!(available_space.inline_size, AvailableSize::Definite(_))
-                && self.box_should_avoid_floats_because_it_establishes_fc(child))
+                && self.box_should_avoid_floats_because_it_establishes_fc(sized_child))
             .then(|| available_space.inline_size.to_px_or_zero());
             self.resolve_inline_size_of_in_flow_box(
                 sized_child,
@@ -7074,6 +7142,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let child_input = &adjusted_input;
         let pass = &self.run.pass;
         if self.keeps_memo_ahead(child) {
+            if !self.can_start_in_flow_jobs.get() {
+                return ChildAheadPlan::NotEligible;
+            }
             // A child laid out ahead of the walk is laid out in a flow of its own, from the block start of the run's
             // root, where it may leave out quirky margins that its place in the walk keeps.
             let Some(key) = self.in_flow_block_key_of(
@@ -7126,7 +7197,11 @@ impl<'pass> BlockFormattingContext<'pass> {
         containing_block_position_in_root: FfiCssPixelPoint,
     ) {
         let pass = self.run.pass;
-        if pass.lays_out_with_position_option() || self.children_stamp_of_walk(block_container.node).is_none() {
+        // Avoid probing clean children and collecting the siblings when we cannot fork them.
+        if !parallel_layout::may_fork_siblings(&pass, first_child)
+            || pass.lays_out_with_position_option()
+            || self.children_stamp_of_walk(block_container.node).is_none()
+        {
             return;
         }
         // NB: Sizing a child ahead reads floats only to be repeated when the child is laid out in this flow.
@@ -7166,18 +7241,24 @@ impl<'pass> BlockFormattingContext<'pass> {
             .siblings_from(first_child, Node::INVALID)
             .filter(|&child| !is_clean(child) || kept_by_kind[usize::from(self.keeps_memo_ahead(child))] != Some(true))
             .collect();
-        let jobs = parallel_layout::fork_candidates(&pass, siblings, |child| child)
+        let jobs: Vec<_> = parallel_layout::fork_candidates(&pass, siblings, |child| child)
             .into_iter()
             .filter_map(|child| {
                 self.job_of_child_ahead(child, block_container, child_input, containing_block_position_in_root)
             })
             .collect();
         self.float_reads.set(float_reads);
+        let has_in_flow_jobs = jobs.iter().any(|job| matches!(job, ChildJobAhead::InFlow(_)));
         let Ok(tasks) =
             parallel_layout::lay_out_in_parallel(&pass, jobs, ChildJobAhead::child, |pass, job| job.lay_out(pass))
         else {
             return;
         };
+        // The walk will retry any child it cannot place. Keep those retries in order too.
+        // Children with independent formatting contexts can still run in parallel.
+        if has_in_flow_jobs {
+            self.can_start_in_flow_jobs.set(false);
+        }
         self.in_flow_children_laid_out_ahead.borrow_mut().extend(
             tasks
                 .into_iter()
@@ -7219,6 +7300,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         let saved = self
             .block_offset_of_current_block_container
             .replace(Some(CssPixels::default()));
+        let could_start_in_flow_jobs = self.can_start_in_flow_jobs.get();
         let saved_children_stamp = self
             .children_stamp
             .replace(self.children_stamp_of(block_container, &child_input));
@@ -7239,7 +7321,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 self.discard_block_start_margin_of_next_child.get(),
             )
         });
-        let first_child = fragmentation_state
+        let mut first_child = fragmentation_state
             .as_ref()
             .and_then(|state| state.resume.as_ref()?.resume_child())
             .unwrap_or_else(|| self.run.pass.first_child(block_container.node));
@@ -7264,6 +7346,22 @@ impl<'pass> BlockFormattingContext<'pass> {
                     deferred_floats.push(child);
                 }
             }
+        }
+        // The tree builder leaves an initial line of static position markers unwrapped.
+        // Let inline layout place them before walking the block children.
+        if run.fragments.is_some()
+            && !first_child.is_invalid()
+            && self.facts(first_child).is_leading_static_position_marker()
+        {
+            first_child = inline_formatting_context::InlineFormattingContext::new_with_rust_parent(
+                run,
+                block_container,
+                child_input.clone(),
+                containing_block_position_in_root,
+                self.run.pass,
+                self,
+            )
+            .place_leading_static_position_markers(first_child);
         }
         for child in self
             .run
@@ -7384,6 +7482,7 @@ impl<'pass> BlockFormattingContext<'pass> {
         }
         self.block_offset_of_current_block_container.set(saved);
         self.children_stamp.set(saved_children_stamp);
+        self.can_start_in_flow_jobs.set(could_start_in_flow_jobs);
         summary.fragmentainer_stop_token = fragmentation_state.and_then(|state| state.container_stop_token);
         summary
     }
@@ -7504,7 +7603,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 + self.block_offset_adjustment_from_pending_ancestor_block_start_margins(block_container)
                 + outcome.content_offset.y
                 + outcome.content_block_size();
-            let is_breakable = outcome.can_break_inside
+            let is_breakable = self.box_can_break_inside(child, outcome.has_unbreakable_lines)
                 && !fragmentation::avoids_column_break_inside(self.style(child).break_inside());
             if !is_breakable {
                 fragmentainer.note_unbreakable_block_size(border_box_block_size);
@@ -7917,22 +8016,28 @@ impl<'pass> BlockFormattingContext<'pass> {
         };
 
         let mut baselines = formatting_context::DerivedBaselines::default();
-        let mut note_baselines =
-            |first: Option<CssPixels>, last: Option<CssPixels>, inline_alignment: Option<CssPixels>| {
-                if let Some(first) = first {
-                    baselines.first = Some(baselines.first.map_or(first, |baseline| baseline.min(first)));
-                }
-                if let Some(last) = last {
-                    baselines.last = Some(baselines.last.map_or(last, |baseline| baseline.max(last)));
-                }
-                if let Some(inline_alignment) = inline_alignment {
-                    baselines.inline_alignment = Some(
-                        baselines
-                            .inline_alignment
-                            .map_or(inline_alignment, |baseline| baseline.max(inline_alignment)),
-                    );
-                }
-            };
+        // NB: The mirror shift of a baseline comes along with it from the column or spanner that gives it.
+        let mut note_baselines = |contributed: formatting_context::DerivedBaselines| {
+            if let Some(first) = contributed.first
+                && baselines.first.is_none_or(|baseline| first < baseline)
+            {
+                baselines.first = Some(first);
+                baselines.first_mirror_shift = contributed.first_mirror_shift;
+            }
+            if let Some(last) = contributed.last
+                && baselines.last.is_none_or(|baseline| last >= baseline)
+            {
+                baselines.last = Some(last);
+                baselines.last_mirror_shift = contributed.last_mirror_shift;
+            }
+            if let Some(inline_alignment) = contributed.inline_alignment {
+                baselines.inline_alignment = Some(
+                    baselines
+                        .inline_alignment
+                        .map_or(inline_alignment, |baseline| baseline.max(inline_alignment)),
+                );
+            }
+        };
         let mut root_line_count = 0;
         let mut root_line_data_of_columns = Vec::new();
         let mut rows = Vec::new();
@@ -8000,12 +8105,11 @@ impl<'pass> BlockFormattingContext<'pass> {
                     root_line_data_of_columns.push((line_data, origin));
                 }
                 note_baselines(
-                    column_baselines.first.map(|baseline| baseline + row_block_offset),
-                    column_baselines.last.map(|baseline| baseline + row_block_offset),
-                    column_baselines
-                        .inline_alignment
-                        .or(column_baselines.last)
-                        .map(|baseline| baseline + row_block_offset),
+                    formatting_context::DerivedBaselines {
+                        inline_alignment: column_baselines.inline_alignment.or(column_baselines.last),
+                        ..column_baselines
+                    }
+                    .moved_down_by(row_block_offset),
                 );
                 let Some(outgoing) = outcome.outgoing else {
                     break;
@@ -8050,11 +8154,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 .map_or_else(DerivedBaselines::default, |outcome| {
                     outcome.baselines_in_containing_block
                 });
-            note_baselines(
-                spanner_baselines.first,
-                spanner_baselines.last,
-                spanner_baselines.inline_alignment,
-            );
+            note_baselines(spanner_baselines);
             if let Some(margin_box_block_end) = spanner_outcome.and_then(|outcome| outcome.margin_box_block_end) {
                 row_block_offset = row_block_offset.max(margin_box_block_end);
             }
@@ -8428,6 +8528,38 @@ impl<'pass> BlockFormattingContext<'pass> {
         summary
     }
 
+    fn layout_fieldset_legend(
+        &self,
+        fieldset: BlockContainer,
+        legend: Node,
+        child_input: LayoutInput,
+    ) -> (BlockLevelBoxOutcome, CssPixels) {
+        let saved = self
+            .block_offset_of_current_block_container
+            .replace(Some(CssPixels::default()));
+        let outcome = self
+            .layout_block_level_box(
+                &self.run,
+                legend,
+                fieldset,
+                child_input,
+                FfiCssPixelPoint::default(),
+                None,
+            )
+            .expect("the rendered legend is laid out in its fieldset");
+        self.block_offset_of_current_block_container.set(saved);
+
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
+        // The space allocated for the element's border on the block-start side is expected to be the element's
+        // 'border-block-start-width' or the rendered legend's margin box size in the fieldset's block-flow direction,
+        // whichever is greater.
+        let effective_border = fieldset
+            .cells
+            .border_top
+            .max(outcome.cells.margin_box_block_size(false));
+        (outcome, effective_border)
+    }
+
     // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
     fn layout_fieldset_with_rendered_legend(
         &self,
@@ -8441,34 +8573,9 @@ impl<'pass> BlockFormattingContext<'pass> {
         let legend = self.facts(fieldset).rendered_legend();
         assert!(!legend.is_invalid());
 
-        // Lay out the legend to determine its dimensions.
-        let mut legend_outcome = {
-            let saved = self
-                .block_offset_of_current_block_container
-                .replace(Some(CssPixels::default()));
-            let legend_outcome = self.layout_block_level_box(
-                run,
-                legend,
-                fieldset_block_container,
-                child_input.clone(),
-                FfiCssPixelPoint::default(),
-                None,
-            );
-            self.block_offset_of_current_block_container.set(saved);
-            legend_outcome
-        };
-
-        // The space allocated for the element's border on the block-start side is expected to be the element's
-        // 'border-block-start-width' or the rendered legend's margin box size in the fieldset's block-flow direction,
-        // whichever is greater.
-        let legend_cells = legend_outcome
-            .as_ref()
-            .expect("the rendered legend is laid out in its fieldset")
-            .cells;
-        let effective_border = fieldset_block_container
-            .cells
-            .border_top
-            .max(legend_cells.margin_box_block_size(false));
+        let (mut legend_outcome, effective_border) =
+            self.layout_fieldset_legend(fieldset_block_container, legend, child_input.clone());
+        let legend_cells = legend_outcome.cells;
         let extra_top = effective_border - fieldset_block_container.cells.border_top;
 
         // Lay out non-legend children below the legend accommodation.
@@ -8483,13 +8590,10 @@ impl<'pass> BlockFormattingContext<'pass> {
             let saved = self.block_offset_of_current_block_container.replace(Some(extra_top));
             for child in self.children(fieldset) {
                 // NB: The legend keeps its place among the root's children, and its offset once it is placed.
-                if child == legend
-                    && fieldset_is_root
-                    && let Some(legend_outcome) = legend_outcome.as_ref()
-                {
+                if child == legend && fieldset_is_root {
                     let mut root_flow_children = self.root_flow_children.borrow_mut();
                     index_of_legend_in_root_flow_children = Some(root_flow_children.len());
-                    root_flow_children.push(RootFlowChild::of(legend, legend_outcome));
+                    root_flow_children.push(RootFlowChild::of(legend, &legend_outcome));
                 }
                 if child != legend {
                     let invisible = self.line_clamp_reached() && !self.facts(child).is_absolutely_positioned();
@@ -8527,8 +8631,8 @@ impl<'pass> BlockFormattingContext<'pass> {
             placed_child: placed_legend,
             fragment_arrival: legend_fragment_arrival,
         }) = legend_outcome
-            .as_mut()
-            .and_then(|outcome| outcome.deferred_legend.take())
+            .deferred_legend
+            .take()
             .map(|deferred_legend| *deferred_legend)
         {
             formatting_context::place_child(
@@ -8542,9 +8646,7 @@ impl<'pass> BlockFormattingContext<'pass> {
                 None,
                 legend_fragment_arrival,
             );
-            if let Some(index) = index_of_legend_in_root_flow_children
-                && let Some(legend_outcome) = legend_outcome.as_ref()
-            {
+            if let Some(index) = index_of_legend_in_root_flow_children {
                 self.root_flow_children.borrow_mut()[index].border_box_block_end = legend_content_block_offset
                     + legend_outcome.content_block_size()
                     + legend_outcome.border_box_bottom();
@@ -8647,11 +8749,20 @@ impl<'pass> BlockFormattingContext<'pass> {
         //     has the baselines of the one empty line that text would make, which the input takes its own from.
         if baselines.first.is_none() && root_facts.produces_line_box_fragment_when_empty() {
             let style = self.style(self.run.box_);
-            let baseline = line_builder::LineBuilder::baseline_for_style(style, style.line_height());
+            let line_height = style.line_height();
+            let baseline = line_builder::LineBuilder::baseline_for_style(style, line_height);
+            // NB: That line is mirrored within itself in vertical-lr, as derive_baselines_from_lines describes.
+            let mirror_shift = if style.writing_mode() == writing_mode::VERTICAL_LR {
+                line_height - baseline - baseline
+            } else {
+                CssPixels::default()
+            };
             baselines = DerivedBaselines {
                 first: Some(baseline),
                 last: Some(baseline),
                 inline_alignment: Some(baseline),
+                first_mirror_shift: mirror_shift,
+                last_mirror_shift: mirror_shift,
             };
         }
         self.record_derived_baselines_of_root_box(baselines);
@@ -9905,4 +10016,38 @@ enum ChildAheadPlan {
     ReusesStoredLayout,
     /// The child is not one that can be laid out ahead.
     NotEligible,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitting_a_float_band_keeps_the_intrusions_on_both_sides_of_the_boundary() {
+        let px = CssPixels::from_raw;
+        let mut bands = smallvec![FloatBand::above_every_float()];
+        let start = FloatBand::ensure_boundary(&mut bands, px(-10));
+        let end = FloatBand::ensure_boundary(&mut bands, px(10));
+        for band in &mut bands[start..end] {
+            band.left_intrusion = Some(px(20));
+        }
+
+        // Split a band and insert boundaries out of order, including ones already present.
+        for boundary in [0, -20, 15, 0, 10, -5, -10, i32::MIN] {
+            let index = FloatBand::ensure_boundary(&mut bands, px(boundary));
+            assert_eq!(bands[index].block_start, px(boundary));
+        }
+        assert_eq!(bands.len(), 7);
+        assert!(bands.windows(2).all(|pair| pair[0].block_start < pair[1].block_start));
+
+        for offset in -21..=21 {
+            let index = FloatBand::index_at(&bands, px(offset));
+            assert!(bands[index].block_start <= px(offset));
+            assert!(bands.get(index + 1).is_none_or(|next| next.block_start > px(offset)));
+            assert_eq!(
+                bands[index].left_intrusion,
+                (-10..10).contains(&offset).then_some(px(20))
+            );
+        }
+    }
 }

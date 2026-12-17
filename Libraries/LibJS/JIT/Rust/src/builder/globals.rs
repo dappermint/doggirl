@@ -171,9 +171,7 @@ impl GraphBuilder<'_, '_> {
             return Ok(false);
         }
         match global {
-            GlobalCacheSnapshot::Binding {
-                index, mutable: true, ..
-            } => {
+            GlobalCacheSnapshot::Binding { index, .. } => {
                 self.graph.non_relinkable_reasons |= crate::code::non_relinkable::GLOBAL_SPECULATION;
                 let environment = globals.declarative_environment;
                 self.embed(environment);
@@ -332,7 +330,7 @@ impl GraphBuilder<'_, '_> {
     }
 
     /// The value of a global variable that keeps it, as a constant.
-    fn global_constant(&mut self, value: GlobalValueSnapshot) -> NodeId {
+    pub(super) fn global_constant(&mut self, value: GlobalValueSnapshot) -> NodeId {
         if let Some(cell) = value.cell {
             self.embed(cell);
         }

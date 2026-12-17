@@ -15,7 +15,8 @@
 #include <LibWebCommon/HTML/SelectTypeAhead.h>
 
 #include <QMenu>
-#include <QPoint>
+#include <QRect>
+#include <QTreeWidget>
 
 namespace Ladybird {
 
@@ -28,20 +29,20 @@ public:
 
     explicit SelectDropdown(QWidget* parent);
 
-    void open(u64 request_id, QPoint const& global_position, int minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> const&);
+    void open(u64 request_id, QRect const& anchor, float item_font_size, Vector<Web::HTML::SelectItem> const&);
     void close_without_reporting();
 
     Function<void(u64 request_id, Optional<u32> const& selected_item_id)> on_closed;
 
 private:
     void keyPressEvent(QKeyEvent*) override;
-    void populate(QPoint const& global_position, int minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> const&);
+    QPoint prepare_menu(QRect const& anchor, float item_font_size, Vector<Web::HTML::SelectItem> const&);
+    void populate(int minimum_width, QSize maximum_size, float item_font_size, Vector<Web::HTML::SelectItem> const&);
     void retire_actions();
 
     struct PendingOpen {
         u64 request_id { 0 };
-        QPoint global_position;
-        int minimum_width { 0 };
+        QRect anchor;
         float item_font_size { 0 };
         Vector<Web::HTML::SelectItem> items;
     };
@@ -53,6 +54,23 @@ private:
     bool m_suppress_close_report { false };
     Optional<u32> m_chosen_item_id;
     QList<QAction*> m_retired_actions;
+};
+
+class DataListPopup final : public QTreeWidget {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit DataListPopup(QWidget* parent);
+    void open(u64 request_id, QRect const& input, Vector<Web::HTML::SelectItem> const&);
+    void dismiss(Optional<u32> choice = {});
+    void close_without_reporting();
+
+    Function<void(u64, Optional<u32> const&)> on_closed;
+
+private:
+    bool eventFilter(QObject*, QEvent*) override;
+
+    Optional<u64> m_request_id;
 };
 
 }

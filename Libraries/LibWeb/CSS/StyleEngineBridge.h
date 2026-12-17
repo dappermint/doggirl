@@ -59,7 +59,6 @@ void style_engine_release_transition_baselines(DocumentHost const*);
 void style_engine_release_starting_style(DocumentHost const*, StyleNodeID node);
 void style_engine_begin_style_record_view_epoch(DocumentHost const*);
 void style_engine_end_style_record_view_epoch(DocumentHost const*);
-void style_engine_set_element_scroll_state(DocumentHost const*, StyleNodeID node, u8 stuck, u8 snapped, u8 scrollable, u8 scrolled);
 void style_engine_set_element_size_container_query_facts(DocumentHost const*, StyleNodeID node, bool is_queried_container, bool depends_on_size_container_query);
 void style_engine_note_size_container_needs_evaluation_after_layout(DocumentHost const*, StyleNodeID node);
 void style_engine_record_size_container_query_dependents(DocumentHost const*, StyleNodeID container);
@@ -176,6 +175,7 @@ public:
     // where the read is C++'s.
     [[nodiscard]] StyleEngineFFI::FfiRecordDemandAnswer answer_record_demand(Layout::BegunRead const& read, StyleNodeID, RecordDemand);
     [[nodiscard]] bool has_starting_style_rules();
+    [[nodiscard]] bool has_size_dependent_starting_style();
     // Whether the environment `identity` names is one the engine resolved.
     [[nodiscard]] bool is_engine_custom_property_environment(Layout::BegunRead const& read, u64 identity) const { return identity && StyleEngineFFI::style_engine_custom_property_environment_is_engine_made(host(), &read, identity); }
 
@@ -248,6 +248,7 @@ public:
     enum StyleReaction : u8 {
         PublishedStyle = 1 << 0,
         RecomputeStyle = 1 << 1,
+        ViewportMoved = 1 << 5,
     };
     // A style reaction of one element, for the engine to settle where it can. It names what moved,
     // not who computes the element's style again.
@@ -361,6 +362,7 @@ private:
     bool m_document_has_function_rules { false };
     Optional<u64> m_starting_style_rules_checked_generation;
     bool m_document_has_starting_style_rules { false };
+    bool m_document_has_size_dependent_starting_style { false };
 
     NonnullRefPtr<Layout::RenderDocument> m_render_document;
     u64 m_published_font_environment_generation { 0 };

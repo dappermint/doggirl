@@ -18,20 +18,21 @@ enum class InputType : uint8_t;
 namespace Web::UIEvents::InputTypes {
 
 // https://w3c.github.io/input-events/#interface-InputEvent-Attributes
-#define ENUMERATE_INPUT_TYPES                     \
-    __ENUMERATE_INPUT_TYPE(deleteByCut)           \
-    __ENUMERATE_INPUT_TYPE(deleteContentBackward) \
-    __ENUMERATE_INPUT_TYPE(deleteWordBackward)    \
-    __ENUMERATE_INPUT_TYPE(deleteWordForward)     \
-    __ENUMERATE_INPUT_TYPE(deleteHardLineForward) \
-    __ENUMERATE_INPUT_TYPE(deleteContentForward)  \
-    __ENUMERATE_INPUT_TYPE(historyRedo)           \
-    __ENUMERATE_INPUT_TYPE(historyUndo)           \
-    __ENUMERATE_INPUT_TYPE(insertCompositionText) \
-    __ENUMERATE_INPUT_TYPE(insertFromPaste)       \
-    __ENUMERATE_INPUT_TYPE(insertLineBreak)       \
-    __ENUMERATE_INPUT_TYPE(insertParagraph)       \
-    __ENUMERATE_INPUT_TYPE(insertReplacementText) \
+#define ENUMERATE_INPUT_TYPES                      \
+    __ENUMERATE_INPUT_TYPE(deleteByCut)            \
+    __ENUMERATE_INPUT_TYPE(deleteContentBackward)  \
+    __ENUMERATE_INPUT_TYPE(deleteWordBackward)     \
+    __ENUMERATE_INPUT_TYPE(deleteWordForward)      \
+    __ENUMERATE_INPUT_TYPE(deleteSoftLineBackward) \
+    __ENUMERATE_INPUT_TYPE(deleteHardLineForward)  \
+    __ENUMERATE_INPUT_TYPE(deleteContentForward)   \
+    __ENUMERATE_INPUT_TYPE(historyRedo)            \
+    __ENUMERATE_INPUT_TYPE(historyUndo)            \
+    __ENUMERATE_INPUT_TYPE(insertCompositionText)  \
+    __ENUMERATE_INPUT_TYPE(insertFromPaste)        \
+    __ENUMERATE_INPUT_TYPE(insertLineBreak)        \
+    __ENUMERATE_INPUT_TYPE(insertParagraph)        \
+    __ENUMERATE_INPUT_TYPE(insertReplacementText)  \
     __ENUMERATE_INPUT_TYPE(insertText)
 
 #define __ENUMERATE_INPUT_TYPE(name) extern WEB_API Utf16FlyString const& name;
@@ -39,6 +40,7 @@ ENUMERATE_INPUT_TYPES
 #undef __ENUMERATE_INPUT_TYPE
 
 // NB: The interned name of an input type that libweb_rust fires an input event of.
-WEB_API Utf16FlyString const& input_type_name(DOM::RustFFI::InputType);
+// NB: The raw word of the name of the input type, which lives as long as the process.
+size_t input_type_name(DOM::RustFFI::InputType);
 
 }

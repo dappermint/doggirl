@@ -13,6 +13,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/String.h>
 #include <AK/Traits.h>
+#include <AK/UnicodeUtils.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/ICU.h>
 
@@ -567,18 +568,28 @@ BidiClass bidirectional_class(u32 code_point)
 size_t find_forced_line_break(Utf16View const& text, bool preserve_line_feeds)
 {
     // https://drafts.csswg.org/css-text-3/#line-break-details
-    for (auto iterator = text.begin(); iterator != text.end(); ++iterator) {
-        auto code_point = *iterator;
-        if (code_point == '\n' && preserve_line_feeds)
-            return text.iterator_offset(iterator);
-        // BK and NL have no printable ASCII members.
-        if (code_point >= 0x20 && code_point < 0x7f)
-            continue;
-        auto line_break = u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_LINE_BREAK);
-        if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
-            return text.iterator_offset(iterator);
-    }
-    return text.length_in_code_units();
+    auto scan = [&](auto units) {
+        for (size_t offset = 0; offset < units.size();) {
+            u32 code_point = units[offset];
+            // BK and NL have no printable ASCII members.
+            if (is_ascii_printable(code_point)) {
+                ++offset;
+                continue;
+            }
+            if (AK::UnicodeUtils::is_utf16_high_surrogate(code_point))
+                code_point = text.code_point_at(offset);
+            if (code_point == '\n' && preserve_line_feeds)
+                return offset;
+            auto line_break = u_getIntPropertyValue(static_cast<UChar32>(code_point), UCHAR_LINE_BREAK);
+            if (line_break == U_LB_MANDATORY_BREAK || line_break == U_LB_NEXT_LINE)
+                return offset;
+            offset += AK::UnicodeUtils::code_unit_length_for_code_point(code_point);
+        }
+        return units.size();
+    };
+    if (text.has_latin1_storage())
+        return scan(text.latin1_span());
+    return scan(text.utf16_span());
 }
 
 LineBreakClass line_break_class(u32 code_point)
@@ -772,6 +783,12 @@ Vector<CodePointRange> expand_range_case_insensitive(u32 from, u32 to)
 
 void for_each_case_folded_code_point(u32 code_point, Function<IterationDecision(u32)> callback)
 {
+    // OPTIMIZATION: Building the closure is slow, and a code point without case mappings is only equivalent to itself.
+    if (!u_hasBinaryProperty(static_cast<UChar32>(code_point), UCHAR_CASE_SENSITIVE)) {
+        callback(code_point);
+        return;
+    }
+
     u32 canonical = canonicalize(code_point, true);
 
     icu::UnicodeSet closure(static_cast<UChar32>(canonical), static_cast<UChar32>(canonical));
@@ -837,35 +854,6 @@ static constexpr Optional<StringView> optional_string_view_from_ffi(unsigned cha
     return {};
 }
 
-static bool has_property(u32 code_point, StringView name, Optional<StringView> value)
-{
-    if (value.has_value()) {
-        if (name.is_one_of("sc"sv, "Script"sv, "scx"sv, "Script_Extensions"sv)) {
-            if (auto script = Unicode::script_from_string(*value); script.has_value()) {
-                if (name.is_one_of("sc"sv, "Script"sv))
-                    return Unicode::code_point_has_script(code_point, *script);
-                return Unicode::code_point_has_script_extension(code_point, *script);
-            }
-        } else if (name.is_one_of("gc"sv, "General_Category"sv)) {
-            if (auto category = Unicode::general_category_from_string(*value); category.has_value())
-                return Unicode::code_point_has_general_category(code_point, *category);
-        }
-
-        return false;
-    }
-
-    if (auto property = Unicode::property_from_string(name); property.has_value())
-        return Unicode::code_point_has_property(code_point, *property);
-
-    if (auto category = Unicode::general_category_from_string(name); category.has_value())
-        return Unicode::code_point_has_general_category(code_point, *category);
-
-    if (auto script = Unicode::script_from_string(name); script.has_value())
-        return Unicode::code_point_has_script(code_point, *script);
-
-    return false;
-}
-
 static bool resolve_property(StringView name, Optional<StringView> value, unsigned char* out_kind, u32* out_id)
 {
     if (value.has_value()) {
@@ -911,10 +899,6 @@ static bool resolve_property(StringView name, Optional<StringView> value, unsign
 
 extern "C" {
 
-bool unicode_property_matches(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-bool unicode_property_matches_case_insensitive(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-bool unicode_property_all_case_equivalents_match(u32, unsigned char const*, size_t, unsigned char const*, size_t);
-
 bool unicode_resolve_property(unsigned char const*, size_t, unsigned char const*, size_t, unsigned char*, u32*);
 bool unicode_resolved_property_matches(u32, unsigned char, u32);
 
@@ -945,57 +929,6 @@ bool unicode_layout_code_point_has_emoji_property(u32);
 u8 unicode_layout_vertical_orientation(u32);
 u8 unicode_layout_cjk_script_class(u32);
 i32 unicode_layout_paired_bracket_key(u32);
-}
-
-extern "C" bool unicode_property_matches(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-
-    return has_property(code_point, name, value);
-}
-
-extern "C" bool unicode_property_matches_case_insensitive(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-    bool found = false;
-
-    Unicode::for_each_case_folded_code_point(code_point, [&](u32 cp) {
-        if (has_property(cp, name, value)) {
-            found = true;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-
-    return found;
-}
-
-extern "C" bool unicode_property_all_case_equivalents_match(
-    u32 code_point,
-    unsigned char const* name_ptr, size_t name_len,
-    unsigned char const* value_ptr, size_t value_len)
-{
-    auto name = string_view_from_ffi(name_ptr, name_len);
-    auto value = optional_string_view_from_ffi(value_ptr, value_len);
-    bool all_match = true;
-
-    Unicode::for_each_case_folded_code_point(code_point, [&](u32 cp) {
-        if (!has_property(cp, name, value)) {
-            all_match = false;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-
-    return all_match;
 }
 
 extern "C" bool unicode_resolve_property(

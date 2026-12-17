@@ -41,12 +41,9 @@ namespace Web::DOM::RustFFI {
 
 struct InputData;
 struct KeyInputState;
-struct TargetRange;
 enum class ClipboardAction : uint8_t;
 enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
-enum class InputEventsTargetEdit : uint8_t;
-enum class InputEventsTargetKind : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
 enum class KeyScroll : uint8_t;
@@ -153,8 +150,6 @@ public:
     // The handling of keys runs in Rust, see Rust/src/html/key_input.rs. These are the callbacks through which it
     // reaches the event handler of a navigable, the events and the input events targets that C++ keeps.
     static void key_input_state(EventHandler*, DOM::RustFFI::KeyInputState*);
-    static bool input_events_target_edit(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetEdit, DOM::RustFFI::InputType, DOM::RustFFI::InputData const*, u32 typed_code_point, DOM::RustFFI::TargetRange*);
-    static void input_events_target_move(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetMovement, bool collapse);
     static DOM::RustFFI::EventResult key_input_step(EventHandler*, DOM::RustFFI::EventHandlerStep, DOM::Node* document, u32 modifiers);
     static bool content_navigable_event_handler(DOM::Node* container, EventHandler** handler);
     static EventHandler* hosted_focused_navigable_event_handler(EventHandler*);
@@ -323,7 +318,7 @@ private:
     Optional<Target> target_for_mouse_position(CSSPixelPoint position, Optional<i64> visual_animation_sample_time_nanoseconds = {});
     void focus_for_press(DOM::Document&, CSSPixelPoint visual_viewport_position);
 
-    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
+    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, DOM::Node& pressed_node, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
     DOM::RustFFI::MouseSelectionOutcome run_mouse_selection_step(DOM::Document&, DOM::RustFFI::MouseSelectionStep, DOM::RustFFI::MouseSelectionInput const&);
     void run_activation_behavior(DOM::Node const&, unsigned button, unsigned modifiers);
 

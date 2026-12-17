@@ -9,9 +9,9 @@ use core::ops::Deref;
 
 use libgc_api::Trace;
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::class::{GcCell, cast_ref, define_cell};
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -43,9 +43,6 @@ static NATIVE_JAVASCRIPT_BACKED_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods 
     call: NativeJavaScriptBackedFunction::call,
     function_environment_needed: |function| {
         as_native_javascript_backed_function(function).function_environment_needed()
-    },
-    function_environment_bindings_count: |function| {
-        as_native_javascript_backed_function(function).function_environment_bindings_count()
     },
     ..NATIVE_FUNCTION_VIRTUAL_METHODS
 };
@@ -202,9 +199,9 @@ impl NativeJavaScriptBackedFunction {
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(shared_data.name());
         if should_dump_bytecode() {
-            rust_executable.dump();
+            rust_executable.dump(Some(&shared_data));
         }
-        shared_data.clear_compile_inputs();
+        shared_data.clear_payload();
         Ok(rust_executable)
     }
 
@@ -231,10 +228,6 @@ impl NativeJavaScriptBackedFunction {
 
     pub fn function_environment_needed(&self) -> bool {
         self.shared_data().function_environment_needed()
-    }
-
-    pub fn function_environment_bindings_count(&self) -> usize {
-        self.shared_data().function_environment_bindings_count()
     }
 
     pub fn is_strict_mode(&self) -> bool {

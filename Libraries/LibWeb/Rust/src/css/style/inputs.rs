@@ -501,22 +501,6 @@ impl RetainedState {
             })
     }
 
-    /// Of the elements whose links were written, those under which the deepest element may have deepened: those that
-    /// arrived, and those standing under another parent than the last transaction committed.
-    pub(super) fn depth_recompute_nodes(&self, nodes: &[StyleNodeID]) -> HashSet<StyleNodeID> {
-        nodes
-            .iter()
-            .copied()
-            .filter(|&node| {
-                self.projection.written_relations(node).is_some_and(|relations| {
-                    self.projection
-                        .committed_relations(node)
-                        .is_none_or(|committed| committed.parent != relations.parent)
-                })
-            })
-            .collect()
-    }
-
     /// The depth of `node` in the tree as its links were written, which walks its ancestors.
     #[must_use]
     pub(super) fn element_depth(&self, node: StyleNodeID) -> u32 {
@@ -752,6 +736,19 @@ impl RetainedState {
         !self.tick_shown.shows_any(node) && self.computed_group_sets.has_no_pseudo_rows(node)
     }
 
+    /// Whether a highlight style is published, including one inherited from an ancestor.
+    /// A clock frame can temporarily show or hide a built-in pseudo-element's record.
+    #[must_use]
+    pub(crate) fn publishes_highlight_style(&self, node: StyleNodeID) -> bool {
+        if !self.tick_shown.shows_any(node) {
+            return self.computed_group_sets.has_highlight_style(node);
+        }
+        pipeline::HIGHLIGHT_KINDS
+            .iter()
+            .any(|&kind| self.published_pseudo_record(node, kind).is_some())
+            || self.computed_group_sets.custom_highlight_records(node).next().is_some()
+    }
+
     #[must_use]
     pub fn pseudo_published_custom_highlight_records(&self, node: StyleNodeID) -> SmallVec<[(StyleAtomID, u64); 2]> {
         self.computed_group_sets
@@ -898,6 +895,14 @@ impl RetainedState {
         self.projection.language_tag_of(node)
     }
 
+    pub(super) fn generic_font_language(&self, node: StyleNodeID) -> bridge::GenericFontLanguage {
+        if cfg!(target_os = "macos") {
+            bridge::GenericFontLanguage::from_tag(self.element_language_tag(node))
+        } else {
+            bridge::GenericFontLanguage::Default
+        }
+    }
+
     /// The language tag a text node's transform reads: the one its DOM parent element resolves to.
     /// A text node under a shadow root or the document has no element above it and reads none.
     pub(crate) fn text_language_tag(&self, node: StyleNodeID) -> &[u16] {
@@ -960,6 +965,7 @@ impl RetainedState {
     }
 
     /// Record whether the text node holds the value of a password input.
+    #[cfg(test)]
     pub fn set_text_is_password_input(&mut self, node: StyleNodeID, value: bool) {
         self.tree.set_text_is_password_input(node, value);
     }
@@ -970,6 +976,7 @@ impl RetainedState {
     }
 
     /// Record which kind of tree the text node arrived in.
+    #[cfg(test)]
     pub fn set_text_is_in_user_agent_shadow_tree(&mut self, node: StyleNodeID, value: bool) {
         self.tree.set_text_is_in_user_agent_shadow_tree(node, value);
     }
@@ -1155,10 +1162,14 @@ impl RetainedState {
         sheet
     }
 
+    pub(crate) fn keyframes_read_parent_reset_values(&self, node: StyleNodeID) -> bool {
+        self.keyframes_reading_parent_reset_values.contains(&node)
+    }
+
     /// Keep whether the keyframes of the animations of `node`, as the host sampled them, say
     /// `inherit` for a property that does not inherit.
     pub(crate) fn note_keyframes_read_parent_reset_values(&mut self, node: StyleNodeID, reads: bool) {
-        if reads == self.keyframes_reading_parent_reset_values.contains(&node) {
+        if reads == self.keyframes_read_parent_reset_values(node) {
             return;
         }
         match reads {
@@ -1891,7 +1902,15 @@ impl StyleEngine {
                     .pseudo_style_records()
                     .map(|(node, style_record)| (node, style_record.raw())),
             )
-            .filter_map(|(node, style_record)| uses_changed_font(style_record).then_some(node))
+            .filter_map(|(node, style_record)| {
+                (uses_changed_font(style_record)
+                    || self
+                        .retained
+                        .live_style
+                        .as_ref()
+                        .is_some_and(|live| live.boxless_pseudo_reads_font_metrics(node)))
+                .then_some(node)
+            })
             .collect();
         // An element and its pseudo-elements may both be users: what it owes merges. A font input
         // asks for no rematch, which a reaction merged with it may still ask for.
@@ -1944,12 +1963,13 @@ impl StyleEngine {
             // NB: The line-height of a single-line input settles against the metrics of its first available font.
             let settles_line_height = facts & super::bridge::element_adjustment_fact::CHECK_INPUT_LINE_HEIGHT != 0;
             let reads_font_metrics = live.is_none_or(|live| live.reads_font_metrics(node));
-            if (is_document_element || settles_line_height || reads_font_metrics)
-                && (element_uses_filled_font(node)
-                    || (reads_font_metrics
-                        && projection
-                            .inheritance_parent(node)
-                            .is_some_and(element_uses_filled_font)))
+            if live.is_some_and(|live| live.boxless_pseudo_reads_font_metrics(node))
+                || (is_document_element || settles_line_height || reads_font_metrics)
+                    && (element_uses_filled_font(node)
+                        || (reads_font_metrics
+                            && projection
+                                .inheritance_parent(node)
+                                .is_some_and(element_uses_filled_font)))
             {
                 restyled.push(node);
             }
@@ -2248,48 +2268,29 @@ impl StyleEngine {
         if !self.retained.projection.has_written_links() {
             return;
         }
-        let mut nodes: Vec<StyleNodeID> = self.retained.projection.links_written().collect();
-        nodes.sort_unstable();
-        // Depth changes only for arrivals and for nodes whose parent differs from the one the last transaction
-        // committed: a sibling-only write must not count as a moved parent. A moved parent's subtree walk covers its
-        // moved descendants, so those are skipped below.
-        let depth_recompute_nodes = self.depth_recompute_nodes(&nodes);
-
         self.retained.tree.note_element_links_moved();
-        for &node in &nodes {
-            if !depth_recompute_nodes.contains(&node) || !self.retained.tree.is_live(node) {
-                continue;
-            }
-            let parent_is_recomputed = self
-                .retained
-                .projection
-                .written_relations(node)
-                .and_then(|relations| relations.parent)
-                .is_some_and(|parent| depth_recompute_nodes.contains(&parent));
-            if !parent_is_recomputed {
-                let deepest = self.retained.tree.deepest_depth_under(&self.retained.projection, node);
-                self.retained
-                    .deepest_element
-                    .fetch_max(deepest, std::sync::atomic::Ordering::Relaxed);
+        let projection = &self.retained.projection;
+        let mut deepest = 0;
+        for node in projection.depth_recompute_roots() {
+            if self.retained.tree.is_live(node) {
+                deepest = deepest.max(self.retained.tree.deepest_depth_under(projection, node));
             }
         }
-        let live_animation_overlays_before = self.retained.computed_group_sets.live_animation_overlay_records();
-        let mut retired_nodes: Vec<StyleNodeID> = Vec::new();
-        let mut departed: Vec<StyleNodeID> = self
-            .retained
-            .projection
+        if deepest > self.retained.deepest_element_depth() {
+            self.retained
+                .deepest_element
+                .fetch_max(deepest, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut retired_nodes: Vec<_> = projection
             .relations_written()
-            .filter(|&node| self.retained.projection.written_relations(node).is_none())
+            .filter(|&node| projection.written_relations(node).is_none() && self.retained.tree.is_live(node))
             .collect();
-        departed.sort_unstable();
-        for node in departed {
-            if !self.retained.tree.is_live(node) {
-                continue;
-            }
-            self.retained.retire_node_state(node);
-            retired_nodes.push(node);
-        }
         if !retired_nodes.is_empty() {
+            let live_animation_overlays_before = self.retained.computed_group_sets.live_animation_overlay_records();
+            retired_nodes.sort_unstable();
+            for &node in &retired_nodes {
+                self.retained.retire_node_state(node);
+            }
             // NB: The host retired the elements' rows as it published their departure.
             self.retained.tree.retire_elements(&retired_nodes);
             let live_animation_overlays_after = self.retained.computed_group_sets.live_animation_overlay_records();

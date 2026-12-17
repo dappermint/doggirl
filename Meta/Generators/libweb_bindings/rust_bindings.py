@@ -54,6 +54,7 @@ from Generators.libweb_bindings.rust_members import RustNamedProperties
 from Generators.libweb_bindings.rust_members import RustOperation
 from Generators.libweb_bindings.rust_members import RustOperationSet
 from Generators.libweb_bindings.rust_members import RustPairIterator
+from Generators.libweb_bindings.rust_members import RustReflectedAttribute
 from Generators.libweb_bindings.rust_members import experimental_member_name
 from Generators.libweb_bindings.rust_members import rust_members
 from Generators.libweb_bindings.rust_names import rust_identifier
@@ -61,6 +62,8 @@ from Generators.libweb_bindings.rust_names import rust_local_name
 from Generators.libweb_bindings.rust_overloads import write_constructor_overload_resolution
 from Generators.libweb_bindings.rust_overloads import write_operation_overload_resolution
 from Generators.libweb_bindings.rust_reflection import check_implemented_in_cpp
+from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
+from Generators.libweb_bindings.rust_reflection import reflected_attribute_number
 from Generators.libweb_bindings.rust_reflection import write_rust_reflected_attributes
 from Generators.libweb_bindings.rust_structured_serialize import write_rust_serializable_dispatch
 from Generators.libweb_bindings.rust_to_idl_value import rust_default_value
@@ -448,6 +451,9 @@ def write_rust_wrapper_host_class(out: TextIO, context: GenerationContext, inter
             info_fields.append(("delete_value", f"Some({module}::{delete_value_entry_point(interface)})"))
         info_fields.append(
             ("supported_property_names", f"Some({module}::{supported_property_names_entry_point(interface)})")
+        )
+        info_fields.append(
+            ("is_supported_property_name", f"Some({module}::{is_supported_property_name_entry_point(interface)})")
         )
         documentation = """/// The wrappers are legacy platform objects, whose indexed properties, if any, the Rust bindings read, and whose named
 /// properties they read, set and delete: their implementation is a cell in their host data, not an implementation
@@ -1286,7 +1292,7 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE,
         EVENT_TARGET_IS_SHARED_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
     };
-    use crate::bindings::dom_node::{DomNode, this_node, to_dom_node};
+    use crate::bindings::dom_node::{DomNode, this_node_of_class, to_dom_node};
     use crate::bindings::dom_event::{DomEvent, this_event};
     use crate::bindings::location::{LocationReceiver, SecurityCheck, this_location};
     use crate::bindings::dom_range::{DomRange, this_range, to_dom_range};
@@ -1295,8 +1301,9 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         is_dedicated_worker_global_scope, window_or_worker_global_scope_from_global_object,
     };
     use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
+    use crate::bindings::reflection::define_reflected_attribute;
     use crate::bindings::{CallContext, WebIdlResult, with_custom_element_reactions};
-    use libweb_rust::dom::node_class::NodeClassId;
+    use libweb_rust::dom::node_class::{NodeClassId, node_classes};
     use libweb_rust::dom::bindings::RangeInterface;
 """
 
@@ -1635,6 +1642,16 @@ def write_rust_interface(
             recorded_unimplemented_names.append(attribute)
             continue
         name = attribute.attribute.name
+        if isinstance(attribute, RustReflectedAttribute):
+            if not is_reflected_in_rust(interface, attribute.attribute, context):
+                raise UnsupportedByRustBindings(
+                    f"{interface.path}: {interface.name}.{name} reflects a content attribute, which the Rust bindings "
+                    "do not handle for it"
+                )
+            number = reflected_attribute_number(interface, attribute.attribute, context)
+            out.write(f"        define_reflected_attribute(vm, realm, prototype, {number});\n")
+            defined_property_names.append(name)
+            continue
         is_secure_context_only = "SecureContext" in attribute.attribute.extended_attributes
         experimental_name = experimental_member_name(interface, name, attribute.attribute.extended_attributes)
         out.write(
@@ -2034,6 +2051,10 @@ def supported_property_names_entry_point(interface: Interface) -> str:
     return rust_entry_point_name(interface, "supported_property_names")
 
 
+def is_supported_property_name_entry_point(interface: Interface) -> str:
+    return rust_entry_point_name(interface, "is_supported_property_name")
+
+
 def named_property_setter_hooks_and_entry_points(
     interface: Interface, setter: Optional[RustOperation]
 ) -> List[Tuple[str, str]]:
@@ -2221,6 +2242,27 @@ def write_rust_named_properties(
             // SAFETY: The caller's append takes the reference that into_raw() gives up.
             unsafe {{ append(names, Utf16FlyString::from_utf16_string(&name).into_raw()) }};
         }}
+    }}
+
+    /// Whether the name is a supported property name of the wrapper.
+    ///
+    /// # Safety
+    ///
+    /// The wrapper must be a live wrapper of the interface, and the name a live AK::Utf16FlyString.
+    pub(crate) unsafe extern "C" fn {is_supported_property_name_entry_point(interface)}(
+        wrapper: *mut c_void,
+        name: usize,
+    ) -> bool {{
+        // SAFETY: The caller passes a live wrapper.
+        let (vm, realm, wrapper) = unsafe {{ wrapper_entry_point_arguments(wrapper) }};
+        // SAFETY: The caller passes a live fly string.
+        let name = Utf16String::from(unsafe {{ Utf16FlyString::from_raw_borrowed(name) }});
+        let implementation = implementation_of::<Implementation>(wrapper);
+        let cx = CallContext::new(vm, realm);
+        cx.with_brand(|cx| {{
+            <Implementation as crate::bindings::interface::Wrappable>::is_supported_property_name(&implementation, cx, &name)
+                .unwrap_or_else(|| Implementation::supported_property_names(&implementation, cx).contains(&name))
+        }})
     }}
 """
     )
@@ -3436,7 +3478,12 @@ pub(crate) mod {rust_module_name(interface)} {{
 
     def documented_signature(signature: str) -> str:
         method = signature.removeprefix("fn ").split("(", 1)[0]
-        receiver_type = "WindowOrRemoteWindow" if method in cross_origin_methods else this_type
+        if method in cross_origin_methods:
+            receiver_type = "WindowOrRemoteWindow"
+        elif node_class is not None:
+            receiver_type = f"DomNode<node_classes::{node_class}>"
+        else:
+            receiver_type = this_type
         return signature.replace("&self", f"this: &{receiver_type}")
 
     method_documentation = "".join(
@@ -3573,8 +3620,8 @@ pub(crate) mod {rust_module_name(interface)} {{
         vm: &'vm Vm,
         identifier: &str,
         check_type: SecurityCheckType,
-    ) -> ThrowCompletionOr<(DomNode, CallContext<'vm>)> {{
-        let (node, realm) = this_node(vm, NodeClassId::{node_class}, "{interface.namespaced_name}", identifier, check_type)?;
+    ) -> ThrowCompletionOr<(DomNode<node_classes::{node_class}>, CallContext<'vm>)> {{
+        let (node, realm) = this_node_of_class(vm, "{interface.namespaced_name}", identifier, check_type)?;
         Ok((node, CallContext::new(vm, realm)))
     }}
 """
@@ -3949,12 +3996,6 @@ def check_rust_members_of_interface(interface: Interface, context: GenerationCon
             fail(member.name, "the interface is implemented in Rust as a whole")
         if interface.is_namespace:
             fail(member.name, "the interface is a namespace")
-        if (
-            "Global" in interface.extended_attributes
-            and global_scope_event_target_flag(interface) is None
-            and not has_cpp_steps(member)
-        ):
-            fail(member.name, "the Rust bindings implement no member of this global interface yet")
         if isinstance(member, Attribute) and has_default_to_json:
             fail(member.name, "the default toJSON() of the interface reads its attributes through the C++ bindings")
         if not isinstance(member, Attribute):

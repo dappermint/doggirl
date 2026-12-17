@@ -77,6 +77,7 @@ let
           everythingInSidebar
           discardHiddenTabsAfterMinutes
           tabProcesses
+          keepSpareWebContentProcess
           ;
       }
       // lib.optionalAttrs (profile.tabs.verticalTabsExpandedWidth != null) {

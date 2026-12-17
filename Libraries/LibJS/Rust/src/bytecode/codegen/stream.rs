@@ -26,6 +26,7 @@ use crate::ast::UpdateOp;
 use crate::bytecode::constant_fold::constant_to_boolean;
 use crate::bytecode::constant_fold::try_constant_fold_binary;
 use crate::bytecode::constant_fold::try_constant_fold_unary;
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::executable_data::ExceptionHandler;
 use crate::bytecode::executable_data::StrictRange;
@@ -54,7 +55,6 @@ use super::emitter::FrameLayout;
 use super::emitter::OperandPosition;
 use super::environment::location_for_instructions;
 use super::generators::CompletionRegisters;
-use super::generators::DisposalKind;
 use super::generators::emit_dispose_resources;
 use super::generators::generate_await_of_value;
 use super::generators::generate_await_with_completions;
@@ -65,53 +65,6 @@ use super::nodes::Identifier;
 use super::operators::emit_binary_op;
 
 const UNBOUND: u32 = u32::MAX;
-
-/// Where a binary operator's instruction holds its destination. It is the first operand, behind the
-/// arithmetic feedback index of the operators that have one.
-fn destination_offset_of_binary_operator(operator: BinaryOp) -> u32 {
-    match operator {
-        BinaryOp::In | BinaryOp::InstanceOf => BINARY_OPERATOR_DESTINATION_OFFSET,
-        _ => ARITHMETIC_OPERATOR_DESTINATION_OFFSET,
-    }
-}
-
-const BINARY_OPERATOR_DESTINATION_OFFSET: u32 = 1;
-const ARITHMETIC_OPERATOR_DESTINATION_OFFSET: u32 = 3;
-
-#[cfg(not(test))]
-const _: () = {
-    use crate::bytecode::op as view;
-    use core::mem::offset_of;
-    assert!(offset_of!(view::In, dst) == BINARY_OPERATOR_DESTINATION_OFFSET as usize);
-    assert!(offset_of!(view::InstanceOf, dst) == BINARY_OPERATOR_DESTINATION_OFFSET as usize);
-    macro_rules! assert_arithmetic_destination {
-        ($($name:ident),*) => {
-            $(assert!(offset_of!(view::$name, dst) == ARITHMETIC_OPERATOR_DESTINATION_OFFSET as usize);)*
-        };
-    }
-    assert_arithmetic_destination!(
-        Add,
-        Sub,
-        Mul,
-        Div,
-        Mod,
-        Exp,
-        StrictlyEquals,
-        StrictlyInequals,
-        LooselyEquals,
-        LooselyInequals,
-        GreaterThan,
-        GreaterThanEquals,
-        LessThan,
-        LessThanEquals,
-        BitwiseAnd,
-        BitwiseOr,
-        BitwiseXor,
-        LeftShift,
-        RightShift,
-        UnsignedRightShift
-    );
-};
 
 /// What an evaluated expression is, for whatever consumes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,14 +116,14 @@ pub struct Val {
     pub first_temporary: u32,
     pub a: Operand,
     pub b: Operand,
-    /// The name of a target, and the number of properties so far of an object literal being built.
+    /// The name of a target, and the number of simple properties left of an object literal being built.
     pub name: u32,
     /// The shape cache of an object literal being built, and where a member target is in the source.
     pub cache: u32,
     pub is_global: bool,
     pub is_const: bool,
     /// A binding that is known to be initialized, like a `var`.
-    pub is_var: bool,
+    pub known_initialized: bool,
     /// The binding of a declaration, which this write gives its first value. An assignment to a binding doesn't.
     pub initializes: bool,
 }
@@ -206,6 +159,7 @@ struct Comparison {
     arith_feedback: u16,
     lhs: Operand,
     rhs: Operand,
+    source_offset: SourceOffset,
 }
 
 /// A comparison that was just emitted, in case it turns out to feed a conditional jump.
@@ -359,10 +313,12 @@ impl Stream {
                 end_offset: start_of(range.end_offset),
             })
             .collect();
+        let binding_names = [&*self.head.binding_names, &*self.current.binding_names].concat();
         self.head.clear();
         self.current.bytes = result;
         self.current.operand_positions.clear();
         self.current.source_entries = source_entries;
+        self.current.binding_names = binding_names;
         self.current.strict_ranges = strict_ranges;
         FrameLayout {
             register_count: frame.register_count + temporaries,
@@ -593,6 +549,7 @@ struct BodyStart {
     label_positions: usize,
     strict_ranges: usize,
     source_entries: usize,
+    binding_names: usize,
     labels: usize,
     handler_changes: usize,
 }
@@ -607,6 +564,9 @@ pub(super) struct Segment {
     /// (offset of the first instruction from there on, where in the source that came from)
     source_entries: Vec<(u32, SourceOffset)>,
     last_source_offset: Option<SourceOffset>,
+    /// See `ExecutableData::binding_names()`.
+    binding_names: Vec<IdentifierTableIndex>,
+    last_destination: Option<LastDestination>,
     dead: bool,
 }
 
@@ -618,6 +578,8 @@ impl Segment {
         self.label_positions.clear();
         self.source_entries.clear();
         self.last_source_offset = None;
+        self.binding_names.clear();
+        self.last_destination = None;
         self.dead = false;
     }
 }
@@ -642,7 +604,7 @@ pub(super) enum FinalizerKind {
 pub(super) struct Disposal {
     stack: Operand,
     held: HeldRegisters,
-    kind: DisposalKind,
+    kind: DisposableResourceKind,
 }
 
 /// What is going on around the code being emitted, innermost last.
@@ -720,7 +682,6 @@ pub struct Stream {
     temporary_count: u32,
     last_jump: Option<LastJump>,
     last_comparison: Option<LastComparison>,
-    last_destination: Option<LastDestination>,
     has_resolved_this: bool,
     /// Whether `this` got resolved in code that everything else comes after.
     has_resolved_this_for_good: bool,
@@ -764,7 +725,6 @@ impl Stream {
         self.controls.clear();
         self.last_jump = None;
         self.last_comparison = None;
-        self.last_destination = None;
         self.has_resolved_this = false;
         self.has_resolved_this_for_good = false;
         self.has_left_entry = false;
@@ -857,12 +817,13 @@ impl Generator<'_> {
             label_positions: stream.current.label_positions.len(),
             strict_ranges: stream.current.strict_ranges.len(),
             source_entries: stream.current.source_entries.len(),
+            binding_names: stream.current.binding_names.len(),
             labels: stream.labels.len(),
             handler_changes: stream.handler_changes.len(),
         });
         stream.last_jump = None;
         stream.last_comparison = None;
-        stream.last_destination = None;
+        stream.current.last_destination = None;
     }
 
     /// Everything from the start of the body on moves over for what comes at the start of the body.
@@ -910,6 +871,10 @@ impl Generator<'_> {
             head.source_entries
                 .iter()
                 .map(|&(offset, source)| (offset + start.offset, source)),
+        );
+        current.binding_names.splice(
+            start.binding_names..start.binding_names,
+            head.binding_names.iter().copied(),
         );
         for label in &mut stream.labels[start.labels..] {
             if *label != UNBOUND {
@@ -960,6 +925,13 @@ impl Generator<'_> {
         encoder.watched_position
     }
 
+    /// Notes the name of the binding of the instruction about to be emitted, for the dump of the bytecode.
+    pub(super) fn note_binding_name(&mut self, identifier: IdentifierTableIndex) {
+        if should_dump_bytecode() && !self.is_stream_dead() {
+            self.context.stream.current.binding_names.push(identifier);
+        }
+    }
+
     /// Emits an instruction.
     #[inline(always)]
     pub(super) fn put<I: TypedInstruction>(&mut self, instruction: I) {
@@ -984,7 +956,7 @@ impl Generator<'_> {
     pub(super) fn put_with_destination<I: TypedInstruction>(&mut self, instruction: I, dst: Operand) {
         let position = self.put_watching(instruction, dst);
         let stream = &mut self.context.stream;
-        stream.last_destination = (position != UNBOUND).then_some(LastDestination {
+        stream.current.last_destination = (position != UNBOUND).then_some(LastDestination {
             end: u32_from_usize(stream.current.bytes.len()),
             position,
             dst,
@@ -1071,7 +1043,7 @@ impl Generator<'_> {
         // NB: The offset has to stay where it is, and whatever is in the handler's range may never run.
         stream.last_jump = None;
         stream.last_comparison = None;
-        stream.last_destination = None;
+        stream.current.last_destination = None;
         stream.note_control_flow();
     }
 
@@ -1141,7 +1113,7 @@ impl Generator<'_> {
         }
         match exit {
             Exit::Jump { target, .. } => self.jump(target),
-            Exit::Return => self.put_return(value),
+            Exit::Return => self.put(op::Return { value }),
         }
         if self.handler() != handler {
             self.set_handler(handler);
@@ -1271,14 +1243,10 @@ impl Generator<'_> {
     }
 
     /// Start a disposal scope at its first resource. Any `await using` makes the whole scope asynchronous.
-    pub(super) fn begin_disposal(&mut self, hint: DisposableResourceKind) {
-        let kind = match hint {
-            DisposableResourceKind::SyncDispose => DisposalKind::Sync,
-            DisposableResourceKind::AsyncDispose => DisposalKind::Async,
-        };
+    pub(super) fn begin_disposal(&mut self, kind: DisposableResourceKind) {
         if let Some(disposal) = self.current_disposal() {
-            if kind == DisposalKind::Async {
-                disposal.kind = DisposalKind::Async;
+            if kind == DisposableResourceKind::AsyncDispose {
+                disposal.kind = kind;
             }
             return;
         }
@@ -1390,18 +1358,6 @@ impl Generator<'_> {
         self.jump(after);
     }
 
-    /// What it takes for the function to return `value`, wherever it is.
-    pub(super) fn put_return(&mut self, value: Operand) {
-        if self.is_in_generator_or_async_function() {
-            self.put(op::Yield {
-                continuation_label: None,
-                value,
-            });
-        } else {
-            self.put(op::Return { value });
-        }
-    }
-
     /// Makes room for `count` more values, which are about to come.
     pub(super) fn reserve_values(&mut self, count: usize) {
         self.context.stream.values.reserve(count);
@@ -1418,7 +1374,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -1477,8 +1433,6 @@ impl Generator<'_> {
         self.put(op::CreateArguments {
             dst: Some(dst),
             kind: kind as u8,
-            is_immutable: false,
-            creates_parameter_bindings: false,
         });
         dst
     }
@@ -1564,7 +1518,7 @@ impl Generator<'_> {
         }
         let stream = &mut self.context.stream;
         // NB: A handler sees a local as it was if the instruction throws, so that it cannot write the local itself.
-        if let Some(last) = stream.last_destination
+        if let Some(last) = stream.current.last_destination
             && last.dst == value
             && last.dst.is_register()
             && last.end as usize == stream.current.bytes.len()
@@ -1572,7 +1526,7 @@ impl Generator<'_> {
         {
             let position = last.position as usize;
             stream.current.bytes[position] = dst.raw() as u8;
-            stream.last_destination = None;
+            stream.current.last_destination = None;
             if value.index() >= FIRST_WIDE_SLOT {
                 let positions = &mut stream.current.operand_positions;
                 let noted = positions.iter().rposition(|position| position.offset == last.position);
@@ -1621,7 +1575,7 @@ impl Generator<'_> {
         }
         stream.labels[label.0 as usize] = u32_from_usize(segment.bytes.len());
         stream.last_comparison = None;
-        stream.last_destination = None;
+        stream.current.last_destination = None;
         stream.note_control_flow();
     }
 
@@ -1668,7 +1622,7 @@ impl Generator<'_> {
             .operand_positions
             .truncate(comparison.operand_position_count as usize);
         stream.last_comparison = None;
-        stream.last_destination = None;
+        stream.current.last_destination = None;
         Some(comparison.comparison)
     }
 
@@ -1732,6 +1686,7 @@ impl Generator<'_> {
             arith_feedback,
             lhs,
             rhs,
+            source_offset: self.current_source_offset,
         };
         self.put_fused_jump(comparison, true_target, false_target);
     }
@@ -1743,7 +1698,10 @@ impl Generator<'_> {
             arith_feedback,
             lhs,
             rhs,
+            source_offset,
         } = comparison;
+        // NB: An exception from the comparison points at its operator, not at the statement that branches on it.
+        let position = core::mem::replace(&mut self.current_source_offset, source_offset);
         macro_rules! fused {
             ($($operator:ident => $jump:ident, $jump_loop:ident;)*) => {
                 match operator {
@@ -1768,6 +1726,7 @@ impl Generator<'_> {
             StrictlyEquals => JumpStrictlyEquals, JumpStrictlyEqualsLoop;
             StrictlyInequals => JumpStrictlyInequals, JumpStrictlyInequalsLoop;
         );
+        self.current_source_offset = position;
     }
 
     // --- Leaves ---
@@ -1802,7 +1761,7 @@ impl Generator<'_> {
     }
 
     #[inline(always)]
-    fn check_local_is_initialized(&mut self, local: Operand) {
+    fn check_local_is_initialized(&mut self, local: Operand, initialized: bool) {
         if local.is_argument() {
             if self
                 .context
@@ -1814,7 +1773,7 @@ impl Generator<'_> {
                 self.emit_mov(local, empty);
                 self.put(op::ThrowIfTDZ { src: local });
             }
-        } else if self.local_has_temporal_dead_zone(local.index()) && !self.is_local_initialized(local.index()) {
+        } else if !initialized && self.context.scope.is_local_lexical(local.index()) {
             // NB: The initializer of a local sees it in its dead zone, whatever the iteration before left in there.
             let is_being_initialized = self
                 .context
@@ -1836,7 +1795,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         if ident.is_local() {
             let local = self.local_operand(&ident);
-            self.check_local_is_initialized(local);
+            self.check_local_is_initialized(local, ident.initialized);
             self.push_value(local, first_temporary);
             return;
         }
@@ -1888,7 +1847,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         if ident.is_local() {
             let src = self.local_operand(&ident);
-            self.check_local_is_initialized(src);
+            self.check_local_is_initialized(src, ident.initialized);
             self.push_result_of(first_temporary, |dst| op::Typeof { dst, src });
             return;
         }
@@ -1899,7 +1858,7 @@ impl Generator<'_> {
             self.push_result_of(first_temporary, |dst| op::TypeofGlobal { dst, identifier, cache });
         } else {
             self.push_result(first_temporary, |generator, dst| {
-                emit_typeof_binding(generator, dst, identifier);
+                emit_typeof_binding(generator, dst, identifier, ident.is_known_initialized());
             });
         }
     }
@@ -2012,12 +1971,9 @@ impl Generator<'_> {
     }
 
     fn put_get_of_super(&mut self, dst: Operand, base: Operand, key: Result<Name, Operand>) {
-        let this_value = Operand::register(Register::THIS_VALUE);
         match key {
-            Ok(name) => emit_get_by_id_with_this(self, dst, base, name, this_value),
-            Err(key) => {
-                emit_get_by_value_with_this(self, dst, base, key, this_value);
-            }
+            Ok(name) => emit_get_by_id_with_this(self, dst, base, name),
+            Err(key) => emit_get_by_value_with_this(self, dst, base, key),
         }
     }
 
@@ -2055,7 +2011,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2113,17 +2069,25 @@ impl Generator<'_> {
     pub(super) fn value_of_private_member(&mut self, name: Name) {
         let (base, first_temporary) = self.pop_operand();
         let property = intern_private_name(self, name);
-        self.push_result_of(first_temporary, |dst| op::GetPrivateById { dst, base, property });
+        let cache = self.next_property_lookup_cache();
+        self.push_result_of(first_temporary, |dst| op::GetPrivateById {
+            dst,
+            base,
+            property,
+            cache,
+        });
     }
 
     pub(super) fn callee_of_private_member(&mut self, name: Name) {
         let (base, first_temporary) = self.pop_operand();
         let callee = self.temporary();
         let property = intern_private_name(self, name);
+        let cache = self.next_property_lookup_cache();
         self.put(op::GetPrivateById {
             dst: callee,
             base,
             property,
+            cache,
         });
         self.push_callee(callee, base, first_temporary);
     }
@@ -2178,7 +2142,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2193,7 +2157,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2252,11 +2216,14 @@ impl Generator<'_> {
     /// Puts what `elements` hold in a new array at `dst`, however many there are.
     fn put_new_array(&mut self, dst: Operand, elements: &[Operand]) {
         let (first, rest) = elements.split_at(elements.len().min(MAX_OPERAND_LIST_LENGTH));
-        self.put(op::NewArray {
+        self.put_with_destination(
+            op::NewArray {
+                dst,
+                element_count: operand_list_count(first.len()),
+                elements: first,
+            },
             dst,
-            element_count: operand_list_count(first.len()),
-            elements: first,
-        });
+        );
         for &src in rest {
             self.put(op::ArrayAppend {
                 dst,
@@ -2573,29 +2540,21 @@ impl Generator<'_> {
         let stream = &self.context.stream;
         let start = u32_from_usize(stream.current.bytes.len());
         let operand_position_count = u32_from_usize(stream.current.operand_positions.len());
-        let arith_feedback_before = self.cache_counts.arith_feedback;
+        let arith_feedback = self.cache_counts.arith_feedback.min(UNCACHED_SITE);
         emit_binary_op(self, operator, dst, lhs, rhs);
-        let stream = &mut self.context.stream;
-        let end = u32_from_usize(stream.current.bytes.len());
-        if !stream.current.dead {
-            // NB: Every operator writes its destination, and that is the first operand.
-            stream.last_destination = Some(LastDestination {
-                end,
-                position: start + destination_offset_of_binary_operator(operator),
-                dst,
-            });
-        }
         if is_comparison {
+            let stream = &mut self.context.stream;
             stream.last_comparison = Some(LastComparison {
                 start,
-                end,
+                end: u32_from_usize(stream.current.bytes.len()),
                 operand_position_count,
                 dst,
                 comparison: Comparison {
                     operator,
-                    arith_feedback: u16::try_from(arith_feedback_before).unwrap_or(u16::MAX),
+                    arith_feedback,
                     lhs,
                     rhs,
+                    source_offset: self.current_source_offset,
                 },
             });
         }
@@ -2752,7 +2711,7 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: false,
             is_const: false,
-            is_var: false,
+            known_initialized: false,
             initializes: false,
         });
     }
@@ -2946,7 +2905,7 @@ impl Generator<'_> {
                 cache: u32::MAX,
                 is_global: false,
                 is_const,
-                is_var: false,
+                known_initialized: ident.initialized,
                 initializes: false,
             });
             return;
@@ -2987,7 +2946,7 @@ impl Generator<'_> {
             cache,
             is_global: ident.is_global,
             is_const,
-            is_var: ident.is_known_initialized(),
+            known_initialized: ident.is_known_initialized(),
             initializes: false,
         });
     }
@@ -3008,9 +2967,9 @@ impl Generator<'_> {
     }
 
     /// Stores `value` to `target`.
-    pub(super) fn store_to_target(&mut self, target: Val, value: Operand, initializes: bool) {
+    pub(super) fn store_to_target(&mut self, target: Val, value: Operand) {
         match target.kind {
-            ValKind::LocalTarget => self.store_to_local(target.a, value, target.is_const && !initializes),
+            ValKind::LocalTarget => self.store_to_local(target.a, value, target.is_const),
             ValKind::NameTarget => {
                 let identifier = self.intern_identifier(Name(target.name));
                 if target.a != Operand::invalid() {
@@ -3030,10 +2989,10 @@ impl Generator<'_> {
                         src: value,
                         cache,
                     });
-                } else if initializes {
+                } else if target.initializes {
                     emit_initialize_lexical_binding(self, identifier, value);
                 } else {
-                    emit_set_lexical_binding(self, identifier, value);
+                    emit_set_lexical_binding(self, identifier, value, target.known_initialized);
                 }
             }
             ValKind::MemberTarget => {
@@ -3044,22 +3003,20 @@ impl Generator<'_> {
                 emit_put_by_value(self, target.a, target.b, value, libjs_abi::PutKind::Normal);
             }
             ValKind::SuperTarget => {
-                let this_value = Operand::register(Register::THIS_VALUE);
-                let base = target.a;
                 if target.b != Operand::invalid() {
-                    let key = target.b;
-                    emit_put_normal_by_value_with_this(self, base, key, this_value, value);
+                    emit_put_by_value_with_this(self, target.a, target.b, value);
                 } else {
-                    let key = self.intern_property_key(Name(target.name));
-                    emit_put_normal_by_id_with_this(self, base, key, this_value, value);
+                    emit_put_by_id_with_this(self, target.a, Name(target.name), value);
                 }
             }
             ValKind::PrivateTarget => {
                 let property = intern_private_name(self, Name(target.name));
+                let cache = self.next_property_lookup_cache();
                 self.put(op::PutPrivateById {
                     base: target.a,
                     property,
                     src: value,
+                    cache,
                 });
             }
             ValKind::InvalidTarget => {}
@@ -3070,6 +3027,10 @@ impl Generator<'_> {
             | ValKind::FrameArguments => {
                 unreachable!("this is no target")
             }
+        }
+        if target.initializes {
+            debug_assert!(matches!(target.kind, ValKind::LocalTarget | ValKind::NameTarget));
+            self.context.scope.mark_initialized(Name(target.name));
         }
     }
 
@@ -3085,18 +3046,15 @@ impl Generator<'_> {
 
     pub(super) fn check_target_is_initialized(&mut self, target: Val) {
         if target.kind == ValKind::LocalTarget {
-            self.check_local_is_initialized(target.a);
+            self.check_local_is_initialized(target.a, target.known_initialized);
         }
     }
 
     /// A binding that a declaration declared gets `value`, in a way that depends on the `kind` of declaration.
     pub(super) fn store_declared(&mut self, ident: Identifier, value: Operand, kind: DeclarationKind) {
-        self.target_of_declaration(ident);
+        self.target_of_declaration(ident, kind);
         let target = self.pop_value();
-        self.store_to_target(target, value, kind != DeclarationKind::Var);
-        if ident.local_type == Some(LocalType::Variable) {
-            self.mark_local_initialized(ident.local_index);
-        }
+        self.store_to_target(target, value);
     }
 
     /// `target = value`, for the two on top of the stack.
@@ -3104,7 +3062,7 @@ impl Generator<'_> {
         let (value, _) = self.pop_operand();
         let target = self.pop_value();
         self.check_target_is_initialized(target);
-        self.store_to_target(target, value, false);
+        self.store_to_target(target, value);
         let result = if target.kind == ValKind::LocalTarget && !target.is_const {
             target.a
         } else {
@@ -3125,7 +3083,7 @@ impl Generator<'_> {
         let first_temporary = self.next_temporary();
         match target.kind {
             ValKind::LocalTarget => {
-                self.check_local_is_initialized(target.a);
+                self.check_local_is_initialized(target.a, target.known_initialized);
                 // NB: Whatever the right side does to the local, the old value is what counts.
                 self.push_value(target.a, first_temporary);
             }
@@ -3147,12 +3105,20 @@ impl Generator<'_> {
                         identifier,
                     });
                 } else {
-                    emit_get_binding(generator, dst, identifier, target.is_var);
+                    emit_get_binding(generator, dst, identifier, target.known_initialized);
+                    // A successful read proves the binding is initialized for the following write.
+                    let target = generator
+                        .context
+                        .stream
+                        .values
+                        .last_mut()
+                        .expect("a target was evaluated");
+                    target.known_initialized = true;
                 }
             }),
             ValKind::MemberTarget => self.push_result(first_temporary, |generator, dst| {
                 generator.put_get_by_id(dst, target.a, Name(target.name));
-                generator.context.stream.last_destination = None;
+                generator.context.stream.current.last_destination = None;
             }),
             ValKind::IndexTarget => {
                 let key = self.read_modify_write_key(target.a, target.b);
@@ -3164,23 +3130,23 @@ impl Generator<'_> {
             }
             ValKind::SuperTarget => {
                 let dst = self.temporary();
-                let this_value = Operand::register(Register::THIS_VALUE);
-                let base = target.a;
                 if target.b != Operand::invalid() {
                     let key = self.read_modify_write_key(target.a, target.b);
                     self.context.stream.values.last_mut().expect("a target was evaluated").b = key;
-                    emit_get_by_value_with_this(self, dst, base, key, this_value);
+                    emit_get_by_value_with_this(self, dst, target.a, key);
                 } else {
-                    emit_get_by_id_with_this(self, dst, base, Name(target.name), this_value);
+                    emit_get_by_id_with_this(self, dst, target.a, Name(target.name));
                 }
                 self.push_value(dst, first_temporary);
             }
             ValKind::PrivateTarget => self.push_result(first_temporary, |generator, dst| {
                 let property = intern_private_name(generator, Name(target.name));
+                let cache = generator.next_property_lookup_cache();
                 generator.put(op::GetPrivateById {
                     dst,
                     base: target.a,
                     property,
+                    cache,
                 });
             }),
             ValKind::InvalidTarget
@@ -3229,7 +3195,7 @@ impl Generator<'_> {
         let (value, _) = self.pop_operand();
         self.move_value_to(dst, value);
         let target = self.pop_value();
-        self.store_to_target(target, dst, false);
+        self.store_to_target(target, dst);
         self.bind_label(end_label);
         self.release_temporaries_from(dst.index() + 1);
         self.push_value(dst, target.first_temporary);
@@ -3250,7 +3216,7 @@ impl Generator<'_> {
         emit_binary_op(self, operator, dst, lhs, rhs);
         let target = self.pop_value();
         if target.kind != ValKind::LocalTarget || target.is_const {
-            self.store_to_target(target, dst, false);
+            self.store_to_target(target, dst);
         }
         if dst.is_register() {
             self.release_temporaries_from(dst.index() + 1);
@@ -3298,7 +3264,7 @@ impl Generator<'_> {
             self.put_postfix_update(operator, dst, value);
             dst
         };
-        self.store_to_target(target, value, false);
+        self.store_to_target(target, value);
         self.release_temporaries_from(result.index() + 1);
         self.push_value(result, target.first_temporary);
     }
@@ -3335,21 +3301,9 @@ impl Generator<'_> {
         // NB: The array exists before the elements go in, so that the temporaries of the elements stay as they are.
         let dst = self.temporary();
         self.with_operands(count, |generator, elements| {
-            if !elements.is_empty() && generator.put_primitive_array(dst, elements) {
-                return;
-            }
-            if elements.len() > MAX_OPERAND_LIST_LENGTH {
+            if elements.is_empty() || !generator.put_primitive_array(dst, elements) {
                 generator.put_new_array(dst, elements);
-                return;
             }
-            generator.put_with_destination(
-                op::NewArray {
-                    dst,
-                    element_count: operand_list_count(elements.len()),
-                    elements,
-                },
-                dst,
-            );
         });
         self.release_temporaries_from(dst.index() + 1);
         self.push_value(dst, first_temporary);
@@ -3386,33 +3340,36 @@ impl Generator<'_> {
         true
     }
 
-    /// An object literal starts, whose members are all plain properties if `is_simple`.
-    pub(super) fn object_begin(&mut self, is_simple: bool) {
+    /// An object literal starts, with the number of its members if they are all plain properties, and 0 otherwise.
+    pub(super) fn object_begin(&mut self, simple_property_count: u32) {
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
-        let cache = if is_simple {
+        let cache = if simple_property_count != 0 {
             self.next_object_shape_cache()
         } else {
             u32::MAX
         };
         self.put(op::NewObject { dst, cache });
         self.push_value(dst, first_temporary);
-        self.context
+        let object = self
+            .context
             .stream
             .values
             .last_mut()
-            .expect("the object was just pushed")
-            .cache = cache;
+            .expect("the object was just pushed");
+        object.cache = cache;
+        object.name = simple_property_count;
     }
 
     /// `name: value`, with the value and the object on top of the stack.
     pub(super) fn object_property(&mut self, key: PropertyKeyTableIndex) {
         let (value, _) = self.pop_operand();
         let object = self.context.stream.values.last_mut().expect("an object is being built");
-        let (dst, cache, slot) = (object.a, object.cache, object.name);
-        object.name += 1;
-        // NB: The properties of a literal past the first 65536 are put like those of a literal that is not simple.
-        if let Ok(slot) = u16::try_from(slot)
+        let (dst, cache) = (object.a, object.cache);
+        object.name = object.name.saturating_sub(1);
+        // NB: The slots count down to 0 for the last property, which is how the runtime tells that the shape is complete.
+        //     All but the last 65536 properties of a literal are put like those of a literal that is not simple.
+        if let Ok(slot) = u16::try_from(object.name)
             && cache != u32::MAX
         {
             self.put(op::InitObjectLiteralProperty {
@@ -3500,15 +3457,6 @@ impl Generator<'_> {
         };
         self.put(op::ToPrimitiveWithStringHint { dst, value: key });
         self.push_value(dst, first_temporary);
-    }
-
-    pub(super) fn object_end(&mut self) {
-        let object = self.context.stream.values.last_mut().expect("an object is being built");
-        let (dst, cache) = (object.a, object.cache);
-        object.name = 0;
-        if cache != u32::MAX {
-            self.put(op::CacheObjectShape { object: dst, cache });
-        }
     }
 
     pub(super) fn value_of_regular_expression(
@@ -3615,7 +3563,6 @@ impl Generator<'_> {
 
     pub(super) fn declare(
         &mut self,
-        target_ident: Identifier,
         has_initializer: bool,
         kind: DeclarationKind,
         resource: Option<DisposableResourceKind>,
@@ -3626,14 +3573,11 @@ impl Generator<'_> {
                 self.add_disposable_resource(value, hint);
             }
             let target = self.pop_value();
-            self.store_to_target(target, value, kind != DeclarationKind::Var);
+            self.store_to_target(target, value);
         } else if kind != DeclarationKind::Var {
             let target = self.pop_value();
             let undefined = self.context.constants.add_undefined();
-            self.store_to_target(target, undefined, true);
-        }
-        if target_ident.local_type == Some(LocalType::Variable) {
-            self.mark_local_initialized(target_ident.local_index);
+            self.store_to_target(target, undefined);
         }
         self.end_of_statement();
     }
@@ -3839,38 +3783,23 @@ impl Generator<'_> {
         values.len() >= 2 && values[values.len() - 2].kind == ValKind::InvalidTarget
     }
 
-    /// The target of a declaration, which nothing can get in the way of.
-    pub(super) fn target_of_declaration(&mut self, ident: Identifier) {
-        // NB: The object of a `with` can have a property of the name of a `var`, which is what gets written then.
-        if self.context.scope.is_in_with() && ident.declaration_kind == Some(DeclarationKind::Var) {
-            self.target_of_identifier(
-                Identifier {
-                    is_global: false,
-                    ..ident
-                },
-                TargetBinding::Declared,
-            );
-            return;
-        }
-        // NB: What a `var` of a program is, is as open as for any other reference.
-        if self.context.scope.is_program() && ident.declaration_kind == Some(DeclarationKind::Var) && !ident.is_local()
+    pub(super) fn target_of_declaration(&mut self, ident: Identifier, kind: DeclarationKind) {
+        // NB: The initializer of such a `var` can change what its name means, so this resolves it first.
+        if kind == DeclarationKind::Var
+            && !ident.is_local()
+            && (self.context.scope.is_in_with() || self.context.scope.is_program())
         {
             self.target_of_identifier(ident, TargetBinding::Declared);
             return;
         }
         let first_temporary = self.next_temporary();
-        let kind = if ident.is_local() {
-            ValKind::LocalTarget
+        let (target_kind, local) = if ident.is_local() {
+            (ValKind::LocalTarget, self.local_operand(&ident))
         } else {
-            ValKind::NameTarget
-        };
-        let local = if ident.is_local() {
-            self.local_operand(&ident)
-        } else {
-            Operand::invalid()
+            (ValKind::NameTarget, Operand::invalid())
         };
         self.context.stream.values.push(Val {
-            kind,
+            kind: target_kind,
             first_temporary,
             a: local,
             b: Operand::invalid(),
@@ -3878,8 +3807,8 @@ impl Generator<'_> {
             cache: u32::MAX,
             is_global: ident.is_global,
             is_const: false,
-            is_var: false,
-            initializes: true,
+            known_initialized: ident.is_known_initialized(),
+            initializes: kind != DeclarationKind::Var,
         });
     }
 
@@ -3891,14 +3820,7 @@ impl Generator<'_> {
                 None => self.context.constants.add_undefined(),
             };
             self.current_source_offset = SourceOffset::NONE;
-            if self.is_in_generator_or_async_function() {
-                self.put(op::Yield {
-                    continuation_label: None,
-                    value,
-                });
-            } else {
-                self.put(op::End { value });
-            }
+            self.put(op::End { value });
         }
         self.insert_body_head();
     }
@@ -4074,6 +3996,9 @@ impl Generator<'_> {
             bytecode,
             strict_ranges,
             source_map,
+            binding_names: [&*head.binding_names, &*segment.binding_names]
+                .concat()
+                .into_boxed_slice(),
             exception_handlers: exception_handlers.into_boxed_slice(),
             number_of_registers: frame.register_count,
             number_of_arguments: stream.number_of_arguments,

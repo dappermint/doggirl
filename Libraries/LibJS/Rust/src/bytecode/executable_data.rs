@@ -18,6 +18,7 @@ use libjs_abi::ClassElementKind;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
+use super::operand::IdentifierTableIndex;
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -64,11 +65,38 @@ pub struct PendingSharedFunctionData {
     /// The name of the class field whose initializer the function is, and whether the name is private.
     pub class_field_initializer_name: Option<Box<(Utf16String, bool)>>,
     pub should_eager_compile: bool,
-    pub precompiled_function: Option<Arc<PrecompiledFunction>>,
 }
 
 // NB: Code has these bytes for every function it creates, until the code is linked for the last time.
-const _: () = assert!(size_of::<PendingSharedFunctionData>() == 40);
+const _: () = assert!(size_of::<PendingSharedFunctionData>() == 32);
+
+/// A declarative environment's slots, in coordinate order. The same index serves the
+/// compiler (including lazy children) and runtime lookups by name.
+#[derive(Default, Debug)]
+pub struct EnvironmentLayout {
+    pub names: indexmap::IndexSet<ak::Utf16FlyString, foldhash::quality::RandomState>,
+    pub flags: smallvec::SmallVec<[u8; 8]>,
+    pub is_catch_environment: bool,
+}
+
+impl EnvironmentLayout {
+    pub(crate) fn add_binding(&mut self, name: ak::Utf16FlyString, flags: u8) -> usize {
+        let (index, inserted) = self.names.insert_full(name);
+        assert!(inserted);
+        self.flags.push(flags);
+        index
+    }
+
+    pub(crate) fn memory_size(&self) -> usize {
+        // IndexSet stores each name with its hash and keeps a separate table of
+        // indices. Estimate the latter from the set's capacity, since the table's
+        // bucket count and padding are private.
+        let capacity = self.names.capacity();
+        let entries = capacity * size_of::<(ak::Utf16FlyString, usize)>();
+        let indices = capacity * (size_of::<usize>() + size_of::<u8>());
+        size_of::<Self>() + entries + indices + if self.flags.spilled() { self.flags.capacity() } else { 0 }
+    }
+}
 
 /// Metadata computed from scope analysis for a SharedFunctionInstanceData.
 #[derive(Clone)]
@@ -78,12 +106,11 @@ pub struct FunctionSfdMetadata {
     pub uses_this: bool,
     pub this_value_needs_environment_resolution: bool,
     pub function_environment_needed: bool,
-    pub function_environment_bindings_count: u32,
-    pub var_environment_bindings_count: u32,
+    pub function_environment_layout: Option<Arc<EnvironmentLayout>>,
     pub contains_eval: bool,
 }
 
-/// GC-free compiled bytecode for a function that top-level code will immediately invoke.
+/// GC-free compiled bytecode for a function.
 pub struct PrecompiledFunction {
     pub executable: Arc<ExecutableData>,
     pub metadata: FunctionSfdMetadata,
@@ -92,7 +119,14 @@ pub struct PrecompiledFunction {
 impl PrecompiledFunction {
     /// The bytes of this function's code, without the functions kept for its payloads.
     pub fn memory_size(&self) -> usize {
-        size_of::<Self>() + size_of_val(&*self.metadata.parameter_names) + self.executable.memory_size()
+        size_of::<Self>()
+            + size_of_val(&*self.metadata.parameter_names)
+            + self
+                .metadata
+                .function_environment_layout
+                .as_deref()
+                .map_or(0, EnvironmentLayout::memory_size)
+            + self.executable.memory_size()
     }
 
     /// This function again, sharing its code.
@@ -151,20 +185,19 @@ impl PendingClassBlueprint {
     }
 }
 
-/// How many inline cache and feedback slots of each kind the bytecode indexes into.
+/// The number of cache and feedback slots of each kind whose last slot can be shared (see [`UNCACHED_SITE`]).
+///
+/// [`UNCACHED_SITE`]: super::operand::UNCACHED_SITE
 #[derive(Clone, Copy, Default)]
 pub struct ExecutableCacheCounts {
-    pub property_lookup: u32,
-    pub global_variable: u32,
-    pub environment_coordinate: u32,
-    pub template_object: u32,
-    pub object_shape: u32,
-    pub object_property_iterator: u32,
-    pub environment_shape: u32,
-    pub arith_feedback: u32,
-    pub value_feedback: u32,
-    pub call_feedback: u32,
-    pub keyed_feedback: u32,
+    pub property_lookup: u16,
+    pub global_variable: u16,
+    pub environment_coordinate: u16,
+    pub object_shape: u16,
+    pub arith_feedback: u16,
+    pub value_feedback: u16,
+    pub call_feedback: u16,
+    pub keyed_feedback: u16,
 }
 
 /// Executable::LocalVariableMetadata
@@ -221,7 +254,7 @@ pub(crate) struct SharedJitLearning {
     pub call_flags: Vec<u8>,
     pub call_value: Vec<u16>,
     pub max_property_cache_sizes: Vec<u8>,
-    pub captured_binding_accesses: Option<Arc<crate::jit::code::CapturedBindingAccesses>>,
+    pub captured_binding_loads: Option<Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]>>,
     pub jit_template: Option<Arc<crate::jit::template::JitTemplate>>,
 }
 
@@ -405,24 +438,24 @@ pub struct ExecutableData {
     pub number_of_arguments: u32,
     pub is_strict: bool,
     /// Shared JIT metadata flags across realms sharing this `ExecutableData` (bit 0: compiled at least once;
-    /// bit 1: `captured_binding_accesses` is known empty).
-    jit_flags: AtomicU8,
+    /// bit 1: `captured_binding_loads` is known empty).
+    pub(super) jit_flags: AtomicU8,
     /// Cached bytecode instruction count shared across realms: bit 15 marks an exact count, bits 0..15 hold the
     /// count saturated to `0x7fff` (0 means uncached).
-    cached_instruction_count: AtomicU16,
+    pub(super) cached_instruction_count: AtomicU16,
     /// Whether the code only reads its rest parameter to spread it into calls (CallWithRestArguments), which pass on
     /// the arguments of the frame, so that CreateRestParams creates no array.
     pub rest_parameter_is_only_forwarded: bool,
-    cache_slot_counts: CacheSlotCounts,
+    pub cache_counts: ExecutableCacheCounts,
     pub identifier_table: BlockSlice<ak::Utf16FlyString>,
     /// The names of the local variables, then the names of the arguments.
     pub variable_names: BlockSlice<ak::Utf16FlyString>,
     /// One for each of the local variables.
     pub local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-    rare_data: Option<Box<RareExecutableData>>,
+    pub(super) rare_data: Option<Box<RareExecutableData>>,
     /// Lazily allocated cross-realm JIT feedback and exit-site state (only populated for JIT-compiled executables).
     #[cfg(all(not(test), feature = "jit"))]
-    shared_jit_learning: AtomicPtr<Mutex<SharedJitLearning>>,
+    pub(super) shared_jit_learning: AtomicPtr<Mutex<SharedJitLearning>>,
     /// What linking reads, and nothing after it (see [`ExecutableData::release_link_inputs()`]).
     pub property_key_table: BlockSlice<crate::runtime::property_key::NonSymbolPropertyKey>,
     pub constants: BlockSlice<ConstantValue>,
@@ -458,47 +491,28 @@ impl Drop for ExecutableData {
 
 /// The parts of code that few codes have.
 #[derive(Default)]
-struct RareExecutableData {
+pub(super) struct RareExecutableData {
     /// Sorted by start offset, and not overlapping.
-    exception_handlers: Box<[ExceptionHandler]>,
+    pub(super) exception_handlers: Box<[ExceptionHandler]>,
     /// Sorted by start offset. Where a class body makes the code strict, if the function is not.
-    strict_ranges: Box<[StrictRange]>,
-    string_table: Box<[ak::Utf16FlyString]>,
-    template_object_caches: u32,
-    object_property_iterator_caches: u32,
-    environment_shape_caches: u32,
+    pub(super) strict_ranges: Box<[StrictRange]>,
+    pub(super) string_table: Box<[ak::Utf16FlyString]>,
+    pub(super) binding_names: Box<[IdentifierTableIndex]>,
+    pub(super) template_object_cache_count: u32,
+    pub(super) object_property_iterator_cache_count: u32,
+    pub(super) environment_layouts: BlockSlice<Option<Arc<EnvironmentLayout>>>,
 }
 
-/// The counts of the kinds of cache and feedback slots whose sites past the last slot index share it, so that each is
-/// at most 65536, kept in two bytes as `u16::MAX`. Code with exactly 65535 slots of a kind gets one more, which no
-/// site uses.
-#[derive(Clone, Copy)]
-struct CacheSlotCounts {
-    property_lookup: u16,
-    global_variable: u16,
-    environment_coordinate: u16,
-    object_shape: u16,
-    arith_feedback: u16,
-    value_feedback: u16,
-    call_feedback: u16,
-    keyed_feedback: u16,
-}
-
-impl CacheSlotCounts {
-    fn compact(count: u32) -> u16 {
-        assert!(
-            count <= u32::from(u16::MAX) + 1,
-            "sites past the last slot index share it"
-        );
-        u16::try_from(count).unwrap_or(u16::MAX)
-    }
-
-    fn expand(count: u16) -> u32 {
-        if count == u16::MAX {
-            u32::from(u16::MAX) + 1
-        } else {
-            u32::from(count)
-        }
+impl RareExecutableData {
+    pub(super) fn boxed_if_any(self) -> Option<Box<Self>> {
+        let is_empty = self.exception_handlers.is_empty()
+            && self.strict_ranges.is_empty()
+            && self.string_table.is_empty()
+            && self.binding_names.is_empty()
+            && self.template_object_cache_count == 0
+            && self.object_property_iterator_cache_count == 0
+            && self.environment_layouts.is_empty();
+        (!is_empty).then(|| Box::new(self))
     }
 }
 
@@ -515,76 +529,21 @@ fn constant_memory_size(constant: &ConstantValue) -> usize {
 #[cfg(not(test))]
 unsafe impl crate::gc::lint_markers::HoldsNoCells for ExecutableData {}
 
+// SAFETY: It is a part of ExecutableData, which holds no cell.
+#[cfg(not(test))]
+unsafe impl crate::gc::lint_markers::HoldsNoCells for RareExecutableData {}
+
 impl ExecutableData {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        bytecode: BlockSlice<u8>,
-        source_map: BlockSlice<u8>,
-        exception_handlers: Box<[ExceptionHandler]>,
-        strict_ranges: Box<[StrictRange]>,
-        number_of_registers: u32,
-        number_of_arguments: u32,
-        is_strict: bool,
-        cache_counts: ExecutableCacheCounts,
-        identifier_table: BlockSlice<ak::Utf16FlyString>,
-        string_table: Box<[ak::Utf16FlyString]>,
-        variable_names: BlockSlice<ak::Utf16FlyString>,
-        local_variable_metadata: BlockSlice<LocalVariableMetadata>,
-        property_key_table: BlockSlice<crate::runtime::property_key::NonSymbolPropertyKey>,
-        constants: BlockSlice<ConstantValue>,
-        shared_function_data: BlockSlice<PendingSharedFunctionData>,
-        class_blueprints: BlockSlice<PendingClassBlueprint>,
-        position_source: Arc<crate::parser::SourcePositions>,
-        tables: SliceBlock,
-        link_tables: SliceBlock,
-    ) -> Self {
-        let rare_data = RareExecutableData {
-            exception_handlers,
-            strict_ranges,
-            string_table,
-            template_object_caches: cache_counts.template_object,
-            object_property_iterator_caches: cache_counts.object_property_iterator,
-            environment_shape_caches: cache_counts.environment_shape,
-        };
-        let has_rare_data = !rare_data.exception_handlers.is_empty()
-            || !rare_data.strict_ranges.is_empty()
-            || !rare_data.string_table.is_empty()
-            || rare_data.template_object_caches != 0
-            || rare_data.object_property_iterator_caches != 0
-            || rare_data.environment_shape_caches != 0;
-        Self {
-            bytecode,
-            source_map,
-            number_of_registers,
-            number_of_arguments,
-            is_strict,
-            jit_flags: AtomicU8::new(0),
-            cached_instruction_count: AtomicU16::new(0),
-            rest_parameter_is_only_forwarded: false,
-            cache_slot_counts: CacheSlotCounts {
-                property_lookup: CacheSlotCounts::compact(cache_counts.property_lookup),
-                global_variable: CacheSlotCounts::compact(cache_counts.global_variable),
-                environment_coordinate: CacheSlotCounts::compact(cache_counts.environment_coordinate),
-                object_shape: CacheSlotCounts::compact(cache_counts.object_shape),
-                arith_feedback: CacheSlotCounts::compact(cache_counts.arith_feedback),
-                value_feedback: CacheSlotCounts::compact(cache_counts.value_feedback),
-                call_feedback: CacheSlotCounts::compact(cache_counts.call_feedback),
-                keyed_feedback: CacheSlotCounts::compact(cache_counts.keyed_feedback),
-            },
-            identifier_table,
-            variable_names,
-            local_variable_metadata,
-            rare_data: has_rare_data.then(|| Box::new(rare_data)),
-            #[cfg(all(not(test), feature = "jit"))]
-            shared_jit_learning: AtomicPtr::new(core::ptr::null_mut()),
-            property_key_table,
-            constants,
-            shared_function_data,
-            class_blueprints,
-            position_source,
-            tables,
-            link_tables,
-        }
+    pub fn template_object_cache_count(&self) -> u32 {
+        self.rare_data
+            .as_deref()
+            .map_or(0, |rare_data| rare_data.template_object_cache_count)
+    }
+
+    pub fn object_property_iterator_cache_count(&self) -> u32 {
+        self.rare_data
+            .as_deref()
+            .map_or(0, |rare_data| rare_data.object_property_iterator_cache_count)
     }
 
     const JIT_FLAG_WAS_COMPILED: u8 = 1 << 0;
@@ -806,22 +765,24 @@ impl ExecutableData {
     }
 
     #[cfg(all(not(test), feature = "jit"))]
-    pub(crate) fn cached_captured_binding_accesses(&self) -> Option<Arc<crate::jit::code::CapturedBindingAccesses>> {
+    pub(crate) fn cached_captured_binding_loads(
+        &self,
+    ) -> Option<Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]>> {
         let mutex = self.shared_jit_learning()?;
         let learning = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        learning.captured_binding_accesses.clone()
+        learning.captured_binding_loads.clone()
     }
 
     #[cfg(all(not(test), feature = "jit"))]
-    pub(crate) fn set_cached_captured_binding_accesses(
+    pub(crate) fn set_cached_captured_binding_loads(
         &self,
-        accesses: Arc<crate::jit::code::CapturedBindingAccesses>,
-    ) -> Arc<crate::jit::code::CapturedBindingAccesses> {
+        loads: Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]>,
+    ) -> Arc<[(libjs_jit::bytecode::EnvironmentCoordinate, u32)]> {
         let mut learning = self
             .ensure_shared_jit_learning()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(learning.captured_binding_accesses.get_or_insert(accesses))
+        Arc::clone(learning.captured_binding_loads.get_or_insert(loads))
     }
 
     /// Cached `(count, is_exact)` bytecode instruction count shared across realms.
@@ -861,25 +822,6 @@ impl ExecutableData {
         }
     }
 
-    /// How many inline cache and feedback slots of each kind the bytecode indexes into.
-    pub fn cache_counts(&self) -> ExecutableCacheCounts {
-        let counts = &self.cache_slot_counts;
-        let rare_data = self.rare_data.as_deref();
-        ExecutableCacheCounts {
-            property_lookup: CacheSlotCounts::expand(counts.property_lookup),
-            global_variable: CacheSlotCounts::expand(counts.global_variable),
-            environment_coordinate: CacheSlotCounts::expand(counts.environment_coordinate),
-            template_object: rare_data.map_or(0, |rare_data| rare_data.template_object_caches),
-            object_shape: CacheSlotCounts::expand(counts.object_shape),
-            object_property_iterator: rare_data.map_or(0, |rare_data| rare_data.object_property_iterator_caches),
-            environment_shape: rare_data.map_or(0, |rare_data| rare_data.environment_shape_caches),
-            arith_feedback: CacheSlotCounts::expand(counts.arith_feedback),
-            value_feedback: CacheSlotCounts::expand(counts.value_feedback),
-            call_feedback: CacheSlotCounts::expand(counts.call_feedback),
-            keyed_feedback: CacheSlotCounts::expand(counts.keyed_feedback),
-        }
-    }
-
     /// Sorted by start offset, and not overlapping.
     pub fn exception_handlers(&self) -> &[ExceptionHandler] {
         self.rare_data
@@ -894,10 +836,22 @@ impl ExecutableData {
             .map_or(&[], |rare_data| &rare_data.strict_ranges)
     }
 
+    pub fn environment_layouts(&self) -> &[Option<Arc<EnvironmentLayout>>] {
+        self.rare_data.as_deref().map_or(&[], |data| &data.environment_layouts)
+    }
+
     pub fn string_table(&self) -> &[ak::Utf16FlyString] {
         self.rare_data
             .as_deref()
             .map_or(&[], |rare_data| &rare_data.string_table)
+    }
+
+    /// The names of the bindings that instructions have the coordinates of, in the order of those instructions, if
+    /// bytecode gets dumped.
+    pub fn binding_names(&self) -> &[IdentifierTableIndex] {
+        self.rare_data
+            .as_deref()
+            .map_or(&[], |rare_data| &rare_data.binding_names)
     }
 
     /// The entries of the source map, with the lines and columns that they stand for, which get worked out when something
@@ -931,6 +885,14 @@ impl ExecutableData {
                     + size_of_val(&*rare_data.exception_handlers)
                     + size_of_val(&*rare_data.strict_ranges)
                     + size_of_val(&*rare_data.string_table)
+                    + size_of_val(&*rare_data.binding_names)
+                    + size_of_val(&*rare_data.environment_layouts)
+                    + rare_data
+                        .environment_layouts
+                        .iter()
+                        .flatten()
+                        .map(|layout| layout.memory_size())
+                        .sum::<usize>()
             })
             + {
                 #[cfg(all(not(test), feature = "jit"))]
@@ -970,6 +932,9 @@ impl ExecutableData {
         self.constants = BlockSlice::empty();
         self.shared_function_data = BlockSlice::empty();
         self.class_blueprints = BlockSlice::empty();
+        if let Some(data) = self.rare_data.as_mut() {
+            data.environment_layouts = BlockSlice::empty();
+        }
         self.link_tables = SliceBlock::empty();
     }
 }

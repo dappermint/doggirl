@@ -261,6 +261,16 @@ static bool origin_may_read_url(URL::Origin const& origin, URL::URL const& url)
     return urls && urls->contains(url);
 }
 
+// Whether the request, in "cors" or "same-origin" mode and with "basic" response tainting, reads the response of the
+// HTTP(S) URL as one of the origin's own, as the embedder lets the origin.
+static bool request_reads_url_as_of_origin(Infrastructure::Request const& request, URL::Origin const& origin, URL::URL const& url)
+{
+    return (request.mode() == Infrastructure::Request::Mode::CORS || request.mode() == Infrastructure::Request::Mode::SameOrigin)
+        && request.response_tainting() == Infrastructure::Request::ResponseTainting::Basic
+        && Infrastructure::is_http_or_https_scheme(url.scheme())
+        && origin_may_read_url(origin, url);
+}
+
 void set_urls_readable_by_origin(URL::Origin const& origin, RefPtr<URLSet const> urls)
 {
     auto& readable = urls_readable_by_origin();
@@ -462,6 +472,9 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
         return PendingResponse::create(fetch_params, fetch_params.preloaded_response_candidate().get<NonnullRefPtr<Infrastructure::Response>>());
     }
 
+    // AD-HOC: The content blocker strips query parameters before URL permission checks. Fetch has no such step.
+    remove_blocked_query_parameters(fetch_params);
+
     // -> request’s current URL’s origin is same origin with request’s origin, and request’s response tainting is "basic"
     // -> request’s current URL’s scheme is "data"
     // -> request’s mode is "navigate" or "websocket"
@@ -477,12 +490,9 @@ static NonnullRefPtr<PendingResponse> get_response(Infrastructure::FetchParams c
     auto is_bundled_resource_load = request->current_url().scheme() == "resource"sv && is_part_of_the_browser(request);
 
     // AD-HOC: The embedder may let an origin read the responses of some HTTP(S) URLs of other origins, as if they were its
-    //         own, without CORS. Each redirect is checked again, and once one leaves those URLs, the request stays a
-    //         CORS request.
-    auto origin_may_read_current_url = origin && request->mode() == Infrastructure::Request::Mode::CORS
-        && request->response_tainting() == Infrastructure::Request::ResponseTainting::Basic
-        && Infrastructure::is_http_or_https_scheme(request->current_url().scheme())
-        && origin_may_read_url(*origin, request->current_url());
+    //         own, without CORS, also in "same-origin" mode. Each redirect is checked again, and once one leaves those
+    //         URLs, the request stays a CORS request, or fails in "same-origin" mode.
+    auto origin_may_read_current_url = origin && request_reads_url_as_of_origin(*request, *origin, request->current_url());
 
     if (
         (origin && request->current_url().origin().is_same_origin(*origin) && request->response_tainting() == Infrastructure::Request::ResponseTainting::Basic)
@@ -1429,6 +1439,125 @@ NonnullRefPtr<PendingResponse> http_fetch(Infrastructure::FetchParams const& fet
     return http_fetch_after_handle_fetch(fetch_params, make_cors_preflight, nullptr, nullptr);
 }
 
+static URL::URL content_blocker_source_url_for_request(Infrastructure::Request& request)
+{
+    if (request.destination().has_value() && request.destination().value() == Infrastructure::Request::Destination::Document)
+        return request.current_url();
+
+    if (auto const& client = request.client_snapshot())
+        return client->content_blocker_source_url;
+
+    return request.current_url();
+}
+
+static Optional<URL::URL> top_level_creation_url_for_request(Infrastructure::Request const& request)
+{
+    if (auto const& reserved_client = request.reserved_client_snapshot())
+        return reserved_client->environment.top_level_creation_url;
+    if (auto const& client = request.client_snapshot())
+        return client->environment.top_level_creation_url;
+    return {};
+}
+
+static void apply_content_blocker_policies(Infrastructure::FetchParams const& fetch_params, Infrastructure::Response& response)
+{
+    auto& request = *fetch_params.request();
+    auto& blocker = ContentBlocker::the();
+    if (!request.is_navigation_request() || !fetch_params.caller_processes_manual_redirects() || response.is_network_error() || !blocker.has_rules())
+        return;
+    if (!fetch_params.engine_record()->network_loader().content_blocking_enabled_for_url(top_level_creation_url_for_request(request)))
+        return;
+
+    auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.mode());
+    auto policies = blocker.csp_directives(request.current_url(), content_blocker_source_url_for_request(request), type, request.method());
+    if (policies.is_empty() || !HTTP::is_header_value(policies))
+        return;
+    auto internal_response = response.unsafe_response();
+    HTTP::Header policy { "Content-Security-Policy"sv, move(policies) };
+    auto headers = HTTP::HeaderList::create(internal_response->header_list()->headers());
+    headers->append(policy);
+    internal_response->set_header_list(move(headers));
+    if (response.header_list() != internal_response->header_list())
+        response.header_list()->append(move(policy));
+}
+
+static ContentBlocker::Result check_content_blocker(Infrastructure::FetchParams const& fetch_params)
+{
+    auto& request = *fetch_params.request();
+    auto& blocker = ContentBlocker::the();
+    if (!blocker.has_rules() || !Infrastructure::is_http_or_https_scheme(request.current_url().scheme()))
+        return {};
+    if (!fetch_params.engine_record()->network_loader().content_blocking_enabled_for_url(top_level_creation_url_for_request(request)))
+        return {};
+
+    auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.mode());
+    return blocker.check_request(request.current_url(), content_blocker_source_url_for_request(request), type, request.method());
+}
+
+static bool allows_content_blocker_redirects(Infrastructure::FetchParams const& fetch_params)
+{
+    if (!fetch_params.engine_record()->network_loader().allows_content_blocker_redirects())
+        return false;
+
+    using Destination = Infrastructure::Request::Destination;
+    auto& request = *fetch_params.request();
+    auto const& destination = request.destination().has_value() ? request.destination() : request.original_destination();
+    if (destination == Destination::Worker || destination == Destination::SharedWorker || destination == Destination::ServiceWorker)
+        return false;
+    return destination != Destination::Script || !request.client_snapshot() || request.client_snapshot()->global_kind != Infrastructure::ClientContext::GlobalKind::Worker;
+}
+
+void remove_blocked_query_parameters(Infrastructure::FetchParams const& fetch_params)
+{
+    auto& url = fetch_params.request()->current_url();
+    if (!url.query().has_value())
+        return;
+
+    auto result = check_content_blocker(fetch_params);
+    if (result.rewritten_url.has_value() && allows_content_blocker_redirects(fetch_params))
+        url.set_query(result.rewritten_url->query());
+}
+
+static RefPtr<Infrastructure::Response> content_blocker_replacement(Infrastructure::Request const& request, ContentBlocker::Result const& result)
+{
+    if (!result.redirect.has_value() || result.redirect->scheme() != "data"sv || !request.method().is_one_of("GET"sv, "HEAD"sv))
+        return {};
+
+    auto data = Infrastructure::process_data_url(*result.redirect);
+    if (data.is_error())
+        return {};
+
+    auto response = Infrastructure::Response::create();
+    response->set_url_list(request.url_list());
+    response->set_method(request.method());
+    response->set_status_message("OK"sv);
+    response->header_list()->append(HTTP::Header::isomorphic_encode("Content-Type"sv, data.value().mime_type.serialized()));
+    response->header_list()->append({ "Cache-Control"sv, "no-store"sv });
+    response->header_list()->append({ "Cross-Origin-Resource-Policy"sv, "cross-origin"sv });
+    if (request.response_tainting() == Infrastructure::Request::ResponseTainting::CORS) {
+        response->header_list()->append({ "Access-Control-Allow-Origin"sv, request.byte_serialize_origin() });
+        response->header_list()->append({ "Access-Control-Allow-Credentials"sv, "true"sv });
+    }
+    if (request.method() == "GET"sv)
+        response->set_body(Infrastructure::byte_sequence_as_response_body(data.value().body));
+    return response;
+}
+
+static RefPtr<Infrastructure::Response> content_blocker_response(Infrastructure::FetchParams const& fetch_params)
+{
+    auto result = check_content_blocker(fetch_params);
+    if (!result.blocked)
+        return {};
+
+    auto& request = *fetch_params.request();
+    fetch_params.engine_record()->network_loader().did_block_resource(request.current_url(), request.destination());
+    if (allows_content_blocker_redirects(fetch_params)) {
+        if (auto replacement = content_blocker_replacement(request, result))
+            return replacement;
+    }
+    return Infrastructure::Response::network_error("Request was blocked"_string);
+}
+
 // https://fetch.spec.whatwg.org/#concept-http-fetch
 static NonnullRefPtr<PendingResponse> http_fetch_after_handle_fetch(Infrastructure::FetchParams const& fetch_params, MakeCORSPreflight make_cors_preflight, RefPtr<Infrastructure::Response> response, RefPtr<Infrastructure::Response> internal_response)
 {
@@ -1439,7 +1568,15 @@ static NonnullRefPtr<PendingResponse> http_fetch_after_handle_fetch(Infrastructu
     auto returned_pending_response = PendingResponse::create(fetch_params);
 
     // 4. If response is null, then:
-    if (!response) {
+    if (response) {
+        pending_actual_response = PendingResponse::create(fetch_params, Infrastructure::Response::create());
+    } else if (auto blocked_response = content_blocker_response(fetch_params)) {
+        // AD-HOC: Fetch has no content-blocking step. A local replacement needs neither a preflight nor a cache
+        //         lookup, but still goes through the response checks.
+        if (blocked_response->is_network_error())
+            return PendingResponse::create(fetch_params, blocked_response.release_nonnull());
+        pending_actual_response = PendingResponse::create(fetch_params, blocked_response.release_nonnull());
+    } else {
         // 1. If makeCORSPreflight is true and one of these conditions is true:
         RefPtr<PendingResponse> pending_preflight_response;
         if (make_cors_preflight == MakeCORSPreflight::Yes) {
@@ -1502,8 +1639,6 @@ static NonnullRefPtr<PendingResponse> http_fetch_after_handle_fetch(Infrastructu
         } else {
             pending_actual_response = fetch_main_content();
         }
-    } else {
-        pending_actual_response = PendingResponse::create(fetch_params, Infrastructure::Response::create());
     }
 
     pending_actual_response->when_loaded([fetch_params = NonnullRefPtr { fetch_params }, request, response, internal_response, returned_pending_response, response_was_null = !response](NonnullRefPtr<Infrastructure::Response> resolved_actual_response) mutable {
@@ -1543,6 +1678,10 @@ static NonnullRefPtr<PendingResponse> http_fetch_after_handle_fetch(Infrastructu
             returned_pending_response->resolve(Infrastructure::Response::network_error("Response was blocked by cross-origin resource policy check"_string));
             return;
         }
+
+        // AD-HOC: The content blocker adds CSP to the navigation itself, once even if a service worker forwards the
+        //         request. Fetch has no such step.
+        apply_content_blocker_policies(*fetch_params, *response);
 
         RefPtr<PendingResponse> inner_pending_response;
 
@@ -1846,7 +1985,9 @@ static void process_http_network_or_cache_response(Infrastructure::FetchParams c
         }
 
         // 3. If request’s use-URL-credentials flag is unset or isAuthenticationFetch is true, then:
-        if (!request->use_url_credentials() || is_authentication_fetch == IsAuthenticationFetch::Yes) {
+        // INTEROP: A current URL without credentials makes the fetch of step 4 an exact copy of this one, which other
+        //          browsers do not send. So such a request goes on as if the flag were unset.
+        if (!request->use_url_credentials() || !request->current_url().includes_credentials() || is_authentication_fetch == IsAuthenticationFetch::Yes) {
             // 1. If fetchParams is canceled, then return the appropriate network error for fetchParams.
             if (fetch_params.is_canceled()) {
                 fetch_params.discard_response_body(*response);
@@ -2229,11 +2370,17 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
         update_request_headers_for_webdriver_bidi(*http_fetch_params);
         if (can_wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent)) {
             auto returned_pending_response = PendingResponse::create(fetch_params);
-            wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const&, RefPtr<Infrastructure::Response> continued_response) {
+            wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const& decision, RefPtr<Infrastructure::Response> continued_response) {
                 // NB: Step 8 aborts once fetchParams is canceled, as it can be while the request is blocked.
                 if (fetch_params->is_canceled()) {
                     returned_pending_response->resolve(Infrastructure::Response::appropriate_network_error(*fetch_params));
                     return;
+                }
+                if (decision.has<Engine::ModifyRequest>()) {
+                    if (auto blocked_response = content_blocker_response(*fetch_params)) {
+                        returned_pending_response->resolve(blocked_response.release_nonnull());
+                        return;
+                    }
                 }
                 auto pending_response = continue_http_network_or_cache_fetch(*fetch_params, *http_fetch_params, continued_response, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials);
                 pending_response->when_loaded([returned_pending_response](NonnullRefPtr<Infrastructure::Response> response) { returned_pending_response->resolve(response); });
@@ -2407,17 +2554,6 @@ static void log_response(auto const& status_code, auto const& headers, auto cons
 }
 #endif
 
-static URL::URL content_blocker_source_url_for_request(Infrastructure::Request& request)
-{
-    if (request.destination().has_value() && request.destination().value() == Infrastructure::Request::Destination::Document)
-        return request.current_url();
-
-    if (auto const& client = request.client_snapshot())
-        return client->content_blocker_source_url;
-
-    return request.current_url();
-}
-
 NonnullRefPtr<Engine::WholeBodyTransport> create_whole_body_transport(Engine::FetchBodyDeliveryGate& delivery_gate, Engine::FetchByteChannel& channel, NonnullRefPtr<Engine::FetchLoad> load)
 {
     auto transport = Engine::WholeBodyTransport::create();
@@ -2488,7 +2624,24 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     load_request.set_method(request->method());
     load_request.set_cache_mode(request->cache_mode());
     load_request.set_include_credentials(include_credentials);
-    load_request.set_same_site_context(request->same_site_context());
+    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+    // 15. If response’s status is 401, httpRequest’s response tainting is not "cors", includeCredentials is true,
+    //     and request’s traversable for user prompts is a traversable navigable:
+    // INTEROP: A cross-origin "no-cors" request, whose response tainting is "opaque", is not answered either, as other
+    //          browsers refuse to prompt for at least cross-origin images. So only navigations and same-origin
+    //          requests, whose response tainting is "basic", may be answered.
+    // NB: The value only narrows what RequestServer does, so it is fine that it comes from this process.
+    load_request.set_allows_http_authentication(request->response_tainting() == Infrastructure::Request::ResponseTainting::Basic
+        && include_credentials == HTTP::Cookie::IncludeCredentials::Yes
+        && request->traversable_for_user_prompts().has<HTML::CrossProcessId>());
+    auto same_site_context = request->same_site_context();
+    // AD-HOC: A request of script (no destination) to a URL that the embedder treats as same-origin for request's
+    //         origin is same-site. main_fetch() keeps its response tainting "basic" only while every URL of its redirect
+    //         chain is such a URL. The embedder checks this claim again.
+    if (!request->destination().has_value() && request->origin().has<URL::Origin>()
+        && request_reads_url_as_of_origin(*request, request->origin().get<URL::Origin>(), request->current_url()))
+        same_site_context.status = HTTP::Cookie::SameSiteStatus::SameSite;
+    load_request.set_same_site_context(same_site_context);
     load_request.set_initiator_type(request->initiator_type());
     load_request.set_destination(request->destination());
     load_request.set_request_mode(request->mode());
@@ -2509,12 +2662,12 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         load_request.set_web_request_document_url(client->content_blocker_source_url);
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
 
-    if (auto const& reserved_client = request->reserved_client_snapshot())
-        load_request.set_top_level_creation_url(reserved_client->environment.top_level_creation_url);
-    else if (auto const& client = request->client_snapshot())
-        load_request.set_top_level_creation_url(client->environment.top_level_creation_url);
-    if (auto const& client = request->client_snapshot())
+    load_request.set_top_level_creation_url(top_level_creation_url_for_request(*request));
+    if (auto const& client = request->client_snapshot()) {
         load_request.set_client_document_id(client->document_id);
+        auto const* origin = request->origin().get_pointer<URL::Origin>();
+        load_request.set_has_origin_of_url_unlike_client(origin && !origin->is_same_origin(client->origin) && request->current_url().origin().is_same_origin(*origin));
+    }
 
     if (auto const* body = request->body().get_pointer<Infrastructure::FetchBody>()) {
         if (auto const& source = body->source(); source.has_value())
@@ -2531,6 +2684,13 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     auto& network_loader = engine_record->network_loader();
     if (!network_loader.can_load()) {
         pending_response->resolve(Infrastructure::Response::network_error("ResourceLoader is not initialized"_string));
+        return pending_response;
+    }
+
+    // AD-HOC: Fetch has no content-blocking step. Rules can change during a preflight, a retry or a WebDriver pause.
+    if (check_content_blocker(fetch_params).blocked) {
+        network_loader.did_block_resource(request->current_url(), request->destination());
+        pending_response->resolve(Infrastructure::Response::network_error("Request was blocked"_string));
         return pending_response;
     }
 
@@ -2864,7 +3024,8 @@ NonnullRefPtr<PendingResponse> cors_preflight_fetch(Infrastructure::FetchParams 
 
     auto returned_pending_response = PendingResponse::create(fetch_params);
 
-    auto preflight_response = http_network_or_cache_fetch(preflight_fetch_params);
+    auto blocked_response = content_blocker_response(preflight_fetch_params);
+    auto preflight_response = blocked_response ? PendingResponse::create(preflight_fetch_params, blocked_response.release_nonnull()) : http_network_or_cache_fetch(preflight_fetch_params);
 
     preflight_response->when_loaded([request = fetch_params.request(), returned_pending_response, preflight_fetch_params](NonnullRefPtr<Infrastructure::Response> response) {
         dbgln_if(WEB_FETCH_DEBUG, "Fetch: Running 'CORS-preflight fetch' preflight_response load callback");
@@ -3076,7 +3237,9 @@ void set_sec_fetch_site_header(Infrastructure::Request& request)
         // AD-HOC: The URLs of the request's redirect chain come before them.
         request.for_each_url_from_redirect_chain_on([&](URL::URL const& url) {
             // 1. If url is same origin with r’s origin, continue.
-            if (url.origin().is_same_origin(request_origin))
+            // AD-HOC: A URL whose response the origin reads as its own, which main_fetch() allows while the response
+            //         tainting stays "basic", counts as same-origin.
+            if (url.origin().is_same_origin(request_origin) || request_reads_url_as_of_origin(request, request_origin, url))
                 return IterationDecision::Continue;
 
             // 2. Set header’s value to cross-site.

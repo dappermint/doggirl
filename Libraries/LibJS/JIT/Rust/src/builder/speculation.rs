@@ -255,18 +255,17 @@ impl<'a> GraphBuilder<'a, '_> {
             .copied()
     }
 
-    /// Builds an arithmetic, comparison or update instruction.
-    pub(super) fn build_operation(
+    /// Returns `None` if the operation needs paths for what its feedback did not see.
+    fn try_build_speculatively(
         &mut self,
         instruction: &Instruction,
-        info: GenericInfo,
         operation: Operation,
-    ) -> Result<Flow, CompileFailure> {
+    ) -> Result<Option<Flow>, CompileFailure> {
         if let Some(flow) = self.try_build_int32(instruction, operation)? {
-            return Ok(flow);
+            return Ok(Some(flow));
         }
         if let Some(flow) = self.try_build_number(instruction, operation)? {
-            return Ok(flow);
+            return Ok(Some(flow));
         }
         if let Operation::Compare {
             comparison,
@@ -276,11 +275,51 @@ impl<'a> GraphBuilder<'a, '_> {
         } = operation
         {
             if let Some(flow) = self.try_build_typeof_comparison(comparison, lhs, rhs, outcome)? {
-                return Ok(flow);
+                return Ok(Some(flow));
             }
-            if let Some(flow) = self.try_build_equality_without_slow_path(instruction, comparison, lhs, rhs, outcome)? {
-                return Ok(flow);
-            }
+            return self.try_build_equality_without_slow_path(instruction, comparison, lhs, rhs, outcome);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn build_strict_equality(&mut self, instruction: &Instruction) -> Result<Flow, CompileFailure> {
+        let operation = Operation::of(instruction).expect("strict equality is an operation");
+        if let Some(flow) = self.try_build_speculatively(instruction, operation)? {
+            return Ok(flow);
+        }
+        let Operation::Compare {
+            comparison,
+            lhs,
+            rhs,
+            outcome,
+        } = operation
+        else {
+            unreachable!("strict equality is a comparison")
+        };
+        let feedback = self.arith_feedback(instruction).unwrap_or(0);
+        let (lhs, rhs) = (self.read_value(lhs)?, self.read_input(rhs)?);
+        let result = match self.build_comparison_paths(comparison, lhs, rhs, feedback, Repr::Bool)? {
+            Some(paths) => self.join_hot_paths(paths).expect("comparisons have one value"),
+            None => self.call_strictly_equals(comparison, lhs, rhs),
+        };
+        self.finish_comparison(result, outcome)
+    }
+
+    fn call_strictly_equals(&mut self, comparison: Comparison, lhs: NodeId, rhs: NodeId) -> NodeId {
+        let equal = comparison == Comparison::StrictlyEquals;
+        let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
+        self.emit(Op::StrictlyEquals { equal }, &[lhs, rhs], Some(Repr::Bool))
+    }
+
+    /// Builds an arithmetic, relational, loose equality or update instruction.
+    pub(super) fn build_operation(
+        &mut self,
+        instruction: &Instruction,
+        info: GenericInfo,
+        operation: Operation,
+    ) -> Result<Flow, CompileFailure> {
+        if let Some(flow) = self.try_build_speculatively(instruction, operation)? {
+            return Ok(flow);
         }
         let feedback = self.arith_feedback(instruction).unwrap_or(0);
         // NB: The slow paths of arithmetic that only ever saw numbers make
@@ -711,18 +750,13 @@ impl<'a> GraphBuilder<'a, '_> {
         });
         // A non-string is never strictly equal to a string. In particular, a switch on string
         // literals needs no generic comparison path for every case.
-        if !constant_compares_by_identity
-            && (self.is_constant_string(lhs) || self.is_constant_string(rhs))
-            && (self.runtime.helper_calls.0)(crate::snapshot::Intrinsic::ObjectIs) != 0
-        {
+        if !constant_compares_by_identity && (self.is_constant_string(lhs) || self.is_constant_string(rhs)) {
             let (string, other) = if self.is_constant_string(lhs) {
                 (lhs, rhs)
             } else {
                 (rhs, lhs)
             };
-            let result = self.emit(Op::StringEqualsValue, &[string, other], Some(Repr::Tagged));
-            let truth = self.constant(value::TRUE);
-            let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
+            let result = self.emit(Op::StringEqualsValue { equal }, &[string, other], Some(Repr::Bool));
             return self.finish_comparison(result, outcome).map(Some);
         }
         let lhs = if constant_compares_by_identity {
@@ -738,21 +772,6 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
         self.finish_comparison(result, outcome).map(Some)
-    }
-
-    /// The tagged result of comparing two strings. Comparing their contents cannot run JavaScript.
-    /// SameValue agrees with both loose and strict equality here and needs no interpreter frame.
-    fn finish_string_comparison(&mut self, result: NodeId, lhs: NodeId, rhs: NodeId) -> NodeId {
-        let intrinsic = crate::snapshot::Intrinsic::ObjectIs;
-        let empty = self.constant(value::EMPTY);
-        let (known, compare) =
-            self.branch_with_cold_side(BranchCondition::TaggedEquals { equal: true }, &[result, empty], false);
-        self.block = compare;
-        let receiver = self.constant(value::UNDEFINED);
-        let same = self.emit(Op::CallIntrinsic { intrinsic }, &[receiver, lhs, rhs], Some(Repr::Bool));
-        let same = self.emit(Op::BoxBool, &[same], Some(Repr::Tagged));
-        self.join_blocks(&[known, compare]);
-        self.add_phi(&[result, same])
     }
 
     fn is_constant_string(&self, id: NodeId) -> bool {
@@ -1469,14 +1488,7 @@ impl<'a> GraphBuilder<'a, '_> {
             let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
-            let result = self.emit(Op::StringsEqual, &[lhs, rhs], Some(Repr::Tagged));
-            let result = if (self.runtime.helper_calls.0)(crate::snapshot::Intrinsic::ObjectIs) != 0 {
-                self.finish_string_comparison(result, lhs, rhs)
-            } else {
-                self.branch_if_empty(&mut paths, result)
-            };
-            let truth = self.constant(value::TRUE);
-            let result = self.emit(Op::TaggedEquals { equal }, &[result, truth], Some(Repr::Bool));
+            let result = self.emit(Op::StringsEqual { equal }, &[lhs, rhs], Some(Repr::Bool));
             self.end_hot_path(&mut paths, &[result]);
             started = true;
         }
@@ -1525,6 +1537,10 @@ impl<'a> GraphBuilder<'a, '_> {
         if strict_with_int32 && self.start_next_case(&mut paths) {
             let truth = self.typed_constant(u64::from(equality == Some(false)), Repr::Bool);
             self.end_hot_path(&mut paths, &[truth]);
+        }
+        if equality.is_some() && !comparison.is_loose() && self.start_cold_case(&mut paths) {
+            let result = self.call_strictly_equals(comparison, lhs, rhs);
+            self.end_hot_path(&mut paths, &[result]);
         }
         Ok(Some(paths))
     }

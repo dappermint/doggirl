@@ -217,25 +217,7 @@ fn increment_last_index(
 
 #[inline]
 fn hash_regex_cache_key<H: Hasher>(pattern: Utf16View<'_>, flags: RegExpFlags, state: &mut H) {
-    match pattern {
-        Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => {
-            let mut chunk = [0u16; 64];
-            for slice in bytes.chunks(64) {
-                for (dst, &src) in chunk.iter_mut().zip(slice) {
-                    *dst = u16::from(src);
-                }
-                // SAFETY: `u16` has no padding bytes and `slice.len() <= 64`.
-                let raw = unsafe { ak::slice_from_raw_parts(chunk.as_ptr().cast::<u8>(), slice.len() * 2) };
-                state.write(raw);
-            }
-        }
-        Utf16View::Utf16(units) => {
-            // SAFETY: `u16` has no padding bytes.
-            let raw = unsafe { ak::slice_from_raw_parts(units.as_ptr().cast::<u8>(), core::mem::size_of_val(units)) };
-            state.write(raw);
-        }
-    }
-    state.write_usize(pattern.length_in_code_units());
+    pattern.hash(state);
     state.write_u8(flags.bits());
 }
 
@@ -1213,7 +1195,7 @@ impl RegExpPrototype {
         )))
     }
 
-    /// The fast path of symbol_match(): a global match on an unmodified RegExp that's neither sticky nor Unicode-aware.
+    /// The fast path of symbol_match() on an unmodified RegExp.
     /// Returns None when it doesn't apply, in which case the generic path runs.
     fn symbol_match_fast_path(
         vm: &Vm,
@@ -1222,8 +1204,10 @@ impl RegExpPrototype {
         string: Gc<PrimitiveString>,
     ) -> ThrowCompletionOr<Option<Value>> {
         let flag_bits = typed_regexp.flag_bits();
-        if !flag_bits.has(RegExpFlags::GLOBAL)
-            || flag_bits.has(RegExpFlags::STICKY)
+        if !flag_bits.has(RegExpFlags::GLOBAL) {
+            return regexp_builtin_exec(vm, typed_regexp, string).map(Some);
+        }
+        if flag_bits.has(RegExpFlags::STICKY)
             || flag_bits.has(RegExpFlags::UNICODE)
             || flag_bits.has(RegExpFlags::UNICODE_SETS)
         {

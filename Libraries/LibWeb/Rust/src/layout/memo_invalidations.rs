@@ -14,7 +14,7 @@
 
 use super::fc_run_cache::FcRunCacheStore;
 use super::in_flow_block_cache::InFlowBlockCacheStore;
-use super::layout_node_arena::IntrinsicSizeCaches;
+use super::layout_node_arena::{AncestorInvalidation, IntrinsicSizeCaches};
 use super::node_data::NodeSlotId;
 use super::prepared_inline_content::PreparedInlineContentMemos;
 use super::rendered_text::TextMemos;
@@ -99,11 +99,6 @@ impl MemoInvalidations {
         notes.structural_inline_changes = 0;
     }
 
-    /// Something the intrinsic sizes of the box in `slot` were measured from changed.
-    pub(crate) fn note_intrinsic_sizes_dropped(&mut self, slot: u32) {
-        self.notes_of(slot).flags |= slot_note_flag::INTRINSIC_SIZES_DROPPED;
-    }
-
     /// The text state at `text_state` got other rendered text or was let go of, which the chunks and segmenter made of
     /// the old text no longer describe.
     pub(crate) fn note_text_state_dropped(&mut self, text_state: u32) {
@@ -112,21 +107,23 @@ impl MemoInvalidations {
 
     /// The fragment cache epoch of `node` moved on: its run cache entries need the sweep, and its in-flow block entry
     /// and prepared inline content, valid for one epoch only, are dropped.
-    pub(crate) fn note_fragment_cache_epoch_bumped(&mut self, node: NodeSlotId) {
+    pub(super) fn note_fragment_cache_epoch_bumped(
+        &mut self,
+        node: NodeSlotId,
+        invalidation: AncestorInvalidation,
+        reset_intrinsic_sizes: bool,
+    ) {
         let notes = self.notes_of(node.slot_index());
         notes.flags |= slot_note_flag::IN_FLOW_BLOCK_ENTRIES_DROPPED | slot_note_flag::PREPARED_INLINE_CONTENT_DROPPED;
+        if reset_intrinsic_sizes {
+            notes.flags |= slot_note_flag::INTRINSIC_SIZES_DROPPED;
+        }
         if notes.flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED == 0 {
             notes.flags |= slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED;
             notes.generation = node.generation();
-        }
-    }
-
-    /// The child list of `node` changed, which run cache entries holding line data count.
-    pub(crate) fn note_structural_inline_change(&mut self, node: NodeSlotId) {
-        let notes = self.notes_of(node.slot_index());
-        if notes.flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED == 0 {
-            notes.structural_inline_changes += 1;
-            notes.generation = node.generation();
+            if let AncestorInvalidation::StructuralChanges(count) = invalidation {
+                notes.structural_inline_changes += count;
+            }
         }
     }
 
@@ -152,14 +149,12 @@ impl MemoInvalidations {
             if flags & slot_note_flag::RUN_CACHE_ENTRIES_DROPPED != 0 {
                 run_cache.remove_entry(slot);
                 in_flow_block_cache.remove_slot(slot);
-            } else if notes.structural_inline_changes > 0 || flags & slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED != 0 {
+            } else if flags & slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED != 0 {
                 let node = NodeSlotId::new(slot, notes.generation);
-                if notes.structural_inline_changes > 0 {
-                    run_cache.note_inline_layout_damage_count(node, notes.structural_inline_changes);
+                if notes.structural_inline_changes != 0 {
+                    run_cache.note_inline_layout_damage(node, notes.structural_inline_changes);
                 }
-                if flags & slot_note_flag::FRAGMENT_CACHE_EPOCH_BUMPED != 0 {
-                    run_cache.note_invalidated_entry(node);
-                }
+                run_cache.note_invalidated_entry(node);
             }
             if flags & slot_note_flag::IN_FLOW_BLOCK_ENTRIES_DROPPED != 0 {
                 in_flow_block_cache.remove_entry(slot);

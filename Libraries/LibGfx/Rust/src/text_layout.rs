@@ -380,6 +380,18 @@ impl<T: Clone> GlyphStorage<T> {
         }
     }
 
+    /// On the first append to a shared buffer, copy the old and new glyphs
+    /// into one allocation. Calling to_mut() first would have made a copy
+    /// with no room to append to it.
+    fn extend_from_slice(&mut self, tail: &[T]) {
+        match self {
+            Self::Owned(items) => items.extend_from_slice(tail),
+            Self::Shared(shared) => {
+                *self = Self::Owned(shared.iter().chain(tail).cloned().collect());
+            }
+        }
+    }
+
     fn to_mut(&mut self) -> &mut Vec<T> {
         if let Self::Shared(shared) = self {
             *self = Self::Owned(shared.to_vec());
@@ -394,60 +406,74 @@ impl<T: Clone> GlyphStorage<T> {
 /// Shaping gives advances in 1/64ths of a pixel, which an f32 adds up exactly below this.
 const MAX_EXACT_PEN_POSITION: f32 = (1u32 << 18) as f32;
 
-/// Where the pen ends up past the glyphs, starting at `pen`, as long as adding up their advances does not round. Any
-/// sum of such advances is then exact too, so positions do not depend on the order they were added up in.
-fn exact_pen_position_past(mut pen: f32, glyphs: &[DrawGlyph]) -> Option<f32> {
-    for glyph in glyphs {
-        if (glyph.advance * 64.0).fract() != 0.0 {
-            return None;
-        }
-        pen += glyph.advance;
-        if pen.abs() >= MAX_EXACT_PEN_POSITION {
-            return None;
-        }
-    }
-    Some(pen)
-}
-
-/// Whether the placements of the shaped glyphs follow from the glyphs: each glyph starts where the advances of the
+/// Check the precision of the advances here so a run without stored placements always has
+/// advances that are multiples of 1/64px. Splitting a run or appending it to another one then
+/// only needs to check how far the pen moves from zero.
+///
+/// The placements follow from the glyphs when each glyph starts where the advances of the
 /// glyphs before it end, on one baseline, at the code unit where the lengths of the glyphs before it end, in a left to
 /// right run. Adding up the advances gives the bits of each position, as `PlacedGlyphs` adds them up.
-fn placements_follow_from_glyphs(shaped: &[ShapedGlyph], glyphs: &[DrawGlyph]) -> bool {
-    if exact_pen_position_past(0.0, glyphs).is_none() {
-        return false;
-    }
+///
+/// Return the total advance for runs that can be appended in one step (see GlyphBuffer::simple_advance),
+/// zero for other runs with derived placements, and None when we need to store placements.
+fn advance_if_placements_are_derived(shaped: &[ShapedGlyph], glyphs: &[DrawGlyph]) -> Option<f32> {
     let Some(first) = shaped.first() else {
-        return true;
+        return Some(0.0);
     };
-    let mut pen = 0.0f32;
-    let mut next_cluster_start = 0u32;
-    std::iter::zip(shaped, glyphs).all(|(shaped_glyph, glyph)| {
-        let is_derivable = !shaped_glyph.is_rtl
-            && shaped_glyph.x.to_bits() == pen.to_bits()
+    let mut end = DerivedPlacementsEnd::default();
+    let mut advances_are_nonnegative = true;
+    let derived = std::iter::zip(shaped, glyphs).all(|(shaped_glyph, glyph)| {
+        let ticks = glyph.advance * 64.0;
+        advances_are_nonnegative &= ticks >= 0.0;
+        !shaped_glyph.is_rtl
+            && shaped_glyph.x.to_bits() == end.pen.to_bits()
             && shaped_glyph.y.to_bits() == first.y.to_bits()
-            && shaped_glyph.cluster_start == next_cluster_start;
-        pen += glyph.advance;
-        next_cluster_start += glyph.length_in_code_units() as u32;
-        is_derivable
-    })
+            && shaped_glyph.cluster_start == end.code_units
+            && ticks.trunc() == ticks
+            && end.advance(glyph)
+    });
+    if !derived {
+        None
+    } else if advances_are_nonnegative && end.code_units as usize == glyphs.len() {
+        Some(end.pen)
+    } else {
+        Some(0.0)
+    }
 }
 
-/// Where the glyphs of a run that stores no placements end, as of the run having `glyph_count` glyphs. A run holds no
-/// such thing itself: only runs that grow need it, and they need not add up their advances for every piece they take.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Where a run with derived placements ends after appending `glyph_count` glyphs in total.
+/// Keeping this across appends avoids adding up all the preceding advances again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DerivedPlacementsEnd {
     glyph_count: usize,
     pen: f32,
     code_units: u32,
 }
 
+impl DerivedPlacementsEnd {
+    /// Track the position and cluster as `PlacedGlyphs` does, stopping if the addition could round.
+    fn advance(&mut self, glyph: &DrawGlyph) -> bool {
+        self.pen += glyph.advance;
+        self.code_units += glyph.length_in_code_units() as u32;
+        self.glyph_count += 1;
+        self.pen.abs() < MAX_EXACT_PEN_POSITION
+    }
+
+    fn past(mut self, glyphs: &[DrawGlyph]) -> Option<Self> {
+        glyphs.iter().all(|glyph| self.advance(glyph)).then_some(self)
+    }
+}
+
 /// The glyphs of a run, and where the run places them. A run stores no placements where they follow from the glyphs,
-/// see `placements_follow_from_glyphs()`, which is what plain left to right text does.
+/// see `advance_if_placements_are_derived()`, which is what plain left to right text does.
 #[derive(Clone, Debug, Default)]
 pub struct GlyphBuffer {
     glyphs: GlyphStorage<DrawGlyph>,
     placements: Option<Box<GlyphStorage<GlyphPlacement>>>,
     baseline_y: f32,
+    /// The total advance when all advances are nonnegative and the glyph and code unit
+    /// counts agree. Zero if unknown, in which case we walk the glyphs as usual.
+    simple_advance: f32,
 }
 
 const _: () = assert!(size_of::<GlyphBuffer>() == 40);
@@ -486,7 +512,8 @@ impl GlyphBuffer {
                 )
             })
             .collect();
-        let placements = if placements_follow_from_glyphs(shaped, &glyphs) {
+        let advance = advance_if_placements_are_derived(shaped, &glyphs);
+        let placements = if advance.is_some() {
             None
         } else {
             Some(Box::new(GlyphStorage::Shared(
@@ -498,6 +525,7 @@ impl GlyphBuffer {
         };
         Self {
             glyphs: GlyphStorage::Shared(glyphs),
+            simple_advance: advance.unwrap_or_default(),
             baseline_y: shaped.first().map_or(0.0, |glyph| glyph.y),
             placements,
         }
@@ -526,6 +554,7 @@ impl GlyphBuffer {
     pub fn into_shared(self) -> Self {
         Self {
             glyphs: self.glyphs.into_shared(),
+            simple_advance: self.simple_advance,
             placements: self.placements.map(|placements| Box::new(placements.into_shared())),
             baseline_y: self.baseline_y,
         }
@@ -558,8 +587,13 @@ impl GlyphBuffer {
             .to_mut()
     }
 
+    fn glyphs_mut(&mut self) -> &mut Vec<DrawGlyph> {
+        self.simple_advance = 0.0;
+        self.glyphs.to_mut()
+    }
+
     pub fn reserve(&mut self, additional_glyphs: usize) {
-        self.glyphs.to_mut().reserve(additional_glyphs);
+        self.glyphs_mut().reserve(additional_glyphs);
         if let Some(placements) = &mut self.placements {
             placements.to_mut().reserve(additional_glyphs);
         }
@@ -601,18 +635,18 @@ impl GlyphBuffer {
             placed.cluster_start,
             placed.is_rtl,
         ));
-        self.glyphs.to_mut().push(placed.glyph);
+        self.glyphs_mut().push(placed.glyph);
     }
 
     pub fn truncate(&mut self, glyph_count: usize) {
-        self.glyphs.to_mut().truncate(glyph_count);
+        self.glyphs_mut().truncate(glyph_count);
         if let Some(placements) = &mut self.placements {
             placements.to_mut().truncate(glyph_count);
         }
     }
 
     pub fn pop(&mut self) {
-        self.glyphs.to_mut().pop();
+        self.glyphs_mut().pop();
         if let Some(placements) = &mut self.placements {
             placements.to_mut().pop();
         }
@@ -623,9 +657,20 @@ impl GlyphBuffer {
         let placements = self.placements_mut();
         placements.drain(range.end..);
         placements.drain(..range.start);
-        let glyphs = self.glyphs.to_mut();
+        let glyphs = self.glyphs_mut();
         glyphs.drain(range.end..);
         glyphs.drain(..range.start);
+    }
+
+    fn derived_end(&self) -> Option<DerivedPlacementsEnd> {
+        if self.simple_advance > 0.0 {
+            return Some(DerivedPlacementsEnd {
+                glyph_count: self.len(),
+                pen: self.simple_advance,
+                code_units: self.len() as u32,
+            });
+        }
+        DerivedPlacementsEnd::default().past(self)
     }
 
     /// Appends the glyphs of `run` at `x_offset` and at `cluster_offset` code units into the text, if their placements
@@ -644,29 +689,35 @@ impl GlyphBuffer {
         {
             return false;
         }
-        let current_end = (*end)
+        let Some(current_end) = (*end)
             .filter(|end| end.glyph_count == self.len())
-            .unwrap_or_else(|| DerivedPlacementsEnd {
-                glyph_count: self.len(),
-                pen: self
-                    .iter()
-                    .map(|glyph| glyph.advance)
-                    .fold(0.0, |pen, advance| pen + advance),
-                code_units: self.iter().map(|glyph| glyph.length_in_code_units() as u32).sum(),
-            });
+            .or_else(|| self.derived_end())
+        else {
+            return false;
+        };
         if current_end.pen.to_bits() != x_offset.to_bits() || current_end.code_units != cluster_offset {
             return false;
         }
-        let Some(pen) = exact_pen_position_past(current_end.pen, run) else {
-            return false;
+        let new_end = if run.simple_advance > 0.0 {
+            // Moving forward on the 1/64px grid, all intermediate positions are exact if the last one is.
+            let pen = current_end.pen + run.simple_advance;
+            if pen >= MAX_EXACT_PEN_POSITION {
+                return false;
+            }
+            DerivedPlacementsEnd {
+                glyph_count: current_end.glyph_count + run.len(),
+                pen,
+                code_units: current_end.code_units + run.len() as u32,
+            }
+        } else {
+            let Some(end) = current_end.past(run) else {
+                return false;
+            };
+            end
         };
-        self.glyphs.to_mut().extend_from_slice(run);
-        *end = Some(DerivedPlacementsEnd {
-            glyph_count: self.len(),
-            pen,
-            code_units: current_end.code_units
-                + run.iter().map(|glyph| glyph.length_in_code_units() as u32).sum::<u32>(),
-        });
+        self.simple_advance = 0.0;
+        self.glyphs.extend_from_slice(run);
+        *end = Some(new_end);
         true
     }
 
@@ -674,7 +725,7 @@ impl GlyphBuffer {
     #[must_use]
     pub fn remainder_from(&self, index: usize) -> Self {
         let glyphs = self.glyphs.as_slice()[index..].to_vec();
-        let placements = if self.placements.is_none() && exact_pen_position_past(0.0, &glyphs).is_some() {
+        let placements = if self.placements.is_none() && DerivedPlacementsEnd::default().past(&glyphs).is_some() {
             None
         } else {
             let first = self
@@ -697,6 +748,7 @@ impl GlyphBuffer {
         };
         Self {
             glyphs: GlyphStorage::Owned(glyphs),
+            simple_advance: 0.0,
             placements,
             baseline_y: self.baseline_y,
         }
@@ -1477,6 +1529,33 @@ mod glyph_buffer_tests {
         assert!(huge.placements.is_none());
         assert!(far_along.append_keeping_placements_derived(&mut end, &huge, 0.0, 0));
         assert!(!far_along.append_keeping_placements_derived(&mut end, &appended, MAX_EXACT_PEN_POSITION - 4.0, 1));
+    }
+
+    #[test]
+    fn appending_must_keep_every_pen_position_exact() {
+        let start = MAX_EXACT_PEN_POSITION - 1.0;
+        let mut buffer = GlyphBuffer::from_shaped(&[left_to_right_glyph(0.0, start, 0)]);
+        // The total advance is just 0.5px, but the first glyph would reach the limit along the way.
+        let more = GlyphBuffer::from_shaped(&[left_to_right_glyph(0.0, 1.0, 0), left_to_right_glyph(1.0, -0.5, 1)]);
+        assert!(buffer.placements.is_none() && more.placements.is_none());
+
+        let mut end = None;
+        assert!(!buffer.append_keeping_placements_derived(&mut end, &more, start, 1));
+        assert_eq!(buffer.len(), 1);
+        assert!(end.is_none());
+    }
+
+    #[test]
+    fn appending_part_of_a_shaped_run_uses_only_the_remaining_glyphs() {
+        let mut buffer = GlyphBuffer::from_shaped(&plain_run());
+        let mut appended = buffer.clone();
+        buffer.pop();
+        appended.truncate(1);
+        let mut end = None;
+        assert!(buffer.append_keeping_placements_derived(&mut end, &appended, 12.75, 2));
+        let pen = 12.75 + appended[0].advance;
+        assert!(buffer.append_keeping_placements_derived(&mut end, &appended, pen, 3));
+        assert_eq!(buffer.len(), 4);
     }
 
     #[test]

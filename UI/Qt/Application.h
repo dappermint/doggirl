@@ -11,8 +11,6 @@
 #include <AK/Optional.h>
 #include <AK/Platform.h>
 #include <AK/String.h>
-#include <Hub/Application.h>
-#include <Hub/ConnectionFromUI.h>
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
@@ -46,6 +44,7 @@ class WebUIPages;
 class BackgroundTabLoader;
 class Bookmarks;
 class CompositorLayersWindow;
+class ExtensionWindow;
 class ProcessManagerWindow;
 class SoftwareUpdater;
 class WebContentView;
@@ -64,8 +63,7 @@ enum class ShowWindow {
 };
 
 class Application final
-    : public Hub::ApplicationHost
-    , public WebView::AutocompleteHost
+    : public WebView::AutocompleteHost
     , public WebView::CrashReportOutboxObserver {
     friend class Bookmarks;
     friend class BookmarksPage;
@@ -85,13 +83,8 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&, Optional<ByteString> ladybird_binary_path = {});
     static Application& the() { return *s_the; }
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
-#else
-    static Hub::Application& hub() { return Hub::Application::the(); }
-    static WebView::BrowserOptions const& browser_options() { return WebView::Application::browser_options(); }
-#endif
 
     Optional<u16> devtools_port() const { return m_devtools_port; }
     URL::URL new_bug_report_url() const;
@@ -107,6 +100,8 @@ public:
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, WebView::IsPrivate)> on_new_window;
     static WebView::Settings& settings() { return *s_the->m_settings; }
+    // Windows can be shown before the settings are known, as the one that asks about an unresponsive browser.
+    static bool has_settings() { return s_the && s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BackgroundTabLoader& background_tab_loader();
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
@@ -121,6 +116,7 @@ public:
 
     // The location bars make their suggestions from the history, and from the search engine through the Hub.
     virtual WebView::AutocompleteService& autocomplete_service() override { return *m_autocomplete_service; }
+    // Whether the omnibox thread reads the history that the UI keeps, which it does only when the history is persisted.
     virtual WebView::Settings& autocomplete_settings() override { return *m_settings; }
     virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const&, String const& query, WebView::IsPrivate, Function<void(RemoteResponse)>) override;
 
@@ -134,6 +130,10 @@ public:
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
     WindowConfiguration configuration_for_new_window() const;
+    void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab);
+    // Does a request of extensions for the tabs and windows, and answers it once it did, after the windows that changed
+    // reported to the Hub.
+    void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done);
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
@@ -148,8 +148,8 @@ public:
         InNewWindow,
         InTargetWindow,
     };
-    // Reopens the given closed tab or window, or else the one closed most recently.
-    void reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
+    // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
+    Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
 
     void restart_private_browsing_session();
@@ -188,6 +188,8 @@ public:
     SoftwareUpdater* software_updater() { return m_software_updater.ptr(); }
 #endif
 
+    // The page that the user looks at, in the current tab of the active window, or in a window of an extension.
+    WebContentView* active_view() const;
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
     void update_reopen_recently_closed_actions() const;
     void update_actions_for_active_view() const;
@@ -199,6 +201,7 @@ public:
     };
     QMenuBar* create_application_menu_bar(ForBrowserWindow);
     void add_global_application_actions(QWidget& parent);
+    void add_extension_window_actions(QWidget& parent);
 
     QMenu* bookmarks_menu() const { return m_bookmarks_menu; }
     QMenu* history_menu() const { return m_history_menu; }
@@ -239,7 +242,7 @@ public:
 
     void set_clipboard_text(String, ClipboardType = ClipboardType::Text);
     void insert_clipboard_item(Web::Clipboard::SystemClipboardItem);
-    virtual bool supports_private_browsing_windows() const override { return true; }
+    bool supports_private_browsing_windows() const { return true; }
 
 private:
     class ActionSettingsObserver;
@@ -247,6 +250,7 @@ private:
     explicit Application();
 
     void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
+    ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
     struct PageOptions {
@@ -276,27 +280,22 @@ private:
     void finish_quit();
     void cancel_quit();
 
-    virtual void will_create_event_loop(Main::Arguments&) override;
-    virtual void did_create_event_loop(Core::EventLoop&) override;
-    virtual void create_platform_actions() override;
-    virtual OwnPtr<WebView::DefaultBrowser> create_default_browser() override;
+    void will_create_event_loop(Main::Arguments&);
+    void did_create_event_loop(Core::EventLoop&);
 
-    virtual Optional<String> ui_font_family() const override;
-    virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
+    Optional<String> ui_font_family() const;
+    Web::CSS::PreferredColorScheme interface_color_scheme() const;
     void show_bookmark_popover();
-    virtual Optional<String> system_font_family() const override;
+    Optional<String> system_font_family() const;
 
     OwnPtr<WebView::NotificationBackend> create_notification_backend();
     WebView::NotificationBackend& notification_backend();
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
     WebView::MediaSessionPlatformBackend* media_session_platform_backend();
     void focus_view_from_notification(u64 view_id);
-    // Does a request of extensions for the tabs and windows, and answers it once it did, after the windows that changed
-    // reported to the Hub.
-    void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done);
     void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate);
 
-    virtual bool supports_picture_in_picture() const override { return true; }
+    bool supports_picture_in_picture() const { return true; }
     void open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size);
     void hide_picture_in_picture_window(u64 view_id);
     void set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize);
@@ -308,7 +307,6 @@ private:
 
     BrowserWindow* window_of_view(u64 view_id) const;
     BrowserWindow* window_for_new_tab(Optional<u64> source_view_id, WebView::IsPrivate) const;
-    void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab);
     void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
     void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
     void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
@@ -332,14 +330,14 @@ private:
 
     virtual void crash_reports_changed() override;
 
-    virtual bool supports_clipboard_type(ClipboardType) const override;
+    bool supports_clipboard_type(ClipboardType) const;
     Utf16String clipboard_text(ClipboardType) const;
 
     Web::Clipboard::SystemClipboardItem clipboard_item() const;
 
-    virtual bool supports_system_menu_bar() const override;
-    virtual bool supports_vertical_tabs() const override { return true; }
-    virtual bool supports_client_side_window_decorations() const override
+    bool supports_system_menu_bar() const;
+    bool supports_vertical_tabs() const { return true; }
+    bool supports_client_side_window_decorations() const
     {
 #if defined(AK_OS_MACOS)
         return false;
@@ -348,15 +346,16 @@ private:
 #endif
     }
 
-    virtual bool platform_reports_scroll_momentum() const override;
-    virtual bool platform_scrolls_elastically() const override;
-    virtual bool platform_scrollbar_track_press_jumps() const override;
-    virtual bool platform_scrollbars_always_shown() const override;
-    virtual bool platform_prefers_reduced_motion() const override;
-    virtual bool platform_prefers_more_contrast() const override;
-    virtual Vector<String> platform_preferred_languages() const override;
-    virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override;
-    virtual Vector<u64> platform_presentation_drm_format_modifiers() const override;
+    bool platform_reports_scroll_momentum() const;
+    bool platform_scrolls_elastically() const;
+    bool platform_scrollbar_track_press_jumps() const;
+    bool platform_scrollbars_always_shown() const;
+    bool platform_prefers_reduced_motion() const;
+    bool platform_prefers_more_contrast() const;
+    Vector<String> platform_preferred_languages() const;
+    Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const;
+    Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const;
+    Vector<u64> platform_presentation_drm_format_modifiers() const;
 
     void update_tabs_display() const;
 
@@ -384,7 +383,6 @@ private:
     bool m_gpu_painting_enabled { true };
     bool m_cpu_painting_bar_dismissed { false };
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     ErrorOr<void> connect_to_hub(Main::Arguments const&);
     Hub::UIInfo current_ui_info() const;
     Vector<WebView::ProcessSnapshot> process_snapshots();
@@ -396,12 +394,8 @@ private:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
-#    endif
-#else
-    OwnPtr<Hub::Application> m_hub;
-    RefPtr<Hub::ConnectionFromUI> m_connection_from_ui;
 #endif
     WebView::Translator* translator() { return m_translator.ptr(); }
     WebView::SpellChecker* spell_checker() { return m_spell_checker.ptr(); }
@@ -503,6 +497,7 @@ private:
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
+    bool m_media_session_platform_backend_is_unavailable { false };
     HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
     u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };
@@ -513,7 +508,7 @@ private:
     bool m_private_session_restart_in_progress { false };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
-    Vector<QPointer<BrowserWindow>> m_windows_awaiting_quit_preflight;
+    Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
 
 #if defined(AK_OS_LINUX)
     void watch_for_replaced_installation();

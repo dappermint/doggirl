@@ -578,17 +578,18 @@ impl<'a> Parser<'a> {
             Type::U8
         } else if matches!(
             name.as_str(),
-            "EnvironmentShapeCacheIndex"
-                | "IdentifierTableIndex"
-                | "ObjectPropertyIteratorCacheIndex"
-                | "PropertyKeyTableIndex"
-                | "StringTableIndex"
-                | "TemplateObjectCacheIndex"
+            "IdentifierTableIndex" | "PropertyKeyTableIndex" | "StringTableIndex"
+        ) {
+            // NB: Only an index below WIDE_NAME_INDEX_MARK is in the field itself.
+            Type::U16
+        } else if matches!(
+            name.as_str(),
+            "ObjectPropertyIteratorCacheIndex" | "TemplateObjectCacheIndex"
         ) {
             Type::U32
         } else if matches!(
             name.as_str(),
-            "ArgumentsKind" | "EnvironmentMode" | "FunctionNamePrefix" | "IteratorHint" | "PutKind"
+            "ArgumentsKind" | "FunctionNamePrefix" | "GetIteratorMode" | "PutKind"
         ) {
             Type::U8
         } else {

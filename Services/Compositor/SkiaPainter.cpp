@@ -84,7 +84,6 @@ SkiaPainter::SkiaPainter(Gfx::PaintingSurface& surface, RustFFI::CanvasAtStart c
     auto& canvas = surface.canvas();
     m_save_count_of_canvas_before_painting = canvas.save();
     start_canvas(canvas, canvas_at_start);
-    m_save_count_of_canvas_at_start = canvas.getSaveCount();
 }
 
 SkiaPainter::~SkiaPainter()
@@ -102,17 +101,6 @@ void SkiaPainter::start_canvas(SkCanvas& canvas, RustFFI::CanvasAtStart const& c
     canvas.setMatrix(to_skia_matrix4x4(canvas_at_start.matrix));
 }
 
-// The canvas of a raster that nothing clips, where what is drawn is scaled and then moved by `translation`.
-static RustFFI::CanvasAtStart canvas_at_start_of_raster(Gfx::IntSize raster_size, float scale, Gfx::IntPoint translation = {})
-{
-    auto matrix = Gfx::FloatMatrix4x4::identity();
-    matrix[0, 0] = scale;
-    matrix[1, 1] = scale;
-    matrix[0, 3] = translation.x();
-    matrix[1, 3] = translation.y();
-    return { .matrix = matrix, .clip_bounds = { {}, raster_size } };
-}
-
 // The C++ ends of the raster painter the Rust replay drives.
 struct SkiaPainter::PainterCallbacks {
     static SkiaPainter& painter(void* context) { return *static_cast<SkiaPainter*>(context); }
@@ -122,6 +110,7 @@ struct SkiaPainter::PainterCallbacks {
         return {
             .context = &painter,
             .start = painter.m_canvas_at_start,
+            .paints_on_gpu = painter.m_resources.skia_backend_context != nullptr,
             .set_matrix = [](void* context, Gfx::FloatMatrix4x4 const* matrix) { PainterCallbacks::painter(context).set_matrix(*matrix); },
             .push_clip = [](void* context, ReplayClip const* clip) { PainterCallbacks::painter(context).push_clip(*clip); },
             .push_clip_path = [](void* context, Gfx::FFI::PathGeometryData const* path, u64 path_identity, Gfx::WindingRule winding_rule) { PainterCallbacks::painter(context).push_clip_path(Gfx::PathData::from_ffi(*path), path_identity, winding_rule); },
@@ -131,12 +120,15 @@ struct SkiaPainter::PainterCallbacks {
             .push_transform = [](void* context, Gfx::AffineTransform const* transform) { PainterCallbacks::painter(context).push_transform(*transform); },
             .push_clip_path_bytes = [](void* context, u8 const* path_bytes, size_t path_bytes_size, Gfx::WindingRule winding_rule, Compositing::ClipMode mode) { PainterCallbacks::painter(context).push_clip_path_bytes({ path_bytes, path_bytes_size }, winding_rule, mode); },
             .play_command = [](void* context, DisplayListCommandType command_type, u8 const* payload, size_t payload_size) { PainterCallbacks::painter(context).play_command_bytes(command_type, { payload, payload_size }); },
+            .draw_glyph_run = [](void* context, u8 const* payload, size_t payload_size, bool lcd_antialiased) { PainterCallbacks::painter(context).play_glyph_run({ payload, payload_size }, lcd_antialiased); },
             .fill_rect = [](void* context, RustFFI::ResolvedFillRect const* fill) { PainterCallbacks::painter(context).fill_rect(*fill); },
             .fill_rect_with_rounded_corners = [](void* context, RustFFI::ResolvedFillRectWithRoundedCorners const* fill) { PainterCallbacks::painter(context).fill_rect_with_rounded_corners(*fill); },
-            .paint_scrollbar = [](void* context, PresentedScrollbar const* scrollbar) { PainterCallbacks::painter(context).paint_scrollbar(*scrollbar); },
+            .stroke_rect = [](void* context, RustFFI::ResolvedStrokeRect const* stroke) { PainterCallbacks::painter(context).stroke_rect(*stroke); },
             .draw_composited_context = [](void* context, RustFFI::CompositedContextDraw const* draw) { PainterCallbacks::painter(context).draw_composited_context(*draw); },
-            .play_command_with_tile = [](void* context, DisplayListCommandType command_type, u8 const* payload, size_t payload_size, RustFFI::TileRaster const* tile, void (*paint_tile)(void*, RustFFI::FfiRasterPainter*), void* paint_tile_context) { PainterCallbacks::painter(context).play_command_with_tile(command_type, { payload, payload_size }, *tile, { paint_tile, paint_tile_context }); },
-            .draw_vector_image_from_raster = [](void* context, RustFFI::VectorImagePlacement const* placement, bool may_make_raster, void (*paint_image)(void*, RustFFI::FfiRasterPainter*), void* paint_image_context) { return PainterCallbacks::painter(context).draw_vector_image_from_raster(*placement, may_make_raster, { paint_image, paint_image_context }); },
+            .make_raster = [](void* context, Gfx::IntSize size, RustFFI::CanvasAtStart const* canvas_at_start, void (*paint)(void*, RustFFI::FfiRasterPainter*), void* paint_context) -> void* { return PainterCallbacks::painter(context).make_raster(size, *canvas_at_start, { paint, paint_context }).release(); },
+            .draw_raster = [](void* context, void* raster, RustFFI::RasterDraw const* draw) { PainterCallbacks::painter(context).draw_raster(*static_cast<SkImage*>(raster), *draw); },
+            .play_command_with_raster = [](void* context, DisplayListCommandType command_type, u8 const* payload, size_t payload_size, void* raster) { PainterCallbacks::painter(context).play_command_with_raster(command_type, { payload, payload_size }, sk_ref_sp(static_cast<SkImage*>(raster))); },
+            .release_raster = [](void* raster) { static_cast<SkImage*>(raster)->unref(); },
             .draw_surface = [](void* context, RustFFI::SurfaceDraw const* draw) { PainterCallbacks::painter(context).draw_surface(*draw); },
         };
     }
@@ -184,51 +176,6 @@ static void clip_to_rounded_rect(SkCanvas& canvas, auto const& rect, Gfx::Corner
         canvas.clipRect(to_skia_rect(rect), clip_op, anti_aliased);
 }
 
-static bool rect_is_pixel_aligned(SkRect const& rect)
-{
-    return rect.left() == roundf(rect.left()) && rect.top() == roundf(rect.top()) && rect.right() == roundf(rect.right()) && rect.bottom() == roundf(rect.bottom());
-}
-
-void SkiaPainter::paint_scrollbar(PresentedScrollbar const& scrollbar)
-{
-    auto opacity = scrollbar.opacity;
-    if (opacity <= 0)
-        return;
-
-    auto gutter_rect = to_skia_rect(scrollbar.gutter_rect);
-
-    auto thumb_rect = to_skia_rect(scrollbar.thumb_rect);
-    auto radius = thumb_rect.width() / 2;
-    auto thumb_rrect = SkRRect::MakeRectXY(thumb_rect, radius, radius);
-
-    auto& canvas = surface().canvas();
-
-    SkPaint gutter_fill_paint;
-    gutter_fill_paint.setColor(to_skia_color(scrollbar.track_color));
-    gutter_fill_paint.setAlphaf(gutter_fill_paint.getAlphaf() * opacity);
-    gutter_fill_paint.setAntiAlias(!rect_is_pixel_aligned(gutter_rect));
-    if (gutter_fill_paint.getAlphaf() > 0)
-        canvas.drawRect(gutter_rect, gutter_fill_paint);
-
-    if (thumb_rect.isEmpty())
-        return;
-
-    SkPaint thumb_fill_paint;
-    thumb_fill_paint.setColor(to_skia_color(scrollbar.thumb_color));
-    thumb_fill_paint.setAlphaf(thumb_fill_paint.getAlphaf() * opacity);
-    // A thumb that is growing or shrinking has edges between pixels.
-    thumb_fill_paint.setAntiAlias(!rect_is_pixel_aligned(thumb_rect));
-    canvas.drawRRect(thumb_rrect, thumb_fill_paint);
-
-    SkPaint stroke_paint;
-    stroke_paint.setStroke(true);
-    stroke_paint.setStrokeWidth(1);
-    stroke_paint.setAntiAlias(true);
-    stroke_paint.setColor(to_skia_color(scrollbar.thumb_outline_color));
-    stroke_paint.setAlphaf(stroke_paint.getAlphaf() * opacity);
-    canvas.drawRRect(thumb_rrect, stroke_paint);
-}
-
 // The turn that sets a run laid out as horizontal text, from the top-left corner of rect, along a vertical line.
 static SkMatrix vertical_glyph_run_rotation(Gfx::IntRect const& rect, Gfx::GlyphRunOrientation orientation)
 {
@@ -265,25 +212,16 @@ static SkRect glyph_run_bounds_including_antialiasing(SkTextBlob const& blob, Gf
     return bounds;
 }
 
-void SkiaPainter::play_command(DrawGlyphRun const& command)
+void SkiaPainter::play_glyph_run(ReadonlyBytes payload, bool lcd_antialiased)
 {
+    TemporaryChange current_command_payload_change { m_current_command_payload, payload };
+    auto const& command = read_display_list_object<DrawGlyphRun>(payload);
     auto glyphs = inline_objects<DisplayListGlyph>(command.glyphs);
     if (glyphs.is_empty())
         return;
 
     auto& canvas = surface().canvas();
-    auto opaque_background = to_skia_rect(m_opaque_text_background);
-    bool uses_lcd_text = !opaque_background.isEmpty()
-        && command.stroke_width == 0
-        && command.orientation == Gfx::GlyphRunOrientation::Horizontal
-        && canvas.getTopProps().pixelGeometry() != kUnknown_SkPixelGeometry
-        && canvas.getLocalToDeviceAs3x3().isTranslate();
-    if (uses_lcd_text) {
-        auto bounds = to_skia_rect(command.glyph_bounding_rect);
-        bounds.outset(2, 2);
-        uses_lcd_text = opaque_background.contains(canvas.getLocalToDeviceAs3x3().mapRect(bounds));
-    }
-    auto blob = raster_cache().text_blob(font(command.font_id), command.font_id, command.scale, glyphs, command.font_smoothing, uses_lcd_text);
+    auto blob = raster_cache().text_blob(font(command.font_id), command.font_id, command.scale, glyphs, command.font_smoothing, lcd_antialiased);
     if (!blob)
         return;
 
@@ -315,38 +253,37 @@ static void set_blended_shader(SkPaint& paint, sk_sp<SkShader> shader, auto cons
     paint.setShader(move(shader));
 }
 
-void SkiaPainter::fill_rect(RustFFI::ResolvedFillRect const& fill)
+static SkPaint paint_of_color(Gfx::Color color, float opacity, bool anti_aliased)
 {
-    auto& canvas = surface().canvas();
     SkPaint paint;
-    paint.setAntiAlias(true);
-    paint.setColor(to_skia_color(fill.color));
-    apply_compositing_and_blending_operator(paint, fill.compositing_and_blending_operator);
-    auto rect = to_skia_rect(fill.rect);
-    canvas.drawRect(rect, paint);
-
-    if (m_options.allows_lcd_text
-        && fill.color.alpha() == 255
-        && fill.compositing_and_blending_operator == Gfx::CompositingAndBlendingOperator::Normal
-        && canvas.getSaveCount() == m_save_count_of_canvas_at_start
-        && canvas.getTopProps().pixelGeometry() != kUnknown_SkPixelGeometry
-        && canvas.getLocalToDeviceAs3x3().isTranslate()) {
-        // This fill passed through only the compositor's damage clip, which also clips the text.
-        // Store the fill's bounds independent of that clip so partial repaints use the same edging.
-        auto whole_pixels_of_fill = canvas.getLocalToDeviceAs3x3().mapRect(rect).roundIn();
-        auto opaque_background = to_skia_rect(m_opaque_text_background);
-        if (opaque_background.isEmpty() || SkRect::Make(whole_pixels_of_fill).contains(opaque_background))
-            m_opaque_text_background = { whole_pixels_of_fill.x(), whole_pixels_of_fill.y(), whole_pixels_of_fill.width(), whole_pixels_of_fill.height() };
-    }
+    paint.setAntiAlias(anti_aliased);
+    paint.setColor(to_skia_color(color));
+    paint.setAlphaf(paint.getAlphaf() * opacity);
+    return paint;
 }
 
-void SkiaPainter::play_command(PaintCaret const& command)
+// NB: MakeRectXY(), not to_skia_rrect(), which rounds the corners of scrollbar thumbs differently.
+static void draw_rect_with_corner_radius(SkCanvas& canvas, Gfx::FloatRect const& rect, float corner_radius, SkPaint const& paint)
 {
-    auto& canvas = surface().canvas();
-    SkPaint paint;
-    paint.setAntiAlias(true);
-    paint.setColor(to_skia_color(command.color));
-    canvas.drawRect(to_skia_rect(command.rect), paint);
+    if (corner_radius > 0)
+        canvas.drawRRect(SkRRect::MakeRectXY(to_skia_rect(rect), corner_radius, corner_radius), paint);
+    else
+        canvas.drawRect(to_skia_rect(rect), paint);
+}
+
+void SkiaPainter::fill_rect(RustFFI::ResolvedFillRect const& fill)
+{
+    auto paint = paint_of_color(fill.color, fill.opacity, fill.anti_aliased);
+    apply_compositing_and_blending_operator(paint, fill.compositing_and_blending_operator);
+    draw_rect_with_corner_radius(surface().canvas(), fill.rect, fill.corner_radius, paint);
+}
+
+void SkiaPainter::stroke_rect(RustFFI::ResolvedStrokeRect const& stroke)
+{
+    auto paint = paint_of_color(stroke.color, stroke.opacity, true);
+    paint.setStroke(true);
+    paint.setStrokeWidth(stroke.line_width);
+    draw_rect_with_corner_radius(surface().canvas(), stroke.rect, stroke.corner_radius, paint);
 }
 
 void SkiaPainter::draw_composited_context(RustFFI::CompositedContextDraw const& command)
@@ -367,12 +304,10 @@ void SkiaPainter::draw_composited_context(RustFFI::CompositedContextDraw const& 
 // outside the replay.
 void SkiaPainter::draw_surface(RustFFI::SurfaceDraw const& draw)
 {
-    auto image = static_cast<Gfx::PaintingSurface*>(draw.surface)->sk_image_snapshot<sk_sp<SkImage>>();
-    if (!image)
-        return;
+    auto const& source = *static_cast<Gfx::PaintingSurface const*>(draw.surface);
     SkPaint paint;
     paint.setBlendMode(SkBlendMode::kSrcOver);
-    Gfx::draw_tile_image_rect(surface().canvas(), *image, to_skia_rect(draw.source_rect), to_skia_rect(draw.target_rect), draw.filtered, paint);
+    source.draw_into(surface().canvas(), draw.source_rect, draw.target_rect, draw.filtered, paint);
 }
 
 void SkiaPainter::play_command(DrawCanvas const& command)
@@ -708,52 +643,47 @@ void SkiaPainter::play_command(DrawTiledDecodedImageFrame const& command)
     canvas.drawRect(to_skia_rect(pattern_rect), paint);
 }
 
-static Gfx::IntSize raster_size_of(RustFFI::TileRaster const& tile)
+sk_sp<SkImage> SkiaPainter::make_raster(Gfx::IntSize size, RustFFI::CanvasAtStart const& canvas_at_start, RasterContent content)
 {
-    return tile.size.scaled(max(tile.raster_scale, 1));
-}
-
-void SkiaPainter::paint_raster(Gfx::PaintingSurface& raster_surface, RustFFI::CanvasAtStart const& canvas_at_start, RasterContent content)
-{
-    // NB: Text in a raster is drawn without LCD antialiasing, as what the raster is drawn over is not known here.
-    SkiaPainter painter_of_raster { raster_surface, canvas_at_start, m_resources, { .allows_lcd_text = false, .gain_map_headroom = m_options.gain_map_headroom } };
-    auto raster_painter = painter_of_raster.raster_painter();
-    content.paint(content.context, &raster_painter);
-}
-
-sk_sp<SkImage> SkiaPainter::raster_of_tile(RustFFI::TileRaster const& tile, RasterContent tile_content)
-{
-    auto raster_size = raster_size_of(tile);
-    if (tile.cacheable) {
-        if (auto image = raster_cache().repeated_tile_raster(tile.key, raster_size, m_resources.skia_backend_context))
-            return image;
-    }
-    // NB: A tile can be larger than any surface, e.g. a background tile far wider than a bitmap can be.
-    auto tile_surface_or_error = Gfx::PaintingSurface::try_create_with_size(raster_size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, m_resources.skia_backend_context);
-    if (tile_surface_or_error.is_error())
+    // NB: A raster can be larger than any surface, e.g. a background tile far wider than a bitmap can be.
+    auto raster_surface_or_error = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, m_resources.skia_backend_context);
+    if (raster_surface_or_error.is_error())
         return nullptr;
-    auto tile_surface = tile_surface_or_error.release_value();
-    tile_surface->canvas().clear(SK_ColorTRANSPARENT);
-    paint_raster(*tile_surface, canvas_at_start_of_raster(raster_size, max(tile.raster_scale, 1)), tile_content);
-    auto image = tile_surface->sk_surface().makeImageSnapshot();
-    if (image && tile.cacheable)
-        raster_cache().add_repeated_tile_raster(tile.key, raster_size, m_resources.skia_backend_context, image);
-    return image;
+    auto raster_surface = raster_surface_or_error.release_value();
+    raster_surface->canvas().clear(SK_ColorTRANSPARENT);
+    {
+        SkiaPainter painter_of_raster { *raster_surface, canvas_at_start, m_resources, { .gain_map_headroom = m_options.gain_map_headroom } };
+        auto raster_painter = painter_of_raster.raster_painter();
+        content.paint(content.context, &raster_painter);
+    }
+    return raster_surface->sk_surface().makeImageSnapshot();
 }
 
-void SkiaPainter::play_command_with_tile(DisplayListCommandType command_type, ReadonlyBytes payload, RustFFI::TileRaster const& tile, RasterContent tile_content)
+void SkiaPainter::draw_raster(SkImage& raster, RustFFI::RasterDraw const& draw)
 {
-    auto tile_raster = raster_of_tile(tile, tile_content);
+    auto sampling = draw.filtered ? SkSamplingOptions(SkFilterMode::kLinear) : SkSamplingOptions();
+    SkPaint paint;
+    if (draw.apply_force_dark)
+        paint.setColorFilter(force_dark_image_color_filter());
+    auto& canvas = surface().canvas();
+    canvas.save();
+    canvas.setMatrix(SkMatrix::I());
+    canvas.drawImageRect(&raster, to_skia_rect(draw.source_rect), to_skia_rect(draw.destination_rect), sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
+    canvas.restore();
+}
+
+void SkiaPainter::play_command_with_raster(DisplayListCommandType command_type, ReadonlyBytes payload, sk_sp<SkImage> raster)
+{
     TemporaryChange current_command_payload_change { m_current_command_payload, payload };
     switch (command_type) {
     case DisplayListCommandType::DrawRepeatedTile:
-        draw_repeated_tile(read_display_list_object<DrawRepeatedTile>(payload), move(tile_raster));
+        draw_repeated_tile(read_display_list_object<DrawRepeatedTile>(payload), move(raster));
         break;
     case DisplayListCommandType::FillPath:
-        fill_path(read_display_list_object<FillPath>(payload), move(tile_raster));
+        fill_path(read_display_list_object<FillPath>(payload), move(raster));
         break;
     case DisplayListCommandType::StrokePath:
-        stroke_path(read_display_list_object<StrokePath>(payload), move(tile_raster));
+        stroke_path(read_display_list_object<StrokePath>(payload), move(raster));
         break;
     default:
         VERIFY_NOT_REACHED();
@@ -1124,7 +1054,6 @@ static SkPaint gradient_paint_style_to_skia_paint(
     DisplayListGradientPaintStyle const& paint_style,
     ReadonlySpan<Color> color_stop_colors,
     ReadonlySpan<float> color_stop_positions,
-    Gfx::FloatRect const& bounding_rect,
     MakeShader make_shader)
 {
     SkPaint paint;
@@ -1134,9 +1063,8 @@ static SkPaint gradient_paint_style_to_skia_paint(
     auto colors = to_skia_gradient_colors(color_stop_colors);
 
     SkMatrix matrix;
-    matrix.setTranslate(bounding_rect.x(), bounding_rect.y());
     if (paint_style.gradient_transform.has_value())
-        matrix = matrix * to_skia_matrix(paint_style.gradient_transform.value());
+        matrix = to_skia_matrix(paint_style.gradient_transform.value());
 
     auto tile_mode = to_skia_tile_mode(paint_style.spread_method);
 
@@ -1148,14 +1076,13 @@ static SkPaint gradient_paint_style_to_skia_paint(
     return paint;
 }
 
-SkPaint SkiaPainter::paint_style_to_skia_paint(DisplayListPaintStyle const& paint_style, Gfx::FloatRect const& bounding_rect, sk_sp<SkImage> pattern_tile_raster)
+SkPaint SkiaPainter::paint_style_to_skia_paint(DisplayListPaintStyle const& paint_style, sk_sp<SkImage> pattern_tile_raster)
 {
     auto make_gradient_paint = [&](auto make_shader) {
         return gradient_paint_style_to_skia_paint(
             paint_style.gradient,
             gradient_colors(paint_style.gradient.color_stops),
             gradient_positions(paint_style.gradient.color_stops),
-            bounding_rect,
             make_shader);
     };
 
@@ -1229,7 +1156,7 @@ void SkiaPainter::fill_path(FillPath const& command, sk_sp<SkImage> pattern_tile
 
     SkPaint paint;
     if (command.paint_kind == PathPaintKind::PaintStyle) {
-        paint = paint_style_to_skia_paint(command.paint_style, command.path_bounding_rect, move(pattern_tile_raster));
+        paint = paint_style_to_skia_paint(command.paint_style, move(pattern_tile_raster));
         paint.setAlphaf(command.opacity);
     } else {
         paint.setColor(to_skia_color(command.color));
@@ -1243,7 +1170,7 @@ void SkiaPainter::stroke_path(StrokePath const& command, sk_sp<SkImage> pattern_
     auto path = path_from_data(command.path_data);
     SkPaint paint;
     if (command.paint_kind == PathPaintKind::PaintStyle) {
-        paint = paint_style_to_skia_paint(command.paint_style, command.path_bounding_rect, move(pattern_tile_raster));
+        paint = paint_style_to_skia_paint(command.paint_style, move(pattern_tile_raster));
         paint.setAlphaf(command.opacity);
     } else {
         paint.setColor(to_skia_color(command.color));
@@ -1320,11 +1247,6 @@ void SkiaPainter::play_command(DrawLine const& command)
     canvas.drawLine(from, to, paint);
 }
 
-// The backdrop filter is applied by the layer of the effect the command records under.
-void SkiaPainter::play_command(BackdropFilterRegion const&)
-{
-}
-
 void SkiaPainter::play_command(DrawRect const& command)
 {
     auto const& rect = command.rect;
@@ -1398,103 +1320,6 @@ void SkiaPainter::play_command(PaintConicGradient const& command)
     surface().canvas().drawRect(to_skia_rect(rect), paint);
 }
 
-// Rasterize the records of SVG images, which stay the same for as long as the image's id does, at the resolution they
-// were recorded at times the raster scale the replay gives, and reuse the snapshots.
-// The first paint of an image rasterizes only the visible portion, so images replaced every frame do not paint
-// clipped content. Later cache misses rasterize small images whole, so scrolled or sliced images hit one raster.
-// NB: Use this path from the first paint. Direct replay and a cached raster can produce different pixels,
-//     especially when a screenshot targets a CPU bitmap while the cached raster is rendered on the GPU.
-//     The number of previous paints must not change how the image is rendered.
-// Images with live content, or under rotated/skewed/mirrored transforms, are left to the replay, which paints their
-// records in place. Near-integer placements at the raster's resolution avoid filtering; other placements resample.
-// Answers whether nothing is left to draw of the image.
-bool SkiaPainter::draw_vector_image_from_raster(RustFFI::VectorImagePlacement const& command, bool may_make_raster, RasterContent image_content)
-{
-    auto& canvas = surface().canvas();
-    DisplayListResourceId vector_image_id { command.vector_image_id };
-    auto total_matrix = canvas.getTotalMatrix();
-    auto recorded_bounds = Gfx::IntRect { {}, command.recorded_size };
-    auto raster_scale = max(command.raster_scale, 1);
-    auto raster_bounds = Gfx::IntRect { {}, command.recorded_size.scaled(raster_scale) };
-    bool can_show_image_from_raster = m_resources.skia_backend_context && total_matrix.isScaleTranslate() && total_matrix.getScaleX() > 0 && total_matrix.getScaleY() > 0
-        && !command.rect.is_empty() && !recorded_bounds.is_empty();
-    if (!can_show_image_from_raster)
-        return false;
-
-    auto device_rect = total_matrix.mapRect(to_skia_rect(command.rect));
-    constexpr float pixel_exact_epsilon = 1.f / 64.f;
-    auto snapped_device_rect = SkRect::MakeLTRB(
-        SkScalarRoundToScalar(device_rect.left()), SkScalarRoundToScalar(device_rect.top()),
-        SkScalarRoundToScalar(device_rect.right()), SkScalarRoundToScalar(device_rect.bottom()));
-    bool draws_pixel_exact = fabsf(device_rect.left() - snapped_device_rect.left()) <= pixel_exact_epsilon
-        && fabsf(device_rect.top() - snapped_device_rect.top()) <= pixel_exact_epsilon
-        && fabsf(snapped_device_rect.width() - static_cast<float>(raster_bounds.width())) <= pixel_exact_epsilon
-        && fabsf(snapped_device_rect.height() - static_cast<float>(raster_bounds.height())) <= pixel_exact_epsilon;
-    auto placement_device_rect = draws_pixel_exact ? snapped_device_rect : device_rect;
-    auto placement = SkMatrix::RectToRect(SkRect::MakeWH(raster_bounds.width(), raster_bounds.height()), placement_device_rect);
-    SkMatrix inverse_placement;
-    if (placement_device_rect.isEmpty() || !placement.invert(&inverse_placement))
-        return false;
-
-    auto visible_device_rect = SkRect::Make(canvas.getDeviceClipBounds());
-    if (!visible_device_rect.intersect(placement_device_rect))
-        return true;
-    auto visible_in_raster_pixels = inverse_placement.mapRect(visible_device_rect);
-    auto visible_rect_in_raster_pixels = Gfx::enclosing_int_rect(
-        Gfx::FloatRect { visible_in_raster_pixels.left(), visible_in_raster_pixels.top(), visible_in_raster_pixels.width(), visible_in_raster_pixels.height() })
-                                             .intersected(raster_bounds);
-    if (visible_rect_in_raster_pixels.is_empty())
-        return true;
-
-    auto draw_raster = [&](SkImage& image, Gfx::IntRect raster_rect) {
-        auto source_rect = visible_rect_in_raster_pixels.translated(-raster_rect.location());
-        auto destination_rect = placement.mapRect(to_skia_rect(visible_rect_in_raster_pixels));
-        auto sampling = draws_pixel_exact ? SkSamplingOptions() : SkSamplingOptions(SkFilterMode::kLinear);
-        SkPaint paint;
-        if (command.apply_force_dark)
-            paint.setColorFilter(force_dark_image_color_filter());
-        canvas.save();
-        canvas.setMatrix(SkMatrix::I());
-        canvas.drawImageRect(&image, to_skia_rect(source_rect), destination_rect, sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
-        canvas.restore();
-    };
-
-    Gfx::IntRect cached_raster_rect;
-    if (auto cached_image = raster_cache().vector_image_raster(vector_image_id, raster_scale, m_resources.skia_backend_context, visible_rect_in_raster_pixels, cached_raster_rect)) {
-        draw_raster(*cached_image, cached_raster_rect);
-        return true;
-    }
-    if (!may_make_raster)
-        return false;
-
-    constexpr size_t max_full_image_raster_bytes = 16 * MiB;
-    constexpr int max_full_image_raster_dimension = 16384;
-    constexpr size_t max_raster_bytes = 128 * MiB;
-    auto byte_size = [](Gfx::IntRect const& rect) { return static_cast<size_t>(rect.width()) * rect.height() * 4; };
-    bool rasterize_whole_image = raster_cache().has_rasterized_vector_image(vector_image_id, raster_scale)
-        && byte_size(raster_bounds) <= max_full_image_raster_bytes
-        && raster_bounds.width() <= max_full_image_raster_dimension
-        && raster_bounds.height() <= max_full_image_raster_dimension;
-    auto raster_rect = rasterize_whole_image ? raster_bounds : visible_rect_in_raster_pixels;
-    if (byte_size(raster_rect) > max_raster_bytes
-        || !raster_cache().reserve_vector_image_raster(vector_image_id, m_resources.skia_backend_context, raster_rect))
-        return false;
-
-    // NB: When the raster can't be allocated, the replay paints the records in place instead.
-    auto raster_surface_or_error = Gfx::PaintingSurface::try_create_with_size(
-        raster_rect.size(), Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, m_resources.skia_backend_context);
-    if (raster_surface_or_error.is_error()) {
-        raster_cache().finish_vector_image_raster(vector_image_id, raster_scale, m_resources.skia_backend_context, raster_rect, nullptr);
-        return false;
-    }
-    auto raster_surface = raster_surface_or_error.release_value();
-    raster_surface->canvas().clear(SK_ColorTRANSPARENT);
-    paint_raster(*raster_surface, canvas_at_start_of_raster(raster_rect.size(), raster_scale, -raster_rect.location()), image_content);
-    if (auto image = raster_cache().finish_vector_image_raster(vector_image_id, raster_scale, m_resources.skia_backend_context, raster_rect, raster_surface->sk_surface().makeImageSnapshot()))
-        draw_raster(*image, raster_rect);
-    return true;
-}
-
 void SkiaPainter::push_clip(ReplayClip const& clip)
 {
     auto& canvas = surface().canvas();
@@ -1531,39 +1356,25 @@ void SkiaPainter::push_transform(Gfx::AffineTransform const& transform)
 void SkiaPainter::push_layer(ReplayLayer const& layer)
 {
     auto& canvas = surface().canvas();
-    if (layer.can_draw_directly_for_lcd_text && !m_opaque_text_background.is_empty()) {
-        canvas.save();
-        return;
-    }
-
     SkPaint paint;
-    bool paint_has_effects = false;
 
-    if (layer.opacity < 1.0f) {
+    if (layer.opacity < 1.0f)
         paint.setAlphaf(layer.opacity);
-        paint_has_effects = true;
-    }
 
-    if (layer.blend_mode != Gfx::CompositingAndBlendingOperator::Normal) {
+    if (layer.blend_mode != Gfx::CompositingAndBlendingOperator::Normal)
         paint.setBlender(Gfx::to_skia_blender(layer.blend_mode));
-        paint_has_effects = true;
-    }
 
-    if (layer.filter_bytes_size) {
+    if (layer.filter_bytes_size)
         paint.setImageFilter(layer_image_filter(layer));
-        paint_has_effects = true;
-    }
 
     switch (layer.color_filter) {
     case LayerColorFilter::None:
         break;
     case LayerColorFilter::ForceDarkImage:
         paint.setColorFilter(force_dark_image_color_filter());
-        paint_has_effects = true;
         break;
     case LayerColorFilter::LuminanceToAlpha:
         paint.setColorFilter(SkLumaColorFilter::Make());
-        paint_has_effects = true;
         break;
     }
 
@@ -1577,8 +1388,7 @@ void SkiaPainter::push_layer(ReplayLayer const& layer)
         return;
     }
 
-    bool backdrop_can_be_composited_before_the_content = !paint_has_effects && !layer.is_masked;
-    if (backdrop_can_be_composited_before_the_content) {
+    if (layer.draws_content_onto_canvas_below) {
         // Source-over is associative, so compositing the filtered backdrop in place and painting the
         // content over it gives the same pixels without a layer the size of the clip. The plain save
         // balances the pop that closes the layer.

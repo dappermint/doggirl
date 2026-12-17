@@ -4,23 +4,29 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The resources the `mask`, `clip-path`, `fill` and `stroke` of an SVG element's style name, which the layout tree
+//! The resources an SVG element's style names, which the layout tree
 //! build resolves through the id index of the document.
 
 use crate::css::computed_value_types::{ComputedSvgPaint, SVG_PAINT_URL};
 use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups};
 use crate::css::style::host_atoms;
+use crate::css::style::index::StyleAtomID;
 use crate::css::style_value::{RetainedString, StyleValueData};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::layout_changes::set_svg_style_references;
-use crate::layout::svg_formatting_context::FfiSvgAttributeFacts;
+use crate::layout::svg_formatting_context::SvgAttributeFacts;
 use crate::painting::style_queries::{SEPARATOR_COMMA, handle_value};
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
+
+unsafe extern "C" {
+    /// Records the marker IDs the connected element references, borrowed for the call.
+    fn web_svg_set_referenced_marker_ids(element: &NodeCell, start: usize, mid: usize, end: usize);
+}
 
 /// The URL `value` holds, where it is a `url()`.
 fn url_of(value: &StyleValueData) -> Option<&RetainedString> {
@@ -52,21 +58,44 @@ pub(crate) fn paint_url(paint: &ComputedSvgPaint) -> Option<&RetainedString> {
     url
 }
 
-/// The URLs `mask`, `clip-path`, `fill` and `stroke` name, read from the record's groups rather than through a
+/// The URLs an SVG element's style names, read from the record's groups rather than through a
 /// materialized view: this runs for every SVG graphics element whose style record is replaced, and pinning a record to
-/// look at four properties is most of the cost of looking at them.
-fn style_reference_urls(style: Option<ComputedValuesView<'_>>) -> [Option<&RetainedString>; 4] {
+/// look at these properties is most of the cost of looking at them.
+fn style_reference_urls(style: Option<ComputedValuesView<'_>>, markable: bool) -> [Option<&RetainedString>; 7] {
     let Some(style) = style else {
-        return [None; 4];
+        return [None; 7];
     };
     let mask = style.mask();
     let svg = style.inherited_svg();
+    let marker_url = |value| {
+        if markable {
+            handle_value(value).and_then(url_of)
+        } else {
+            None
+        }
+    };
     [
         handle_value(&mask.mask_image).map(first_comma_item).and_then(url_of),
         handle_value(&mask.clip_path).and_then(url_of),
         paint_url(&svg.fill),
         paint_url(&svg.stroke),
+        marker_url(&svg.marker_start),
+        marker_url(&svg.marker_mid),
+        marker_url(&svg.marker_end),
     ]
+}
+
+/// https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties
+/// AD-HOC: SVG 2 applies markers to all shapes. Match other browsers by supporting them only on lines,
+///         polylines, polygons and paths.
+fn is_markable(class_id: NodeClassId) -> bool {
+    matches!(
+        class_id,
+        NodeClassId::SVGLineElement
+            | NodeClassId::SVGPolylineElement
+            | NodeClassId::SVGPolygonElement
+            | NodeClassId::SVGPathElement
+    )
 }
 
 /// The decoded fragment identifier `fragment`, the text after the `#` of a URL.
@@ -117,30 +146,47 @@ fn reference_fragment_atom(host: &DocumentHost, url: Option<&RetainedString>) ->
     unsafe { host_atoms::intern(host, fragment.raw_identity()) }.0
 }
 
-/// The atoms of the resources the `mask`, `clip-path`, `fill` and `stroke` of the SVG element `element` name.
-fn style_reference_atoms(host: &DocumentHost, element: NodeRef, style: Option<ComputedValuesView<'_>>) -> [u32; 4] {
+/// The atoms of the resources the SVG element `element` names in its style.
+fn style_reference_atoms(host: &DocumentHost, element: NodeRef, style: Option<ComputedValuesView<'_>>) -> [u32; 7] {
     let class_id = element.class_id();
     // NB: A <clipPath> is clipped by the clipping path its own clip-path references.
     //     https://drafts.fxtf.org/css-masking/#ClipPathElement
     if class_id == NodeClassId::SVGClipPathElement {
-        let [_, clip_path, _, _] = style_reference_urls(style);
-        return [0, reference_fragment_atom(host, clip_path), 0, 0];
+        let [_, clip_path, ..] = style_reference_urls(style, false);
+        let clip_path = reference_fragment_atom(host, clip_path);
+        return [0, clip_path, 0, 0, 0, 0, 0];
     }
     if !class_id.is_a(NodeClassId::SVGGraphicsElement) {
-        return [0; 4];
+        return [0; 7];
     }
-    style_reference_urls(style).map(|url| reference_fragment_atom(host, url))
+    let markable = is_markable(class_id);
+    let atoms = style_reference_urls(style, markable).map(|url| reference_fragment_atom(host, url));
+    if markable && element.is_connected() {
+        // NB: Keep clients of unresolved IDs too, so inserting the first matching marker rebuilds its clients.
+        let [.., start, mid, end] = atoms;
+        let [start, mid, end] = [start, mid, end].map(|atom| match atom {
+            0 => 0,
+            _ => host
+                .style_atoms()
+                .local_raw_of(StyleAtomID(atom))
+                .expect("marker IDs are interned from fly strings"),
+        });
+        // SAFETY: The element is live and the host retains the interned names for the duration of the call.
+        unsafe { web_svg_set_referenced_marker_ids(element.cell(), start, mid, end) };
+    }
+    atoms
 }
 
 /// Whether the resources the styles `old` and `new` of an SVG element name differ.
-fn style_references_differ(old: ComputedValuesView<'_>, new: Option<ComputedValuesView<'_>>) -> bool {
+fn style_references_differ(element: NodeRef, old: ComputedValuesView<'_>, new: Option<ComputedValuesView<'_>>) -> bool {
     if let Some(new) = new
         && std::ptr::eq(old.mask(), new.mask())
         && std::ptr::eq(old.inherited_svg(), new.inherited_svg())
     {
         return false;
     }
-    style_reference_urls(Some(old)) != style_reference_urls(new)
+    let markable = is_markable(element.class_id());
+    style_reference_urls(Some(old), markable) != style_reference_urls(new, markable)
 }
 
 /// Writes the atoms of the resources the style of the SVG element `element` names into `facts`.
@@ -148,21 +194,25 @@ pub(crate) fn write_style_reference_facts(
     main_thread: &MainThread<'_>,
     host: &DocumentHost,
     element: NodeRef,
-    facts: &mut FfiSvgAttributeFacts,
+    facts: &mut SvgAttributeFacts,
 ) {
     let read = element.read(main_thread);
     let style = read.as_element().and_then(|element| element.installed_style());
-    let [mask, clip_path, fill, stroke] =
-        style_reference_atoms(host, element, style.map(|record| record.computed_values()));
-    facts.mask_reference_atom = mask;
-    facts.clip_path_reference_atom = clip_path;
-    facts.fill_reference_atom = fill;
-    facts.stroke_reference_atom = stroke;
+    let style = style.map(|record| record.computed_values());
+    [
+        facts.mask_reference_atom,
+        facts.clip_path_reference_atom,
+        facts.fill_reference_atom,
+        facts.stroke_reference_atom,
+        facts.marker_start_reference_atom,
+        facts.marker_mid_reference_atom,
+        facts.marker_end_reference_atom,
+    ] = style_reference_atoms(host, element, style);
 }
 
 /// Publishes the resources the style of the SVG element `element` names, and answers whether they differ from those
 /// the style it held before, `old`, named, where it held one. Republished on its own when an element's style record is
-/// replaced: the presentation attributes it sits beside are unchanged, and parsing all of them again for four names
+/// replaced: the presentation attributes it sits beside are unchanged, and parsing all of them again for these names
 /// would make every style change on every SVG element pay for it.
 ///
 /// # Safety
@@ -189,5 +239,5 @@ pub unsafe extern "C" fn rust_svg_publish_style_references(
         .and_then(|element| element.installed_style())
         .map(|record| record.computed_values());
     set_svg_style_references(host, style_node, style_reference_atoms(host, element, style));
-    old.is_some_and(|old| style_references_differ(ComputedValuesView::of_record_groups(old), style))
+    old.is_some_and(|old| style_references_differ(element, ComputedValuesView::of_record_groups(old), style))
 }

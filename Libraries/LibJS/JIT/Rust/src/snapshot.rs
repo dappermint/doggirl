@@ -166,10 +166,10 @@ pub struct ExecutableSnapshot {
     /// check the value before using it as a constant, since bindings and
     /// the environments of other closures sharing the executable may differ.
     pub captured_bindings: List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
-    /// The captured bindings that stores of the executable store to, which
-    /// are mutable in every environment of their scope, so that the stores
-    /// need not check that.
-    pub mutable_bindings: List<EnvironmentCoordinate>,
+    /// What the imports that the `GetImport` instructions read give, as far as it is known.
+    pub imports: List<ImportSnapshot>,
+    /// What the exports give that `GetById` instructions read from imported module namespace objects.
+    pub namespace_exports: List<NamespaceExportSnapshot>,
     /// Whether this executable runs a builtin written in JavaScript. Its frames are
     /// set up like those of other builtins: with the environments of their
     /// caller's frame, and without a script or module.
@@ -203,13 +203,10 @@ pub struct ExecutableSnapshot {
     pub closure_templates: List<Option<ClosureTemplateSnapshot>>,
     /// For the compiled function only: how JIT code allocates the
     /// environments of its `CreateLexicalEnvironment` instructions itself,
-    /// indexed by their environment shape cache, if it can.
+    /// indexed by their layout, if it can.
     pub lexical_environment_templates: List<Option<LexicalEnvironmentTemplateSnapshot>>,
     /// The environments of direct calls (see `DirectCallTarget::environment`).
     pub environment_templates: List<EnvironmentTemplateSnapshot>,
-    /// For the compiled function only: its identifier table, as the words of
-    /// its `Utf16FlyString`s, which the executable keeps alive.
-    pub identifiers: List<u64>,
     /// The property key table, as the words of the `Utf16FlyString`s of its
     /// string keys (which the executable keeps alive), or 0 for symbols.
     pub property_key_names: List<u64>,
@@ -295,6 +292,26 @@ pub enum GlobalCacheSnapshot {
         /// first value that is not undefined (see
         /// `Dependency::GlobalPropertyUnassigned`).
         assigned: bool,
+        value: GlobalValueSnapshot,
+    },
+}
+
+/// The index of an import, and what the import gives.
+pub type ImportSnapshot = (u32, ModuleBindingSnapshot);
+
+/// The encoded module namespace object and the index of the property key of an export, and what the export gives.
+pub type NamespaceExportSnapshot = (u64, u32, ModuleBindingSnapshot);
+
+/// What an import, or an export of a module namespace object, gives. Both name the same binding for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleBindingSnapshot {
+    /// Always this value: a module namespace object, or the value of an initialized immutable binding.
+    Constant(GlobalValueSnapshot),
+    /// The value of the mutable binding `index` of the module environment `environment`, which was initialized, and
+    /// held `value`.
+    Binding {
+        environment: CellId,
+        index: u32,
         value: GlobalValueSnapshot,
     },
 }
@@ -702,23 +719,17 @@ pub struct DirectCallTarget {
     pub closures: bool,
 }
 
-/// A `DeclarativeEnvironment` like the ones a `CreateLexicalEnvironment`
-/// without a catch environment creates (see `create_lexical_environment()`)
-/// when its shape cache has the environment's final shape, with room for its
-/// `binding_count` binding values in its cell (or none). JIT code allocates
-/// it from the local free list at `allocator` (cells of `cell_size` bytes,
-/// see `ObjectAllocationInfo`) and fills it with `words`, then stores the
-/// pointer to its binding values (which follow `words`, if
-/// `inline_binding_values`) at `binding_values_offset` and its parent at
-/// `outer_offset`. Code that allocates it embeds `shape`.
+/// A `DeclarativeEnvironment` for `CreateLexicalEnvironment` or `CreateVariableEnvironment`.
+/// The words include the initial values.
+/// The parent and pointer into the cell are supplied at allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LexicalEnvironmentTemplateSnapshot {
     pub allocator: u64,
     pub cell_size: u32,
     pub words: List<u64>,
     pub slots: List<CellSlot>,
-    pub binding_count: u32,
-    pub inline_binding_values: bool,
+    /// Start of binding values within the cell, or zero when it has none.
+    pub inline_values_offset: u32,
     pub binding_values_offset: u32,
     pub outer_offset: u32,
     pub shape: Option<CellId>,
@@ -729,18 +740,16 @@ pub struct LexicalEnvironmentTemplateSnapshot {
 /// shape and room for its binding values in the cell, as JIT code allocates
 /// it: from the local free list at `allocator` (like
 /// `ObjectSizeClass::allocator`), with `words` (the cell's bytes), then the
-/// pointer to its binding values, which start right
-/// after `words`, at `binding_values_offset`, and the `this` value the call
-/// binds at `this_value_offset` if `binds_this`. The binding values need no
-/// initialization: the environment has none yet.
+/// pointer to its binding values at `binding_values_offset`, and the `this` value
+/// the call binds at `this_value_offset` if `binds_this`. The words include the initial values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvironmentTemplateSnapshot {
     pub allocator: u64,
     pub cell_size: u32,
     pub words: List<u64>,
     pub slots: List<CellSlot>,
-    /// Whether the environment has room for binding values in its cell.
-    pub inline_binding_values: bool,
+    /// Start of binding values within the cell, or zero when it has none.
+    pub inline_values_offset: u32,
     pub binding_values_offset: u32,
     pub binds_this: bool,
     pub this_value_offset: u32,
@@ -890,9 +899,11 @@ pub struct PropertyCacheEntrySnapshot {
     /// accesses (`GetByValue`, `PutByValue`), whose entries are each for one
     /// (shape, key) pair: the entry only applies when the access's key operand
     /// is this exact string or symbol cell (keys are matched by identity, never
-    /// by contents). `None` for the caches of named accesses (`GetById` and
-    /// friends), whose instruction determines the property. Array index keys
-    /// never have entries; they use the elements fast paths.
+    /// by contents). For the caches of private accesses (`GetPrivateById`,
+    /// `PutPrivateById`), the private environment the access must run with.
+    /// `None` for the caches of named accesses (`GetById` and friends), whose
+    /// instruction determines the property. Array index keys never have
+    /// entries; they use the elements fast paths.
     pub key: Option<CellId>,
     /// `key` as the encoded (NaN-boxed) JS value the access's key operand holds
     /// when the entry applies, or 0 when there is no key. Comparing the operand's
@@ -1399,6 +1410,12 @@ pub struct IntrinsicHelpers {
     pub has_property: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SlowPath {
+    pub symbol: &'static str,
+    pub address: u64,
+}
+
 /// Addresses of runtime helpers, struct field offsets and value encoding
 /// constants that generated code needs, as `Libraries/LibJS/Rust/src/jit/runtime_info.rs`
 /// fills them in.
@@ -1409,10 +1426,8 @@ pub struct RuntimeInfo {
     /// Whether no object with the `[[IsHTMLDDA]]` internal slot exists yet,
     /// so that code may depend on that (see `Dependency::NoHtmlDdaObjects`).
     pub no_htmldda_objects: bool,
-    /// The address of the slow path each generic opcode calls, indexed by
-    /// opcode, or 0 if there is none. `codegen::slow_path_symbol()` names the
-    /// function for each opcode and the calling convention it is called with.
-    pub slow_paths: &'static [u64],
+    /// Indexed by opcode. `codegen::slow_path_call()` has the calling conventions.
+    pub slow_paths: &'static [Option<SlowPath>],
     pub direct_indexed_getter: Option<&'static libjs_abi::direct_getter::DirectIndexedGetter>,
     /// `i64 libjs_jit_call(VM*, ExecutionContext*, u32 pc)`: runs the call
     /// instruction at `pc` to completion, writes its result into its
@@ -1436,13 +1451,14 @@ pub struct RuntimeInfo {
     pub array_allocation: ArrayAllocationInfo,
     /// How JIT code allocates closures itself; see `FunctionAllocationInfo`.
     pub function_allocation: FunctionAllocationInfo,
-    /// `Environment* libjs_jit_create_lexical_environment(VM*, Environment* parent, Executable*, u32 shape_cache,
-    /// u32 capacity)`: what `CreateLexicalEnvironment` (without a catch
+    /// `Environment* libjs_jit_create_lexical_environment(VM*, Environment* parent, Executable*, u32 layout)`: what `CreateLexicalEnvironment` (without a catch
     /// environment) creates, for JIT code that cannot allocate it itself
     /// (see `LexicalEnvironmentTemplateSnapshot`), or 0.
     pub create_lexical_environment: u64,
     /// `u64 asm_helper_to_boolean(u64 encoded_value)`, returning 0 or 1.
     pub to_boolean: u64,
+    /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
+    pub strictly_equals: u64,
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
     /// `String(primitive)`.
     pub primitive_to_string: u64,
@@ -1601,8 +1617,6 @@ pub struct RuntimeInfo {
     pub object_prototype: CellId,
     /// `%Array%` of the realm of the compiled code.
     pub array_constructor: CellId,
-    /// `ExecutionContext::no_yield_continuation`.
-    pub no_yield_continuation: u32,
     /// `js_heap_region_base`: cell pointers are this plus the offset bits of a cell value.
     pub heap_region_base: u64,
     /// `GC::HEAP_REGION_OFFSET_MASK`.
@@ -1706,11 +1720,12 @@ pub struct DynamicCallLayout {
     /// `this` value, which must need no conversion.
     pub shared_data_call_environment_template: u32,
     /// The fields of a `CallEnvironmentTemplate`: the size class (u64), the
-    /// cell size (u64), the binding values offset (u64), whether calls bind
+    /// cell size (u64), the binding values offset and initial values (u32 each), whether calls bind
     /// `this` (u64, 0 or 1), and the words of the environment.
     pub call_environment_template_size_class: u32,
     pub call_environment_template_cell_size: u32,
     pub call_environment_template_binding_values_offset: u32,
+    pub call_environment_template_initial_values: u32,
     pub call_environment_template_binds_this: u32,
     pub call_environment_template_has_function_fields: u32,
     pub call_environment_template_words: u32,
@@ -2228,7 +2243,8 @@ rows! {
     call_feedback: CallFeedbackSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
-    mutable_bindings: EnvironmentCoordinate,
+    imports: ImportSnapshot,
+    namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ObjectShapeCacheSnapshot>,
     closure_templates: Option<ClosureTemplateSnapshot>,
     lexical_environment_templates: Option<LexicalEnvironmentTemplateSnapshot>,
@@ -2639,12 +2655,6 @@ pub struct RuntimeLayout {
     pub native_function_realm: u32,
     /// `Realm::random_number_generator_state`: the two words of the state of the generator of `Math.random`.
     pub realm_random_number_generator_state: u32,
-    /// `Environment::declarative` (bool): whether the environment is a
-    /// `DeclarativeEnvironment` or extends it.
-    pub environment_declarative: u32,
-    /// The class (pointer) of `ModuleEnvironment`s, which starts their
-    /// cells.
-    pub module_environment_class: u64,
     /// The class (pointer) of `ArrayIterator`s, which starts their cells.
     pub array_iterator_class: u64,
     /// `ArrayIterator::array` (value): `[[IteratedArrayLike]]`.
@@ -2665,27 +2675,8 @@ pub struct RuntimeLayout {
     pub generator_object_pending_completion_type: u32,
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
-    /// `DeclarativeEnvironment::binding_count` (u32).
-    pub declarative_environment_binding_values_size: u32,
-    /// `Environment::inline_binding_capacity` (u8), zero if the binding values are not in the cell.
-    pub declarative_environment_inline_binding_capacity: u32,
-    /// The pointer to the first binding name (a `Utf16FlyString`, one
-    /// word) of an `EnvironmentShape`.
-    pub environment_shape_binding_names: u32,
-    /// `EnvironmentShape::has_unique_binding_names` (bool).
-    pub environment_shape_has_unique_binding_names: u32,
     /// `DeclarativeEnvironment::binding_values`, the pointer to the first `Value`.
     pub declarative_environment_binding_values: u32,
-    /// `DeclarativeEnvironment::shape` (cell pointer, may be null).
-    pub declarative_environment_shape: u32,
-    /// `DeclarativeEnvironment::rare_data` (compressed pointer).
-    pub declarative_environment_rare_data: u32,
-    /// `DeclarativeEnvironmentRareData::binding_flags.data`, the pointer to the first flag byte.
-    pub rare_data_binding_flags: u32,
-    /// `EnvironmentShape::binding_flags.size` (u64).
-    pub environment_shape_binding_flags_size: u32,
-    /// `EnvironmentShape::binding_flags.data`, the pointer to the first flag byte.
-    pub environment_shape_binding_flags: u32,
     /// `DeclarativeEnvironment::serial_number` (u64).
     pub declarative_environment_serial: u32,
     /// `Realm::global_object` (cell pointer).
@@ -2710,12 +2701,6 @@ pub struct RuntimeLayout {
     pub global_variable_cache_property_offset: u32,
     /// Whether the cache entry writes a data property (bool).
     pub global_variable_cache_writes_data_property: u32,
-    /// The flag bit of a mutable binding.
-    pub binding_flag_mutable: u8,
-    /// The flag bit of a strict binding.
-    pub binding_flag_strict: u8,
-    /// The flag bit of a binding that can be deleted.
-    pub binding_flag_can_be_deleted: u8,
     /// `ObjectPropertyIteratorCacheData::fast_path` (u8).
     pub property_iterator_fast_path: u32,
     /// `ObjectPropertyIteratorCacheData::shape` (cell pointer).

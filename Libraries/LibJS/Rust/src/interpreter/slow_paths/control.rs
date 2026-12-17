@@ -7,16 +7,17 @@
 //! The slow paths for literals, iterators, generators and control flow, and their helpers.
 
 use ak::{Utf16FlyString, Utf16String};
+use libjs_abi::GetIteratorMode;
 
 use super::throw_error;
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
+use crate::bytecode::instruction_at;
 use crate::bytecode::op;
 use crate::bytecode::operand::{DisposableResourceKind, FINALLY_THROW};
 use crate::debugger::PauseReason;
 use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
@@ -34,8 +35,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::generator_object::{GeneratorObject, PendingCompletion};
 use crate::runtime::iterator::{
     IteratorHint, IteratorRecord, IteratorRecordImpl, get_iterator_from_method_impl, get_iterator_impl_with_cache,
-    get_iterator_values, get_sync_iterator_method, iterator_close_with_cache, iterator_hint_from_bytecode,
-    iterator_step, iterator_step_value,
+    get_iterator_values, get_sync_iterator_method, iterator_close_with_cache, iterator_step, iterator_step_value,
 };
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
@@ -47,7 +47,7 @@ use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_object::RegExpObject;
 use crate::runtime::set::Set;
 use crate::runtime::set_iterator::set_iteration_is_unobservable;
-use crate::utf16::Utf16View;
+use crate::utf16::{Utf16Display, Utf16View};
 
 fn current_realm(vm: &Vm) -> Gc<Realm> {
     vm.current_realm().expect("slow paths run with a current realm")
@@ -421,9 +421,12 @@ pub fn get_iterator(
 ) -> SlowPathControl {
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
-    let hint = iterator_hint_from_bytecode(instruction.hint);
-    if hint == IteratorHint::Async {
-        let iterator_record = asm_try!(vm, pc, get_iterator_impl_with_cache(vm, values.iterable, hint, cache));
+    if instruction.mode == GetIteratorMode::Async as u8 {
+        let iterator_record = asm_try!(
+            vm,
+            pc,
+            get_iterator_impl_with_cache(vm, values.iterable, IteratorHint::Async, cache)
+        );
         values.dst_iterator_object = Value::from_object(iterator_record.iterator());
         values.dst_iterator_next = iterator_record.next_method();
         values.dst_iterator_done = Value::from_bool(iterator_record.done());
@@ -434,7 +437,7 @@ pub fn get_iterator(
 
     // OPTIMIZATION: Calling %Array.prototype.values% and getting the next method of the array iterator it makes
     //               cannot be observed, so fast array mode skips both.
-    if instruction.fast_array_mode_allowed
+    if instruction.mode == GetIteratorMode::SyncAllowFastArray as u8
         && let Some(array) = fast_array_mode_array(vm, values.iterable, method)
     {
         values.dst_iterator_object = Value::from_i32(0);
@@ -731,15 +734,28 @@ pub fn debugger(vm: &Vm, pc: u32) -> SlowPathControl {
     SlowPathControl::continue_at(pc + op::Debugger::LENGTH)
 }
 
+pub fn throw(vm: &Vm, pc: u32, values: &op::ThrowValues) -> SlowPathControl {
+    // A throw statement throws its value anew, even one that was thrown before and never caught by a catch clause.
+    vm.did_throw(values.src, pc);
+    handle_asm_exception(vm, pc, values.src)
+}
+
 pub fn throw_if_tdz(vm: &Vm, pc: u32, values: &op::ThrowIfTDZValues) -> SlowPathControl {
     let value = values.src;
     if value.is_empty() {
+        let executable = vm.current_executable();
+        let instruction = instruction_at::<op::ThrowIfTDZ>(&executable, pc);
+        // NB: A local in a slot too high for an operand is checked in a temporary, which has no name.
+        let name: &dyn Utf16Display = match executable.variable_name_of(instruction.src.index()) {
+            Some(name) => name,
+            None => &value,
+        };
         return throw_error(
             vm,
             pc,
             ErrorKind::ReferenceError,
             ErrorType::BindingNotInitialized,
-            &[&value],
+            &[name],
         );
     }
     SlowPathControl::continue_at(pc + op::ThrowIfTDZ::LENGTH)
@@ -775,51 +791,34 @@ pub fn throw_const_assignment(vm: &Vm, pc: u32) -> SlowPathControl {
     throw_error(vm, pc, ErrorKind::TypeError, ErrorType::InvalidAssignToConst, &[])
 }
 
-pub fn r#await(vm: &Vm, instruction: &op::Await, values: &op::AwaitValues) -> SlowPathControl {
-    let yielded_value = if values.argument.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.argument
-    };
+pub fn r#await(vm: &Vm, _pc: u32, instruction: &op::Await, values: &op::AwaitValues) -> SlowPathControl {
     let context = vm.running_execution_context_ref();
     context.yield_continuation.set(instruction.continuation_label.0);
     context.yield_is_await.set(true);
     context.yield_value_is_iterator_result.set(false);
-    vm.do_return(yielded_value);
+    vm.do_return(values.argument);
     SlowPathControl::EXIT
 }
 
-pub fn r#yield(vm: &Vm, instruction: &op::Yield, values: &op::YieldValues) -> SlowPathControl {
-    let yielded_value = if values.value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.value
-    };
+pub fn r#yield(vm: &Vm, _pc: u32, instruction: &op::Yield, values: &op::YieldValues) -> SlowPathControl {
     let context = vm.running_execution_context_ref();
-    match instruction.continuation_label.get() {
-        Some(continuation_label) => context.yield_continuation.set(continuation_label.0),
-        None => context.yield_continuation.set(ExecutionContext::NO_YIELD_CONTINUATION),
-    }
+    context.yield_continuation.set(instruction.continuation_label.0);
     context.yield_is_await.set(false);
     context.yield_value_is_iterator_result.set(false);
-    vm.do_return(yielded_value);
+    vm.do_return(values.value);
     SlowPathControl::EXIT
 }
 
 pub fn yield_iterator_result(
     vm: &Vm,
+    _pc: u32,
     instruction: &op::YieldIteratorResult,
     values: &op::YieldIteratorResultValues,
 ) -> SlowPathControl {
-    let yielded_value = if values.value.is_empty() {
-        Value::UNDEFINED
-    } else {
-        values.value
-    };
     let context = vm.running_execution_context_ref();
     context.yield_continuation.set(instruction.continuation_label.0);
     context.yield_is_await.set(false);
     context.yield_value_is_iterator_result.set(true);
-    vm.do_return(yielded_value);
+    vm.do_return(values.value);
     SlowPathControl::EXIT
 }

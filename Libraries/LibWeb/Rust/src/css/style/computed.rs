@@ -16,6 +16,7 @@ use super::index::StyleAtomID;
 use super::installed_records::{InstalledRecord, InstalledRecordID, InstalledRecords};
 use super::tree::StyleNodeID;
 use crate::css::computed_longhand_table::DEPENDS_ON_VIEWPORT_METRICS;
+use crate::css::computed_values::LonghandMask;
 use crate::css::host_shared::HostShared;
 use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::ShadowPayload;
@@ -101,74 +102,43 @@ impl<'a> ViewLonghands<'a> {
 /// The longhands two records hold the very same computed values of, being in groups or bits the
 /// records share.
 #[derive(Clone, Copy)]
-pub(crate) struct SharedLonghands {
+pub(crate) struct SharedLonghands<'a> {
+    groups: [&'a crate::css::computed_values::StyleGroups; 2],
     /// The groups the records share, one bit per group.
     shared_groups: u32,
-    /// Whether both records hold identical [`StyleBits`] (which also implies identical writing mode and direction).
-    shared_bits: bool,
+    /// The bits that differ in the two words of longhands stored outside the groups.
+    differing_bits: u64,
 }
 
-impl SharedLonghands {
+impl SharedLonghands<'_> {
     /// Whether both records hold the very same computed value of `property`.
     #[inline]
     pub(crate) fn holds(self, property: u16) -> bool {
         let layout = crate::css::computed_values::GroupValueLayout::get();
         let longhand = crate::css::computed_values::LonghandID::new(property);
         let place = layout.place(longhand);
-        if place.bit_field().is_some() {
-            return self.shared_bits;
+        if let Some(field) = place.bit_field() {
+            return self.differing_bits & field.mask() == 0;
         }
         layout.holds_value(longhand) && self.shared_groups & (1 << place.group()) != 0
     }
 
-    /// The longhands whose values the records may hold differently, one bit per longhand from the
-    /// first: those in a group they do not share, and those that map elsewhere or hold no value of a
-    /// group.
-    pub(crate) fn longhands_to_compare(self) -> [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT] {
+    /// The longhands still to compare, one bit per longhand from the first.
+    pub(crate) fn longhands_to_compare(self, animated: LonghandMask) -> LonghandMask {
         crate::css::computed_values::GroupValueLayout::longhands_to_compare(
             self.shared_groups,
-            self.shared_bits,
-            Default::default(),
+            self.differing_bits,
+            animated,
+            |group| {
+                // Both groups keep their computed values in the same slot order. Look up a
+                // longhand and its aliases only when the two slots hold different values.
+                let [old, new] = self.groups.map(|groups| groups.group(group).group_values());
+                old.iter()
+                    .zip(new)
+                    .enumerate()
+                    .filter_map(|(slot, (old, new))| (old.pointer() != new.pointer()).then_some(slot))
+            },
         )
-    }
-
-    /// Like [`Self::longhands_to_compare`], also clearing logical aliases whose physical longhands in
-    /// `(writing_mode, direction)` live in a shared group when both records share that flow.
-    pub(crate) fn longhands_to_compare_for_flow(
-        self,
-        writing_mode: u8,
-        direction: u8,
-    ) -> [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT] {
-        let table = if writing_mode == crate::css::css_enums::writing_mode::HORIZONTAL_TB
-            && direction == crate::css::css_enums::direction::LTR
-        {
-            crate::css::computed_values::GroupValueLayout::group_longhands_horizontal_ltr()
-        } else {
-            return self.longhands_to_compare();
-        };
-        self.longhands_to_compare_with_table(table)
-    }
-
-    fn longhands_to_compare_with_table(
-        self,
-        group_longhands: &[[u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]],
-    ) -> [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT] {
-        use crate::css::property_metadata::LONGHAND_WORD_COUNT;
-        let mut longhands = [u64::MAX; LONGHAND_WORD_COUNT];
-        for (group, group_words) in group_longhands.iter().enumerate() {
-            if self.shared_groups & (1 << group) != 0 {
-                for (word, group_word) in longhands.iter_mut().zip(group_words) {
-                    *word &= !group_word;
-                }
-            }
-        }
-        if self.shared_bits {
-            let bits = crate::css::computed_values::GroupValueLayout::bits_longhands();
-            for (word, bits_word) in longhands.iter_mut().zip(bits) {
-                *word &= !bits_word;
-            }
-        }
-        longhands
     }
 }
 
@@ -206,17 +176,14 @@ impl<'a> ViewLonghands<'a> {
         std::ptr::eq(self.0, other.0)
     }
 
-    /// The longhands whose computed values these and `other` hold as one, where both are the engine
-    /// records sharing any group or identical style bits.
-    pub(crate) fn shared_with(self, other: Self) -> Option<SharedLonghands> {
-        let mine = self.0.value_groups();
-        let theirs = other.0.value_groups();
-        let shared_groups = mine.shared_group_mask(theirs);
-        let shared_bits = mine.style_bits() == theirs.style_bits();
-        (shared_groups != 0 || shared_bits).then_some(SharedLonghands {
-            shared_groups,
-            shared_bits,
-        })
+    /// The longhands whose computed values these and `other` hold in common.
+    pub(crate) fn shared_with(self, other: Self) -> SharedLonghands<'a> {
+        let (first, second) = (self.0.value_groups(), other.0.value_groups());
+        SharedLonghands {
+            groups: [first, second],
+            shared_groups: first.shared_group_mask(second),
+            differing_bits: first.differing_bits(second),
+        }
     }
 
     /// The value groups holding this record's computed longhands.
@@ -314,6 +281,40 @@ impl<'a> ViewLonghands<'a> {
             .get(property)
             .filter(|entry| crate::css::animated_overlay::overlay_wins(entry, self.is_important(property)))
             .map(crate::css::animated_overlay::FfiAnimatedOverlayEntry::value_handle)
+    }
+
+    /// The packed values a group build reads, with the winning entries of the overlay applied.
+    pub(crate) fn style_bits(
+        self,
+        overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
+    ) -> crate::css::computed_value_types::StyleBits {
+        use crate::css::computed_value_types::StyleBits;
+        use crate::css::computed_values::StyleBitField;
+
+        // A derived record keeps its source's longhands but has its own effective zoom.
+        let mut bits = self.0.value_groups().style_bits();
+        bits.inherited.effective_zoom_bits = self.effective_zoom().to_bits();
+        if let Some(overlay) = overlay {
+            for entry in overlay.entries() {
+                if let Some(field) = StyleBitField::of(entry.property)
+                    && crate::css::animated_overlay::overlay_wins(entry, self.is_important(entry.property))
+                {
+                    let value = entry.value_handle();
+                    bits = match value.optional_data() {
+                        Some(_) => bits.with_value(field, value),
+                        None => bits.with(field, StyleBits::INITIAL.get(field)),
+                    };
+                }
+            }
+        }
+        debug_assert_eq!(
+            bits,
+            StyleBits::of_values(
+                |property| self.effective_value(overlay, property),
+                self.effective_zoom()
+            )
+        );
+        bits
     }
 
     /// The value of `property` as specified: its recorded specified value where the computation did
@@ -436,6 +437,11 @@ impl<'a> ViewLonghands<'a> {
     ) -> crate::css::display::FfiDisplay {
         self.overlay_value(overlay, crate::css::property_metadata::property_id::DISPLAY)
             .map_or(self.0.facts().display(), crate::css::style_compute::display_of)
+    }
+
+    /// The writing mode and direction of the base record, before animations compose.
+    pub(crate) fn flow(self) -> (u8, u8) {
+        self.0.value_groups().inherited_bits().flow()
     }
 
     /// The computed `writing-mode` with what `overlay` composes over it.
@@ -1829,6 +1835,15 @@ impl ComputedGroupSets {
         Some(self.final_style_record(row.installed?, row.installed_overlay_slot))
     }
 
+    /// Look up the element's pseudo-elements once for both the built-in and the named
+    /// highlights. Like pseudo_style_record_of(), count only rows with an installed record.
+    pub(super) fn has_highlight_style(&self, node: StyleNodeID) -> bool {
+        self.pseudo_rows(node).iter().any(|row| {
+            row.installed.is_some()
+                && (!row.highlight_name.is_none() || super::pipeline::HIGHLIGHT_KINDS.contains(&row.kind))
+        })
+    }
+
     pub(super) fn custom_highlight_records(
         &self,
         node: StyleNodeID,
@@ -2126,6 +2141,108 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn overlay_bits_use_the_source_longhands_and_the_derived_zoom() {
+        use crate::css::animated_overlay::AnimatedOverlay;
+        use crate::css::computed_values::StyleBitField;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+
+        let original = initial_record();
+        let base = original.payloads.style_bits();
+        let mut adjusted = base.with(StyleBitField::Visibility, 1);
+        adjusted.inherited.effective_zoom_bits = 1.5_f32.to_bits();
+        let payloads = original.payloads.clone().with_style_bits(adjusted);
+        let derived = super::super::pipeline::Record::derived(&original, &payloads);
+        let values = ViewLonghands::of_record(&derived);
+        let mut expected = base;
+        expected.inherited.effective_zoom_bits = adjusted.inherited.effective_zoom_bits;
+        assert_eq!(values.style_bits(None), expected);
+
+        let mut overlay = AnimatedOverlay::default();
+        for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+            let Some(field) = StyleBitField::of(property) else {
+                continue;
+            };
+            expected = expected.with(field, u8::from(base.get(field) == 0));
+            overlay.set_owned(property, expected.value(field).clone(), false, false);
+            assert_eq!(values.style_bits(Some(&overlay)), expected);
+        }
+    }
+
+    #[test]
+    fn skipping_a_longhand_requires_sharing_its_value_in_every_flow() {
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+        use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT, map_logical_alias_to_physical};
+        use crate::css::table_group_builder::group_index;
+        let record = initial_record();
+        for group in 0..=group_index::COUNT {
+            // Leave one group unshared, or just the packed longhands on the last iteration.
+            let shared = SharedLonghands {
+                groups: [record.value_groups(); 2],
+                shared_groups: !(1 << group),
+                differing_bits: if group == group_index::COUNT { u64::MAX } else { 0 },
+            };
+            let compare = crate::css::computed_values::GroupValueLayout::longhands_to_compare(
+                shared.shared_groups,
+                shared.differing_bits,
+                LonghandMask::default(),
+                |group| 0..record.value_groups().group(group).group_values().len(),
+            );
+            let mut overlay = LonghandMask::default();
+            overlay[0] = 1;
+            let animated = shared.longhands_to_compare(overlay);
+            assert_ne!(animated[0] & 1, 0);
+            for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+                let index = usize::from(property - FIRST_LONGHAND_PROPERTY_ID);
+                let bit = 1 << (index % 64);
+                let held = (0..WRITING_MODE_COUNT as u8).all(|mode| {
+                    (0..DIRECTION_COUNT as u8)
+                        .all(|direction| shared.holds(map_logical_alias_to_physical(property, mode, direction)))
+                });
+                assert_eq!(
+                    compare[index / 64] & bit == 0,
+                    held,
+                    "property {property}, group {group}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compares_only_the_packed_longhand_that_changed() {
+        use crate::css::css_enums::keyword;
+        use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, property_id};
+
+        let old = initial_record();
+        let same = initial_record();
+        let old = ViewLonghands::of_record(&old);
+        for (property, keyword) in [
+            (property_id::VISIBILITY, keyword::HIDDEN),
+            (property_id::POSITION, keyword::RELATIVE),
+        ] {
+            assert!(old.shared_with(ViewLonghands::of_record(&same)).holds(property));
+            let changed = super::super::pipeline::Record::of_test_values(|id| {
+                if id == property {
+                    RetainedStyleValueData::shared_keyword(keyword).clone()
+                } else {
+                    crate::css::style_compute::initial_value_handle(id).clone()
+                }
+            });
+            let changed = ViewLonghands::of_record(&changed);
+            let shared = old.shared_with(changed);
+            let compare = shared.longhands_to_compare(LonghandMask::default());
+            for other in [
+                property_id::VISIBILITY,
+                property_id::TEXT_ALIGN,
+                property_id::POSITION,
+                property_id::FLOAT,
+            ] {
+                let index = usize::from(other - FIRST_LONGHAND_PROPERTY_ID);
+                assert_eq!(shared.holds(other), other != property);
+                assert_eq!(compare[index / 64] & (1 << (index % 64)) != 0, other == property);
+            }
+        }
+    }
     /// Installs a record of the initial values told apart by `pseudo_element_styles`, whose view
     /// depends on `dependency_flags`.
     fn install(sets: &mut ComputedGroupSets, pseudo_element_styles: u64, dependency_flags: u8) -> FinalStyleRecordID {
@@ -2168,6 +2285,31 @@ mod tests {
             false,
         )
         .expect("the target holds a record")
+    }
+
+    #[test]
+    fn only_installed_highlights_count_towards_an_elements_highlight_styles() {
+        use super::super::pipeline::{HIGHLIGHT_KINDS, PseudoElementTarget};
+        use super::super::publication::pseudo_kind::BEFORE;
+
+        let mut sets = ComputedGroupSets::default();
+        let node = StyleNodeID::element(1);
+        let record = assign(&mut sets, ComputedStyleTarget::new(node, BEFORE), 0, 0);
+        assert!(!sets.has_highlight_style(node));
+
+        let named = PseudoElementTarget::custom_highlight(super::StyleAtomID(7));
+        for target in HIGHLIGHT_KINDS
+            .map(PseudoElementTarget::of_kind)
+            .into_iter()
+            .chain([named])
+        {
+            sets.ensure_pseudo_row(node, target);
+            assert!(!sets.has_highlight_style(node));
+            sets.assign_installed_pseudo_record_of(node, target, record);
+            assert!(sets.has_highlight_style(node));
+            assert_eq!(sets.remove_pseudo_of(node, target), Some(record));
+            assert!(!sets.has_highlight_style(node));
+        }
     }
 
     #[test]

@@ -218,7 +218,6 @@ fn run_passes(
 
     // NB: No remaining pass touches `steps[1]`, so keep a lazily computed `Dominators` there and reuse it across
     //     every consecutive CFG-preserving pass through the post-refinement GVN pass.
-    let mut run_final_dce = false;
     {
         let [step0, step1] = steps;
         step1.scope(|dom_zone| -> Result<(), CompileFailure> {
@@ -258,7 +257,7 @@ fn run_passes(
             observe(graph, "exit unboxing");
 
             fits(graph)?;
-            let dce1_changed_cfg = work.scope(|work| dce::run(graph, work));
+            let dce1_changed_cfg = work.scope(|work| dce::run(graph, work).folded_branches);
             if dce1_changed_cfg {
                 dominators.invalidate();
             }
@@ -274,7 +273,7 @@ fn run_passes(
 
             fits(graph)?;
             if ea_changed || dce1_changed_cfg {
-                let dce2_changed_cfg = work.scope(|work| dce::run(graph, work));
+                let dce2_changed_cfg = work.scope(|work| dce::run(graph, work).folded_branches);
                 if dce2_changed_cfg {
                     dominators.invalidate();
                 }
@@ -305,34 +304,32 @@ fn run_passes(
             //     same once the refinements are gone, and nothing moves anymore.
             let refinements_changed = work.scope(|work| edit::remove_refinements(graph, work));
             fits(graph)?;
-            let gvn3_changed = if licm_changed
+            if licm_changed
                 || bce_changed
                 || ea_changed
                 || branch_fusion_changed
                 || refinements_changed
             {
-                work.scope(|work| gvn::run_with_dominators(graph, work, &mut dominators))
-            } else {
-                false
-            };
-            run_final_dce = gvn3_changed || branch_fusion_changed_cfg;
+                work.scope(|work| gvn::run_with_dominators(graph, work, &mut dominators));
+            }
             Ok(())
         })?;
         step1.trim(STEP_MEMORY_KEPT);
     }
 
     // NB: Checks that merged took their frame states along, which may have been the last uses of what those refer to.
-    if run_final_dce {
-        fits(graph)?;
-        work.scope(|work| {
-            dce::run(graph, work);
-        });
-    }
-    check(graph, layout, verify, work, "refinement removal");
-    observe(graph, "refinement removal");
-    work.scope(|work| frame_initialization::run(graph, layout, work));
-    check(graph, layout, verify, work, "frame initialization");
-    work.scope(|work| edit::remove_unused_frame_states(graph, work));
+    // Frame initialization only moves and inserts nodes without frame states.
+    // Keep the marks from the last sweep until we can discard unused frame states.
+    fits(graph)?;
+    steps[0].scope(|step| {
+        let sweep = dce::run(graph, step);
+        check(graph, layout, verify, work, "refinement removal");
+        observe(graph, "refinement removal");
+        work.scope(|work| frame_initialization::run(graph, layout, work));
+        check(graph, layout, verify, work, "frame initialization");
+        work.scope(|work| edit::remove_unused_frame_states(graph, sweep.live_frames, work));
+    });
+    steps[0].trim(STEP_MEMORY_KEPT);
     work.scope(|work| exit_unboxing::sink_return_boxings(graph, work));
     // NB: Only the final block order puts the cold code last; passes see
     //     every block after its predecessors (except over back edges).

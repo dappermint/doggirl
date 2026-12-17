@@ -119,6 +119,8 @@ interface Internals {
     undefined sendTextThroughUIProcess(DOMString text);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
     undefined grantTransientActivation();
+    // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
+    undefined setBlocksPopUps(boolean blocks);
     // These send input as the UI process would send the user's, after the compositor has every frame rendered so far,
     // and resolve once the UI process reports that the input has been handled.
     [CreatesPromise] Promise<undefined> clickThroughUIProcess(double x, double y);
@@ -132,7 +134,10 @@ interface Internals {
     [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
     // The labels of the items the open select picker shows, joined by " | ", with a "*" before the selected ones.
+    DOMString dataListSuggestions();
+    undefined chooseDataListSuggestion(unsigned long index);
     DOMString selectPickerItems();
+    DOMRect lastSelectPickerAnchor();
     // Closes the open select picker by choosing its item with the given label, as the user would.
     undefined chooseSelectPickerItem(DOMString label);
     // The ID the open select picker gives its item with the given label, or 0 if it shows no such item.
@@ -432,6 +437,10 @@ interface Internals {
     Promise<DOMString> unloadExtension(DOMString id);
     // Resolves with the URL that opens once the user removes the loaded extension with the ID, or the empty string.
     Promise<DOMString> extensionUninstallURL(DOMString id);
+    // The next prompt that asks the user whether the loaded extension with the ID gets optional permissions is answered
+    // with the answer, "allow" or "deny", rather than shown, or with "hold" waits for no answer without being shown.
+    // Resolves with the empty string.
+    Promise<DOMString> answerNextExtensionPermissionPrompt(DOMString id, DOMString answer);
     // Unloads the extension with the ID and forgets its UUID, as removing it would, then loads it again with the same
     // UUID, as an extension with a fixed UUID would load. Resolves with the empty string once its background page has
     // loaded, or with why it could not.
@@ -444,6 +453,11 @@ interface Internals {
     // Resolves with the empty string once a request waits for the background page of an extension that starts.
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
+    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read: "history-visit" with the
+    // JSON {url, title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page,
+    // "bookmarks-set" with a JSON array of items sets the bookmarks, "sessions-close" with the JSON {extension, url,
+    // time} records a closed tab for the extension with that ID. Resolves with the empty string, or with why it could not.
+    Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
@@ -465,14 +479,19 @@ interface Internals {
     // Answers a request as the UI does once it did it, from the JSON {id, error, window}, where window is the key of a
     // window that the request opened. Resolves with the empty string, or with why the answer was not taken.
     Promise<DOMString> answerWindowRequestForTesting(DOMString answer);
+    // The tabs that this page opens from now on wait for their place in a window, as tabs wait for the UI, until
+    // releaseTabPlacementForTesting() places them, or only the one with the tab ID if it is given. Both resolve with the
+    // empty string once the browser took them.
+    Promise<DOMString> holdTabPlacementForTesting();
+    Promise<DOMString> releaseTabPlacementForTesting(optional DOMString tabId = "");
     // Resolves with the JSON list of the items of extensions that a context menu of the tab of this page would show, for
     // the context as JSON: {linkUrl, srcUrl, mediaType, selectionText, editable}, or of the last context menu of the tab
     // for the empty string. Each item has {id, parentId, extension (its ID), type, title, enabled, checked}, and the IDs
     // are those that extensionMenuItemClickForTesting() takes.
     Promise<DOMString> extensionMenuItemsForTesting(DOMString context);
-    // Clicks the item with the ID of the last list of extensionMenuItemsForTesting(). Resolves with the empty string
-    // once the click is sent, or with why it was not.
-    Promise<DOMString> extensionMenuItemClickForTesting(unsigned long long id);
+    // Clicks the item with the ID of the last list of extensionMenuItemsForTesting(), with the keyboard modifiers as the
+    // bits of Web::UIEvents::KeyModifier. Resolves with the empty string once the click is sent, or with why it was not.
+    Promise<DOMString> extensionMenuItemClickForTesting(unsigned long long id, optional unsigned long modifiers = 0);
     // Resolves with "true" if a top-level page of the origin asked the browser for a prompt to unload, else "false".
     Promise<DOMString> beforeUnloadPromptRequested(DOMString origin);
     // Holds the prompts to unload of a top-level page of the origin from now on, as a user who does not answer yet, and
@@ -660,6 +679,7 @@ interface Internals {
     [ImplementedIn=Rust] sequence<long> activeTimerIds(object window);
     // Returns how many tasks sit in the main thread event loop's task queue, runnable or not.
     unsigned long long taskQueueLength();
+    Node? activeFavicon();
     DOMString canvasColorScheme();
     // The URLs of the shared image requests the given document owns, sorted.
     [ImplementedAs=image_request_urls] sequence<USVString> imageRequestURLs(Document document);

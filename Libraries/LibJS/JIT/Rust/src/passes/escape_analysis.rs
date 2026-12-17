@@ -564,7 +564,7 @@ fn resolve_legacy_arguments_guards(graph: &mut Graph, work: &Zone) -> bool {
             removed.insert(guard.index());
         }
     }
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     true
 }
 
@@ -665,7 +665,7 @@ fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -
                         .filter(|value| is_replaced(*value))
                         .filter_map(|value| analysis.root(value)),
                 );
-                let phi = graph.add(Op::Phi, &values, Some(Repr::Tagged), 0);
+                let phi = graph.add(Op::Phi, &values, Some(Repr::Tagged));
                 graph.blocks[block_index].phis.push(phi);
                 if has_back_edges {
                     pending_phis.push((phi, block, key));
@@ -789,7 +789,7 @@ fn replace_objects<'w>(graph: &mut Graph, analysis: &Analysis, work: &'w Zone) -
         return Err(conflicts.into_slice());
     }
     replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     edit::remove_trivial_phis(graph, work);
     Ok(())
 }
@@ -840,12 +840,7 @@ fn virtualize_frame_state(
             ObjectShape::Closure(sample_slot) => VirtualObjectKind::Closure { sample_slot },
             ObjectShape::Object(shape) => VirtualObjectKind::Object { shape },
         };
-        let object = graph.add(
-            Op::VirtualObject { kind, allocation: root },
-            &[],
-            Some(Repr::Tagged),
-            graph.node(root).pc,
-        );
+        let object = graph.add(Op::VirtualObject { kind, allocation: root }, &[], Some(Repr::Tagged));
         objects.insert(root, object);
         object
     };

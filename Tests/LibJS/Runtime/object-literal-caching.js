@@ -394,13 +394,13 @@ describe("edge cases", () => {
 describe("objects with many properties", () => {
     test("object with many properties added dynamically", () => {
         const obj = {};
-        for (let i = 0; i < 100; i++) {
+        for (let i = 0; i < 200; i++) {
             obj["prop" + i] = i;
         }
         expect(obj.prop0).toBe(0);
         expect(obj.prop50).toBe(50);
-        expect(obj.prop99).toBe(99);
-        expect(Object.keys(obj).length).toBe(100);
+        expect(obj.prop199).toBe(199);
+        expect(Object.keys(obj).length).toBe(200);
     });
 
     test("object literal with many properties at once", () => {
@@ -495,7 +495,7 @@ describe("cache invalidation scenarios", () => {
 describe("object literals that become dictionaries", () => {
     test("do not get the dictionary shape of an earlier object", () => {
         // NB: The spread makes the literal add its named properties with PutById.
-        const properties = Array.from({ length: 70 }, (_, i) => `p${i}: ${i}`);
+        const properties = Array.from({ length: 140 }, (_, i) => `p${i}: ${i}`);
         const make = new Function(`return { ...null, ${properties.join(", ")} };`);
         const first = make();
         const second = make();
@@ -503,6 +503,72 @@ describe("object literals that become dictionaries", () => {
 
         first.extra = "extra";
         expect(second.extra).toBeUndefined();
-        expect(Object.keys(second)).toHaveLength(70);
+        expect(Object.keys(second)).toHaveLength(140);
     });
+});
+
+describe("object literals that are interrupted before their last property", () => {
+    function expectPoint(point, a, b, c) {
+        expect(Object.keys(point)).toEqual(["a", "b", "c"]);
+        expect(point.a).toBe(a);
+        expect(point.b).toBe(b);
+        expect(point.c).toBe(c);
+    }
+
+    test("by another evaluation of the same literal", () => {
+        const inner = [];
+        function make(depth) {
+            return {
+                a: depth,
+                b: depth > 0 ? (inner.push(make(depth - 1)), depth * 10) : 0,
+                c: depth * 100,
+            };
+        }
+        for (let i = 0; i < 3; ++i) {
+            inner.length = 0;
+            expectPoint(make(2), 2, 20, 200);
+            expectPoint(inner[0], 0, 0, 0);
+            expectPoint(inner[1], 1, 10, 100);
+        }
+    });
+
+    test("by an exception", () => {
+        function make(value, callback) {
+            return { a: value, b: callback(), c: value };
+        }
+        for (let i = 0; i < 3; ++i) {
+            expect(() =>
+                make(1, () => {
+                    throw new TypeError("interrupted");
+                })
+            ).toThrowWithMessage(TypeError, "interrupted");
+        }
+        for (let i = 0; i < 3; ++i) {
+            expectPoint(
+                make(i, () => "b"),
+                i,
+                "b",
+                i
+            );
+        }
+    });
+
+    test("by a garbage collection", () => {
+        function make(value) {
+            return { a: value, b: (gc(), value + 1), c: value + 2 };
+        }
+        for (let i = 0; i < 4; ++i) expectPoint(make(i), i, i + 1, i + 2);
+    });
+});
+
+test("object literals that repeat a property", () => {
+    function make(value) {
+        return { a: value, b: value + 1, a: value + 2 };
+    }
+    for (let i = 0; i < 4; ++i) {
+        const object = make(i);
+        expect(Object.keys(object)).toEqual(["a", "b"]);
+        expect(object.a).toBe(i + 2);
+        expect(object.b).toBe(i + 1);
+    }
 });

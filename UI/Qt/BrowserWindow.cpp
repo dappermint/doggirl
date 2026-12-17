@@ -114,14 +114,13 @@ static bool is_empty_window_drag_region(QWidget const& widget, QPoint position)
     return widget.property(WINDOW_DRAG_REGION_PROPERTY).toBool() && widget.childAt(position) == nullptr;
 }
 
-static int visible_browser_window_count()
+bool left_press_moves_window(QWidget const& widget, QPoint position)
 {
-    int count = 0;
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (as_if<BrowserWindow>(widget) && widget->isVisible())
-            ++count;
-    }
-    return count;
+    if (widget.childAt(position) != nullptr)
+        return false;
+    if (auto const* tab_bar = as_if<TabBar>(widget))
+        return !tab_bar->has_tab_at(position);
+    return widget.property(WINDOW_DRAG_REGION_PROPERTY).toBool() || widget.property(MOVES_WINDOW_ON_PRESS_PROPERTY).toBool();
 }
 
 FullscreenMode::FullscreenMode(BrowserWindow* window, ExclusiveAccessToast* toast)
@@ -418,13 +417,11 @@ static QIcon const& app_icon(WebView::IsPrivate is_private)
 
 BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, Optional<SessionWindowId> restored_session_window_id)
     : WebView::SettingsObserver(Application::settings())
+    , HubWindow(static_cast<QWidget&>(*this))
     , m_is_private(is_private)
     , m_tabs_container(new TabWidget(is_private, this))
     , m_is_popup_window(is_popup_window)
 {
-    static u64 s_next_hub_window_key = 1;
-    m_hub_window_key = s_next_hub_window_key++;
-
     // NB: The toolbar is made before the rest of the window, so it learns of the session's downloads once it is all here.
     toolbar().update_downloads_button();
 
@@ -1156,19 +1153,23 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
     });
 
     tab->view().on_open_new_view = [this](auto activate_tab, Web::HTML::WebViewHints hints, u64 hub_view_id) {
-        if (hints.popup) {
-            auto cascaded_configuration = Application::the().configuration_for_new_window();
-            WindowConfiguration configuration {
-                .x = hints.screen_x.has_value() ? hints.screen_x : cascaded_configuration.x,
-                .y = hints.screen_y.has_value() ? hints.screen_y : cascaded_configuration.y,
-            };
-            Application::the().new_window({}, configuration, IsPopupWindow::Yes, m_is_private, hub_view_id, ShowWindow::Yes, {}, [&](BrowserWindow& window) {
-                window.place_popup_window(hints, *screen());
-            });
-            return;
-        }
-        create_new_tab(activate_tab, hub_view_id);
+        if (hints.popup)
+            open_popup_window(hints, m_is_private, hub_view_id, *screen());
+        else
+            create_new_tab(activate_tab, hub_view_id);
     };
+}
+
+void BrowserWindow::open_popup_window(Web::HTML::WebViewHints const& hints, WebView::IsPrivate is_private, u64 hub_view_id, QScreen const& opener_screen)
+{
+    auto cascaded_configuration = Application::the().configuration_for_new_window();
+    WindowConfiguration configuration {
+        .x = hints.screen_x.has_value() ? hints.screen_x : cascaded_configuration.x,
+        .y = hints.screen_y.has_value() ? hints.screen_y : cascaded_configuration.y,
+    };
+    Application::the().new_window({}, configuration, IsPopupWindow::Yes, is_private, hub_view_id, ShowWindow::Yes, {}, [&](BrowserWindow& window) {
+        window.place_popup_window(hints, opener_screen);
+    });
 }
 
 void BrowserWindow::uninitialize_tab(Tab* tab)
@@ -1241,8 +1242,6 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     cancel_window_close_preflight();
 
     auto* tab = m_tabs_container->tab(index);
-    if (tab->is_loaded())
-        tab->view().prepare_for_window_move();
     uninitialize_tab(tab);
     {
         auto batch = batch_reports_to_hub();
@@ -1321,6 +1320,7 @@ void BrowserWindow::set_current_tab(Tab* tab)
 
     m_current_tab = tab;
     m_background_tabs_from_current_tab.clear();
+    m_tabs_container->show_page_of(tab);
 
     if (m_current_tab) {
         m_current_tab->clear_attention();
@@ -1415,9 +1415,9 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
 {
     cancel_window_close_preflight();
 
-    if (m_tabs_container->count() == 1 && RemoteDownloads::the().has_active_downloads() && visible_browser_window_count() <= 1) {
+    if (m_tabs_container->count() == 1) {
         QPointer<Tab> tab_to_close = m_tabs_container->tab(index);
-        if (!Application::the().confirm_stop_active_downloads(this))
+        if (!may_stop_active_downloads_on_close())
             return false;
 
         index = tab_index(tab_to_close);
@@ -1442,6 +1442,8 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         tab->clear_session_tab_id();
     }
     Application::the().update_reopen_recently_closed_actions();
+    if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
+        hub->async_closed_tabs_changed();
     tab->deleteLater();
 
     if (m_tabs_container->count() == 0)
@@ -1689,19 +1691,9 @@ void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
     auto* hub = HubConnection::the_if_connected();
     if (!hub)
         return;
-    WebView::WindowReport report;
-    report.window_key = m_hub_window_key;
+    auto report = report_without_tabs();
     report.is_popup = m_is_popup_window == IsPopupWindow::Yes;
-    if (isFullScreen())
-        report.state = WebView::WindowState::Fullscreen;
-    else if (isMinimized())
-        report.state = WebView::WindowState::Minimized;
-    else if (isMaximized())
-        report.state = WebView::WindowState::Maximized;
-    report.is_focused = isActiveWindow();
     report.is_closing = m_closing_for_hub;
-    auto frame = frameGeometry();
-    report.bounds = { frame.x(), frame.y(), frame.width(), frame.height() };
     // NB: The Hub keeps no more tabs of a window than a report holds, so the report holds those that come first.
     auto count = min(static_cast<size_t>(m_tabs_container->count()), WebView::WindowReport::max_view_count);
     report.view_ids.ensure_capacity(count);
@@ -2138,18 +2130,6 @@ void BrowserWindow::show_find_in_page()
         return;
 
     m_current_tab->show_find_in_page();
-}
-
-void BrowserWindow::set_window_rect(Optional<Web::DevicePixels> x, Optional<Web::DevicePixels> y, Optional<Web::DevicePixels> width, Optional<Web::DevicePixels> height)
-{
-    x = x.value_or(0);
-    y = y.value_or(0);
-    if (!width.has_value() || width.value() == 0)
-        width = 800;
-    if (!height.has_value() || height.value() == 0)
-        height = 600;
-
-    setGeometry(x.value().value(), y.value().value(), width.value().value(), height.value().value());
 }
 
 QRect BrowserWindow::rect_fitted_into(QRect rect, QRect const& bounds)
@@ -2782,14 +2762,9 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         for (int i = 0; i < m_tabs_container->count(); ++i)
             m_tabs_container->tab(i)->clear_session_tab_id();
         Application::the().update_reopen_recently_closed_actions();
+        if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
+            hub->async_closed_tabs_changed();
     }
-}
-
-bool BrowserWindow::may_stop_active_downloads_on_close()
-{
-    if (!RemoteDownloads::the().has_active_downloads() || visible_browser_window_count() > 1)
-        return true;
-    return Application::the().confirm_stop_active_downloads(this);
 }
 
 void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_complete)
@@ -2815,14 +2790,6 @@ void BrowserWindow::raise_for_close_prompt()
     // A page's beforeunload prompt shows inside this window, which may sit behind other windows or in the Dock while a
     // close check asks it, so the window comes to the front first, where the user can see the prompt.
     bring_to_front();
-}
-
-void BrowserWindow::bring_to_front()
-{
-    if (isMinimized())
-        setWindowState(windowState() & ~Qt::WindowMinimized);
-    raise();
-    activateWindow();
 }
 
 Tab* BrowserWindow::tab_for_view(RemoteView const& view) const

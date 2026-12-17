@@ -52,6 +52,7 @@ pub fn default_options() -> Options {
         maximum_wait_for_cache: MAXIMUM_WAIT_FOR_CACHE,
         revalidation_stall_timeout: REVALIDATION_STALL_TIMEOUT,
         guess_mime_type: Box::new(|_| "application/octet-stream".to_owned()),
+        response_body_filter_budget: Default::default(),
     }
 }
 
@@ -550,6 +551,7 @@ pub fn start_request(request_id: u64, url: &str) -> request_server::messages::St
         web_request_document_namespace_id: None,
         web_request_document_local_id: None,
         web_request_chain_id: 0,
+        allows_http_authentication: false,
     }
 }
 

@@ -6,8 +6,8 @@
 
 //! The window server: the compositor of the system, which shows the remote layers that this process commits frames
 //! into, and which shows by itself what a frame leaves to it, such as the tiles of painted layers, canvases and videos,
-//! instead of having them composited into the frame. A presentation has one window server, and each view it shows a
-//! root context in has a remote layer of it.
+//! instead of having them composited into the frame. A presentation has one window server. A remote layer of it shows
+//! one of the root contexts that belong to the layer, such as those of the tabs of a browser window.
 
 #[cfg(target_os = "macos")]
 mod core_animation;
@@ -61,11 +61,20 @@ pub trait RemoteLayer {
     fn show_frame(&self, frame: Frame) -> bool;
     /// Places the frame on display again, as when the view that it is scaled into changes size.
     fn place_frame(&self, fit_within: Option<IntSize>);
+    /// Stops showing the frame, so that the view shows what lies behind the layer until the next frame.
+    fn show_nothing(&self);
     /// Lets go of content that the layer stopped showing once the window server can no longer be reading it, and
     /// answers how soon to ask again, where it still holds some.
     fn release_content_window_server_let_go_of(&self) -> Option<std::time::Duration> {
         None
     }
+}
+
+/// Gives back the memory of the surfaces that were let go of since the last call, where the system holds on to it
+/// until it is asked.
+pub fn give_back_memory_of_released_surfaces() {
+    #[cfg(windows)]
+    direct_composition::destroy_released_textures_of_d3d11_device();
 }
 
 /// The window server of a new presentation, or none where frames reach the screen only through the presentation.

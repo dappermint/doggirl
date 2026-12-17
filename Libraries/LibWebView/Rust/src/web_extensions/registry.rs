@@ -16,12 +16,14 @@ use serde_json::{Map, Value};
 
 use super::browser_settings;
 use super::extension_files::{ExtensionFiles, FileReader, OpenError, ResolvedFile};
-use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid};
+use super::extension_uuids::{ExtensionUuids, UuidError, generate_uuid, is_valid_uuid};
 use super::installed::{self, InstallPrompt, InstalledExtension, InstalledExtensions};
-use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError};
+use super::manifest::{self, Background, ContentScriptEntry, Manifest, ManifestError, Permissions};
 use super::messages::{LocalizedMessages, MessageCatalog, locale_fallback_chain};
 use super::permission_text::{Grants, PermissionGroup, describe_grants};
+use super::permissions;
 use super::resource_path::{self, ResourcePathError};
+use super::signature;
 use super::storage;
 use super::toolbar_pins::ToolbarPins;
 use super::ui_text;
@@ -34,6 +36,12 @@ pub const GENERATED_BACKGROUND_PAGE_PATH: &str = "/_generated_background_page.ht
 /// Why an extension could not be loaded.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoadError {
+    InvalidSignature,
+    ReplacementBlocked(String),
+    Unsigned,
+    NeedsApproval {
+        signer: Option<String>,
+    },
     NotFound(String),
     InvalidArchive(ArchiveError),
     NoManifest,
@@ -75,6 +83,12 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ReplacementBlocked(reason) => formatter.write_str(reason),
+            Self::InvalidSignature => {
+                formatter.write_str("The extension signature is invalid or the package has changed")
+            }
+            Self::NeedsApproval { .. } => formatter.write_str("Review this extension before it can run"),
+            Self::Unsigned => formatter.write_str("To load an unsigned package, enable unsigned extensions in Advanced settings and install it from about:extensions"),
             Self::NotFound(path) => write!(formatter, "{path} is neither a directory nor a packed extension"),
             Self::InvalidArchive(error) => write!(formatter, "Invalid packed extension: {error}"),
             Self::NoManifest => formatter.write_str("The extension has no manifest.json"),
@@ -122,6 +136,10 @@ impl LoadError {
     /// dialog. Display gives the details, for the terminal.
     pub fn user_message(&self) -> &'static str {
         match self {
+            Self::ReplacementBlocked(_) => "Review this extension to retry replacing the folder copy.",
+            Self::InvalidSignature => "The signature is invalid or the extension has changed.",
+            Self::NeedsApproval { .. } => "Review this extension before it can run.",
+            Self::Unsigned => "Turn on “Allow unsigned extensions” in Advanced settings to install this extension.",
             Self::NotFound(_) => "The file is missing.",
             Self::InvalidArchive(_) | Self::NoManifest => "This file isn\u{2019}t an extension.",
             Self::CorruptFile(_) | Self::InvalidManifest(_) | Self::InvalidLocale { .. } => "The extension is damaged.",
@@ -141,6 +159,8 @@ impl LoadError {
 pub enum InstallError {
     NotOwner,
     NotAFile,
+    MultipleCopies,
+    ReviewExisting,
     Unreadable(String),
     TooLarge,
     Load(LoadError),
@@ -168,6 +188,7 @@ impl fmt::Display for InstallError {
             Self::NotOwner => formatter.write_str(
                 "Extensions can be installed only in the browser that owns this profile, not in one that runs next to it",
             ),
+            Self::MultipleCopies | Self::ReviewExisting => formatter.write_str(self.user_message()),
             Self::NotAFile => formatter.write_str("Only a packed extension, such as an .xpi file, can be installed"),
             Self::Unreadable(path) => write!(formatter, "Could not read {path}"),
             Self::TooLarge => write!(
@@ -189,6 +210,8 @@ impl InstallError {
     pub fn user_message(&self) -> &'static str {
         match self {
             Self::NotOwner => "Another copy of Ladybird is using this profile.",
+            Self::ReviewExisting => "Review or remove the existing copy in about:extensions first.",
+            Self::MultipleCopies => "This package conflicts with an installed extension.",
             Self::NotAFile => "Choose a file, not a folder.",
             Self::Unreadable(_) => "Couldn\u{2019}t read the file.",
             Self::TooLarge => "The file is too large.",
@@ -255,11 +278,14 @@ pub struct Extension {
     /// The canonical path of the extension's directory, or of the file of a packed extension.
     pub root: PathBuf,
     files: ExtensionFiles,
+    pub(super) signed: bool,
     pub manifest: Manifest,
     /// The manifest as a JSON object, with its messages filled in, for runtime.getManifest().
     pub manifest_json: Map<String, Value>,
     pub messages: LocalizedMessages,
     pub content_scripts: Vec<ContentScript>,
+    /// The file of user_scripts.api_script, read with the files of the content scripts.
+    pub user_script_api_script: Option<ContentScriptFile>,
     web_accessible_resources: WebAccessibleResources,
     display_name: String,
     /// Whether the profile had no UUID for the extension before it loaded, as for an extension that was just installed,
@@ -268,6 +294,8 @@ pub struct Extension {
     /// The version that ran before, if the version of the extension changed since it was last told of its install or
     /// update.
     pub previous_version: Option<String>,
+    /// The optional permissions that the user granted the extension, which `manifest.permissions` has too.
+    pub granted_optional_permissions: Permissions,
 }
 
 // Where an extension loaded from, and the ID that it was given, if any, so that it can load again from there.
@@ -283,11 +311,18 @@ pub enum UndeclaredId<'a> {
     /// The path that the extension is loaded from, as for an extension that is loaded for development, so that the ID
     /// stays the same for as long as it is loaded from the same place.
     FromPath,
-    /// An ID that the browser gave the extension as it was installed.
+    /// A fallback for a staged package with neither a declared ID nor a signer.
+    Staged(&'a str),
+    /// An explicit ID for an independent test copy.
     Given(&'a str),
     /// The ID of an installed extension, which the browser gave it or its manifest declared. A package that declares
     /// another one is refused before anything is bound for that ID.
-    Installed(&'a str),
+    Installed {
+        id: &'a str,
+        verified_id: Option<&'a str>,
+        digest: Option<&'a str>,
+        allow_unsigned: bool,
+    },
 }
 
 // A 64-bit FNV-1a hash, which IDs are made from, as it stays the same across versions of the browser.
@@ -310,9 +345,8 @@ fn id_for_directory(root: &Path) -> String {
     )
 }
 
-/// A new random ID for an extension whose manifest has none, as it is installed. Nothing in the package decides it, so
-/// such a package never takes the place, the UUID or the storage of another extension; installing it again installs it
-/// once more.
+/// A random ID for an install with neither a declared ID nor a verified signer. Reinstalling
+/// such a package creates a separate copy with its own storage.
 pub fn new_undeclared_id() -> String {
     format!("{}{}", generate_uuid().replace('-', ""), manifest::UNDECLARED_ID_SUFFIX)
 }
@@ -338,6 +372,10 @@ pub(crate) fn url_path_of(manifest_path: &str) -> Option<String> {
 
 /// The most bytes of the files of its content scripts that the browser keeps for an extension.
 pub const MAX_CONTENT_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How many origins without an extension one start deletes the site data of, so that the start stays short. The rest
+/// are found again at the next start.
+const MAX_ORPHANED_ORIGINS_PER_START: usize = 256;
 
 fn resolve_file(files: &ExtensionFiles, manifest_path: &str, key: &str) -> Result<ResolvedFile, LoadError> {
     let missing = || LoadError::MissingFile {
@@ -437,34 +475,29 @@ enum LoadAttempt {
     Last,
 }
 
-impl Extension {
-    /// Loads the extension in the directory or in the packed file, which gets its UUID from the UUIDs given. The
-    /// messages of the extension are those of the user's locale, such as "en-US", as far as the extension has them. With
-    /// an expected ID, as for an extension that loads again, an extension with another ID is refused.
-    pub fn load(
-        directory: &Path,
-        uuids: &mut ExtensionUuids,
-        ui_locale: &str,
-        undeclared_id: UndeclaredId,
-        expected_id: Option<&str>,
-    ) -> Result<Self, LoadError> {
-        Self::load_attempt(
-            directory,
-            uuids,
-            ui_locale,
-            undeclared_id,
-            expected_id,
-            LoadAttempt::First,
-        )
+// Opening a package establishes its identity before choosing a UUID. Keep the same immutable
+// archive for the permission prompt so that verification and localization see the same files.
+struct ExtensionInput {
+    root: PathBuf,
+    files: ExtensionFiles,
+    object: Map<String, Value>,
+    signer: Option<String>,
+    id: String,
+}
+
+impl ExtensionInput {
+    fn open(directory: &Path, undeclared_id: UndeclaredId) -> Result<Self, LoadError> {
+        let known_id = match undeclared_id {
+            UndeclaredId::Installed { id, verified_id, .. } => Some(verified_id.unwrap_or(id)),
+            _ => None,
+        };
+        Self::open_matching(directory, undeclared_id, known_id.into_iter())
     }
 
-    fn load_attempt(
+    fn open_matching<'a>(
         directory: &Path,
-        uuids: &mut ExtensionUuids,
-        ui_locale: &str,
         undeclared_id: UndeclaredId,
-        expected_id: Option<&str>,
-        attempt: LoadAttempt,
+        known_ids: impl Iterator<Item = &'a str>,
     ) -> Result<Self, LoadError> {
         let not_found = || LoadError::NotFound(directory.display().to_string());
         let root = std::fs::canonicalize(directory).map_err(|_| not_found())?;
@@ -487,23 +520,118 @@ impl Extension {
             })
         })?;
         let object = manifest::parse_json(&manifest_text).map_err(LoadError::InvalidManifest)?;
-        let default_locale = manifest::default_locale(&object).map_err(LoadError::InvalidManifest)?;
 
         // The ID is needed before the messages are, as @@extension_id names the UUID that the ID has.
         // NB: This is the ID that the UUID is stored under, so it is checked here, before anything is stored for it.
         let declared_id = manifest::declared_id(&object).map_err(LoadError::InvalidManifest)?;
-        let id = declared_id.unwrap_or_else(|| match undeclared_id {
-            UndeclaredId::FromPath => id_for_directory(&root),
-            UndeclaredId::Given(id) | UndeclaredId::Installed(id) => id.to_owned(),
-        });
-        if let UndeclaredId::Installed(installed_id) = undeclared_id
-            && id != installed_id
-        {
-            return Err(LoadError::IdNotInstalled {
-                installed_id: installed_id.to_owned(),
+        let signer = match &files {
+            ExtensionFiles::Archive(archive) => signature::verify(archive, declared_id.as_deref(), known_ids)?,
+            ExtensionFiles::Directory(_) => None,
+        };
+        let signed = signer.is_some();
+        let id = match undeclared_id {
+            // An unsigned archive needs an install prompt, even when the user has opted in.
+            UndeclaredId::FromPath if !signed && matches!(files, ExtensionFiles::Archive(_)) => {
+                return Err(LoadError::Unsigned);
+            }
+            UndeclaredId::FromPath => declared_id
+                .or_else(|| signer.clone())
+                .unwrap_or_else(|| id_for_directory(&root)),
+            UndeclaredId::Given(id) => declared_id.unwrap_or_else(|| id.to_owned()),
+            UndeclaredId::Staged(id) => declared_id.or_else(|| signer.clone()).unwrap_or_else(|| id.to_owned()),
+            UndeclaredId::Installed {
                 id,
-            });
-        }
+                verified_id,
+                digest,
+                allow_unsigned,
+            } => {
+                let ExtensionFiles::Archive(archive) = &files else {
+                    return Err(LoadError::InvalidSignature);
+                };
+                let unsigned_blocked = !signed && !allow_unsigned;
+                // A legacy ID generated before verification has no manifest ID to compare.
+                // Its first approval will bind the signer while preserving its storage ID.
+                if declared_id.is_none() && !signed && !id.ends_with(manifest::UNDECLARED_ID_SUFFIX) {
+                    return Err(LoadError::InvalidSignature);
+                }
+                let legacy_generated =
+                    digest.is_none() && declared_id.is_none() && id.ends_with(manifest::UNDECLARED_ID_SUFFIX);
+                if let Some(expected) = verified_id {
+                    if (expected != id && !id.ends_with(manifest::UNDECLARED_ID_SUFFIX))
+                        || signer.as_deref() != Some(expected)
+                    {
+                        return Err(LoadError::InvalidSignature);
+                    }
+                } else if !legacy_generated
+                    && let Some(actual) = declared_id.or_else(|| signer.clone())
+                    && actual != id
+                {
+                    return Err(LoadError::IdNotInstalled {
+                        installed_id: id.to_owned(),
+                        id: actual,
+                    });
+                }
+                // A signature identifies the extension, but only an install prompt approves the
+                // permissions of this particular release. Older profiles have no such digest.
+                if let Some(digest) = digest {
+                    if signature::digest(archive.bytes())? != digest {
+                        return Err(LoadError::InvalidSignature);
+                    }
+                    if unsigned_blocked {
+                        return Err(LoadError::Unsigned);
+                    }
+                }
+                id.to_owned()
+            }
+        };
+        Ok(Self {
+            root,
+            files,
+            object,
+            signer,
+            id,
+        })
+    }
+}
+
+impl Extension {
+    /// Loads the extension in the directory or in the packed file, which gets its UUID from the UUIDs given. The
+    /// messages of the extension are those of the user's locale, such as "en-US", as far as the extension has them. With
+    /// an expected ID, as for an extension that loads again, an extension with another ID is refused.
+    pub fn load(
+        directory: &Path,
+        uuids: &mut ExtensionUuids,
+        ui_locale: &str,
+        undeclared_id: UndeclaredId,
+        expected_id: Option<&str>,
+    ) -> Result<Self, LoadError> {
+        Self::load_attempt(
+            ExtensionInput::open(directory, undeclared_id)?,
+            uuids,
+            ui_locale,
+            undeclared_id,
+            expected_id,
+            LoadAttempt::First,
+        )
+    }
+
+    fn load_attempt(
+        input: ExtensionInput,
+        uuids: &mut ExtensionUuids,
+        ui_locale: &str,
+        undeclared_id: UndeclaredId,
+        expected_id: Option<&str>,
+        attempt: LoadAttempt,
+    ) -> Result<Self, LoadError> {
+        let ExtensionInput {
+            root,
+            files,
+            object,
+            signer,
+            id,
+        } = input;
+        let signed = signer.is_some();
+        let default_locale = manifest::default_locale(&object).map_err(LoadError::InvalidManifest)?;
         if let Some(expected_id) = expected_id
             && id != expected_id
         {
@@ -521,7 +649,16 @@ impl Extension {
             },
             UuidError::BoundMeanwhile(message) | UuidError::Write(message) => LoadError::Uuid(message),
         };
-        let uuid = uuids.lookup(&id, &root).map_err(uuid_error)?;
+        let uuid = match uuids.lookup(&id, &root) {
+            // Validate legacy packages with a temporary UUID if another copy owns the ID.
+            // Review checks the binding again and asks before replacing that copy.
+            Err(UuidError::BoundToAnotherDirectory(_))
+                if matches!(undeclared_id, UndeclaredId::Installed { digest: None, .. }) =>
+            {
+                generate_uuid()
+            }
+            result => result.map_err(uuid_error)?,
+        };
 
         let messages = load_messages(&files, default_locale.as_deref(), ui_locale, &uuid)?;
         let mut value = Value::Object(object);
@@ -549,9 +686,26 @@ impl Extension {
                             path: path.clone(),
                         });
                     }
-                    content_script_files.push((index, kind, key, path, resource));
+                    content_script_files.push((Some(index), kind, key, path, resource));
                 }
             }
+        }
+        // NB: The API script of the user scripts goes into documents as content scripts do, so it counts with them.
+        let api_script_key = "user_scripts.api_script";
+        if let Some(path) = manifest
+            .user_scripts
+            .as_ref()
+            .and_then(|user_scripts| user_scripts.api_script.as_ref())
+        {
+            let resource = resolve_file(&files, path, api_script_key)?;
+            total_length = total_length.saturating_add(resource.reader.length());
+            if total_length > MAX_CONTENT_SCRIPT_BYTES {
+                return Err(LoadError::ContentScriptsTooLarge {
+                    key: api_script_key.to_owned(),
+                    path: path.clone(),
+                });
+            }
+            content_script_files.push((None, "js", api_script_key.to_owned(), path, resource));
         }
         let mut content_scripts: Vec<ContentScript> = manifest
             .content_scripts
@@ -562,6 +716,7 @@ impl Extension {
                 css: Vec::new(),
             })
             .collect();
+        let mut user_script_api_script = None;
         let mut total_length = 0u64;
         for (index, kind, key, path, resource) in content_script_files {
             let contents = read_text(&resource, path, &key)?;
@@ -576,6 +731,10 @@ impl Extension {
             let file = ContentScriptFile {
                 path: url_path_of(path).unwrap_or_default().trim_start_matches('/').to_owned(),
                 contents,
+            };
+            let Some(index) = index else {
+                user_script_api_script = Some(file);
+                continue;
             };
             let script = &mut content_scripts[index];
             if kind == "js" {
@@ -599,6 +758,21 @@ impl Extension {
             None => {}
         }
 
+        // A legacy package must pass the same file checks as a new install before
+        // offering Review. Never bind its UUID or start it without approval.
+        if let UndeclaredId::Installed {
+            digest: None,
+            allow_unsigned,
+            ..
+        } = undeclared_id
+        {
+            return Err(if !signed && !allow_unsigned {
+                LoadError::Unsigned
+            } else {
+                LoadError::NeedsApproval { signer }
+            });
+        }
+
         let web_accessible_resources = WebAccessibleResources::new(&manifest.web_accessible_resources);
         match uuids.bind(&id, &root, &uuid) {
             Ok(()) => {}
@@ -606,7 +780,7 @@ impl Extension {
             //     bound is the one the messages have to name, so the extension loads once more with that one.
             Err(UuidError::BoundMeanwhile(_)) if attempt == LoadAttempt::First => {
                 return Self::load_attempt(
-                    directory,
+                    ExtensionInput::open(&root, undeclared_id)?,
                     uuids,
                     ui_locale,
                     undeclared_id,
@@ -632,15 +806,18 @@ impl Extension {
             // NB: The browser loads only extensions in the format of Firefox.
             flavor: ExtensionFlavor::Firefox,
             root,
+            signed,
             files,
             manifest,
             manifest_json,
             messages,
             content_scripts,
+            user_script_api_script,
             web_accessible_resources,
             display_name,
             is_new_to_profile,
             previous_version,
+            granted_optional_permissions: Permissions::default(),
         })
     }
 
@@ -763,12 +940,14 @@ fn html_escape_attribute(text: &str) -> String {
 /// The extensions that are loaded, the UUIDs of the profile's extensions, and those that the user installed.
 #[derive(Debug)]
 pub struct ExtensionRegistry {
+    allow_unsigned: bool,
     // NB: If the file of UUIDs cannot be read, no extension loads, so that nothing is written over what it holds.
     uuids: Result<ExtensionUuids, String>,
     loaded_versions: HashMap<String, String>,
     /// The installed extensions that are loaded from their package in the profile, as opposed to an extension that is
     /// developed with the same ID, by ID, with the update time of the package that runs.
     loaded_installed: HashMap<String, u64>,
+    installed_load_errors: HashMap<String, LoadError>,
     /// Where each extension that loaded was loaded from, by ID, so that it can load again from there.
     load_sources: HashMap<String, LoadSource>,
     ui_locale: String,
@@ -791,6 +970,9 @@ pub struct ExtensionRegistry {
     install_generations: HashMap<String, u64>,
     /// The origins of the UUIDs that were forgotten, whose site data the browser is still to delete.
     forgotten_origins: Vec<String>,
+    /// The optional permissions that the user granted extensions that are not installed, by ID, which are kept for as
+    /// long as the browser runs.
+    session_grants: HashMap<String, Permissions>,
 }
 
 #[derive(Debug)]
@@ -847,6 +1029,8 @@ pub enum InstalledChange {
     /// The extension is loaded, and a new version of it runs now, which the browser does by unloading it and then
     /// loading it with load_installed().
     ReloadNow,
+    /// The package is installed, but the folder binding could not be transferred.
+    ReplacementBlocked,
     /// The change is done.
     Done,
 }
@@ -904,16 +1088,48 @@ fn forget_with(
         Some(root) => storage::delete_directory(&root.join(uuid)),
         None => Ok(()),
     };
+    let origin_of = |uuid: &str| format!("{}://{uuid}", ExtensionFlavor::Firefox.scheme());
+    // NB: An ID with a pinned UUID may be bound in the file too, as before it was pinned, and both are forgotten.
+    let unpinned = match binding {
+        ForgetBinding::Any => uuids.unpin(id, delete_storage)?,
+        _ => None,
+    };
+    if let Some(uuid) = &unpinned {
+        forgotten_origins.push(origin_of(uuid));
+    }
     let forgotten = match binding {
         ForgetBinding::Any => uuids.forget(id, delete_storage)?,
         ForgetBinding::BoundTo(directory) => uuids.forget_if_bound_to(id, directory, delete_storage)?,
         ForgetBinding::Is(uuid, directory) => uuids.forget_if_binding_is(id, uuid, directory, delete_storage)?,
     };
-    let Some(uuid) = forgotten else {
-        return Ok(false);
-    };
-    forgotten_origins.push(format!("{}://{uuid}", ExtensionFlavor::Firefox.scheme()));
-    Ok(true)
+    // NB: The site data of a UUID that another entry of the file still holds is that entry's.
+    if let Some(forgotten) = &forgotten
+        && !forgotten.kept_for_another_entry
+    {
+        forgotten_origins.push(origin_of(&forgotten.uuid));
+    }
+    Ok(unpinned.is_some() || forgotten.is_some())
+}
+
+/// The permissions of the extension without the optional ones that it was granted.
+fn required_permissions(extension: &Extension) -> Permissions {
+    let mut required = extension.manifest.permissions.clone();
+    permissions::take_away(&mut required, &extension.granted_optional_permissions);
+    required
+}
+
+/// Grants the extension that just loaded those of the stored optional permissions that it may still have. Returns
+/// whether some of them were left out.
+fn grant_stored_permissions(extension: &mut Extension, stored: &Permissions) -> bool {
+    let granted = permissions::grantable(
+        stored,
+        &extension.manifest.optional_permissions,
+        &extension.manifest.permissions,
+    );
+    let is_changed = granted != *stored;
+    permissions::add(&mut extension.manifest.permissions, &granted);
+    extension.granted_optional_permissions = granted;
+    is_changed
 }
 
 impl ExtensionRegistry {
@@ -924,6 +1140,7 @@ impl ExtensionRegistry {
             uuids: ExtensionUuids::load(uuids_path),
             loaded_versions: HashMap::new(),
             loaded_installed: HashMap::new(),
+            installed_load_errors: HashMap::new(),
             load_sources: HashMap::new(),
             ui_locale: ui_locale.to_owned(),
             storage_root: extensions_directory.map(|parent| parent.join("Storage")),
@@ -931,6 +1148,7 @@ impl ExtensionRegistry {
             installed_warnings,
             pending_installs: HashMap::new(),
             next_install_request: 1,
+            allow_unsigned: false,
             ownership: ProfileOwnership::NotOwner,
             toolbar_pins: ToolbarPins::load(
                 extensions_directory
@@ -940,6 +1158,7 @@ impl ExtensionRegistry {
             installed_grants: RefCell::new(HashMap::new()),
             install_generations: HashMap::new(),
             forgotten_origins: Vec::new(),
+            session_grants: HashMap::new(),
         }
     }
 
@@ -997,18 +1216,29 @@ impl ExtensionRegistry {
             let _ = uuids.did_deliver_install_event(&extension.id, &extension.manifest.version);
         }
         let source = match undeclared_id {
-            UndeclaredId::Installed(_) => LoadSource::Installed,
+            UndeclaredId::Installed { .. } => LoadSource::Installed,
             UndeclaredId::FromPath => LoadSource::Directory {
                 path: directory.to_path_buf(),
                 given_id: None,
             },
-            UndeclaredId::Given(id) => LoadSource::Directory {
+            UndeclaredId::Staged(id) | UndeclaredId::Given(id) => LoadSource::Directory {
                 path: directory.to_path_buf(),
                 given_id: Some(id.to_owned()),
             },
         };
+        let is_installed = matches!(source, LoadSource::Installed);
         self.load_sources.insert(extension.id.clone(), source);
         browser_settings::did_load(&extension.id);
+        let mut extension = extension;
+        if !is_installed {
+            let granted = self.session_grants.get(&extension.id).cloned().unwrap_or_default();
+            // NB: Grants that this version does not name as optional are forgotten, so that a later one that names
+            //     them again does not get them back unasked.
+            if grant_stored_permissions(&mut extension, &granted) {
+                self.session_grants
+                    .insert(extension.id.clone(), extension.granted_optional_permissions.clone());
+            }
+        }
         Ok(extension)
     }
 
@@ -1039,6 +1269,57 @@ impl ExtensionRegistry {
         Ok(extension)
     }
 
+    /// Grants the loaded extension the optional permissions that the user accepted, or takes away those that it gave
+    /// up, and keeps that for the extension: in the list of installed extensions if it was loaded from there, else for
+    /// as long as the browser runs. Returns what changed. Nothing changes if the list cannot be written, or if a grant
+    /// does not fit in what is kept.
+    pub fn change_granted_permissions(
+        &mut self,
+        extension: &mut Extension,
+        change: &Permissions,
+        is_grant: bool,
+    ) -> Result<Permissions, String> {
+        let previous = &extension.granted_optional_permissions;
+        let mut granted = previous.clone();
+        if is_grant {
+            permissions::add(&mut granted, change);
+        } else {
+            permissions::take_away(&mut granted, change);
+        }
+        let required = required_permissions(extension);
+        let granted = permissions::grantable(&granted, &extension.manifest.optional_permissions, &required);
+        let (from, to) = if is_grant {
+            (previous, &granted)
+        } else {
+            (&granted, previous)
+        };
+        let mut delta = to.clone();
+        permissions::take_away(&mut delta, from);
+        // NB: A grant that the limit cuts is refused as a whole, so that what the extension is told it has, it has.
+        if is_grant
+            && (change.api.iter().any(|name| !granted.has(name) && !required.has(name))
+                || change
+                    .hosts
+                    .iter()
+                    .any(|host| !granted.hosts.contains(host) && !required.hosts.contains(host))
+                || change
+                    .data_collection
+                    .iter()
+                    .any(|kind| !granted.has_data_collection(kind) && !required.has_data_collection(kind)))
+        {
+            return Err("The extension has too many permissions".to_owned());
+        }
+        if self.loaded_installed.contains_key(&extension.id) {
+            self.installed.set_granted_permissions(&extension.id, &granted)?;
+        } else {
+            self.session_grants.insert(extension.id.clone(), granted.clone());
+        }
+        extension.manifest.permissions = required;
+        permissions::add(&mut extension.manifest.permissions, &granted);
+        extension.granted_optional_permissions = granted;
+        Ok(delta)
+    }
+
     pub fn did_unload(&mut self, id: &str) {
         browser_settings::did_unload(id);
         self.loaded_versions.remove(id);
@@ -1055,6 +1336,7 @@ impl ExtensionRegistry {
         // NB: The extension that loads with the ID next starts in the toolbar, as any new one does. That is changed first,
         //     so that a failure leaves the ID to be forgotten again.
         self.toolbar_pins.set_pinned(id, true)?;
+        self.session_grants.remove(id);
         forget_with(
             &mut self.uuids,
             self.storage_root.as_ref(),
@@ -1068,6 +1350,51 @@ impl ExtensionRegistry {
     /// those origins kept, as nothing can reach it any more and an extension that gets the UUID again starts empty.
     pub fn take_forgotten_origins(&mut self) -> Vec<String> {
         std::mem::take(&mut self.forgotten_origins)
+    }
+
+    /// Lists the origins among the storage keys of the profile's stores whose UUID no extension has, so that the next
+    /// take_forgotten_origins() gives them too. That deletes what is left when a browser stopped before it deleted the
+    /// site data of a UUID it forgot, or a store failed to: as a forgotten UUID is never bound again, such data has no
+    /// owner, and finding it again at each start is what makes a failed deletion be tried again. Only the browser that
+    /// owns the profile does it, with the file of UUIDs as it is now, as another browser of the profile binds new ones.
+    ///
+    /// NB: Data whose UUID is not known for sure to be unused is never deleted: a missing UUID file, one that cannot be
+    ///     read, or one with an entry that is not understood, finds nothing, and so does a list of installed extensions
+    ///     that cannot be read or has an entry that is skipped. That error is returned.
+    /// The installed extension with the ID, as the list of installed extensions has it.
+    pub fn installed_entry(&self, id: &str) -> Option<&InstalledExtension> {
+        self.installed.find(id)
+    }
+
+    pub fn find_orphaned_origins(&mut self, storage_keys: &[String]) -> Result<(), String> {
+        // NB: A profile without site data of extensions, as one that never had any, has nothing to look up.
+        if self.ownership != ProfileOwnership::Owner || storage_keys.is_empty() {
+            return Ok(());
+        }
+        let uuids = self.uuids.as_mut().map_err(|error| error.clone())?;
+        uuids.reread()?;
+        if !uuids.knows_every_uuid() {
+            return Err("The file of extension UUIDs is missing or holds entries that are not understood".to_owned());
+        }
+        let installed_uuids = self.installed.uuids_of_all_entries()?;
+        let prefix = format!("{}://", ExtensionFlavor::Firefox.scheme());
+        for storage_key in storage_keys {
+            if self.forgotten_origins.len() >= MAX_ORPHANED_ORIGINS_PER_START {
+                break;
+            }
+            let Some(uuid) = storage_key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !is_valid_uuid(uuid)
+                || uuids.is_in_use(uuid)
+                || installed_uuids.iter().any(|installed| installed == uuid)
+                || self.forgotten_origins.contains(storage_key)
+            {
+                continue;
+            }
+            self.forgotten_origins.push(storage_key.clone());
+        }
+        Ok(())
     }
 
     /// The warnings about the list of installed extensions, which are given once.
@@ -1117,10 +1444,15 @@ impl ExtensionRegistry {
             }
             match self.installed.package_path(extension) {
                 Some(path) if path.is_file() => ids.push(extension.id.clone()),
-                _ => warnings.push(format!(
-                    "Skipped the installed extension {}, whose package is missing",
-                    extension.id
-                )),
+                missing => {
+                    let path = missing.unwrap_or_default().display().to_string();
+                    self.installed_load_errors
+                        .insert(extension.id.clone(), LoadError::NotFound(path));
+                    warnings.push(format!(
+                        "Skipped the installed extension {}, whose package is missing",
+                        extension.id
+                    ));
+                }
             }
         }
         (ids, warnings)
@@ -1144,6 +1476,78 @@ impl ExtensionRegistry {
 
     /// Loads the installed extension with the ID from its package in the profile.
     pub fn load_installed(&mut self, id: &str) -> Result<Extension, InstallError> {
+        self.installed_load_errors.remove(id);
+        let mut result = self.try_load_installed(id);
+        // A non-owner can read the old list just before the owner swaps in a
+        // new XPI. Retry once with a fresh approval, still checking every byte.
+        if self.ownership == ProfileOwnership::NotOwner
+            && matches!(
+                result,
+                Err(InstallError::Load(
+                    LoadError::InvalidSignature | LoadError::IdNotInstalled { .. } | LoadError::NeedsApproval { .. }
+                ))
+            )
+        {
+            match self.installed.reread_after_update(&mut self.installed_warnings) {
+                Ok(()) => result = self.try_load_installed(id),
+                Err(error) => self.installed_warnings.push(error),
+            }
+        }
+        if let Err(InstallError::Load(error)) = &result {
+            self.installed_load_errors.insert(id.to_owned(), error.clone());
+        }
+        result
+    }
+
+    pub(super) fn set_allow_unsigned(&mut self, allow: bool) {
+        self.allow_unsigned = allow;
+    }
+
+    // Derive the message and available action together. Policy and ownership of a signer
+    // can change while a blocked entry remains on the page.
+    fn diagnosis(&self, id: &str) -> Option<(&'static str, bool)> {
+        let error = self.installed_load_errors.get(id)?;
+        let entry = self.installed.find(id)?;
+        let review = self.ownership == ProfileOwnership::Owner && entry.enabled && !entry.removed;
+        let blocked = ("Unsigned extensions are blocked in Advanced settings.", false);
+        Some(match error {
+            LoadError::Unsigned | LoadError::NeedsApproval { signer: None } if !self.allow_unsigned => blocked,
+            LoadError::Unsigned if entry.package_digest.is_some() => {
+                // The unsigned policy stopped loading before the directory binding was checked.
+                if let Ok(uuids) = &self.uuids
+                    && let Some(path) = self.installed.package_path(entry)
+                    && let Ok(path) = canonical_path_of_file(&path)
+                    && matches!(uuids.lookup(id, &path), Err(UuidError::BoundToAnotherDirectory(_)))
+                {
+                    ("Review this extension to retry replacing the folder copy.", review)
+                } else {
+                    ("Turn this extension off and on, or restart Ladybird to load it.", false)
+                }
+            }
+            LoadError::NeedsApproval { signer: Some(signer) }
+                if InstalledExtensions::identity_conflicts(self.installed.entries(), id, Some(signer)) =>
+            {
+                ("Another copy is installed. Remove it before reviewing this one.", false)
+            }
+            LoadError::NeedsApproval { .. } | LoadError::Unsigned => {
+                (LoadError::NeedsApproval { signer: None }.user_message(), review)
+            }
+            LoadError::ReplacementBlocked(_) | LoadError::IdOfAnotherDirectory { .. } => {
+                if !self.allow_unsigned && entry.verified_id.is_none() {
+                    blocked
+                } else {
+                    (error.user_message(), review)
+                }
+            }
+            _ => (error.user_message(), false),
+        })
+    }
+
+    pub(super) fn installed_load_error(&self, id: &str) -> Option<&'static str> {
+        self.diagnosis(id).map(|(message, _)| message)
+    }
+
+    fn try_load_installed(&mut self, id: &str) -> Result<Extension, InstallError> {
         let extension = self
             .installed
             .find(id)
@@ -1157,9 +1561,28 @@ impl ExtensionRegistry {
         let first_load_pending = extension.first_load_pending;
         let previous_version = extension.previous_version.clone();
         let approved_hosts = extension.approved_hosts.clone();
+        let granted_permissions = extension.granted_permissions.clone();
         // NB: The package in the profile was installed with this ID, so another one means it was changed since.
-        let mut loaded = self.load_with(&path, UndeclaredId::Installed(id))?;
+        let digest = extension.package_digest.clone();
+        let verified_id = extension.verified_id.clone();
+        let mut loaded = self.load_with(
+            &path,
+            UndeclaredId::Installed {
+                id,
+                verified_id: verified_id.as_deref(),
+                digest: digest.as_deref(),
+                allow_unsigned: self.allow_unsigned,
+            },
+        )?;
         loaded.manifest.keep_approved_hosts(approved_hosts.as_deref());
+        // NB: A new version keeps only the grants that it still names as optional, and the list forgets the others, so
+        //     that a later version that names them again does not get them back unasked.
+        if grant_stored_permissions(&mut loaded, &granted_permissions) {
+            let kept = loaded.granted_optional_permissions.clone();
+            if let Err(error) = self.installed.set_granted_permissions(id, &kept) {
+                self.installed_warnings.push(error);
+            }
+        }
         self.loaded_installed.insert(id.to_owned(), update_time);
         // NB: The UUID of an installed extension is bound as the user accepts the install, before it first loads, so the
         //     list tells whether it is new to the profile, or updated. Only the browser that owns the profile installs,
@@ -1200,10 +1623,38 @@ impl ExtensionRegistry {
             .set_blocking_listeners(id, uuid, listeners)
     }
 
+    pub(super) fn can_review(&self, id: &str) -> bool {
+        self.diagnosis(id).is_some_and(|(_, review)| review)
+    }
+
+    // The page can select an installed entry, never a path. Copy and verify the package
+    // again and require the same confirmation as an install from a file.
+    pub(super) fn begin_reapproval(&mut self, id: &str) -> Result<(u64, InstallPrompt), InstallError> {
+        let path = self
+            .installed
+            .find(id)
+            .filter(|_| self.can_review(id))
+            .and_then(|entry| self.installed.package_path(entry))
+            .ok_or_else(|| InstallError::NotInstalled(id.to_owned()))?;
+        let result = self.begin_install_from(&path, Some(id));
+        if let Err(InstallError::Load(error)) = &result {
+            self.installed_load_errors.insert(id.to_owned(), error.clone());
+        }
+        result
+    }
+
     /// Copies the package at the path, which the user picked, into the profile, and checks it as it would load. Returns
     /// the request ID that answer_install() takes, and what to ask the user. Nothing is installed or loaded until the
     /// user accepts.
     pub fn begin_install(&mut self, source: &Path) -> Result<(u64, InstallPrompt), InstallError> {
+        self.begin_install_from(source, None)
+    }
+
+    fn begin_install_from(
+        &mut self,
+        source: &Path,
+        selected: Option<&str>,
+    ) -> Result<(u64, InstallPrompt), InstallError> {
         // NB: A package that waits for the user's answer is deleted when the browser that owns the profile starts, so
         //     another browser of the profile would lose it.
         if self.ownership != ProfileOwnership::Owner {
@@ -1214,16 +1665,22 @@ impl ExtensionRegistry {
         }
         // NB: The user picked the file, so a symbolic link to it is followed. Only the file it leads to is read, under
         //     the same rules as any other.
-        let source =
-            &std::fs::canonicalize(source).map_err(|_| InstallError::Unreadable(source.display().to_string()))?;
+        let canonical;
+        let source = if selected.is_none() {
+            canonical =
+                std::fs::canonicalize(source).map_err(|_| InstallError::Unreadable(source.display().to_string()))?;
+            canonical.as_path()
+        } else {
+            source
+        };
         let package =
             resource_path::read_at_most(source, zip_archive::MAX_ARCHIVE_LENGTH).map_err(|error| match error {
                 ResourcePathError::TooLarge => InstallError::TooLarge,
                 _ => InstallError::Unreadable(source.display().to_string()),
             })?;
-        installed::judge_package(&package)?;
+        let digest = signature::digest(&package)?;
         let staged_package = self.installed.stage_package(&package)?;
-        match self.check_staged_package(&staged_package) {
+        match self.check_staged_package(&staged_package, digest, selected) {
             Ok((prompt, uuid)) => {
                 let request = self.next_install_request;
                 self.next_install_request += 1;
@@ -1247,28 +1704,106 @@ impl ExtensionRegistry {
         }
     }
 
+    // A package in a legacy profile cannot prove who owned the data before
+    // verification. Only Review on that specific entry can authorize reuse.
+    fn legacy_install(
+        &self,
+        signer: Option<&str>,
+        package: &[u8],
+    ) -> Result<Option<&InstalledExtension>, InstallError> {
+        // A prior explicit approval takes precedence over any other unapproved copies.
+        if let Some(signer) = signer
+            && let Some(entry) = self
+                .installed
+                .entries()
+                .iter()
+                .find(|entry| !entry.removed && entry.verified_id.as_deref() == Some(signer))
+        {
+            return Ok(Some(entry));
+        }
+        for entry in self.installed.entries() {
+            if entry.removed || !entry.id.ends_with(manifest::UNDECLARED_ID_SUFFIX) || entry.package_digest.is_some() {
+                continue;
+            }
+            let Some(path) = self.installed.package_path(entry) else {
+                continue;
+            };
+            if let Some(signer) = signer {
+                let Ok(old) =
+                    ExtensionInput::open_matching(&path, UndeclaredId::Staged(&entry.id), std::iter::once(signer))
+                else {
+                    continue;
+                };
+                if old.signer.as_deref() != Some(signer) || !matches!(manifest::declared_id(&old.object), Ok(None)) {
+                    continue;
+                }
+            } else if !resource_path::matches_contents(&path, package) {
+                continue;
+            }
+            return Err(InstallError::ReviewExisting);
+        }
+        Ok(None)
+    }
+
     // Loads the staged package as it will load once installed, but with UUIDs kept in memory only, so that nothing is
     // bound for it yet.
     // The UUID that the extension will have is given too, as the one that an update keeps, or a new one that is kept
     // only once the user accepts.
-    fn check_staged_package(&self, staged_package: &Path) -> Result<(InstallPrompt, String), InstallError> {
+    fn check_staged_package(
+        &self,
+        staged_package: &Path,
+        digest: String,
+        selected: Option<&str>,
+    ) -> Result<(InstallPrompt, String), InstallError> {
         let given_id = new_undeclared_id();
-        let load_staged = |uuid: Option<(&str, &str)>| -> Result<Extension, InstallError> {
-            let mut uuids_in_memory = ExtensionUuids::load(None)?;
-            if let Some((id, uuid)) = uuid {
-                uuids_in_memory.pin(id, uuid)?;
-            }
-            Ok(Extension::load(
-                staged_package,
-                &mut uuids_in_memory,
-                &self.ui_locale,
-                UndeclaredId::Given(&given_id),
-                None,
-            )?)
+        let known_ids = self
+            .installed
+            .entries()
+            .iter()
+            .map(|entry| entry.verified_id.as_deref().unwrap_or(&entry.id));
+        // A retry after a binding conflict must still match the approved identity and digest.
+        let retry = selected
+            .and_then(|id| self.installed.find(id))
+            .filter(|entry| entry.package_digest.is_some());
+        let identity = match retry {
+            Some(entry) => UndeclaredId::Installed {
+                id: &entry.id,
+                verified_id: entry.verified_id.as_deref(),
+                digest: entry.package_digest.as_deref(),
+                allow_unsigned: self.allow_unsigned,
+            },
+            None => UndeclaredId::Staged(&given_id),
         };
-        let id = load_staged(None)?.id;
-        // NB: Only a package that declares its ID updates an installed extension. One that the user removed while it
-        //     was loaded is still the extension that is loaded, so installing it again keeps it.
+        let mut input = ExtensionInput::open_matching(staged_package, identity, known_ids)?;
+        let ExtensionFiles::Archive(archive) = &input.files else {
+            return Err(InstallError::NotAFile);
+        };
+        if signature::digest(archive.bytes())? != digest {
+            return Err(LoadError::InvalidSignature.into());
+        }
+        if input.signer.is_none() && !self.allow_unsigned {
+            return Err(LoadError::Unsigned.into());
+        }
+        let mut verified_id = input.signer.clone();
+        if let Some(entry) = retry {
+            verified_id = entry.verified_id.clone();
+        } else if let Some(id) = selected {
+            if id.ends_with(manifest::UNDECLARED_ID_SUFFIX) && matches!(manifest::declared_id(&input.object), Ok(None))
+            {
+                input.id = id.to_owned();
+            } else if input.id != id {
+                return Err(LoadError::InvalidSignature.into());
+            }
+        } else if (input.signer.is_some() || input.id == given_id)
+            && let Some(legacy) = self.legacy_install(verified_id.as_deref(), archive.bytes())?
+        {
+            input.id = legacy.id.clone();
+        }
+        let id = input.id.clone();
+        if InstalledExtensions::identity_conflicts(self.installed.entries(), &id, verified_id.as_deref()) {
+            return Err(InstallError::MultipleCopies);
+        }
+        // An ID from the manifest or signing certificate can identify an update.
         let installed = if id == given_id { None } else { self.installed.find(&id) };
         // NB: An extension that is loaded with the ID from elsewhere, as for development, is replaced once the user
         //     accepts. So is one that an ID that is bound to another path belongs to, which would keep the installed
@@ -1292,10 +1827,21 @@ impl ExtensionRegistry {
             }
         };
         // NB: What the prompt shows is localized as the extension will be, as a message may name its UUID.
-        let extension = load_staged(Some((&id, &uuid)))?;
+        let mut uuids_in_memory = ExtensionUuids::load(None)?;
+        uuids_in_memory.pin(&id, &uuid)?;
+        let extension = Extension::load_attempt(
+            input,
+            &mut uuids_in_memory,
+            &self.ui_locale,
+            UndeclaredId::Given(&given_id),
+            Some(&id),
+            LoadAttempt::Last,
+        )?;
         let installed = installed.filter(|installed| !installed.removed);
         // NB: An installed package that cannot be read any more tells nothing, so all of the update is told as new.
-        let installed_grants = installed.and_then(|installed| self.grants_of_installed(installed).ok());
+        let installed_grants = installed
+            .filter(|_| selected.is_none())
+            .and_then(|installed| self.grants_of_installed(installed).ok());
         let mut prompt = installed::install_prompt(
             &id,
             extension.display_name(),
@@ -1304,6 +1850,10 @@ impl ExtensionRegistry {
             installed_grants.as_ref(),
         )
         .map_err(InstallError::TooMuchToShow)?;
+        prompt.is_reapproval = selected.is_some();
+        prompt.verified_id = verified_id;
+        prompt.signed = extension.signed;
+        prompt.package_digest = digest;
         prompt.replaces_folder_copy = replaces_folder_copy;
         Ok((prompt, uuid))
     }
@@ -1347,7 +1897,13 @@ impl ExtensionRegistry {
             &path,
             &mut uuids_in_memory,
             &self.ui_locale,
-            UndeclaredId::Installed(&installed.id),
+            UndeclaredId::Installed {
+                id: &installed.id,
+                verified_id: installed.verified_id.as_deref(),
+                digest: installed.package_digest.as_deref(),
+                // Reading approved permissions does not run the extension.
+                allow_unsigned: true,
+            },
             None,
         )
         .map_err(|error| error.to_string())?;
@@ -1390,6 +1946,14 @@ impl ExtensionRegistry {
             std::fs::remove_file(&pending.staged_package).ok();
             return Ok(None);
         }
+        if !pending.prompt.signed && !self.allow_unsigned {
+            std::fs::remove_file(&pending.staged_package).ok();
+            return Err(LoadError::Unsigned.into());
+        }
+        let Some(package) = installed::approved_package(&pending.staged_package, &pending.prompt.package_digest) else {
+            std::fs::remove_file(&pending.staged_package).ok();
+            return Err(LoadError::InvalidSignature.into());
+        };
         // NB: Another prompt, or another browser of the profile, may have changed what this prompt was made for since,
         //     so nothing is unloaded, deleted or installed unless that still holds. The copy loaded from a folder that
         //     the install replaces is the one thing that the install itself stops.
@@ -1403,7 +1967,14 @@ impl ExtensionRegistry {
             std::fs::remove_file(&pending.staged_package).ok();
             return Err(InstallError::Profile(error));
         }
-        if self.install_state(&pending.prompt.id) != expected {
+        if (pending.prompt.is_reapproval && !self.can_review(&pending.prompt.id))
+            || self.install_state(&pending.prompt.id) != expected
+            || InstalledExtensions::identity_conflicts(
+                self.installed.entries(),
+                &pending.prompt.id,
+                pending.prompt.verified_id.as_deref(),
+            )
+        {
             std::fs::remove_file(&pending.staged_package).ok();
             return Err(InstallError::Changed(format!(
                 "{} was installed, updated or loaded meanwhile, so it was not changed. Install it again to see what it \
@@ -1420,59 +1991,54 @@ impl ExtensionRegistry {
             std::fs::remove_file(&pending.staged_package).ok();
             return Err(InstallError::Profile(error));
         }
-        if pending.prompt.replaces_folder_copy {
+        // A running copy must stop before its binding can change. Acceptance resumes after unload.
+        if pending.prompt.replaces_folder_copy && self.loaded_versions.contains_key(&pending.prompt.id) {
             let id = pending.prompt.id.clone();
-            // NB: The extension that is replaced stops first, so that what it keeps can be deleted, and the request is
-            //     answered again then.
-            if self.loaded_versions.contains_key(&id) {
-                let mut pending = pending;
-                pending.unloaded_folder_copy = true;
-                self.pending_installs.insert(request, pending);
-                return Ok(Some((id, InstalledChange::UnloadNow)));
-            }
-            // NB: What another browser of the profile bound to the ID since the prompt was made is kept.
-            let forgotten = match &pending.state.binding {
-                Some((uuid, directory)) => forget_with(
-                    &mut self.uuids,
-                    self.storage_root.as_ref(),
-                    &id,
-                    ForgetBinding::Is(uuid, directory.as_deref()),
-                    &mut self.forgotten_origins,
-                ),
-                None => Ok(true),
-            };
-            match forgotten {
-                Ok(true) => {}
-                Ok(false) => {
-                    std::fs::remove_file(&pending.staged_package).ok();
-                    return Err(InstallError::Changed(format!(
-                        "The ID of {} was bound to another copy meanwhile, so it was not changed",
-                        pending.prompt.name
-                    )));
-                }
-                Err(error) => {
-                    std::fs::remove_file(&pending.staged_package).ok();
-                    return Err(error.into());
-                }
-            }
-            self.load_sources.remove(&id);
+            let mut pending = pending;
+            pending.unloaded_folder_copy = true;
+            self.pending_installs.insert(request, pending);
+            return Ok(Some((id, InstalledChange::UnloadNow)));
         }
         self.installed_package_will_change(&pending.prompt.id);
-        let path = match self.installed.install(&pending.staged_package, &pending.prompt, now) {
-            Ok((_, path)) => path,
-            Err(error) => {
-                std::fs::remove_file(&pending.staged_package).ok();
-                return Err(error.into());
-            }
-        };
+        // Install the exact bytes checked above, even if the staged file has since changed.
+        std::fs::remove_file(&pending.staged_package).ok();
+        let (installed, path) = self.installed.install(&package, &pending.prompt, now)?;
         let id = pending.prompt.id;
-        // NB: The UUID that the prompt was made with is the one the extension loads with. If it cannot be kept now,
-        //     the extension gets one as it loads, as any other does.
-        if let (Ok(uuids), Ok(path)) = (self.uuids.as_mut(), canonical_path_of_file(&path)) {
+        self.installed_load_errors.remove(&id);
+        // Keep the old binding until the package commits. A failed transfer leaves the
+        // installed package blocked, so the user can explicitly retry the replacement.
+        if pending.prompt.replaces_folder_copy {
+            self.load_sources.remove(&id);
+            let mut transfer = || -> Result<(), String> {
+                if let Some((uuid, directory)) = &pending.state.binding
+                    && !forget_with(
+                        &mut self.uuids,
+                        self.storage_root.as_ref(),
+                        &id,
+                        ForgetBinding::Is(uuid, directory.as_deref()),
+                        &mut self.forgotten_origins,
+                    )?
+                {
+                    return Err(format!("The binding of {id} changed during installation"));
+                }
+                let uuids = self.uuids.as_mut().map_err(|error| error.clone())?;
+                uuids
+                    .bind(&id, &canonical_path_of_file(&path)?, &pending.uuid)
+                    .map_err(|error| format!("Could not bind {id}: {error:?}"))
+            };
+            if let Err(message) = transfer() {
+                let error = LoadError::ReplacementBlocked(message);
+                self.installed_load_errors.insert(id.clone(), error);
+                return Ok(Some((id, InstalledChange::ReplacementBlocked)));
+            }
+        } else if let (Ok(uuids), Ok(path)) = (self.uuids.as_mut(), canonical_path_of_file(&path)) {
+            // The loader can establish a fresh binding if this one cannot be saved yet.
             uuids.bind(&id, &path, &pending.uuid).ok();
         }
         // NB: An extension that is developed with the same ID keeps the installed one from loading until the next start.
-        let change = if self.loaded_installed.contains_key(&id) {
+        let change = if !installed.enabled {
+            InstalledChange::Done
+        } else if self.loaded_installed.contains_key(&id) {
             InstalledChange::ReloadNow
         } else if self.loaded_versions.contains_key(&id) {
             InstalledChange::AtNextStart
@@ -1507,6 +2073,7 @@ impl ExtensionRegistry {
         if self.ownership != ProfileOwnership::Owner {
             self.installed_package_will_change(id);
             self.installed.mark_removed(id)?;
+            self.installed_load_errors.remove(id);
             return Ok(InstalledChange::AtNextStart);
         }
         self.remove_installed_now(id, None)?;
@@ -1547,7 +2114,9 @@ impl ExtensionRegistry {
                 .map(|_| ()),
                 None => Ok(()),
             }
-        })
+        })?;
+        self.installed_load_errors.remove(id);
+        Ok(())
     }
 }
 
@@ -2056,6 +2625,28 @@ mod tests {
     }
 
     #[test]
+    fn the_api_script_of_user_scripts_is_read_with_the_content_scripts() {
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "/api.js" } }"#,
+        );
+        directory.write("api.js", "api");
+        let extension = registry().load(&directory.path).unwrap();
+        let api_script = extension.user_script_api_script.unwrap();
+        assert_eq!(
+            (api_script.path.as_str(), api_script.contents.as_str()),
+            ("api.js", "api")
+        );
+
+        let directory = extension_directory(
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "user_scripts": { "api_script": "gone.js" } }"#,
+        );
+        assert!(matches!(
+            registry().load(&directory.path).unwrap_err(),
+            LoadError::MissingFile { .. }
+        ));
+    }
+
+    #[test]
     fn content_script_files_may_not_leave_the_directory() {
         let directory = TemporaryDirectory::new("extension-escape");
         directory.write("secret.js", "secret");
@@ -2070,6 +2661,22 @@ mod tests {
                 .unwrap_err(),
             LoadError::MissingFile { .. }
         ));
+    }
+
+    #[test]
+    fn signed_test_copies_keep_their_supplied_ids() {
+        let directory = TemporaryDirectory::new("signed-copies");
+        let path = directory.path.join("signed.xpi");
+        std::fs::write(&path, include_bytes!("testdata/signed.xpi")).unwrap();
+        let mut registry = registry();
+        signature::with_test_root(|| {
+            for _ in 0..2 {
+                let id = new_undeclared_id();
+                let copy = registry.load_with(&path, UndeclaredId::Given(&id)).unwrap();
+                assert!(copy.signed);
+                assert_eq!(copy.id, id);
+            }
+        });
     }
 
     #[test]
@@ -2099,7 +2706,13 @@ mod tests {
         let path = directory.path.join("extension.xpi");
         std::fs::write(&path, archive).unwrap();
 
-        let extension = registry().load(&path).unwrap();
+        let mut registry_for_package = registry();
+        assert_eq!(registry_for_package.load(&path).unwrap_err(), LoadError::Unsigned);
+        registry_for_package.allow_unsigned = true;
+        assert_eq!(registry_for_package.load(&path).unwrap_err(), LoadError::Unsigned);
+        let extension = registry_for_package
+            .load_with(&path, UndeclaredId::Given("test@example.com"))
+            .unwrap();
         assert_eq!(extension.root, std::fs::canonicalize(&path).unwrap());
         assert_eq!(extension.name(), "American");
         assert_eq!(extension.content_scripts[0].js[0].contents, "content script");
@@ -2227,8 +2840,593 @@ mod tests {
     // NB: The registry owns the profile, as the browser does that runs with a UI, until it is prepared otherwise.
     fn profile_registry(profile: &TemporaryDirectory) -> ExtensionRegistry {
         let mut registry = ExtensionRegistry::new(Some(&profile.path.join("Extensions/ExtensionUUIDs.json")), "en-US");
+        registry.allow_unsigned = true;
         registry.ownership = ProfileOwnership::Owner;
         registry
+    }
+
+    // Simulate a profile from before the installer recorded package digests.
+    fn legacy_install_without_id(
+        profile: &TemporaryDirectory,
+        downloads: &TemporaryDirectory,
+    ) -> (String, String, PathBuf) {
+        let mut registry = profile_registry(profile);
+        let source = write_package(
+            downloads,
+            "old.xpi",
+            r#"{"manifest_version":2,"name":"Test","version":"1"}"#,
+        );
+        let (request, _) = registry.begin_install(&source).unwrap();
+        let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+        let loaded = registry.load_installed(&id).unwrap();
+        let installed = registry.installed_entry(&id).unwrap();
+        let package = registry.installed.package_path(installed).unwrap();
+        remove_package_approvals(profile);
+        (id, loaded.uuid, package)
+    }
+
+    fn remove_package_approvals(profile: &TemporaryDirectory) {
+        let list = profile.path.join("Extensions").join(installed::LIST_FILE_NAME);
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        data["extensions"] = data.as_object_mut().unwrap().remove("extensionsV2").unwrap();
+        for entry in data["extensions"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("packageDigest");
+            entry.as_object_mut().unwrap().remove("verifiedId");
+        }
+        std::fs::write(list, data.to_string()).unwrap();
+    }
+
+    fn legacy_signed_install(
+        profile: &TemporaryDirectory,
+        downloads: &TemporaryDirectory,
+    ) -> (String, String, PathBuf) {
+        let (id, uuid, package) = legacy_install_without_id(profile, downloads);
+        std::fs::write(&package, include_bytes!("testdata/signed.xpi")).unwrap();
+        (id, uuid, package)
+    }
+
+    #[test]
+    fn approved_permissions_are_visible_even_when_unsigned_extensions_are_blocked() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let package = write_package(&downloads, "unsigned.xpi", INSTALLED_V1);
+        let (request, _) = registry.begin_install(&package).unwrap();
+        let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+        let permissions = registry.installed_permissions(&id).unwrap();
+        assert!(!permissions.is_empty());
+        registry.allow_unsigned = false;
+        assert_eq!(registry.installed_permissions(&id).unwrap(), permissions);
+        let mut restarted = profile_registry(&profile);
+        restarted.allow_unsigned = false;
+        assert_eq!(restarted.installed_permissions(&id).unwrap(), permissions);
+        assert!(matches!(
+            restarted.load_installed(&id),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+    }
+
+    #[test]
+    fn a_non_owner_rechecks_approval_after_a_concurrent_update() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut owner = profile_registry(&profile);
+        let (first, _) = owner
+            .begin_install(&write_package(&downloads, "one.xpi", INSTALLED_V1))
+            .unwrap();
+        let (id, _) = owner.answer_install(first, true, 1).unwrap().unwrap();
+        let mut other = profile_registry(&profile);
+        other.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        let (update, _) = owner
+            .begin_install(&write_package(&downloads, "two.xpi", INSTALLED_V2))
+            .unwrap();
+        owner.answer_install(update, true, 2).unwrap();
+        assert_eq!(other.load_installed(&id).unwrap().manifest.version, "2");
+        other.did_unload(&id);
+        let path = owner
+            .installed
+            .package_path(owner.installed.find(&id).unwrap())
+            .unwrap();
+        std::fs::write(path, package_of(INSTALLED_V1)).unwrap();
+        let lock = profile
+            .path
+            .join("Extensions")
+            .join(installed::LIST_FILE_NAME)
+            .with_extension("json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(matches!(
+            other.load_installed(&id),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+        assert_eq!(
+            other.installed_load_error(&id),
+            Some(LoadError::InvalidSignature.user_message())
+        );
+    }
+
+    #[test]
+    fn failed_reapproval_and_removal_keep_the_load_error() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, _, _) = legacy_install_without_id(&profile, &downloads);
+        let mut registry = profile_registry(&profile);
+        registry.load_installed(&id).unwrap_err();
+        let diagnosis = registry.installed_load_error(&id).unwrap();
+        let (request, _) = registry.begin_reapproval(&id).unwrap();
+        let lock = profile
+            .path
+            .join("Extensions")
+            .join(installed::LIST_FILE_NAME)
+            .with_extension("json.lock");
+        std::fs::remove_file(&lock).ok();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(registry.answer_install(request, true, 2).is_err());
+        assert_eq!(registry.installed_load_error(&id), Some(diagnosis));
+        assert!(registry.remove_installed(&id).is_err());
+        assert_eq!(registry.installed_load_error(&id), Some(diagnosis));
+        registry.ownership = ProfileOwnership::NotOwner;
+        assert!(registry.remove_installed(&id).is_err());
+        assert_eq!(registry.installed_load_error(&id), Some(diagnosis));
+        std::fs::remove_dir(lock).unwrap();
+        registry.remove_installed(&id).unwrap();
+        assert_eq!(registry.installed_load_error(&id), None);
+    }
+
+    #[test]
+    fn a_matching_signer_does_not_approve_a_legacy_release() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let source = downloads.path.join("signed.xpi");
+        std::fs::write(&source, include_bytes!("testdata/signed.xpi")).unwrap();
+        signature::with_test_root(|| {
+            let mut registry = profile_registry(&profile);
+            let (request, _) = registry.begin_install(&source).unwrap();
+            let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+            assert_eq!(id, "test@example.com");
+            let uuid = registry.load_installed(&id).unwrap().uuid;
+            registry.did_deliver_install_event(&id).unwrap();
+            remove_package_approvals(&profile);
+            let mut restarted = profile_registry(&profile);
+            assert!(matches!(
+                restarted.load_installed(&id),
+                Err(InstallError::Load(LoadError::NeedsApproval { signer: Some(_) }))
+            ));
+            restarted.set_allow_unsigned(false);
+            assert!(restarted.installed_load_error(&id).unwrap().contains("Review"));
+            let (request, prompt) = restarted.begin_install(&source).unwrap();
+            assert_eq!(prompt.id, id);
+            restarted.answer_install(request, true, 2).unwrap();
+            let mut approved = profile_registry(&profile);
+            let loaded = approved.load_installed(&id).unwrap();
+            assert_eq!(loaded.uuid, uuid);
+            assert!(!loaded.is_new_to_profile && loaded.previous_version.is_none());
+            assert!(approved.installed_entry(&id).unwrap().package_digest.is_some());
+        });
+    }
+
+    #[test]
+    fn an_unsigned_copy_requires_explicit_review_to_recover_a_legacy_generated_id() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, uuid, package) = legacy_install_without_id(&profile, &downloads);
+        let mut registry = profile_registry(&profile);
+        let storage = registry.storage_directory(&uuid).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("local.json"), "saved").unwrap();
+        let source = downloads.path.join("copy.xpi");
+        std::fs::copy(&package, &source).unwrap();
+        registry.allow_unsigned = false;
+        assert!(matches!(
+            registry.begin_install(&source),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        assert!(matches!(
+            registry.load_installed(&id),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        registry.set_allow_unsigned(true);
+        assert_eq!(
+            registry.installed_load_error(&id),
+            Some(LoadError::NeedsApproval { signer: None }.user_message())
+        );
+        assert!(matches!(
+            registry.load_installed(&id),
+            Err(InstallError::Load(LoadError::NeedsApproval { signer: None }))
+        ));
+        registry.set_allow_unsigned(false);
+        assert!(
+            registry
+                .installed_load_error(&id)
+                .unwrap()
+                .contains("Advanced settings")
+        );
+        registry.set_allow_unsigned(true);
+        assert!(registry.installed_load_error(&id).unwrap().contains("Review"));
+        let other = write_package(
+            &downloads,
+            "other.xpi",
+            r#"{"manifest_version":2, "name":"Test","version":"1"}"#,
+        );
+        let (request, prompt) = registry.begin_install(&other).unwrap();
+        assert_ne!(prompt.id, id);
+        registry.answer_install(request, false, 2).unwrap();
+
+        assert!(matches!(
+            registry.begin_install(&source),
+            Err(InstallError::ReviewExisting)
+        ));
+        let (request, prompt) = registry.begin_reapproval(&id).unwrap();
+        assert!(!prompt.signed);
+        assert_eq!(prompt.id, id);
+        assert!(prompt.installed_version.is_some());
+        registry.answer_install(request, false, 3).unwrap();
+        assert!(registry.installed_entry(&id).unwrap().package_digest.is_none());
+        let (request, _) = registry.begin_reapproval(&id).unwrap();
+        registry.answer_install(request, true, 4).unwrap();
+        let mut restarted = profile_registry(&profile);
+        assert_eq!(restarted.installed().len(), 1);
+        assert_eq!(restarted.load_installed(&id).unwrap().uuid, uuid);
+        assert_eq!(std::fs::read_to_string(storage.join("local.json")).unwrap(), "saved");
+        let (_, prompt) = restarted.begin_install(&source).unwrap();
+        assert_ne!(prompt.id, id);
+    }
+
+    #[test]
+    fn reapproving_a_signed_package_keeps_its_generated_id_and_storage() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, uuid, package) = legacy_signed_install(&profile, &downloads);
+        let mut registry = profile_registry(&profile);
+        registry.set_allow_unsigned(false);
+        let storage = registry.storage_directory(&uuid).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("local.json"), "saved").unwrap();
+        let source = downloads.path.join("signed.xpi");
+        std::fs::copy(&package, &source).unwrap();
+        assert!(matches!(
+            registry.begin_install(&source),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+
+        signature::with_test_root(|| {
+            assert!(matches!(
+                registry.load_installed(&id),
+                Err(InstallError::Load(LoadError::NeedsApproval { signer: Some(_) }))
+            ));
+            assert!(matches!(
+                registry.begin_install(&source),
+                Err(InstallError::ReviewExisting)
+            ));
+            let (request, prompt) = registry.begin_reapproval(&id).unwrap();
+            assert!(prompt.signed);
+            assert_eq!(prompt.id, id);
+            assert!(prompt.text().notice.contains("data"));
+            assert_eq!(prompt.installed_version.as_deref(), Some("1"));
+            registry.answer_install(request, false, 2).unwrap();
+            assert!(registry.installed_entry(&id).unwrap().verified_id.is_none());
+            let (request, _) = registry.begin_reapproval(&id).unwrap();
+            let (updated, _) = registry.answer_install(request, true, 3).unwrap().unwrap();
+            assert_eq!(updated, id);
+            let mut restarted = profile_registry(&profile);
+            restarted.set_allow_unsigned(false);
+            assert_eq!(restarted.installed().len(), 1);
+            assert_eq!(
+                restarted.installed_entry(&id).unwrap().verified_id.as_deref(),
+                Some("test@example.com")
+            );
+            let loaded = restarted.load_installed(&id).unwrap();
+            assert_eq!(loaded.uuid, uuid);
+            assert_eq!(
+                std::fs::read_to_string(restarted.storage_directory(&loaded.uuid).unwrap().join("local.json")).unwrap(),
+                "saved"
+            );
+            let (request, prompt) = restarted.begin_install(&source).unwrap();
+            assert_eq!(prompt.id, id);
+            restarted.answer_install(request, false, 4).unwrap();
+            let digest = restarted.installed_entry(&id).unwrap().package_digest.as_deref();
+            assert!(matches!(
+                ExtensionInput::open(
+                    &package,
+                    UndeclaredId::Installed {
+                        id: &id,
+                        digest,
+                        verified_id: Some("other@example.com"),
+                        allow_unsigned: true
+                    }
+                ),
+                Err(LoadError::InvalidSignature)
+            ));
+        });
+    }
+
+    #[test]
+    fn a_migrated_signer_id_cannot_be_claimed_by_an_unsigned_install() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, uuid, package) = legacy_signed_install(&profile, &downloads);
+        let unsigned = write_package(
+            &downloads,
+            "unsigned.xpi",
+            r#"{"manifest_version":2,"name":"Other","version":"1",
+                "browser_specific_settings":{"gecko":{"id":"test@example.com"}}}"#,
+        );
+        signature::with_test_root(|| {
+            let mut registry = profile_registry(&profile);
+            let (pending, _) = registry.begin_install(&unsigned).unwrap();
+            registry.load_installed(&id).unwrap_err();
+            let (approval, _) = registry.begin_reapproval(&id).unwrap();
+            registry.answer_install(approval, true, 2).unwrap();
+            assert!(matches!(
+                registry.answer_install(pending, true, 3),
+                Err(InstallError::Changed(_))
+            ));
+
+            let mut restarted = profile_registry(&profile);
+            assert!(matches!(
+                restarted.begin_install(&unsigned),
+                Err(InstallError::MultipleCopies)
+            ));
+            assert!(restarted.pending_installs.is_empty());
+            assert_eq!(restarted.installed().len(), 1);
+            let (update, prompt) = restarted.begin_install(&package).unwrap();
+            assert_eq!(prompt.id, id);
+            restarted.answer_install(update, true, 4).unwrap();
+            assert_eq!(restarted.load_installed(&id).unwrap().uuid, uuid);
+        });
+    }
+
+    #[test]
+    fn a_changed_package_is_rejected_even_when_unsigned_extensions_are_blocked() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "old.xpi", INSTALLED_V1))
+            .unwrap();
+        let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+        let path = registry
+            .installed
+            .package_path(registry.installed_entry(&id).unwrap())
+            .unwrap();
+        std::fs::write(path, package_of(INSTALLED_V2)).unwrap();
+
+        let mut restarted = profile_registry(&profile);
+        restarted.allow_unsigned = false;
+        assert!(matches!(
+            restarted.load_installed(&id),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+        restarted.set_allow_unsigned(true);
+        assert_eq!(
+            restarted.installed_load_error(&id),
+            Some(LoadError::InvalidSignature.user_message())
+        );
+    }
+
+    #[test]
+    fn reapproval_never_guesses_between_copies_with_the_same_signer() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (first, _, package) = legacy_signed_install(&profile, &downloads);
+        let (second, uuid, _) = legacy_signed_install(&profile, &downloads);
+        let mut registry = profile_registry(&profile);
+        signature::with_test_root(|| {
+            assert!(matches!(
+                registry.begin_install(&package),
+                Err(InstallError::ReviewExisting)
+            ));
+            registry.load_installed(&first).unwrap_err();
+            registry.load_installed(&second).unwrap_err();
+            let (request, prompt) = registry.begin_reapproval(&second).unwrap();
+            assert!(prompt.is_reapproval);
+            assert_eq!(prompt.id, second);
+            registry.answer_install(request, true, 2).unwrap();
+            assert_eq!(registry.load_installed(&second).unwrap().uuid, uuid);
+            assert!(registry.begin_reapproval(&second).is_err());
+            assert!(!registry.can_review(&first));
+            assert!(registry.installed_load_error(&first).unwrap().contains("Another copy"));
+            assert!(registry.begin_reapproval(&first).is_err());
+            let (_, update) = registry.begin_install(&package).unwrap();
+            assert_eq!(update.id, second);
+            assert_eq!(registry.installed().len(), 2);
+            registry.did_unload(&second);
+            registry.remove_installed(&second).unwrap();
+            assert!(registry.can_review(&first));
+        });
+    }
+
+    #[test]
+    fn an_open_review_cannot_enable_a_disabled_copy() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, _, _) = legacy_install_without_id(&profile, &downloads);
+        let mut registry = profile_registry(&profile);
+        registry.load_installed(&id).unwrap_err();
+        let (request, _) = registry.begin_reapproval(&id).unwrap();
+        let mut other = profile_registry(&profile);
+        other.set_installed_enabled(&id, false).unwrap();
+        assert!(registry.answer_install(request, true, 2).is_err());
+        let restarted = profile_registry(&profile);
+        let entry = restarted.installed_entry(&id).unwrap();
+        assert!(!entry.enabled);
+        assert!(entry.package_digest.is_none());
+    }
+
+    #[test]
+    fn an_unsigned_package_cannot_replace_a_signed_install() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let source = downloads.path.join("signed.xpi");
+        std::fs::write(&source, include_bytes!("testdata/signed.xpi")).unwrap();
+        let unsigned = write_package(
+            &downloads,
+            "other.xpi",
+            r#"{"manifest_version":2,"name":"Other","version":"2",
+                "browser_specific_settings":{"gecko":{"id":"test@example.com"}}}"#,
+        );
+        signature::with_test_root(|| {
+            let mut registry = profile_registry(&profile);
+            let (request, _) = registry.begin_install(&source).unwrap();
+            let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+            let mut restarted = profile_registry(&profile);
+            assert!(restarted.begin_install(&unsigned).is_err());
+            assert!(restarted.load_installed(&id).unwrap().signed);
+            assert!(restarted.begin_install(&source).unwrap().1.signed);
+            restarted.did_unload(&id);
+            restarted.installed.mark_removed(&id).unwrap();
+            let mut pending = profile_registry(&profile);
+            assert!(matches!(
+                pending.begin_install(&unsigned),
+                Err(InstallError::MultipleCopies)
+            ));
+            pending.prepare_installed_for_start(ProfileOwnership::Owner);
+            assert!(pending.begin_install(&unsigned).is_ok());
+        });
+    }
+
+    #[test]
+    fn identical_unsigned_copies_can_be_reviewed_independently() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (first, first_uuid, _) = legacy_install_without_id(&profile, &downloads);
+        let mut second_install = profile_registry(&profile);
+        let other = write_package(
+            &downloads,
+            "other.xpi",
+            r#"{"manifest_version":2,"name":"Other","version":"1"}"#,
+        );
+        let (request, _) = second_install.begin_install(&other).unwrap();
+        let (second, _) = second_install.answer_install(request, true, 2).unwrap().unwrap();
+        let second_uuid = second_install.load_installed(&second).unwrap().uuid;
+        let path = |id| {
+            second_install
+                .installed
+                .package_path(second_install.installed.find(id).unwrap())
+                .unwrap()
+        };
+        std::fs::copy(path(&first), path(&second)).unwrap();
+        remove_package_approvals(&profile);
+        let mut registry = profile_registry(&profile);
+        for (id, uuid) in [(first, first_uuid), (second, second_uuid)] {
+            registry.set_allow_unsigned(false);
+            registry.load_installed(&id).unwrap_err();
+            assert!(registry.begin_reapproval(&id).is_err());
+            registry.set_allow_unsigned(true);
+            let (request, prompt) = registry.begin_reapproval(&id).unwrap();
+            assert_eq!(prompt.id, id);
+            assert!(
+                prompt
+                    .text()
+                    .version_line
+                    .contains(id.strip_suffix(manifest::UNDECLARED_ID_SUFFIX).unwrap())
+            );
+            assert!(!prompt.signed);
+            registry.answer_install(request, true, 3).unwrap();
+            assert_eq!(registry.load_installed(&id).unwrap().uuid, uuid);
+        }
+    }
+
+    #[test]
+    fn unsigned_packages_need_opt_in_and_approval_for_the_exact_bytes() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let package = write_package(&downloads, "unsigned.xpi", INSTALLED_V1);
+        let mut registry = ExtensionRegistry::new(Some(&profile.path.join("Extensions/ExtensionUUIDs.json")), "en-US");
+        registry.prepare_installed_for_start(ProfileOwnership::Owner);
+        assert!(matches!(
+            registry.begin_install(&package),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        registry.allow_unsigned = true;
+        let (request, prompt) = registry.begin_install(&package).unwrap();
+        assert!(!prompt.signed);
+        assert!(prompt.text().notice.contains("unsigned"));
+        registry.allow_unsigned = false;
+        assert!(matches!(
+            registry.answer_install(request, true, 1),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        registry.allow_unsigned = true;
+        let (request, _) = registry.begin_install(&package).unwrap();
+        std::fs::write(
+            &registry.pending_installs[&request].staged_package,
+            package_of(INSTALLED_V2),
+        )
+        .unwrap();
+        assert!(matches!(
+            registry.answer_install(request, true, 2),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+        assert!(registry.installed().is_empty());
+
+        let (request, _) = registry.begin_install(&package).unwrap();
+        let (id, _) = registry.answer_install(request, true, 3).unwrap().unwrap();
+        let (update, prompt) = registry.begin_install(&package).unwrap();
+        assert!(!prompt.signed);
+        assert!(prompt.text().notice.contains("data"));
+        registry.answer_install(update, false, 4).unwrap();
+        let mut restarted = profile_registry(&profile);
+        restarted.allow_unsigned = false;
+        assert!(matches!(
+            restarted.load_installed(&id),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        assert!(
+            restarted
+                .installed_load_error(&id)
+                .unwrap()
+                .contains("Advanced settings")
+        );
+        restarted.set_allow_unsigned(true);
+        assert!(restarted.installed_load_error(&id).unwrap().contains("restart"));
+        restarted.set_allow_unsigned(false);
+        assert!(
+            restarted
+                .installed_load_error(&id)
+                .unwrap()
+                .contains("Advanced settings")
+        );
+        restarted.set_allow_unsigned(true);
+        restarted.load_installed(&id).unwrap();
+        assert_eq!(restarted.installed_load_error(&id), None);
+        restarted.did_unload(&id);
+        let entry = restarted.installed_entry(&id).unwrap();
+        let path = restarted.installed.package_path(entry).unwrap();
+        assert!(matches!(
+            Extension::load(
+                &path,
+                &mut ExtensionUuids::load(None).unwrap(),
+                "en-US",
+                UndeclaredId::Installed {
+                    id: &id,
+                    verified_id: None,
+                    digest: None,
+                    allow_unsigned: true
+                },
+                None
+            ),
+            Err(LoadError::NeedsApproval { signer: None })
+        ));
+        std::fs::write(path, package_of(INSTALLED_V2)).unwrap();
+        assert!(matches!(
+            restarted.load_installed(&id),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+    }
+
+    #[test]
+    fn unsigned_opt_in_does_not_allow_untrusted_signatures() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let package = downloads.path.join("untrusted.xpi");
+        std::fs::write(&package, include_bytes!("testdata/signed.xpi")).unwrap();
+        let mut registry = profile_registry(&profile);
+        assert!(matches!(
+            registry.begin_install(&package),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+        assert!(registry.pending_installs.is_empty());
     }
 
     #[test]
@@ -2303,6 +3501,136 @@ mod tests {
     }
 
     #[test]
+    fn legacy_review_requires_fresh_optional_grants() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let source = write_package(
+            &downloads,
+            "optional.xpi",
+            r#"{"manifest_version":2,"name":"Optional","version":"1",
+            "optional_permissions":["cookies","https://*.example.org/*"]}"#,
+        );
+        let (request, _) = registry.begin_install(&source).unwrap();
+        let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+        let grant = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: vec!["https://a.example.org/*".to_owned()],
+            ..Permissions::default()
+        };
+        registry.installed.set_granted_permissions(&id, &grant).unwrap();
+        remove_package_approvals(&profile);
+        let mut owner = profile_registry(&profile);
+        let mut reader = profile_registry(&profile);
+        reader.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        assert!(reader.load_installed(&id).is_err());
+        owner.load_installed(&id).unwrap_err();
+        let (request, prompt) = owner.begin_reapproval(&id).unwrap();
+        assert!(prompt.groups.is_empty());
+        assert_eq!(owner.installed.find(&id).unwrap().granted_permissions, grant);
+        owner.answer_install(request, true, 2).unwrap();
+        let loaded = reader.load_installed(&id).unwrap();
+        assert_eq!(loaded.granted_optional_permissions, Permissions::default());
+        assert_eq!(reader.installed_load_error(&id), None);
+    }
+
+    #[test]
+    fn granted_optional_permissions_are_kept_across_a_restart_while_the_manifest_names_them() {
+        const OPTIONAL_V1: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com", "data_collection_permissions": {
+                "required": ["locationInfo"], "optional": ["searchTerms"] } } },
+            "permissions": ["storage"], "optional_permissions": ["cookies", "https://*.example.org/*"] }"#;
+        const OPTIONAL_V2: &str = r#"{ "manifest_version": 2, "name": "Optional", "version": "2",
+            "browser_specific_settings": { "gecko": { "id": "optional@example.com" } },
+            "permissions": ["storage"], "optional_permissions": ["cookies"] }"#;
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", OPTIONAL_V1))
+            .unwrap();
+        let (id, _) = registry.answer_install(request, true, 10).unwrap().unwrap();
+        let mut extension = registry.load_installed(&id).unwrap();
+        let grant = Permissions {
+            api: vec!["cookies".to_owned()],
+            hosts: vec!["https://a.example.org/*".to_owned()],
+            data_collection: vec!["searchTerms".to_owned()],
+        };
+        registry
+            .change_granted_permissions(&mut extension, &grant, true)
+            .unwrap();
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+        assert_eq!(
+            extension.manifest.permissions.data_collection,
+            ["locationInfo", "searchTerms"]
+        );
+
+        let mut restarted = profile_registry(&profile);
+        let mut extension = restarted.load_installed(&id).unwrap();
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.hosts, ["https://a.example.org/*"]);
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            ..Permissions::default()
+        };
+        // NB: A change that cannot be kept changes nothing, and the same call works once the list can be written.
+        restarted.installed.fail_list_writes = true;
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &cookies, false)
+                .is_err()
+        );
+        restarted.installed.fail_list_writes = false;
+        assert_eq!(extension.granted_optional_permissions, grant);
+        assert_eq!(extension.manifest.permissions.api, ["storage", "cookies"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(cookies.clone())
+        );
+        assert_eq!(extension.manifest.permissions.api, ["storage"]);
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &cookies, false),
+            Ok(Permissions::default())
+        );
+        // NB: What changed is only what the extension did not have.
+        assert_eq!(
+            restarted.change_granted_permissions(&mut extension, &grant, true),
+            Ok(cookies.clone())
+        );
+        // NB: A grant over the limit is refused as a whole.
+        let many = Permissions {
+            api: Vec::new(),
+            hosts: (0..permissions::MAX_GRANTED)
+                .map(|index| format!("https://a{index}.example.org/*"))
+                .collect(),
+            ..Permissions::default()
+        };
+        assert!(
+            restarted
+                .change_granted_permissions(&mut extension, &many, true)
+                .is_err()
+        );
+        assert_eq!(extension.granted_optional_permissions, grant);
+        restarted
+            .change_granted_permissions(&mut extension, &grant, false)
+            .unwrap();
+        restarted
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        restarted.did_unload(&id);
+
+        // NB: An update keeps what it still names as optional, and the list forgets the rest.
+        let (request, _) = restarted
+            .begin_install(&write_package(&downloads, "v2.xpi", OPTIONAL_V2))
+            .unwrap();
+        restarted.answer_install(request, true, 20).unwrap();
+        let updated = restarted.load_installed(&id).unwrap();
+        assert_eq!(updated.granted_optional_permissions, cookies);
+        assert_eq!(restarted.installed_entry(&id).unwrap().granted_permissions, cookies);
+    }
+
+    #[test]
     fn an_extension_loads_again_from_where_it_loaded_with_its_changes() {
         let directory = extension_directory(
             r#"{ "manifest_version": 2, "name": "Test", "version": "1",
@@ -2334,6 +3662,38 @@ mod tests {
         // NB: Nothing was kept for the other ID, so the directory is new as that extension.
         assert!(!registry.load_sources.contains_key("other@example.com"));
         assert!(registry.load(&directory.path).unwrap().is_new_to_profile);
+    }
+
+    #[test]
+    fn a_session_grant_that_a_new_manifest_leaves_out_is_forgotten() {
+        const WITH_COOKIES: &str = r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "test@example.com" } }, "optional_permissions": ["cookies"] }"#;
+        let directory = extension_directory(WITH_COOKIES);
+        let mut registry = registry();
+        let mut extension = registry.load(&directory.path).unwrap();
+        let cookies = Permissions {
+            api: vec!["cookies".to_owned()],
+            ..Permissions::default()
+        };
+        registry
+            .change_granted_permissions(&mut extension, &cookies, true)
+            .unwrap();
+        directory.write(
+            "manifest.json",
+            r#"{ "manifest_version": 2, "name": "Test", "version": "1",
+                "browser_specific_settings": { "gecko": { "id": "test@example.com" } } }"#,
+        );
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
+        directory.write("manifest.json", WITH_COOKIES);
+        registry.did_unload(&extension.id);
+        assert_eq!(
+            registry.load_again(&extension.id).unwrap().granted_optional_permissions,
+            Permissions::default()
+        );
     }
 
     #[test]
@@ -2415,6 +3775,50 @@ mod tests {
             registry.load(&directory.path).unwrap().previous_version.as_deref(),
             Some("3")
         );
+    }
+
+    #[test]
+    fn an_update_keeps_a_disabled_extension_disabled() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let id = "installed@example.com";
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", INSTALLED_V1))
+            .unwrap();
+        registry.answer_install(request, true, 1).unwrap();
+        registry.set_installed_enabled(id, false).unwrap();
+        registry.set_pinned_to_toolbar(id, false).unwrap();
+
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v2.xpi", INSTALLED_V2))
+            .unwrap();
+        assert_eq!(
+            registry.answer_install(request, true, 2).unwrap(),
+            Some((id.to_owned(), InstalledChange::Done))
+        );
+        let state = &registry.installed()[0];
+        assert!(!state.extension.enabled && !state.is_loaded);
+        assert!(!profile_registry(&profile).installed()[0].extension.enabled);
+        assert!(!registry.is_pinned_to_toolbar(id));
+
+        assert_eq!(
+            registry.set_installed_enabled(id, true).unwrap(),
+            InstalledChange::LoadNow
+        );
+        assert_eq!(registry.load_installed(id).unwrap().manifest.version, "2");
+
+        // Installing the installed version again is how the user asks for a disabled extension back.
+        registry.set_installed_enabled(id, false).unwrap();
+        registry.did_unload(id);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v2-again.xpi", INSTALLED_V2))
+            .unwrap();
+        assert_eq!(
+            registry.answer_install(request, true, 3).unwrap(),
+            Some((id.to_owned(), InstalledChange::LoadNow))
+        );
+        assert!(registry.installed()[0].extension.enabled);
     }
 
     #[test]
@@ -2586,6 +3990,7 @@ mod tests {
         let mut restarted = profile_registry(&profile);
         let (ids, warnings) = restarted.prepare_installed_for_start(ProfileOwnership::Owner);
         assert!(ids.is_empty() && warnings.len() == 1);
+        assert_eq!(restarted.installed_load_error(&id), Some("The file is missing."));
         let (request, prompt) = restarted
             .begin_install(&write_package(&downloads, "v1.xpi", INSTALLED_V1))
             .unwrap();
@@ -2594,6 +3999,7 @@ mod tests {
             restarted.answer_install(request, true, 2).unwrap().unwrap().1,
             InstalledChange::LoadNow
         );
+        assert_eq!(restarted.installed_load_error(&id), None);
         assert_eq!(restarted.load_installed(&id).unwrap().uuid, uuid);
     }
 
@@ -2619,6 +4025,185 @@ mod tests {
         assert!(storage.exists());
         let uuids = restarted.uuids.as_ref().unwrap();
         assert_eq!(uuids.lookup(&id, &extension.root).unwrap(), extension.uuid);
+    }
+
+    #[test]
+    fn site_data_that_no_uuid_owns_is_found_by_the_owner_of_the_profile() {
+        let profile = TemporaryDirectory::new("profile");
+        let kept = extension_directory(INSTALLED_V1);
+        let forgotten = extension_directory(
+            r#"{ "manifest_version": 2, "name": "Forgotten", "version": "1",
+            "browser_specific_settings": { "gecko": { "id": "forgotten@example.com" } } }"#,
+        );
+        let mut owner = profile_registry(&profile);
+        let kept_uuid = owner.load(&kept.path).unwrap().uuid;
+        let forgotten_extension = owner.load(&forgotten.path).unwrap();
+        owner.did_unload(&forgotten_extension.id);
+        assert!(owner.forget(&forgotten_extension.id).unwrap());
+        let forgotten_origin = format!("moz-extension://{}", forgotten_extension.uuid);
+        assert_eq!(owner.take_forgotten_origins(), [forgotten_origin.clone()]);
+
+        let orphaned = "moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned();
+        let storage_keys = [
+            format!("moz-extension://{kept_uuid}"),
+            forgotten_origin.clone(),
+            orphaned.clone(),
+            orphaned.clone(),
+            "moz-extension://00000000-0000-4000-8000-0000000000BB".to_owned(),
+            "moz-extension://00000000-0000-4000-8000-0000000000cc/".to_owned(),
+            "moz-extension://not-a-uuid".to_owned(),
+            "https://00000000-0000-4000-8000-0000000000dd".to_owned(),
+        ];
+
+        // A browser that does not own the profile has none of its stores on disk to delete from.
+        let mut headless = profile_registry(&profile);
+        headless.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        headless.find_orphaned_origins(&storage_keys).unwrap();
+        assert!(headless.take_forgotten_origins().is_empty());
+
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(
+            owner.take_forgotten_origins(),
+            [forgotten_origin.clone(), orphaned.clone()]
+        );
+
+        // A pinned UUID is in use too.
+        owner
+            .pin_uuid("pinned@example.com", "00000000-0000-4000-8000-0000000000bb")
+            .unwrap();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(owner.take_forgotten_origins(), [forgotten_origin]);
+    }
+
+    #[test]
+    fn site_data_is_never_found_while_a_uuid_may_be_unknown() {
+        let profile = TemporaryDirectory::new("profile");
+        let uuids_path = profile.path.join("Extensions/ExtensionUUIDs.json");
+        let orphaned = ["moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned()];
+        let mut owner = profile_registry(&profile);
+
+        // NB: A profile that never had extensions has no file, but no site data of extensions either.
+        owner.find_orphaned_origins(&[]).unwrap();
+        assert!(owner.find_orphaned_origins(&orphaned).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+
+        let kept = extension_directory(INSTALLED_V1);
+        owner.load(&kept.path).unwrap();
+        owner.find_orphaned_origins(&orphaned).unwrap();
+        assert_eq!(owner.take_forgotten_origins(), orphaned);
+
+        let stored = std::fs::read_to_string(&uuids_path).unwrap();
+        for unknown in [
+            r#"{ "uuid": "00000000-0000-4000-8000-0000000000bb" }"#,
+            r#"{ "uuid": "00000000-0000-4000-8000-0000000000bb", "directoryBytes": "zz" }"#,
+            r#""00000000-0000-4000-8000-0000000000BB""#,
+            r#"{ "entries": { "b@example.com": "00000000-0000-4000-8000-0000000000bb" } }"#,
+            "2",
+        ] {
+            let damaged = stored.replacen('{', &format!(r#"{{ "b@example.com": {unknown},"#), 1);
+            std::fs::write(&uuids_path, damaged).unwrap();
+            assert!(owner.find_orphaned_origins(&orphaned).is_err(), "{unknown}");
+            assert!(owner.take_forgotten_origins().is_empty());
+        }
+        for damaged in ["", "{", "[]"] {
+            std::fs::write(&uuids_path, damaged).unwrap();
+            assert!(owner.find_orphaned_origins(&orphaned).is_err());
+            assert!(owner.take_forgotten_origins().is_empty());
+        }
+        std::fs::remove_file(&uuids_path).unwrap();
+        assert!(owner.find_orphaned_origins(&orphaned).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn the_uuids_of_installed_extensions_are_in_use_even_if_the_uuid_file_lost_them() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let package = write_package(&downloads, "installed.xpi", INSTALLED_V1);
+        let mut owner = profile_registry(&profile);
+        let (request, _) = owner.begin_install(&package).unwrap();
+        owner.answer_install(request, true, 1).unwrap();
+        owner.set_installed_enabled("installed@example.com", false).unwrap();
+        let uuid = owner.installed.find("installed@example.com").unwrap().uuid.clone();
+        let storage_keys = [format!("moz-extension://{uuid}")];
+
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "{}").unwrap();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert!(owner.take_forgotten_origins().is_empty());
+
+        // A list with an entry that is skipped may hold the UUID in that entry.
+        let list_path = profile.path.join("Extensions").join(installed::LIST_FILE_NAME);
+        let mut list: Value = serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
+        list["extensionsV2"][0]["id"] = Value::from(5);
+        std::fs::write(&list_path, list.to_string()).unwrap();
+        assert!(owner.find_orphaned_origins(&storage_keys).is_err());
+        std::fs::write(&list_path, "{").unwrap();
+        assert!(owner.find_orphaned_origins(&storage_keys).is_err());
+        assert!(owner.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn forgetting_an_id_with_a_pinned_uuid_forgets_what_the_file_binds_too() {
+        let profile = TemporaryDirectory::new("profile");
+        let development = extension_directory(INSTALLED_V1);
+        let mut registry = profile_registry(&profile);
+        let bound = registry.load(&development.path).unwrap();
+        registry.did_unload(&bound.id);
+        let pinned_uuid = "00000000-0000-4000-8000-0000000000aa";
+        registry.pin_uuid(&bound.id, pinned_uuid).unwrap();
+
+        assert_eq!(registry.forget(&bound.id), Ok(true));
+        let mut forgotten = registry.take_forgotten_origins();
+        forgotten.sort();
+        assert_eq!(
+            forgotten,
+            [
+                format!("moz-extension://{pinned_uuid}"),
+                format!("moz-extension://{}", bound.uuid)
+            ]
+        );
+        let reloaded = registry.load(&development.path).unwrap();
+        assert_ne!(reloaded.uuid, bound.uuid);
+        assert_ne!(reloaded.uuid, pinned_uuid);
+    }
+
+    #[test]
+    fn site_data_is_found_with_the_uuids_as_the_file_holds_them_now() {
+        let profile = TemporaryDirectory::new("profile");
+        let development = extension_directory(INSTALLED_V1);
+        // NB: This registry read the file before the other browser of the profile bound the UUID.
+        let mut stale = profile_registry(&profile);
+        stale.prepare_installed_for_start(ProfileOwnership::Owner);
+        let mut other = profile_registry(&profile);
+        other.prepare_installed_for_start(ProfileOwnership::NotOwner);
+        let uuid = other.load(&development.path).unwrap().uuid;
+
+        stale
+            .find_orphaned_origins(&[format!("moz-extension://{uuid}")])
+            .unwrap();
+        assert!(stale.take_forgotten_origins().is_empty());
+
+        // A file that cannot be read finds nothing, as nothing can tell which UUIDs are in use.
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "[]").unwrap();
+        assert!(
+            stale
+                .find_orphaned_origins(&["moz-extension://00000000-0000-4000-8000-0000000000bb".to_owned()])
+                .is_err()
+        );
+        assert!(stale.take_forgotten_origins().is_empty());
+    }
+
+    #[test]
+    fn one_start_finds_a_bounded_number_of_origins() {
+        let profile = TemporaryDirectory::new("profile");
+        let mut owner = profile_registry(&profile);
+        std::fs::create_dir_all(profile.path.join("Extensions")).unwrap();
+        std::fs::write(profile.path.join("Extensions/ExtensionUUIDs.json"), "{}").unwrap();
+        let storage_keys: Vec<String> = (0..MAX_ORPHANED_ORIGINS_PER_START + 10)
+            .map(|index| format!("moz-extension://00000000-0000-4000-8000-{index:012x}"))
+            .collect();
+        owner.find_orphaned_origins(&storage_keys).unwrap();
+        assert_eq!(owner.take_forgotten_origins().len(), MAX_ORPHANED_ORIGINS_PER_START);
     }
 
     #[test]
@@ -2856,6 +4441,7 @@ mod tests {
         registry.did_unload(&id);
         install(&mut registry, "v2.xpi", INSTALLED_V2, 4);
         install(&mut registry, "v1.xpi", INSTALLED_V1, 5);
+        registry.set_installed_enabled(&id, true).unwrap();
         let mut restarted = profile_registry(&profile);
         restarted.prepare_installed_for_start(ProfileOwnership::Owner);
         let updated = restarted.load_installed(&id).unwrap();
@@ -3031,6 +4617,10 @@ mod tests {
             )
         };
         let errors = [
+            LoadError::InvalidSignature,
+            LoadError::ReplacementBlocked("busy".to_owned()),
+            LoadError::Unsigned,
+            LoadError::NeedsApproval { signer: None },
             LoadError::NotFound("/a/path".to_owned()),
             LoadError::InvalidArchive(ArchiveError::Invalid("bad")),
             LoadError::NoManifest,
@@ -3079,6 +4669,8 @@ mod tests {
         let errors = [
             InstallError::NotOwner,
             InstallError::NotAFile,
+            InstallError::MultipleCopies,
+            InstallError::ReviewExisting,
             InstallError::Unreadable("/a/path.xpi".to_owned()),
             InstallError::TooLarge,
             InstallError::Load(LoadError::NoManifest),
@@ -3095,6 +4687,173 @@ mod tests {
             InstallError::Load(LoadError::NoManifest).user_message(),
             LoadError::NoManifest.user_message()
         );
+    }
+
+    #[test]
+    fn a_blocked_folder_replacement_can_be_retried_after_restart() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let development = extension_directory(INSTALLED_V1);
+        let developed = registry.load(&development.path).unwrap();
+        let id = &developed.id;
+        let storage = registry.storage_directory(&developed.uuid).unwrap();
+        std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
+        std::fs::write(&storage, "busy").unwrap();
+        registry.did_unload(id);
+        let (request, _) = registry
+            .begin_install(&write_package(&downloads, "v1.xpi", INSTALLED_V1))
+            .unwrap();
+        assert!(matches!(
+            registry.answer_install(request, true, 1),
+            Ok(Some((_, InstalledChange::ReplacementBlocked)))
+        ));
+        assert!(registry.can_review(id));
+        registry.set_allow_unsigned(false);
+        assert!(!registry.can_review(id));
+        assert!(registry.installed_load_error(id).unwrap().contains("Advanced settings"));
+        registry.set_allow_unsigned(true);
+        assert!(registry.can_review(id));
+        assert_eq!(registry.uuids.as_ref().unwrap().binding(id).unwrap().0, developed.uuid);
+        let mut restarted = profile_registry(&profile);
+        restarted.set_allow_unsigned(false);
+        assert!(matches!(
+            restarted.load_installed(id),
+            Err(InstallError::Load(LoadError::Unsigned))
+        ));
+        restarted.set_allow_unsigned(true);
+        assert!(restarted.can_review(id));
+        assert!(restarted.installed_load_error(id).unwrap().contains("folder copy"));
+        assert!(matches!(
+            restarted.load_installed(id),
+            Err(InstallError::Load(LoadError::IdOfAnotherDirectory { .. }))
+        ));
+        assert!(restarted.can_review(id));
+        let path = restarted
+            .installed
+            .package_path(restarted.installed.find(id).unwrap())
+            .unwrap();
+        let mut changed = profile_registry(&profile);
+        changed.load_installed(id).unwrap_err();
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, package_of(INSTALLED_V2)).unwrap();
+        assert!(matches!(
+            changed.begin_reapproval(id),
+            Err(InstallError::Load(LoadError::InvalidSignature))
+        ));
+        assert!(!changed.can_review(id));
+        assert_eq!(
+            changed.installed_load_error(id),
+            Some(LoadError::InvalidSignature.user_message())
+        );
+        std::fs::write(&path, original).unwrap();
+        std::fs::remove_file(storage).unwrap();
+        let (request, prompt) = restarted.begin_reapproval(id).unwrap();
+        assert!(prompt.replaces_folder_copy);
+        assert_eq!(
+            restarted.answer_install(request, true, 2).unwrap().unwrap().1,
+            InstalledChange::LoadNow
+        );
+        assert_ne!(restarted.load_installed(id).unwrap().uuid, developed.uuid);
+        assert!(!restarted.can_review(id));
+    }
+
+    #[test]
+    fn a_signed_legacy_package_with_a_folder_binding_can_be_reviewed_without_unsigned_opt_in() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let source = downloads.path.join("signed.xpi");
+        std::fs::write(&source, include_bytes!("testdata/signed.xpi")).unwrap();
+        signature::with_test_root(|| {
+            let mut registry = profile_registry(&profile);
+            let (request, _) = registry.begin_install(&source).unwrap();
+            let (id, _) = registry.answer_install(request, true, 1).unwrap().unwrap();
+            registry.forget(&id).unwrap();
+            let folder = extension_directory(
+                r#"{"manifest_version":2,"name":"Test","version":"1",
+                "browser_specific_settings":{"gecko":{"id":"test@example.com"}}}"#,
+            );
+            let developed = registry.load(&folder.path).unwrap();
+            remove_package_approvals(&profile);
+            let mut restarted = profile_registry(&profile);
+            restarted.set_allow_unsigned(false);
+            assert!(matches!(
+                restarted.load_installed(&id),
+                Err(InstallError::Load(LoadError::NeedsApproval { signer: Some(_) }))
+            ));
+            let (_, prompt) = restarted.begin_reapproval(&id).unwrap();
+            assert!(prompt.signed && prompt.replaces_folder_copy);
+            assert_eq!(
+                restarted.uuids.as_ref().unwrap().binding(&id).unwrap().0,
+                developed.uuid
+            );
+        });
+    }
+
+    #[test]
+    fn incomplete_legacy_packages_do_not_offer_review() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, _, path) = legacy_install_without_id(&profile, &downloads);
+        std::fs::write(
+            path,
+            package_of(r#"{"manifest_version":2,"name":"Test","version":"1","background":{"scripts":["missing.js"]}}"#),
+        )
+        .unwrap();
+        let mut registry = profile_registry(&profile);
+        assert!(matches!(
+            registry.load_installed(&id),
+            Err(InstallError::Load(LoadError::MissingFile { .. }))
+        ));
+        assert!(!registry.can_review(&id));
+        assert_eq!(registry.installed_load_error(&id), Some("The extension is incomplete."));
+    }
+
+    #[test]
+    fn legacy_identity_mismatches_do_not_offer_review() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let (id, _, path) = legacy_install_without_id(&profile, &downloads);
+        std::fs::write(path, package_of(INSTALLED_V1)).unwrap();
+        let mut registry = profile_registry(&profile);
+        assert!(matches!(
+            registry.load_installed(&id),
+            Err(InstallError::Load(LoadError::IdNotInstalled { .. }))
+        ));
+        assert!(!registry.can_review(&id));
+    }
+
+    #[test]
+    fn a_failed_signed_install_preserves_the_development_copy() {
+        let profile = TemporaryDirectory::new("profile");
+        let downloads = TemporaryDirectory::new("downloads");
+        let mut registry = profile_registry(&profile);
+        let development = extension_directory(
+            r#"{"manifest_version":2, "name":"Test","version":"1",
+            "browser_specific_settings":{"gecko":{"id":"test@example.com"}}}"#,
+        );
+        let developed = registry.load(&development.path).unwrap();
+        let storage = registry.storage_directory(&developed.uuid).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("local.json"), "saved").unwrap();
+        let source = downloads.path.join("signed.xpi");
+        std::fs::write(&source, include_bytes!("testdata/signed.xpi")).unwrap();
+        signature::with_test_root(|| {
+            let (request, prompt) = registry.begin_install(&source).unwrap();
+            assert!(prompt.replaces_folder_copy);
+            assert_eq!(
+                registry.answer_install(request, true, 1).unwrap().unwrap().1,
+                InstalledChange::UnloadNow
+            );
+            registry.did_unload(&developed.id);
+            registry.installed.fail_list_writes = true;
+            assert!(registry.answer_install(request, true, 1).is_err());
+            assert_eq!(registry.load_again(&developed.id).unwrap().uuid, developed.uuid);
+        });
+        let mut restarted = profile_registry(&profile);
+        assert!(restarted.installed().is_empty());
+        assert_eq!(restarted.load(&development.path).unwrap().uuid, developed.uuid);
+        assert_eq!(std::fs::read_to_string(storage.join("local.json")).unwrap(), "saved");
     }
 
     #[test]

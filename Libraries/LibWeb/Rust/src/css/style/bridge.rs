@@ -91,6 +91,7 @@ pub enum FfiStyleInvalidationField {
     /// space text among them may gain or lose its box.
     WhiteSpaceCollapseChanged = 1 << 25,
     CursorChanged = 1 << 26,
+    BackgroundVisibilityChanged = 1 << 27,
 }
 
 /// The `InvalidationLevel` of a style move at which its box is painted again, the one at which it lays out again, and
@@ -391,6 +392,17 @@ pub enum FontSizeAdjustKind {
     FromFont,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum GenericFontLanguage {
+    #[default]
+    Default,
+    SimplifiedChinese,
+    TraditionalChinese,
+    Japanese,
+    Korean,
+}
+
 /// How many values a resolution request names, one per `FontResolutionFeatureInput`.
 pub const FONT_RESOLUTION_FEATURE_INPUT_COUNT: usize = 12;
 const _: () = assert!(FontResolutionFeatureInput::FontPalette as usize + 1 == FONT_RESOLUTION_FEATURE_INPUT_COUNT);
@@ -415,6 +427,7 @@ pub struct FfiFontResolutionRequest {
     pub font_weight: f64,
     pub font_width: f64,
     pub font_optical_sizing: u8,
+    pub generic_font_language: GenericFontLanguage,
     /// The angle of the oblique style `font-style` asks for, in degrees: 14 for italic and for a bare `oblique`.
     pub font_oblique_angle: f64,
     /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, the
@@ -812,6 +825,7 @@ pub mod element_construction_fact {
     pub const MATHML_LAYOUT_KIND_MASK: u32 = 0x1f << MATHML_LAYOUT_KIND_SHIFT;
     /// A select element that renders as a drop-down box, rather than as a list box.
     pub const IS_DROP_DOWN_SELECT_ELEMENT: u32 = 1 << 21;
+    pub const IS_SVG_MARKER_ELEMENT: u32 = 1 << 22;
 }
 
 /// Which principal box an element asks for before its computed style has a say. The element's own

@@ -110,23 +110,23 @@ pub fn remove_refinements(graph: &mut Graph, work: &Zone) -> bool {
         return false;
     }
     replacements.apply(graph);
-    remove_nodes(graph, &removed);
+    remove_body_nodes(graph, &removed);
     for check in checks {
         graph.nodes[check.index()].repr = None;
     }
     true
 }
 
-/// Removes the nodes in `removed` from the blocks they are in. Nodes added
-/// after `removed` was made are kept.
-pub fn remove_nodes(graph: &mut Graph, removed: &ZoneBitSet) {
+/// Removes the nodes in `removed` from the bodies of their blocks. The
+/// set must not include phis. Nodes added after it was made are kept.
+pub fn remove_body_nodes(graph: &mut Graph, removed: &ZoneBitSet) {
     if removed.is_empty() {
         return;
     }
     let is_removed = |node: &NodeId| node.index() < removed.capacity() && removed.contains(node.index());
     for block in &mut graph.blocks {
         block.body.retain(|node| !is_removed(node));
-        block.phis.retain(|node| !is_removed(node));
+        debug_assert!(!block.phis.iter().any(is_removed));
     }
 }
 
@@ -332,7 +332,6 @@ pub fn check_at_end<'z>(
         op,
         inputs: graph.list(&[value]),
         repr: Some(repr),
-        pc: state.pc,
         frame_state: Some(graph.add_frame_state(state)),
     };
     let id = graph.add_node(check);
@@ -453,30 +452,21 @@ pub fn remove_trivial_phis(graph: &mut Graph, work: &Zone) {
             return;
         }
         replacements.apply(graph);
-        remove_nodes(graph, &removed);
+        for block in &mut graph.blocks {
+            block.phis.retain(|node| !removed.contains(node.index()));
+        }
     }
 }
 
 /// Drops the frame states no node uses anymore (directly or as the parent
 /// of one it uses) and renumbers the others in their order.
-pub fn remove_unused_frame_states(graph: &mut Graph, work: &Zone) {
+pub fn remove_unused_frame_states(graph: &mut Graph, used: &[bool], work: &Zone) {
     // NB: No pass exits to the start of blocks anymore.
     for block in &mut graph.blocks {
         block.start_frame_state = None;
     }
     let count = graph.frame_states.len();
-    let mut used = ZoneVec::from_elem_in(false, count, work);
-    for block in &graph.blocks {
-        for node in block.nodes() {
-            let mut frame_state = graph.nodes[node.index()].frame_state;
-            while let Some(id) = frame_state {
-                if core::mem::replace(&mut used[id.index()], true) {
-                    break;
-                }
-                frame_state = graph.frame_states[id.index()].parent;
-            }
-        }
-    }
+    debug_assert_eq!(used.len(), count);
     if used.iter().all(|used| *used) {
         return;
     }
@@ -512,10 +502,32 @@ mod tests {
     use crate::code::Repr;
 
     #[test]
+    fn removing_a_trivial_phi_can_make_another_one_trivial() {
+        let mut graph = Graph::default();
+        graph.add_block(crate::ir::Block::default());
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32));
+        let first = graph.add(Op::Phi, &[a, a], Some(Repr::Int32));
+        let second = graph.add(Op::Phi, &[a, first], Some(Repr::Int32));
+        let third = graph.add(Op::Phi, &[b, second], Some(Repr::Int32));
+        let boxed = graph.add(Op::BoxInt32, &[second], Some(Repr::Tagged));
+        // Visit the phis in reverse so we must come back to `second` after replacing `first`.
+        graph.blocks[0].phis.assign(&[third, second, first]);
+        graph.blocks[0].body.push(boxed);
+
+        remove_trivial_phis(&mut graph, crate::test_zone());
+
+        assert_eq!(graph.blocks[0].phis, [third]);
+        assert_eq!(graph.node(third).inputs, [b, a]);
+        assert_eq!(graph.blocks[0].body, [boxed]);
+        assert_eq!(graph.node(boxed).inputs, [a]);
+    }
+
+    #[test]
     fn replacements_allocate_lazily_and_follow_updated_chains() {
         let mut graph = Graph::default();
         for _ in 0..4 {
-            graph.add(Op::Constant(0), &[], Some(Repr::Tagged), 0);
+            graph.add(Op::Constant(0), &[], Some(Repr::Tagged));
         }
         let mut replacements = Replacements::new(&graph, crate::test_zone());
         assert_eq!(replacements.map.capacity(), 0);
@@ -526,7 +538,7 @@ mod tests {
         assert_eq!(replacements.resolve(NodeId(0)), NodeId(2));
         replacements.replace(NodeId(1), NodeId(3));
         assert_eq!(replacements.resolve(NodeId(0)), NodeId(3));
-        let added = graph.add(Op::Constant(0), &[], Some(Repr::Tagged), 0);
+        let added = graph.add(Op::Constant(0), &[], Some(Repr::Tagged));
         replacements.replace(added, NodeId(0));
         assert_eq!(replacements.resolve(added), NodeId(3));
         assert!(!replacements.is_empty());

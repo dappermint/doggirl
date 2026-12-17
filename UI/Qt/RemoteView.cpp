@@ -6,10 +6,6 @@
 
 #include <AK/AnyOf.h>
 #include <AK/HashMap.h>
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-#    include <Hub/Application.h>
-#    include <LibWebView/PageTranslation.h>
-#endif
 #include <LibCore/EventLoop.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/InternalURLs.h>
@@ -24,6 +20,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/RemoteView.h>
@@ -43,24 +40,12 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
     , m_device_pixel_ratio(initial_state.device_pixel_ratio)
     , m_display_id(initial_state.display_id)
 {
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     if (view_id.has_value()) {
         m_view_id = *view_id;
         m_state = HubConnection::the().view_description(*view_id);
     } else if (!open_view(initial_state)) {
         m_initial_state_to_open_view_with = move(initial_state);
     }
-#else
-    if (view_id.has_value()) {
-        auto view = WebView::ViewImplementation::find_view_by_id(*view_id);
-        VERIFY(view.has_value());
-        m_view = static_cast<Hub::View*>(&view.value());
-        m_view_id = m_view->view_id();
-        m_state = m_view->current_state();
-    } else if (!open_view(initial_state)) {
-        m_initial_state_to_open_view_with = move(initial_state);
-    }
-#endif
 
     m_navigate_back_action = create_action(m_action_owner, "Back"sv, [this] {
         traverse_the_history_by_delta(-1);
@@ -91,7 +76,6 @@ RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::Initia
 
 bool RemoteView::open_view(Hub::View::InitialState initial_state)
 {
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     auto view = HubConnection::the().create_view({
         .is_private = initial_state.is_private,
         .device_pixel_ratio = initial_state.device_pixel_ratio,
@@ -101,22 +85,12 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .system_theme = move(initial_state.system_theme),
         .screen_rects = move(initial_state.screen_rects),
         .owner_view_id = initial_state.owner_view_id,
+        .page_host_id = initial_state.page_host_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
     });
     m_view_id = view.view_id();
     m_state = view.take_state();
-#else
-    m_view = Hub::Application::the().create_view_for_new_tab(move(initial_state));
-    if (m_view) {
-        m_view_id = m_view->view_id();
-        m_state = m_view->current_state();
-    } else {
-        m_view_id = 0;
-        m_state = {};
-        m_state.crash_overlay_active = true;
-    }
-#endif
     return m_view_id != 0;
 }
 
@@ -293,6 +267,7 @@ void RemoteView::did_install_backing_stores(u64 page_id, Vector<i32> bitmap_ids,
         return;
     }
     m_backing_stores_page_id = page_id;
+    let_go_of_backing_stores();
 }
 
 void RemoteView::did_present_backing_store(u64 page_id, i32 bitmap_id, Gfx::IntSize size, double device_pixel_ratio)
@@ -331,6 +306,12 @@ void RemoteView::did_take_frame_snapshot(u64 request_id, Optional<Gfx::Shareable
 {
     if (auto callback = m_pending_frame_snapshots.take(request_id); callback.has_value())
         (*callback)(move(snapshot));
+}
+
+void RemoteView::did_refresh_display(MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    if (auto* hub = HubConnection::the_if_connected(); hub && m_display_id.has_value())
+        hub->async_did_refresh_display(*m_display_id, refresh_time, refresh_interval);
 }
 
 void RemoteView::release_backing_store_to_page(u64 page_id, i32 bitmap_id)
@@ -507,7 +488,6 @@ void RemoteView::prepare_for_immediate_close()
     HubConnection::the().async_view_prepare_for_immediate_close(view_id());
 }
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
 Optional<i32> RemoteView::history_step_at_delta(int delta) const
 {
     return HubConnection::the().view_history_step_at_delta(view_id(), delta);
@@ -571,84 +551,6 @@ void RemoteView::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
     }
     HubConnection::the().async_view_restore_state_of_discarded_tab(view_id(), discarded_tab_state_id);
 }
-#else
-Optional<i32> RemoteView::history_step_at_delta(int delta) const
-{
-    if (!m_view)
-        return {};
-    auto const& traversable = m_view->traversable();
-    auto used_steps = traversable.session_history().used_steps();
-    auto step_index = traversable.effective_current_session_history_step_index() + delta;
-    if (step_index >= used_steps.size())
-        return {};
-    return used_steps[step_index];
-}
-
-WebView::WebCompatReport::Page RemoteView::describe_page() const
-{
-    if (!m_view)
-        return {};
-    return WebView::WebCompatReport::describe_page(*m_view);
-}
-
-bool RemoteView::look_up_selected_text_at(Gfx::IntPoint widget_position)
-{
-    return m_view && m_view->look_up_selected_text_at(widget_position);
-}
-
-bool RemoteView::needs_beforeunload_check() const
-{
-    return m_view && m_view->needs_beforeunload_check();
-}
-
-Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> RemoteView::session_history_traversal_items(int direction) const
-{
-    if (!m_view)
-        return {};
-    return m_view->session_history_traversal_items(direction);
-}
-
-WebView::SessionHistorySnapshot RemoteView::session_history_snapshot() const
-{
-    if (!m_view)
-        return m_session_history_snapshot_once_opened.value_or({});
-    return m_view->session_history_snapshot();
-}
-
-ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::SessionHistorySnapshot snapshot)
-{
-    if (!m_view) {
-        m_session_history_snapshot_once_opened = move(snapshot);
-        return {};
-    }
-    return m_view->restore_session_history_from_snapshot(move(snapshot));
-}
-
-Optional<u64> RemoteView::keep_state_for_discarding()
-{
-    if (!m_view)
-        return {};
-    return m_view->keep_state_for_discarding();
-}
-
-Optional<Vector<u64>> RemoteView::other_tabs_to_unload_with()
-{
-    if (!m_view)
-        return {};
-    return m_view->other_tabs_to_unload_by_user(MonotonicTime::now());
-}
-
-// NB: The tab's pages must find their sessionStorage as they load, so this can't wait for the Hub's turn.
-void RemoteView::restore_state_of_discarded_tab(u64 discarded_tab_state_id)
-{
-    if (!m_view) {
-        m_discarded_tab_state_id_once_opened = discarded_tab_state_id;
-        return;
-    }
-    m_view->restore_state_of_discarded_tab(discarded_tab_state_id);
-    m_view->push_state_to_ui();
-}
-#endif
 
 RemoteView* RemoteView::find(u64 view_id)
 {
@@ -720,8 +622,13 @@ void RemoteView::did_change_favicon(Optional<Gfx::Bitmap const&> favicon, Option
 
 void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& title, WebView::HistoryVisitTransition transition)
 {
-    if (is_private() == WebView::IsPrivate::No)
-        Application::history_store().record_visit(url, title, UnixDateTime::now(), transition);
+    if (is_private() == WebView::IsPrivate::Yes)
+        return;
+    auto& history = Application::history_store();
+    history.record_visit(url, title, UnixDateTime::now(), transition);
+    // NB: Extensions hear only of the visits that the history kept.
+    if (auto entry = history.entry_for_url(url); entry.has_value())
+        HubConnection::the().async_history_page_visited({ .url = entry->url, .title = entry->title, .visit_count = entry->visit_count, .last_visit_time = entry->last_visited_time });
 }
 
 void RemoteView::did_change_visited_page_title(URL::URL const& url, String const& title)

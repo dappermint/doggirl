@@ -1,6 +1,8 @@
-$0e115d44 private-logical-assignment-register-order.js:1:1
+$c0a90f43 private-logical-assignment-register-order.js:1:1
   Registers: 8
   Blocks:    1
+  Environment layout 0:
+    [0] `C` StrictImmutable = <Empty>
   Constants:
     [0] = Undefined
 
@@ -8,19 +10,18 @@ block0:
   [   0] EnterWithOwnEnvironments
   [   1] GetLexicalEnvironment dst:reg4
   [   3] Mov dst:reg5, src:Undefined
-  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
-  [  12] CreateVariable `C`, is_immutable:true, is_strict:true
-  [  18] CreatePrivateEnvironment
-  [  19] AddPrivateName `#x`
-  [  1c] SetLexicalEnvironment environment:reg4
-  [  1e] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false
-  [  2c] LeavePrivateEnvironment
-  [  2d] DynamicInitializeLexicalBinding `C`, src:reg6
-  [  33] GetGlobal value_feedback:0, dst:reg6, `C`
-  [  3b] CallConstruct call_feedback:0, dst:reg6, callee:reg6
-  [  41] GetById dst:reg7, base:reg6, `f`
-  [  48] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
-  [  4f] End value:reg5
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, layout:0
+  [   d] CreatePrivateEnvironment
+  [   e] AddPrivateName `#x`
+  [  11] SetLexicalEnvironment environment:reg4
+  [  13] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false
+  [  21] LeavePrivateEnvironment
+  [  22] DynamicInitializeLexicalBinding `C`, src:reg6
+  [  28] GetGlobal value_feedback:0, dst:reg6, `C`
+  [  30] CallConstruct call_feedback:0, dst:reg6, callee:reg6
+  [  36] GetById dst:reg7, base:reg6, `f`
+  [  3d] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
+  [  44] End value:reg5
 
 
 C$16234245
@@ -34,7 +35,7 @@ block0:
   [   1] End value:Undefined
 
 
-f$f6b933e1 private-logical-assignment-register-order.js:3:16
+f$376a3025 private-logical-assignment-register-order.js:3:16
   Registers: 7
   Blocks:    3
   Constants:
@@ -44,12 +45,12 @@ f$f6b933e1 private-logical-assignment-register-order.js:3:16
 block0:
   [   0] Enter
   [   1] GetPrivateById dst:reg5, base:this, `#x`
-  [   6] Mov dst:reg6, src:reg5
-  [   9] JumpFalse condition:reg6, target:block2
+  [   8] Mov dst:reg6, src:reg5
+  [   b] JumpFalse condition:reg6, target:block2
 
 block1:
-  [   f] Mov dst:reg6, src:Int32(1)
-  [  12] PutPrivateById base:this, `#x`, src:reg6
+  [  11] Mov dst:reg6, src:Int32(1)
+  [  14] PutPrivateById base:this, `#x`, src:reg6
 
 block2:
-  [  17] End value:Undefined
+  [  1b] End value:Undefined

@@ -20,9 +20,11 @@
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
@@ -44,6 +46,15 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
 
     WebView::ExtensionTabs::set_ui_window_request_handler([this](WebView::WindowRequest const& request) {
         async_window_request(request);
+    });
+    WebView::ExtensionPlaces::set_ui_history_search_handler([this](WebView::ExtensionHistorySearch const& search) {
+        async_extension_history_search(search);
+    });
+    WebView::ExtensionPlaces::set_ui_bookmarks_handler([this](u64 request_id) {
+        async_extension_bookmarks_read(request_id);
+    });
+    WebView::ExtensionPlaces::set_ui_sessions_handler([this](u64 request_id, bool restore, Optional<u64> closed_tab_id) {
+        async_extension_sessions_request(request_id, restore, closed_tab_id);
     });
 
     // NB: The UI reads the gamepads.
@@ -75,6 +86,9 @@ ConnectionFromUI::~ConnectionFromUI()
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
     WebView::ExtensionTabs::set_ui_window_request_handler({});
+    WebView::ExtensionPlaces::set_ui_history_search_handler({});
+    WebView::ExtensionPlaces::set_ui_bookmarks_handler({});
+    WebView::ExtensionPlaces::set_ui_sessions_handler({});
     s_the = nullptr;
 }
 
@@ -160,6 +174,11 @@ void ConnectionFromUI::release_backing_store(u64 page_id, i32 bitmap_id)
         page->release_presented_bitmap(bitmap_id);
 }
 
+void ConnectionFromUI::did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    WebView::Application::the().notify_compositor_display_refreshed(display_id, refresh_time, refresh_interval);
+}
+
 void ConnectionFromUI::view_answer(u64 view_id, u64 answer_id, bool answer)
 {
     if (auto* view = find_view(view_id)) {
@@ -203,6 +222,41 @@ void ConnectionFromUI::window_request_done(u64 request_id, Optional<String> erro
     WebView::ExtensionTabs::window_request_done(request_id, move(error), window_key);
 }
 
+void ConnectionFromUI::extension_history_search_done(u64 search_id, Vector<WebView::ExtensionHistoryPage> pages)
+{
+    WebView::ExtensionPlaces::history_search_done(search_id, pages);
+}
+
+void ConnectionFromUI::extension_closed_tabs_read(u64 request_id, String closed_tabs_json)
+{
+    WebView::ExtensionPlaces::closed_tabs_read(request_id, closed_tabs_json);
+}
+
+void ConnectionFromUI::extension_closed_tab_restored(u64 request_id, Optional<String> error, u64 tab_id)
+{
+    WebView::ExtensionPlaces::closed_tab_restored(request_id, error, tab_id);
+}
+
+void ConnectionFromUI::closed_tabs_changed()
+{
+    WebView::ExtensionPlaces::closed_tabs_changed();
+}
+
+void ConnectionFromUI::history_page_visited(WebView::ExtensionHistoryPage page)
+{
+    WebView::ExtensionPlaces::history_page_visited(page);
+}
+
+void ConnectionFromUI::history_pages_removed(bool all_history, Vector<String> urls)
+{
+    WebView::ExtensionPlaces::history_pages_removed(all_history, urls);
+}
+
+void ConnectionFromUI::extension_bookmarks_read(u64 request_id, String items_json)
+{
+    WebView::ExtensionPlaces::bookmarks_read(request_id, items_json);
+}
+
 void ConnectionFromUI::answer_clipboard_text(u64 request_id, Utf16String text)
 {
     Application::the().did_read_clipboard_text(request_id, move(text));
@@ -230,7 +284,7 @@ static DownloadState state_of_download(WebView::FileDownloader::Download const& 
     state.total_size = download.total_size;
     state.error = download.error;
     state.can_resume = download.can_resume;
-    state.connection_count = download.connection_count;
+    state.can_retry = download.can_retry;
     state.bytes_per_second = download.bytes_per_second;
     state.is_waiting_to_retry = download.is_waiting_to_retry;
     state.created_time = download.created_time;
@@ -276,9 +330,19 @@ void ConnectionFromUI::resume_download(u64 id)
     Application::the().file_downloader().resume_download(id);
 }
 
+void ConnectionFromUI::retry_download(u64 id)
+{
+    Application::the().file_downloader().retry_download(id);
+}
+
+void ConnectionFromUI::remove_inactive_download(u64 id)
+{
+    Application::the().file_downloader().remove_inactive_download(id);
+}
+
 void ConnectionFromUI::prune_inactive_downloads(WebView::IsPrivate is_private)
 {
-    (void)Application::the().file_downloader().prune_inactive_downloads(is_private);
+    Application::the().file_downloader().prune_inactive_downloads(is_private);
 }
 
 void ConnectionFromUI::pause_active_downloads()
@@ -349,6 +413,11 @@ void ConnectionFromUI::install_extension_from_file(ByteString path)
 void ConnectionFromUI::answer_extension_install(u64 request_id, bool accepted)
 {
     Application::the().answer_extension_install(request_id, accepted);
+}
+
+void ConnectionFromUI::answer_extension_permission_prompt(u64 request_id, bool accepted)
+{
+    Application::the().answer_extension_permission_prompt(request_id, accepted);
 }
 
 void ConnectionFromUI::pip_did_resize(u64 view_id, Gfx::IntSize size)
@@ -748,6 +817,7 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .system_theme = move(request.system_theme),
         .screen_rects = move(request.screen_rects),
         .owner_view_id = request.owner_view_id,
+        .page_host_id = request.page_host_id,
         .websites_prefer_dark = request.websites_prefer_dark,
         .is_tab = request.is_tab,
     });
@@ -940,11 +1010,6 @@ void ConnectionFromUI::launch_devtools_client()
 void ConnectionFromUI::reset_private_browsing_session()
 {
     Application::the().reset_private_browsing_session();
-}
-
-void ConnectionFromUI::notify_compositor_gpu_presentation_unavailable()
-{
-    Application::the().notify_compositor_gpu_presentation_unavailable();
 }
 
 void ConnectionFromUI::ui_info_changed(Hub::UIInfo info)
@@ -1186,10 +1251,68 @@ void ConnectionFromUI::view_set_system_visibility_state(u64 view_id, Web::HTML::
     }
 }
 
-void ConnectionFromUI::view_set_hosts_remote_layer(u64 view_id, bool hosts_remote_layer)
+void ConnectionFromUI::page_host_create(u64 page_host_id)
 {
-    if (auto* view = find_view(view_id))
-        view->set_hosts_remote_layer(hosts_remote_layer);
+    WebView::PageHost::create(page_host_id,
+        {
+            .on_remote_layer_change = [page_host_id](Compositing::RemoteLayerHostHandle host_handle) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_set_remote_layer(page_host_id, host_handle); },
+            .on_synchronized_resize_frame_held = [page_host_id](u64 token) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_did_hold_synchronized_resize_frame(page_host_id, token); },
+            .on_synchronized_resize_committed = [page_host_id](u64 token) {
+                if (auto* ui = ConnectionFromUI::the())
+                    ui->async_page_host_did_commit_synchronized_resize(page_host_id, token); },
+        });
+}
+
+void ConnectionFromUI::page_host_destroy(u64 page_host_id)
+{
+    WebView::PageHost::destroy(page_host_id);
+}
+
+void ConnectionFromUI::page_host_show_view(u64 page_host_id, Optional<u64> view_id)
+{
+    auto* page_host = WebView::PageHost::find(page_host_id);
+    if (!page_host)
+        return;
+    page_host->show_view(view_id.has_value() ? find_view(*view_id) : nullptr);
+}
+
+void ConnectionFromUI::page_host_begin_synchronized_resize(u64 page_host_id, u64 token)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->begin_synchronized_resize(token);
+}
+
+// The UI waits for the answer on its main thread, so a page host that is gone answers as well.
+void ConnectionFromUI::page_host_await_synchronized_resize_frame(u64 page_host_id, u64 token, Gfx::IntSize size)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->await_synchronized_resize_frame(token, size);
+    else
+        async_page_host_did_hold_synchronized_resize_frame(page_host_id, token);
+}
+
+void ConnectionFromUI::page_host_commit_synchronized_resize(u64 page_host_id, u64 token)
+{
+    if (auto* page_host = WebView::PageHost::find(page_host_id))
+        page_host->commit_synchronized_resize(token);
+    else
+        async_page_host_did_commit_synchronized_resize(page_host_id, token);
+}
+
+void ConnectionFromUI::view_set_page_host(u64 view_id, Optional<u64> page_host_id)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return;
+    auto* page_host = page_host_id.has_value() ? WebView::PageHost::find(*page_host_id) : nullptr;
+    if (page_host)
+        page_host->add_view(*view);
+    else if (auto* current_page_host = view->page_host())
+        current_page_host->remove_view(*view);
 }
 
 void ConnectionFromUI::view_set_wants_frame_notifications(u64 view_id, bool wants_frame_notifications)
@@ -1209,29 +1332,6 @@ void ConnectionFromUI::view_take_frame_snapshot(u64 view_id, u64 request_id)
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_did_take_frame_snapshot(view_id, request_id, move(snapshot));
     });
-}
-
-void ConnectionFromUI::view_begin_synchronized_resize(u64 view_id, u64 token)
-{
-    if (auto* view = find_view(view_id))
-        view->begin_synchronized_resize(token);
-}
-
-// The UI waits for the answer on its main thread, so a view that is gone answers as well.
-void ConnectionFromUI::view_await_synchronized_resize_frame(u64 view_id, u64 token, Gfx::IntSize size)
-{
-    if (auto* view = find_view(view_id))
-        view->await_synchronized_resize_frame(token, size);
-    else
-        async_view_did_hold_synchronized_resize_frame(view_id, token);
-}
-
-void ConnectionFromUI::view_commit_synchronized_resize(u64 view_id, u64 token)
-{
-    if (auto* view = find_view(view_id))
-        view->commit_synchronized_resize(token);
-    else
-        async_view_did_commit_synchronized_resize(view_id, token);
 }
 
 void ConnectionFromUI::view_set_pinned(u64 view_id, bool pinned)
@@ -1408,10 +1508,10 @@ void ConnectionFromUI::view_copy_context_menu_image(u64 view_id)
         view->copy_context_menu_image();
 }
 
-void ConnectionFromUI::view_click_extension_menu_item(u64 view_id, u64 item_id)
+void ConnectionFromUI::view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers)
 {
     if (auto* view = find_view_accepting_input(view_id))
-        WebView::ExtensionMenus::click(*view, item_id);
+        WebView::ExtensionMenus::click(*view, item_id, modifiers);
 }
 
 void ConnectionFromUI::view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate)

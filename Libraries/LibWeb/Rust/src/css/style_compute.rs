@@ -2836,9 +2836,7 @@ impl<'a> ParentSnapshot<'a> {
         //     it computes.
         if property_id != crate::css::property_metadata::property_id::COLOR {
             for (property, value) in self.longhands.inheritance_dependent_values() {
-                if property == property_id
-                    && crate::css::style_value::style_value_dependency_flags(value.data()) & 1 != 0
-                {
+                if property == property_id && crate::css::style_value::retained_value_depends_on_current_color(value) {
                     return Some(value);
                 }
             }
@@ -4589,11 +4587,7 @@ fn adjust_computed_box(
     let mut box_type_input = *box_type_input;
     box_type_input.display = display_before;
     box_type_input.float_value = inputs.float_value;
-    box_type_input.writing_mode = writing_mode_and_direction_of(
-        Some(writer.value(prop::WRITING_MODE)),
-        Some(writer.value(prop::DIRECTION)),
-    )
-    .0;
+    box_type_input.writing_mode = writer.bits().inherited.bits.writing_mode();
     box_type_input.position = inputs.position;
     box_type_input.force_line_height_normal &= keyword_of(prop::APPEARANCE) != keyword::NONE;
     box_type_input.webkit_box_layout_transformation_applies =
@@ -5432,12 +5426,6 @@ fn append_transition_longhands(
     }
 }
 
-fn computed_writing_mode_and_direction(longhands: crate::css::style::ViewLonghands<'_>) -> (u8, u8) {
-    use crate::css::property_metadata::property_id as prop;
-
-    writing_mode_and_direction_of(longhands.handle(prop::WRITING_MODE), longhands.handle(prop::DIRECTION))
-}
-
 /// The writing mode and direction the computed `writing-mode` and `direction` values hold.
 pub(crate) fn writing_mode_and_direction_of(
     writing_mode: Option<&RetainedStyleValueData>,
@@ -5715,8 +5703,7 @@ pub(crate) fn transition_entries(
     let timing_function_values = computed_value_list(longhands, prop::TRANSITION_TIMING_FUNCTION);
     let delay_values = computed_value_list(longhands, prop::TRANSITION_DELAY);
     let behavior_values = computed_value_list(longhands, prop::TRANSITION_BEHAVIOR);
-    let (writing_mode, direction) =
-        writing_mode_and_direction_of(longhands.handle(prop::WRITING_MODE), longhands.handle(prop::DIRECTION));
+    let (writing_mode, direction) = longhands.flow();
 
     let mut entries: Vec<crate::css::transition::TransitionEntry> = Vec::new();
     // Where each longhand's entry is in `entries`, so a longhand named again takes the later entry's place.
@@ -5732,14 +5719,17 @@ pub(crate) fn transition_entries(
             continue;
         };
         properties.clear();
-        append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         if transition_property == prop::ALL
             && let Some(mask) = for_all()
         {
-            properties.retain(|&property| {
-                let index = usize::from(property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID);
-                mask[index / 64] & (1 << (index % 64)) != 0
-            });
+            crate::css::computed_values::append_masked_transition_longhands(
+                &mut properties,
+                writing_mode,
+                direction,
+                mask,
+            );
+        } else {
+            append_transition_longhands(&mut properties, transition_property, &mut || (writing_mode, direction));
         }
         // A `transition: all` entry names every longhand, and each takes the same attributes.
         let delay = time_value_to_milliseconds(delay_values[index % delay_values.len()].data());
@@ -7212,6 +7202,7 @@ pub(crate) fn animation_length_resolution_context(
 pub(crate) struct HostSampledEffect {
     pub(crate) description: std::sync::Arc<crate::css::style::effect_descriptions::EffectDescription>,
     pub(crate) timing: crate::animations::snapshot::CompactEffectTiming,
+    pub(crate) is_smil: bool,
 }
 
 /// The effects a host samples on an element, in composite order.
@@ -7438,7 +7429,7 @@ pub unsafe extern "C" fn rust_compute_css_keyframe_values(
     description.animation = EffectAnimation::Animation(crate::animations::easing::CompactEasing::Linear);
     let effect = PublishedEffect::new(std::sync::Arc::new(description));
     let resolved = with_engine(read, host, |engine| {
-        let (writing_mode, direction) = computed_writing_mode_and_direction(sample.longhands);
+        let (writing_mode, direction) = sample.longhands.flow();
         let conversions = std::cell::RefCell::new(anim::KeyframeConversionCache::new(
             None,
             sample.stores,
@@ -7589,8 +7580,7 @@ pub unsafe extern "C" fn rust_sample_animation_effects(
 }
 
 /// https://drafts.csswg.org/web-animations-1/#commit-computed-styles
-/// Sample the effects `input` names onto its working set's overlay as committing computed styles does: each at the key
-/// its timing gives with the endpoint-inclusive active interval flag set, from descriptions the sample makes of its own,
+/// Sample the effects `input` names onto its working set's overlay as committing computed styles does,
 /// publishing nothing to the style engine and recording nothing the element's style depends on.
 ///
 /// # Safety
@@ -7624,11 +7614,18 @@ pub unsafe extern "C" fn rust_sample_animation_effects_for_commit_styles(
         .iter()
         .filter(|effect| effect.description.keyframes().len() >= 2)
         .filter_map(|effect| {
+            let easing = effect.description.timing_function.as_easing();
+            let current_key = if effect.is_smil {
+                effect.timing.key(easing)
+            } else {
+                effect.timing.endpoint_inclusive_key(easing)
+            }?;
             Some(crate::css::animation::SampledAnimationEffect {
-                description: effect.description.clone(),
-                current_key: effect
+                accumulated_iterations: effect
                     .timing
-                    .endpoint_inclusive_key(effect.description.timing_function.as_easing())?,
+                    .accumulated_iterations(effect.description.keyframe_set.as_deref(), Default::default()),
+                description: effect.description.clone(),
+                current_key,
             })
         })
         .collect();
@@ -7817,6 +7814,9 @@ fn host_sampled_effects(input: &AnimationSampleInput, engine: &mut crate::css::s
             debug_assert!(described, "the host describes every effect it samples");
             (described && effect.description.keyframes().len() >= 2).then_some(
                 crate::css::animation::SampledAnimationEffect {
+                    accumulated_iterations: effect
+                        .timing
+                        .accumulated_iterations(effect.description.keyframe_set.as_deref(), Default::default()),
                     description: effect.description.clone(),
                     current_key: key?,
                 },
@@ -7883,7 +7883,7 @@ fn begin_animation_sample(
         return finished(Cleared);
     };
     let pseudo = input.pseudo();
-    let (writing_mode, direction) = computed_writing_mode_and_direction(input.longhands);
+    let (writing_mode, direction) = input.longhands.flow();
     let description = |composed: &crate::css::animation::SampledAnimationEffect| {
         descriptions
             .iter()
@@ -7907,6 +7907,20 @@ fn begin_animation_sample(
             .clone_into(old_implicit_will_change_entries);
     }
     if composed.is_empty() {
+        return finished(Evaluated);
+    }
+
+    // A single transition between computed values can often be sampled without resolving
+    // declarations or preparing keyframes. Leave clearing any former inheritance dependency
+    // to the full sample.
+    if let [effect] = composed.as_slice()
+        && description(effect).is_some()
+        && !engine.keyframes_read_parent_reset_values(node)
+        && let Some((property, value)) = effect.simple_transition_value()
+    {
+        mutated_overlay.animation_preparation = None;
+        mutated_overlay.keyframe_conversions = None;
+        mutated_overlay.set_owned(property, value, false, true);
         return finished(Evaluated);
     }
 
@@ -8409,7 +8423,12 @@ pub(crate) fn value_is_css_wide_keyword(value: &StyleValueData) -> bool {
     match value {
         StyleValueData::Keyword { keyword } => matches!(
             *keyword,
-            keyword::INHERIT | keyword::INITIAL | keyword::UNSET | keyword::REVERT | keyword::REVERT_LAYER
+            keyword::INHERIT
+                | keyword::INITIAL
+                | keyword::UNSET
+                | keyword::REVERT
+                | keyword::REVERT_LAYER
+                | keyword::REVERT_RULE
         ),
         _ => false,
     }

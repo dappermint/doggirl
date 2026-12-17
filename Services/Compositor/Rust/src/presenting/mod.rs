@@ -23,7 +23,7 @@ use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
 use crate::layer_plan::{LayerPlan, LayerPlanForFrame, PendingLayerPlan, StackPreparationTask};
 use crate::raster_host::{LiveContent, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
-use crate::remote_layers::ShowingLayer;
+use crate::remote_layers::LayerOfContext;
 use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
@@ -33,11 +33,12 @@ use layer_overlay::LayerOverlaySwitch;
 use layers::ContextLayers;
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::display_list::layers::SpaceToFrame;
+use libcompositing_rust::display_list::raster_caches::RasterCaches;
 use libcompositing_rust::display_list::replay::{
     CompositedContexts, CompositedInto, CompositingInsideEffects, NoCompositedContexts, ReplayCanvas, ReplayFrame,
     ReplaySelection, ResolvedCompositedContext, composite_inside_effects, replay_display_list,
 };
-use libcompositing_rust::host::FfiRasterPainter;
+use libcompositing_rust::host::{FfiRaster, FfiRasterPainter};
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
 use libcompositing_rust::scrolling::DisplayList;
 use libgfx_rust::{
@@ -45,6 +46,8 @@ use libgfx_rust::{
     enclosing_int_rect,
 };
 use pacing::PacedTickRequest;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
 use tile_keying::{PendingTileKeying, TileKeyingAttempt};
@@ -62,8 +65,8 @@ const HIDDEN_STORE_RETIREMENT_RETRY_DELAY: Duration = Duration::from_millisecond
 // up the store that holds its latest frame too. Until the frame it presents once it is shown again, whoever shows the
 // tab shows the background color of its page.
 const TIME_HIDDEN_BEFORE_RETIRING_LAST_STORE: Duration = Duration::from_milliseconds(5 * 60 * 1000);
-// The tiles go when the stores do. The store that is kept shows the latest frame while the tab that is shown again
-// rasters its tiles anew, which takes a few milliseconds.
+// The tiles go when the stores do. While the tab that is shown again rasters its tiles anew, the store that is kept
+// shows its latest frame, or the remote layer that shows it goes on showing the frame of the tab it showed before.
 const TIME_HIDDEN_BEFORE_DROPPING_TILES: Duration = TIME_HIDDEN_BEFORE_RETIRING_STORES;
 
 pub trait NestedContexts: CompositedContexts {
@@ -79,9 +82,10 @@ impl NestedContexts for NoCompositedContexts {
 /// What presenting a frame of a context works with besides the context's own state.
 pub struct PresentingEnvironment<'a> {
     pub context_id: CompositorContextId,
-    /// The remote layer that shows the context, if one does.
-    pub remote_layer: Option<ShowingLayer>,
+    /// The remote layer that the context belongs to, if it belongs to one.
+    pub remote_layer: Option<LayerOfContext>,
     pub raster: &'a RasterHost,
+    pub raster_caches_of_contexts: &'a RasterCachesOfContexts,
     pub host: &'a Host,
     pub now: MonotonicTime,
     pub has_gpu: bool,
@@ -90,10 +94,53 @@ pub struct PresentingEnvironment<'a> {
 }
 
 impl PresentingEnvironment<'_> {
-    pub fn window_server_showing_context(&self) -> Option<&dyn WindowServer> {
+    pub fn window_server_of_remote_layer(&self) -> Option<&dyn WindowServer> {
         self.remote_layer
             .as_ref()
             .map(|remote_layer| &*remote_layer.window_server)
+    }
+
+    fn paint(
+        &self,
+        surface: &Rc<PaintingSurface>,
+        resources: PaintingResources,
+        allows_lcd_text: bool,
+        gain_map_headroom: Option<f32>,
+        paint: impl FnOnce(ReplayCanvas<'_, FfiRasterPainter>),
+    ) {
+        let key = (self.context_id, resources);
+        let mut raster_caches = self
+            .raster_caches_of_contexts
+            .0
+            .borrow_mut()
+            .remove(&key)
+            .unwrap_or_default();
+        self.raster.paint(
+            self.context_id,
+            surface,
+            resources,
+            allows_lcd_text,
+            gain_map_headroom,
+            |painter| paint(ReplayCanvas::new(painter.start, painter, &mut raster_caches)),
+        );
+        self.raster_caches_of_contexts.0.borrow_mut().insert(key, raster_caches);
+    }
+}
+
+#[derive(Default)]
+pub struct RasterCachesOfContexts(RefCell<HashMap<(CompositorContextId, PaintingResources), RasterCaches<FfiRaster>>>);
+
+impl RasterCachesOfContexts {
+    pub fn forget_context(&self, context_id: CompositorContextId) {
+        self.0
+            .borrow_mut()
+            .retain(|(cached_context_id, _), _| *cached_context_id != context_id);
+    }
+
+    pub fn forget_vector_images_other_than(&self, context_id: CompositorContextId, drawn_vector_image_ids: &[u64]) {
+        if let Some(raster_caches) = self.0.borrow_mut().get_mut(&(context_id, PaintingResources::Page)) {
+            raster_caches.forget_vector_images_other_than(drawn_vector_image_ids);
+        }
     }
 }
 
@@ -144,7 +191,7 @@ struct LayeredPaintState {
     painted_frame: Option<PaintedFrame>,
     layer_overlay: LayerOverlaySwitch,
     viewport_size: IntSize,
-    shown_in_remote_layer: bool,
+    belongs_to_remote_layer: bool,
     backing_stores: BackingStores,
     raster_scale: FloatSize,
     raster_translation: FloatPoint,
@@ -164,7 +211,7 @@ impl LayeredPaintState {
             painted_frame: None,
             layer_overlay: LayerOverlaySwitch::default(),
             viewport_size: target_size,
-            shown_in_remote_layer: false,
+            belongs_to_remote_layer: false,
             backing_stores: BackingStores::default(),
             raster_scale: FloatSize {
                 width: 1.0,
@@ -314,11 +361,12 @@ pub struct ContextPresenting {
     /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
     pub presents_from_cpu_memory: bool,
     pub scales_frames_to_fit: bool,
-    pub shown_in_remote_layer: bool,
+    pub belongs_to_remote_layer: bool,
     /// The viewport size of the frame that the page presented last, which it laid out at.
     pub size_laid_out_by_page: IntSize,
     pub rendering_opportunity_request: PacedTickRequest,
     pub clock_tick_request: PacedTickRequest,
+    pub worker_display_tick_request: PacedTickRequest,
 
     viewport_size: IntSize,
     device_pixel_ratio: f64,
@@ -376,10 +424,11 @@ impl ContextPresenting {
             display_high_dynamic_range_headroom: None,
             presents_from_cpu_memory: false,
             scales_frames_to_fit: false,
-            shown_in_remote_layer: false,
+            belongs_to_remote_layer: false,
             size_laid_out_by_page: IntSize::default(),
             rendering_opportunity_request: PacedTickRequest::default(),
             clock_tick_request: PacedTickRequest::default(),
+            worker_display_tick_request: PacedTickRequest::default(),
             viewport_size: IntSize::default(),
             device_pixel_ratio: 1.0,
             window_resize_in_progress: false,
@@ -731,9 +780,18 @@ impl ContextPresenting {
                 .is_some_and(|painted_frame| painted_frame.layers.shown_by_window_server())
     }
 
-    /// Drops the tiles, and the surface the parent draws a nested context from, which the next frame rasters again.
+    /// Drops the surfaces the context holds besides its stores: the tiles, those it precomposited effects and painted
+    /// overlays into for a window server to show, and the one the parent draws a nested context from. The next frame
+    /// makes each of them again.
     pub fn drop_tiles_while_hidden(&mut self) {
+        if let Some(painted_frame) = &mut self.painted_frame {
+            painted_frame.tiles_were_dropped_while_hidden = true;
+        }
         self.layers.tiles = Default::default();
+        self.layers.surfaces_of_precomposited_effects = Default::default();
+        self.layers.window_server = Default::default();
+        // The sublayers hold the surfaces of the tiles they show.
+        self.sublayers_of_latest_frame = Vec::new();
         self.surface_drawn_by_parent = None;
     }
 
@@ -1503,7 +1561,7 @@ impl ContextPresenting {
             painted_frame,
             layer_overlay,
             viewport_size,
-            shown_in_remote_layer,
+            belongs_to_remote_layer,
             backing_stores,
             raster_scale,
             raster_translation,
@@ -1513,7 +1571,7 @@ impl ContextPresenting {
         std::mem::swap(&mut self.painted_frame, painted_frame);
         std::mem::swap(&mut self.layer_overlay, layer_overlay);
         std::mem::swap(&mut self.viewport_size, viewport_size);
-        std::mem::swap(&mut self.shown_in_remote_layer, shown_in_remote_layer);
+        std::mem::swap(&mut self.belongs_to_remote_layer, belongs_to_remote_layer);
         std::mem::swap(&mut self.backing_stores, backing_stores);
         std::mem::swap(&mut self.raster_scale, raster_scale);
         std::mem::swap(&mut self.raster_translation, raster_translation);
@@ -1546,6 +1604,13 @@ impl ContextPresenting {
             .painted_frame
             .as_ref()
             .filter(|painted_frame| painted_frame.layers.shown_by_window_server());
+        // The layers that the window server showed are composited in from their tiles, so without the tiles there is
+        // no frame to snapshot until the next one is painted.
+        if painted_frame_shown_by_window_server
+            .is_some_and(|painted_frame| painted_frame.tiles_were_dropped_while_hidden)
+        {
+            return None;
+        }
         let composite_layers_shown_by_window_server =
             |composited: &Rc<PaintingSurface>, painted_frame: &PaintedFrame| {
                 let frame = FrameToPaint {
@@ -1628,33 +1693,15 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        env.raster.paint(
-            env.context_id,
-            target,
-            PaintingResources::Overlays,
-            false,
-            None,
-            |painter| {
-                let start = painter.start;
-                frame_inputs.overlays.paint(&mut ReplayCanvas::new(painter, start));
-            },
-        );
+        env.paint(target, PaintingResources::Overlays, false, None, |mut canvas| {
+            frame_inputs.overlays.paint(&mut canvas);
+        });
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster.paint(
-            env.context_id,
-            target,
-            PaintingResources::Overlays,
-            false,
-            None,
-            |painter| {
-                let start = painter.start;
-                layer_overlay_frame
-                    .records
-                    .paint(&mut ReplayCanvas::new(painter, start));
-            },
-        );
+        env.paint(target, PaintingResources::Overlays, false, None, |mut canvas| {
+            layer_overlay_frame.records.paint(&mut canvas);
+        });
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1691,13 +1738,12 @@ pub(crate) fn replay_with_scroll_offsets(
         display_list.compatible_visual_context_tree_structural_epoch(),
         frame_inputs.visual_context_tree.structural_epoch
     );
-    env.raster.paint(
-        env.context_id,
+    env.paint(
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
         selection.gain_map_headroom,
-        |painter| {
+        |canvas| {
             let replay_frame = ReplayFrame {
                 scroll_offsets,
                 scrollbars: &frame_inputs.scrollbars,
@@ -1712,8 +1758,7 @@ pub(crate) fn replay_with_scroll_offsets(
                 display_list.root_group_color(),
                 &replay_frame,
                 selection,
-                painter.start,
-                painter,
+                canvas,
             );
         },
     );
@@ -1730,33 +1775,25 @@ pub(crate) fn composite_inside_effects_of_frame(
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
-    env.raster.paint(
-        env.context_id,
-        target,
-        PaintingResources::Page,
-        false,
-        None,
-        |painter| {
-            let replay_frame = ReplayFrame {
-                scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
-                scrollbars: &frame_inputs.scrollbars,
-                time_ns: frame_inputs.painted_at.nanoseconds(),
-                composited_contexts: env.nested_contexts,
-            };
-            let storage = display_list.storage();
-            let tree = &frame_inputs.visual_context_tree;
-            composite_inside_effects(
-                tree,
-                storage,
-                display_list.root_group_color(),
-                &replay_frame,
-                composited_into,
-                painter.start,
-                painter,
-                composite,
-            );
-        },
-    );
+    env.paint(target, PaintingResources::Page, false, None, |canvas| {
+        let replay_frame = ReplayFrame {
+            scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
+            scrollbars: &frame_inputs.scrollbars,
+            time_ns: frame_inputs.painted_at.nanoseconds(),
+            composited_contexts: env.nested_contexts,
+        };
+        let storage = display_list.storage();
+        let tree = &frame_inputs.visual_context_tree;
+        composite_inside_effects(
+            tree,
+            storage,
+            display_list.root_group_color(),
+            &replay_frame,
+            composited_into,
+            canvas,
+            composite,
+        );
+    });
 }
 
 #[cfg(test)]

@@ -26,14 +26,12 @@
 #include <LibWeb/Compositor/NavigablePresenter.h>
 #include <LibWeb/DOM/DOMEventListener.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -526,9 +524,10 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     if (m_navigable->active_document() != document)
         return EventResult::Accepted;
 
+    auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
+
     // NB: A press of a locked pointer starts no slider drag either.
     if (!pressed_on_chrome && !press_is_locked) {
-        auto& pressed_node = dispatched_pointer_down.pointer_capture_target ? *dispatched_pointer_down.pointer_capture_target : *node;
         m_mouse_pointer.start_slider_drag_for_press(pressed_node, coordinates.viewport_position, button, modifiers);
         if (m_navigable->active_document() != document)
             return EventResult::Accepted;
@@ -539,7 +538,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
         return EventResult::Accepted;
 
     if (!pressed_on_chrome)
-        run_mousedown_default_actions(read, *document, visual_viewport_position, screen_position, button, modifiers, click_count, press_is_locked);
+        run_mousedown_default_actions(read, *document, pressed_node, visual_viewport_position, screen_position, button, modifiers, click_count, press_is_locked);
 
     return EventResult::Handled;
 }
@@ -1034,7 +1033,10 @@ static Vector<Web::AsyncScrollNodeStableID> wheel_scroll_chain_from(Layout::Node
 
 EventResult EventHandler::handle_mousewheel(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, u32 button, u32 buttons, u32 modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision wheel_delta_precision, Web::ScrollGesturePhase scroll_gesture_phase, bool async_scroll_performed_default_action, Optional<AsyncScrollOperation>* async_scroll_operation, Optional<RemoteInputEventTarget>* remote_target, Optional<Web::WheelGestureMark> wheel_gesture_mark)
 {
-    record_last_known_mouse_position(visual_viewport_position, screen_position, buttons, modifiers);
+    // Don't consider the mouse within the viewport if an enter event hasn't occurred. This prevents elements being
+    // hovered while the window is inactive on macOS.
+    if (m_last_known_mouse_visual_viewport_position.has_value())
+        record_last_known_mouse_position(visual_viewport_position, screen_position, buttons, modifiers);
 
     if (should_ignore_device_input_event())
         return EventResult::Dropped;
@@ -1852,7 +1854,7 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
 
     if (document->page().focused_navigable().ptr() != m_navigable.ptr()
         || !document->page().client().has_focus()
-        || !document->has_committed_viewport_box() || document->active_input_events_target()
+        || !document->has_committed_viewport_box() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)
         || should_ignore_device_input_event() || has_blocking_keyboard_listeners
         || focused_area_activates_on_space(focused_area.ptr()) || is<HTML::NavigableContainer>(focused_area.ptr())
         || is<HTML::HTMLMediaElement>(focused_area.ptr()))
@@ -2430,7 +2432,8 @@ EventResult EventHandler::perform_paste_action(Clipboard::PasteMode paste_mode)
 
     // NB: The system clipboard lives in the UI process. So, retrieve its contents first — and run the rest of the paste
     //     action once the contents arrive.
-    document->page().request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Vector<Clipboard::SystemClipboardItem> system_clipboard_data) {
+    document->page().request_clipboard_entries_for_paste(GC::create_function(document->heap(), GC::captures(GC::Ref { *document }, paste_mode), [](auto& document, auto paste_mode, Optional<Vector<Clipboard::SystemClipboardItem>> maybe_system_clipboard_data) {
+        auto system_clipboard_data = maybe_system_clipboard_data.value_or({});
         for (auto& item : system_clipboard_data)
             Clipboard::apply_paste_mode(item, paste_mode);
 
@@ -2622,122 +2625,6 @@ void EventHandler::cancel_keyboard_activation()
 void EventHandler::key_input_state(EventHandler* handler, DOM::RustFFI::KeyInputState* state)
 {
     handler->fill_key_input_state(*state);
-}
-
-static Optional<Utf16String> input_data_string(DOM::RustFFI::InputData const& data)
-{
-    if (data.string)
-        return Utf16String::from_raw(data.string);
-    if (data.has_code_point)
-        return Utf16String::from_code_point(data.code_point);
-    return {};
-}
-
-static InputEventsTarget& input_events_target_of(DOM::Node& node, DOM::RustFFI::InputEventsTargetKind kind)
-{
-    if (kind == DOM::RustFFI::InputEventsTargetKind::EditingHost)
-        return *as<DOM::Document>(node).editing_host_manager();
-    return as<HTML::FormAssociatedTextControlElement>(node);
-}
-
-bool EventHandler::input_events_target_edit(DOM::Node* node, DOM::RustFFI::InputEventsTargetKind kind, DOM::RustFFI::InputEventsTargetEdit edit, DOM::RustFFI::InputType input_type, DOM::RustFFI::InputData const* data, u32 typed_code_point, DOM::RustFFI::TargetRange* range)
-{
-    using Edit = DOM::RustFFI::InputEventsTargetEdit;
-    auto& target = input_events_target_of(*node, kind);
-    auto const& input_type_string = UIEvents::InputTypes::input_type_name(input_type);
-    switch (edit) {
-    case Edit::Insert:
-        target.handle_insert(input_type_string, input_data_string(*data).value_or({}));
-        if (typed_code_point)
-            Editing::replace_word_after_typing(node->document(), target, typed_code_point);
-        return true;
-    case Edit::ReturnKey:
-        if (target.handle_return_key(input_type_string) != EventResult::Handled)
-            target.handle_insert(input_type_string, input_data_string(*data).value_or({}));
-        Editing::replace_word_after_typing(node->document(), target, typed_code_point);
-        return true;
-    case Edit::Delete:
-        target.handle_delete(input_type_string);
-        return true;
-    case Edit::ReplaceWordAfterTyping:
-        Editing::replace_word_after_typing(node->document(), target, typed_code_point);
-        return true;
-    case Edit::InsertFromClipboard: {
-        Optional<Utf16String> html;
-        if (data->has_html)
-            html = Utf16String::from_raw(data->html);
-        target.handle_insert_from_clipboard(input_type_string, input_data_string(*data).value_or({}), html.map([](auto const& html) -> Utf16View { return html; }));
-        return true;
-    }
-    case Edit::DeletionTargetRange: {
-        auto deletion_range = target.deletion_target_range(input_type_string);
-        if (!deletion_range)
-            return false;
-        *range = {
-            .start_container = deletion_range->start_container(),
-            .start_offset = static_cast<u32>(deletion_range->start_offset()),
-            .end_container = deletion_range->end_container(),
-            .end_offset = static_cast<u32>(deletion_range->end_offset()),
-        };
-        return true;
-    }
-    case Edit::MouseSelectionScope:
-        range->start_container = target.mouse_selection_scope();
-        return range->start_container != nullptr;
-    case Edit::SetSelectionAnchor:
-        target.set_selection_anchor(*range->start_container, range->start_offset, typed_code_point ? TextAffinity::Upstream : TextAffinity::Downstream);
-        return true;
-    case Edit::SetSelectionFocus:
-        target.set_selection_focus(*range->start_container, range->start_offset, typed_code_point ? TextAffinity::Upstream : TextAffinity::Downstream);
-        return true;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-void EventHandler::input_events_target_move(DOM::Node* node, DOM::RustFFI::InputEventsTargetKind kind, DOM::RustFFI::InputEventsTargetMovement movement, bool collapse_selection)
-{
-    using Movement = DOM::RustFFI::InputEventsTargetMovement;
-    auto& target = input_events_target_of(*node, kind);
-    auto collapse = collapse_selection ? InputEventsTarget::CollapseSelection::Yes : InputEventsTarget::CollapseSelection::No;
-    switch (movement) {
-    case Movement::Start:
-        return target.move_cursor_to_start(collapse);
-    case Movement::End:
-        return target.move_cursor_to_end(collapse);
-    case Movement::StartOfCurrentLine:
-        return target.move_cursor_to_start_of_current_line(collapse);
-    case Movement::EndOfCurrentLine:
-        return target.move_cursor_to_end_of_current_line(collapse);
-    case Movement::StartOfParagraph:
-        return target.move_cursor_to_start_of_paragraph(collapse);
-    case Movement::EndOfParagraph:
-        return target.move_cursor_to_end_of_paragraph(collapse);
-    case Movement::LeftEndOfLine:
-        return target.move_cursor_to_physical_line_boundary(true, collapse);
-    case Movement::RightEndOfLine:
-        return target.move_cursor_to_physical_line_boundary(false, collapse);
-    case Movement::StartOfDocument:
-        return target.move_cursor_to_start_of_document(collapse);
-    case Movement::EndOfDocument:
-        return target.move_cursor_to_end_of_document(collapse);
-    case Movement::PreviousPage:
-        return target.move_cursor_to_previous_page(collapse);
-    case Movement::NextPage:
-        return target.move_cursor_to_next_page(collapse);
-    case Movement::NextCharacter:
-        return target.increment_cursor_position_offset(collapse);
-    case Movement::PreviousCharacter:
-        return target.decrement_cursor_position_offset(collapse);
-    case Movement::NextWord:
-        return target.increment_cursor_position_to_next_word(collapse);
-    case Movement::PreviousWord:
-        return target.decrement_cursor_position_to_previous_word(collapse);
-    case Movement::NextLine:
-        return target.increment_cursor_position_to_next_line(collapse);
-    case Movement::PreviousLine:
-        return target.decrement_cursor_position_to_previous_line(collapse);
-    }
-    VERIFY_NOT_REACHED();
 }
 
 DOM::RustFFI::EventResult EventHandler::key_input_step(EventHandler* handler, DOM::RustFFI::EventHandlerStep step, DOM::Node* document, u32 modifiers)
@@ -2962,7 +2849,7 @@ GC::Ptr<DOM::Node> EventHandler::target_node_for_mouse_position(CSSPixelPoint po
     return node;
 }
 
-void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked)
+void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document& document, DOM::Node& pressed_node, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked)
 {
     // NB: A press that ends a middle button scroll has no default actions, whichever document gets it.
     if (m_middle_button_scroll_handler) {
@@ -3008,6 +2895,7 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     input.point = visual_viewport_position;
     input.click_count = click_count;
     input.modifiers = modifiers;
+    input.pressed_node = &pressed_node;
     input.press_is_drag_candidate = m_mousedown_target_is_drag_candidate;
     [[maybe_unused]] auto outcome = run_mouse_selection_step(document, DOM::RustFFI::MouseSelectionStep::Press, input);
 #if defined(AK_OS_MACOS)
@@ -3342,7 +3230,7 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
             misspelled_word = misspelling->word;
         m_navigable->page().record_context_menu_misspelling({}, move(misspelling));
 
-        auto for_input_events_target = document->active_input_events_target() ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
+        auto for_input_events_target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) ? ContextMenuForInputEventsTarget::Yes : ContextMenuForInputEventsTarget::No;
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Page, .target = context_menu_node, .position = page_viewport_position });
         m_navigable->page().client().page_did_request_context_menu(local_root_id, m_navigable->id(), page_viewport_position, for_input_events_target, move(misspelled_word), selected_text_range_at_context_menu_position());
     }

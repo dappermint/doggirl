@@ -165,7 +165,6 @@ fn thread_boolean_phis(graph: &mut Graph, uses: &[u32], work: &Zone) -> bool {
         {
             continue;
         }
-        let pc = graph.node(control).pc;
         predecessors.assign(&data.predecessors);
         inputs.assign(&graph.node(phi).inputs);
         for (predecessor, input) in predecessors.iter().copied().zip(inputs.iter().copied()) {
@@ -187,7 +186,7 @@ fn thread_boolean_phis(graph: &mut Graph, uses: &[u32], work: &Zone) -> bool {
                     is_cold,
                     ..graph.new_block()
                 });
-                let jump = graph.add(Op::Jump { target }, &[], None, pc);
+                let jump = graph.add(Op::Jump { target }, &[], None);
                 graph.blocks[edge.index()].control = Some(jump);
                 add_predecessor(graph, target, edge, block_id);
                 edge
@@ -345,6 +344,6 @@ pub fn run_checked(graph: &mut Graph, work: &Zone) -> (bool, bool) {
         removed.insert(comparison.index());
     }
     let changed_any = changed_cfg || !removed.is_empty();
-    edit::remove_nodes(graph, &removed);
+    edit::remove_body_nodes(graph, &removed);
     (changed_cfg, changed_any)
 }

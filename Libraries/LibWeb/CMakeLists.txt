@@ -82,7 +82,6 @@ set(SOURCES
     CSS/Parser/SelectorParsing.cpp
     CSS/Resolution.cpp
     CSS/Screen.cpp
-    CSS/ScrollStateContainerQuery.cpp
     CSS/Selector.cpp
     CSS/Serialize.cpp
     CSS/Sizing.cpp
@@ -136,7 +135,6 @@ set(SOURCES
     DOM/DOMEventListener.cpp
     DOM/DOMImplementation.cpp
     DOM/DOMTokenList.cpp
-    DOM/EditingHostManager.cpp
     DOM/Element.cpp
     DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
@@ -176,7 +174,6 @@ set(SOURCES
     DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
     Dump.cpp
-    Editing/ClipboardSanitizer.cpp
     Editing/EditingHistory.cpp
     Editing/LegacyFontStyle.cpp
     Editing/Internal/Algorithms.cpp
@@ -243,7 +240,6 @@ set(SOURCES
     HTML/DOMStringMap.cpp
     HTML/DragDataStore.cpp
     HTML/DragEvent.cpp
-    HTML/ElementInternals.cpp
     HTML/ErrorEvent.cpp
     HTML/EventLoop/ClockPlan.cpp
     HTML/EventLoop/EventLoop.cpp
@@ -374,7 +370,6 @@ set(SOURCES
     HTML/WorkerGlobalScope.cpp
     HTML/WorkerLocation.cpp
     HTML/WorkerNavigator.cpp
-    HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IDBFactory.cpp
     IndexedDB/IndexedDBClient.cpp
@@ -504,10 +499,8 @@ set(SOURCES
     WebAssembly/WebAssembly.cpp
     WebAuthentication/Ceremony.cpp
     WebAudio/AnalyserNode.cpp
-    WebAudio/AudioWorklet.cpp
     WebAudio/AudioWorkletGlobalScope.cpp
     WebAudio/AudioWorkletNode.cpp
-    WebAudio/AudioWorkletProcessor.cpp
     WebAudio/AudioContext.cpp
     WebAudio/AudioServerConnection.cpp
     WebAudio/BaseAudioContext.cpp
@@ -613,18 +606,21 @@ import_rust_crate(
     MANIFEST_PATH Bindings/Rust/Cargo.toml
     CRATE_NAME libweb_bindings_rust
     NO_DEFAULT_FEATURES
+    SEPARATE_TARGET_DIR
     FEATURES ${LIBJS_RUST_FEATURES}
     # The copy of libgfx_rust in this crate, which TestRustCrateCopies reaches by name.
     KEEP_SYMBOLS ladybird_gfx_register_rust_crate_copy
     # The bindings of the interfaces implemented in Rust, which generating the bindings writes and the crate includes.
     ENVIRONMENT "LIBWEB_RUST_BINDINGS=${CMAKE_CURRENT_BINARY_DIR}/Bindings/RustBindings.rs"
 )
-# The headers that the build script of libweb_rust, which the archive bundles, writes.
-sync_rust_crate_ffi_headers(
-    CRATE_NAME libweb_rust
-    PRODUCED_BY libweb_bindings_rust
+# Rust/ffi_headers runs the build script of libweb_rust to generate these headers.
+generate_rust_ffi_headers(
+    MANIFEST_PATH Rust/ffi_headers/Cargo.toml
+    CRATE_NAME libweb_rust_ffi_headers
     FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
     FFI_HEADERS
+        HTMLTokenizerRustFFI.h
+        MediaClient/RustFFI.h
         HTML/Parser/RustFFI.h
         RustFFI.h
         WebAudio/RustFFI.h
@@ -705,6 +701,7 @@ sync_rust_crate_ffi_headers(
         SVG/SVGAElement.h
         SVG/SVGAnimateElement.h
         SVG/SVGAnimateMotionElement.h
+        SVG/SVGAnimateTransformElement.h
         SVG/SVGDefsElement.h
         SVG/SVGCircleElement.h
         SVG/SVGClipPathElement.h
@@ -757,15 +754,7 @@ sync_rust_crate_ffi_headers(
         SVG/SVGTextPathElement.h
         SVG/SVGTitleElement.h
 )
-add_dependencies(LibWeb libweb_rust-ffi-headers)
-# The header of the media client's C ABI, which the build script of libmediaclient_rust, in the archive, writes.
-sync_rust_crate_ffi_headers(
-    CRATE_NAME libmediaclient_rust
-    PRODUCED_BY libweb_bindings_rust
-    FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
-    FFI_HEADERS MediaClient/RustFFI.h
-)
-add_dependencies(LibWeb libmediaclient_rust-ffi-headers)
+add_dependencies(LibWeb libweb_rust_ffi_headers-ffi-headers)
 target_link_libraries(libweb_bindings_rust INTERFACE LibGfx LibGC LibUnicode)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.
 target_link_libraries(libweb_bindings_rust INTERFACE $<LINK_ONLY:harfbuzz>)
@@ -774,12 +763,9 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libweb_rust)
 
 target_link_libraries(LibWeb PRIVATE libweb_bindings_rust)
 get_target_property(_libweb_rust_lib libweb_bindings_rust IMPORTED_LOCATION)
-set_property(SOURCE HTML/Parser/HTMLParser.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libweb_rust_lib})
-if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
-    target_link_options(LibWeb INTERFACE LINKER:--allow-multiple-definition)
-endif()
 
-if(NOT BUILD_SHARED_LIBS)
+# MSVC-style linkers resolve the circular references between this library and its crate without a merged archive.
+if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
     add_custom_command(TARGET LibWeb POST_BUILD
         COMMAND ${CMAKE_AR} -x $<TARGET_FILE:libweb_bindings_rust>
         COMMAND ${CMAKE_AR} -qS $<TARGET_FILE:LibWeb> *.o

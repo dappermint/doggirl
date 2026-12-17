@@ -2,8 +2,19 @@ set_property(GLOBAL PROPERTY JOB_POOLS "${JOB_POOLS};cargo=1")
 
 include(rust_toolchain)
 
+# Cargo on Windows ends every process it started when it exits, so the build starts the sccache server that the cargo
+# builds share.
+set(RUST_COMPILER_CACHE_SERVER "")
+if (WIN32 AND RUSTC_WRAPPER MATCHES "sccache")
+    add_custom_target(rust_compiler_cache_server
+        COMMAND ${CMAKE_COMMAND} "-DSCCACHE=${RUSTC_WRAPPER}" -P "${CMAKE_CURRENT_LIST_DIR}/start_sccache_server.cmake"
+        COMMENT "Starting the sccache server"
+    )
+    set(RUST_COMPILER_CACHE_SERVER rust_compiler_cache_server)
+endif()
+
 # Compiler flags shared by Rust libraries, binaries, and tests.
-set(RUSTC_TARGET_FLAGS -Dwarnings -Csymbol-mangling-version=v0 ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS})
+set(RUSTC_TARGET_FLAGS -Dwarnings -Csymbol-mangling-version=v0 ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS} ${RUSTC_TARGET_PGO_FLAGS})
 if (LADYBIRD_ENABLE_LTO AND LAGOM_USE_LINKER STREQUAL "lld" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT WIN32)
     # The static libraries of vcpkg are bitcode in such a build, which rustc needs LLD to link.
     list(APPEND RUSTC_TARGET_FLAGS -Clink-arg=-fuse-ld=lld)
@@ -14,11 +25,13 @@ endif()
 list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
 
 # import_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [PANIC_UNWIND] [NO_DEFAULT_FEATURES]
-#                   [FEATURES feature...] [KEEP_SYMBOLS symbol...] [ENVIRONMENT VARIABLE=value...])
+#                   [SEPARATE_TARGET_DIR] [FEATURES feature...] [KEEP_SYMBOLS symbol...]
+#                   [ENVIRONMENT VARIABLE=value...])
 #
 # Builds a Rust static library crate using cargo and creates an IMPORTED target.
 # MANIFEST_PATH is relative to CMAKE_CURRENT_SOURCE_DIR.
 # NO_DEFAULT_FEATURES builds the crate with only the FEATURES given, without its default ones.
+# SEPARATE_TARGET_DIR builds the crate in a separate target directory, outside the cargo job pool.
 # ENVIRONMENT sets variables in the environment of cargo, for the build script of the crate to read.
 # KEEP_SYMBOLS names entry points that only dlsym() reaches. A link only takes the archive members
 # something references, and a debug build gives a lone function a member of its own, so these have
@@ -28,7 +41,7 @@ list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
 # https://github.com/corrosion-rs/corrosion/issues/206
 # https://github.com/corrosion-rs/corrosion/issues/624
 function(import_rust_crate)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "PANIC_UNWIND;NO_DEFAULT_FEATURES" "MANIFEST_PATH;CRATE_NAME;FFI_OUTPUT_DIR;FFI_HEADER" "FEATURES;FFI_HEADERS;KEEP_SYMBOLS;ENVIRONMENT")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "PANIC_UNWIND;NO_DEFAULT_FEATURES;SEPARATE_TARGET_DIR" "MANIFEST_PATH;CRATE_NAME;FFI_OUTPUT_DIR;FFI_HEADER" "FEATURES;FFI_HEADERS;KEEP_SYMBOLS;ENVIRONMENT")
 
     if (NOT ARG_FFI_OUTPUT_DIR)
         set(ARG_FFI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}")
@@ -38,10 +51,14 @@ function(import_rust_crate)
         list(APPEND ffi_headers "${ARG_FFI_HEADER}")
     endif()
 
+    set(library_target_dir "")
+    if (ARG_SEPARATE_TARGET_DIR)
+        set(library_target_dir "${CMAKE_BINARY_DIR}/cargo/${ARG_CRATE_NAME}")
+    endif()
     _rust_crate_common_setup(
         MANIFEST_PATH "${ARG_MANIFEST_PATH}"
         CRATE_NAME ${ARG_CRATE_NAME}
-        FFI_OUTPUT_DIR "${ARG_FFI_OUTPUT_DIR}"
+        LIBRARY_TARGET_DIR "${library_target_dir}"
     )
 
     # Rust's release profile normally aborts on panic. Crates that parse untrusted input may opt
@@ -88,7 +105,11 @@ function(import_rust_crate)
             IMPORTED_LOCATION "${output_lib}"
             INTERFACE_INCLUDE_DIRECTORIES "${ARG_FFI_OUTPUT_DIR}"
     )
-    add_dependencies(${ARG_CRATE_NAME} ${ARG_CRATE_NAME}-build)
+    # Only links against the crate wait for its archive. Compiles wait for its FFI headers.
+    if (ffi_output)
+        add_custom_target(${ARG_CRATE_NAME}-ffi-headers DEPENDS ${ffi_output})
+        add_dependencies(${ARG_CRATE_NAME} ${ARG_CRATE_NAME}-ffi-headers)
+    endif()
 
     foreach(symbol IN LISTS ARG_KEEP_SYMBOLS)
         if (APPLE)
@@ -106,6 +127,15 @@ function(import_rust_crate)
     if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
         # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first.
         target_link_options(${ARG_CRATE_NAME} INTERFACE "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rust_crate_symbols.map")
+    endif()
+
+    if (NOT BUILD_SHARED_LIBS)
+        # Each staticlib carries its own copy of the Rust standard library and of the crates it shares with others.
+        if (MSVC)
+            target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:/FORCE:MULTIPLE)
+        elseif (LINUX OR BSD)
+            target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:--allow-multiple-definition)
+        endif()
     endif()
 
     _rust_crate_link_runtime_libraries(${ARG_CRATE_NAME})
@@ -138,9 +168,10 @@ function(_rust_crate_build_command)
         DEPENDS "${manifest_path}"
             "${workspace_dir}/Cargo.lock" "${workspace_dir}/Cargo.toml"
             "${RUST_RUSTC}" "${CMAKE_SOURCE_DIR}/rust-toolchain.toml"
+            ${RUST_COMPILER_CACHE_SERVER}
         DEPFILE "${ARG_DEPFILE}"
         COMMENT "Building Rust crate ${ARG_CRATE_NAME}"
-        JOB_POOL cargo
+        ${cargo_job_pool}
         COMMAND_EXPAND_LISTS
     )
 endfunction()
@@ -172,12 +203,12 @@ function(_rust_crate_link_runtime_libraries target)
 endfunction()
 
 # _rust_crate_sync_ffi_headers(CRATE_NAME name CARGO_OUTPUT path FFI_OUTPUT_DIR dir FFI_HEADERS header...
-#                              OUTPUT_VAR var [DEPENDS target...])
+#                              OUTPUT_VAR var)
 #
 # Copies the FFI headers that the build script of CRATE_NAME writes into FFI_OUTPUT_DIR once CARGO_OUTPUT, the library
 # of the cargo invocation that runs the build script, is built, and returns the copies in OUTPUT_VAR.
 function(_rust_crate_sync_ffi_headers)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "CRATE_NAME;CARGO_OUTPUT;FFI_OUTPUT_DIR;OUTPUT_VAR" "FFI_HEADERS;DEPENDS")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "CRATE_NAME;CARGO_OUTPUT;FFI_OUTPUT_DIR;OUTPUT_VAR" "FFI_HEADERS")
 
     get_filename_component(cargo_output_dir "${ARG_CARGO_OUTPUT}" DIRECTORY)
     set(ffi_output "")
@@ -201,31 +232,10 @@ function(_rust_crate_sync_ffi_headers)
     add_custom_command(
         OUTPUT ${ffi_output}
         ${sync_ffi_header_commands}
-        DEPENDS "${ARG_CARGO_OUTPUT}" ${ARG_DEPENDS}
+        DEPENDS "${ARG_CARGO_OUTPUT}"
         COMMAND_EXPAND_LISTS
     )
     set(${ARG_OUTPUT_VAR} ${ffi_output} PARENT_SCOPE)
-endfunction()
-
-# sync_rust_crate_ffi_headers(CRATE_NAME name PRODUCED_BY crate FFI_OUTPUT_DIR dir FFI_HEADERS header...)
-#
-# Copies the FFI headers that the build script of CRATE_NAME writes into FFI_OUTPUT_DIR, for a crate that is built as a
-# dependency of PRODUCED_BY, a crate import_rust_crate() imported, rather than imported itself. The copies are made once
-# the import's archive is, by the target <CRATE_NAME>-ffi-headers, which whatever compiles against the headers depends
-# on.
-function(sync_rust_crate_ffi_headers)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "CRATE_NAME;PRODUCED_BY;FFI_OUTPUT_DIR" "FFI_HEADERS")
-
-    get_target_property(producer_archive ${ARG_PRODUCED_BY} IMPORTED_LOCATION)
-    _rust_crate_sync_ffi_headers(
-        CRATE_NAME ${ARG_CRATE_NAME}
-        CARGO_OUTPUT "${producer_archive}"
-        DEPENDS ${ARG_PRODUCED_BY}-build
-        FFI_OUTPUT_DIR "${ARG_FFI_OUTPUT_DIR}"
-        FFI_HEADERS ${ARG_FFI_HEADERS}
-        OUTPUT_VAR ffi_output
-    )
-    add_custom_target(${ARG_CRATE_NAME}-ffi-headers DEPENDS ${ffi_output})
 endfunction()
 
 # generate_rust_ffi_headers(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name FFI_OUTPUT_DIR dir FFI_HEADERS header...)
@@ -259,7 +269,7 @@ endfunction()
 #
 # Builds a Rust binary crate target using cargo and exposes the copied binary path through OUTPUT_PATH_VAR.
 function(build_rust_binary)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "MANIFEST_PATH;CRATE_NAME;BINARY_NAME;OUTPUT_NAME;OUTPUT_PATH_VAR;FFI_OUTPUT_DIR" "FEATURES")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "" "MANIFEST_PATH;CRATE_NAME;BINARY_NAME;OUTPUT_NAME;OUTPUT_PATH_VAR" "FEATURES")
 
     if (NOT ARG_OUTPUT_NAME)
         set(ARG_OUTPUT_NAME "${ARG_BINARY_NAME}")
@@ -268,7 +278,6 @@ function(build_rust_binary)
     _rust_crate_common_setup(
         MANIFEST_PATH "${ARG_MANIFEST_PATH}"
         CRATE_NAME ${ARG_CRATE_NAME}
-        FFI_OUTPUT_DIR "${ARG_FFI_OUTPUT_DIR}"
         TARGET_DIR "${CMAKE_BINARY_DIR}/cargo/binaries/${ARG_BINARY_NAME}"
     )
 
@@ -297,6 +306,7 @@ function(build_rust_binary)
         DEPENDS "${manifest_path}"
             "${workspace_dir}/Cargo.lock" "${workspace_dir}/Cargo.toml"
             "${RUST_RUSTC}" "${CMAKE_SOURCE_DIR}/rust-toolchain.toml"
+            ${RUST_COMPILER_CACHE_SERVER}
         DEPFILE "${depfile}"
         COMMENT "Building Rust binary ${ARG_BINARY_NAME}"
         JOB_POOL cargo
@@ -356,7 +366,7 @@ endfunction()
 
 # Shared cargo setup for Rust build and test targets.
 function(_rust_crate_common_setup)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "NO_LTO" "MANIFEST_PATH;CRATE_NAME;FFI_OUTPUT_DIR;TARGET_DIR" "")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "NO_LTO" "MANIFEST_PATH;CRATE_NAME;TARGET_DIR;LIBRARY_TARGET_DIR" "")
 
     set(manifest_path "${CMAKE_CURRENT_SOURCE_DIR}/${ARG_MANIFEST_PATH}")
 
@@ -387,10 +397,14 @@ function(_rust_crate_common_setup)
         set(cargo_profile_env "RELEASE")
     endif()
 
+    set(cargo_job_pool "")
     if (ARG_TARGET_DIR)
         set(cargo_target_dir "${ARG_TARGET_DIR}")
+    elseif (ARG_LIBRARY_TARGET_DIR)
+        set(cargo_target_dir "${ARG_LIBRARY_TARGET_DIR}")
     else()
         set(cargo_target_dir "${CMAKE_BINARY_DIR}/cargo/build")
+        set(cargo_job_pool JOB_POOL cargo)
     endif()
     set(cargo_output_dir "${cargo_target_dir}/${RUST_TARGET_TRIPLE}/${cargo_profile_dir}")
 
@@ -408,6 +422,11 @@ function(_rust_crate_common_setup)
     endif()
     list(APPEND cargo_env "CARGO_TARGET_${target_upper}_RUSTFLAGS=${rustc_target_flags}")
 
+    # Cargo would use these in place of the flags above, which carry the profile, and of the rustc that matches it.
+    if (RUSTC_TARGET_PGO_FLAGS)
+        list(APPEND cargo_env --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS --unset=RUSTC)
+    endif()
+
     # The optimized builds otherwise leave out every debug assertion, which then runs only in unit tests. A sanitizer
     # build is one that is run to find bugs, so it checks them too.
     if (ENABLE_ADDRESS_SANITIZER OR ENABLE_UNDEFINED_SANITIZER)
@@ -423,10 +442,6 @@ function(_rust_crate_common_setup)
             "RUSTC_WRAPPER=${RUSTC_WRAPPER}"
             "CARGO_INCREMENTAL=0"
         )
-    endif()
-
-    if (ARG_FFI_OUTPUT_DIR)
-        list(APPEND cargo_env "FFI_OUTPUT_DIR=${ARG_FFI_OUTPUT_DIR}")
     endif()
 
     # The crates of the shared target directory link into libraries that link AK, so the ak crate leaves the math
@@ -468,6 +483,7 @@ function(_rust_crate_common_setup)
     set(cargo_env "${cargo_env}" PARENT_SCOPE)
     set(cargo_output_dir "${cargo_output_dir}" PARENT_SCOPE)
     set(cargo_profile_env "${cargo_profile_env}" PARENT_SCOPE)
+    set(cargo_job_pool "${cargo_job_pool}" PARENT_SCOPE)
     set(manifest_path "${manifest_path}" PARENT_SCOPE)
     set(workspace_dir "${workspace_dir}" PARENT_SCOPE)
 endfunction()

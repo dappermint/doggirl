@@ -169,28 +169,6 @@ bool EventLoop::destroy_if_requested()
     return true;
 }
 
-// NB: Spins the event loop until goal_condition(goal_context) is true, for the agent of the VM, which the Rust bindings
-//     set up in Libraries/LibWeb/Bindings/Rust/src/html/microtask_queue.rs. The goal holds no cell edges.
-struct SpinGoalCondition {
-    bool (*condition)(void*);
-    void* context;
-};
-
-}
-
-GC_UNTRACED_CAPTURE(Web::HTML::SpinGoalCondition);
-
-extern "C" void web_html_spin_event_loop_until(Web::HTML::EventLoop&, bool (*goal_condition)(void*), void* goal_context);
-
-void web_html_spin_event_loop_until(Web::HTML::EventLoop& event_loop, bool (*goal_condition)(void*), void* goal_context)
-{
-    event_loop.spin_until(GC::create_function(GC::Heap::the(), GC::captures(Web::HTML::SpinGoalCondition { goal_condition, goal_context }), [](auto& goal) {
-        return goal.condition(goal.context);
-    }));
-}
-
-namespace Web::HTML {
-
 EventLoop& main_thread_event_loop()
 {
     return *Bindings::main_thread_similar_origin_window_agent().event_loop;
@@ -648,6 +626,9 @@ void EventLoop::process_input_events() const
                     //     screen.
                     auto locked_pointer_movement = mouse_event.locked_pointer_movement.value_or({}).scaled(1 / page.client().device_pixels_per_css_pixel());
                     TemporaryChange movement_of_locked_pointer { page.locked_pointer_movement({}), CSSPixelPoint { locked_pointer_movement.x(), locked_pointer_movement.y() } };
+                    // NB: As the UI process opens the link of such a click in a background tab, so may a click that
+                    //     script dispatches while the page handles it.
+                    TemporaryChange handling_background_tab_click { page.is_handling_background_tab_click({}), mouse_event.type == Web::MouseEvent::Type::MouseUp && mouse_event.button == Web::UIEvents::MouseButton::Primary && mouse_event.modifiers == Web::UIEvents::Mod_PlatformCtrl };
                     switch (mouse_event.type) {
                     case Web::MouseEvent::Type::MouseDown:
                         return page.handle_mousedown(*root, mouse_event.position, mouse_event.screen_position, mouse_event.button, mouse_event.buttons, mouse_event.modifiers, mouse_event.click_count, mouse_event.scrollbar_dragged_by_compositor, &remote_target);
@@ -1087,8 +1068,8 @@ void EventLoop::update_the_rendering()
     //    - doc's map of animation frame callbacks is empty.
     docs.remove_all_matching([](auto const& document) {
         // NB: Nothing of a document whose navigable container isn't being rendered (e.g. a display: none iframe) can be
-        //     seen. Its animations, observers and media query lists still report through the steps below, so keep a
-        //     document that has any of them to report.
+        //     seen. Its animations, observers, media query lists and last resize still report through the steps below,
+        //     so keep a document that has any of them to report.
         auto container = document->navigable()->container();
         if (!container || container->has_layout_box())
             return false;
@@ -1096,7 +1077,8 @@ void EventLoop::update_the_rendering()
             && !document->has_associated_animations()
             && !document->has_intersection_observers()
             && !document->has_resize_observers()
-            && !document->needs_media_query_list_evaluation();
+            && !document->needs_media_query_list_evaluation()
+            && !document->has_resize_steps_to_run();
     });
 
     // FIXME: 5. Remove from docs all Document objects for which the user agent believes that it's preferable to skip updating the rendering for other reasons.
@@ -1192,6 +1174,11 @@ void EventLoop::update_the_rendering()
     //         the steps of this one that ran script.
     note_script_ran_beside_rendering_update_in_flight();
     finish_ended_rendering_update_in_flight();
+
+    // AD-HOC: The rest of the last rendering update may have suppressed the rendering of a doc that step 3 kept.
+    docs.remove_all_matching([](auto const& document) {
+        return document->rendering_suppression_for_view_transitions();
+    });
 
     // AD-HOC: A doc the update took the lanes of in, which was not renderable or which script left unrenderable since,
     //         seals no plan: its lanes present nothing more, and hold none of its tasks. The plan the last rendering
@@ -1298,7 +1285,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
             // 1. Run snapshot post-layout state steps for doc.
             // NB: The state these steps snapshot is what scroll-state() container queries read. The content-visibility
             //     steps below are part of them in that change, but they stay where they are until it lands.
-            bool snapshotted_state_changed = document.scroll_state_query_containers().snapshot_post_layout_state(read, document, CSS::ScrollStateQueryContainers::Snapshot::AllContainers);
+            bool snapshotted_state_changed = DOM::RustFFI::rust_css_snapshot_post_layout_state(&document, read, false);
 
             // 2. Set didRunSnapshotPostLayoutStateSteps to true.
             did_run_snapshot_post_layout_state_steps = true;
@@ -1630,8 +1617,10 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
         return Blocker::NotInRenderingUpdate;
     if (document.has_active_view_transition())
         return Blocker::ViewTransition;
-    if (document.scroll_state_query_containers().has_containers())
+    if (document.has_scroll_state_query_containers())
         return Blocker::ScrollStateContainer;
+    if (document.style_computer().style_engine().has_size_dependent_starting_style())
+        return Blocker::SizeDependentStartingStyle;
     if (document.has_boxes_with_auto_content_visibility())
         return Blocker::ContentVisibilityAuto;
     if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))

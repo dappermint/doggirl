@@ -254,6 +254,12 @@
       type = "bool";
       description = "Tone-map HDR content into SDR surfaces rather than presenting HDR surfaces.";
     };
+    allowUnsignedExtensions = {
+      key = "extensions.allow_unsigned";
+      default = false;
+      type = "bool";
+      description = "Allow installing unsigned browser extensions (each installation still requires confirmation).";
+    };
     offerToTrustSelfSignedCertificates = {
       key = "security.certificates.offer_to_trust_self_signed";
       default = false;
@@ -265,6 +271,12 @@
       default = false;
       type = "bool";
       description = "Offer to temporarily trust other TLS certificates that fail verification for the current session.";
+    };
+    ignorePointerInBackgroundWindows = {
+      key = "ui.window.ignore_pointer_in_background_windows";
+      default = true;
+      type = "bool";
+      description = "Ignore pointer hover and activation clicks in background windows on macOS.";
     };
     updateCheckIntervalMinutes = {
       key = "updates.check_interval_minutes";

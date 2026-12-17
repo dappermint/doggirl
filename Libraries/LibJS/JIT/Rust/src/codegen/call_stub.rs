@@ -257,7 +257,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
-            deferred_same_value_calls: ZoneVec::new_in(&zone),
+            deferred_equality_calls: ZoneVec::new_in(&zone),
             absorbed_initializations: ZoneVec::new_in(&zone),
             inline_initializations: ZoneSet::new_in(&zone),
             // NB: The stub lowers no nodes.
@@ -376,7 +376,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.store64(&at(cell, 8 * index), scratch);
         }
         let outside_the_cell = self.masm.new_label();
-        self.masm.load64(
+        self.masm.load32(
             scratch,
             &at(template, layout.call_environment_template_binding_values_offset),
         );
@@ -385,6 +385,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.add64(scratch, scratch, cell);
         self.masm
             .store64(&at(cell, layout.function_environment_binding_values), scratch);
+        // The low bits describe the slots in order. A final one bit marks the end.
+        let initialize = self.masm.new_label();
+        let undefined = self.masm.new_label();
+        let next = self.masm.new_label();
+        self.masm
+            .load32(shared_data, &at(template, layout.call_environment_template_initial_values));
+        self.masm.bind(initialize);
+        self.masm.branch_test64(Condition::NonZero, shared_data, 1, undefined);
+        self.masm.store_imm64(&at(scratch, 0), value::EMPTY);
+        self.masm.jump(next);
+        self.masm.bind(undefined);
+        self.masm.store_imm64(&at(scratch, 0), value::UNDEFINED);
+        self.masm.bind(next);
+        self.masm.add64_imm(scratch, scratch, 8);
+        self.masm.shr64_imm(shared_data, shared_data, 1);
+        self.masm.branch64_imm(Condition::NotEqual, shared_data, 1, initialize);
         self.masm.bind(outside_the_cell);
         // NB: The outer environment is the callee's environment, which stays
         //     compressed on the way.

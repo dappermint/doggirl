@@ -56,6 +56,14 @@ const ARRAY_CELL_SIZES: [u32; ARRAY_INLINE_NAMED_CAPACITIES.len()] = {
 
 pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     internal_get_own_property: Array::internal_get_own_property,
+    has_own_index: Some(|object, key| {
+        // Like [[GetOwnProperty]], consult the shape only for dictionary storage.
+        if object.indexed_storage_kind() == IndexedStorageKind::Dictionary {
+            object.storage_has(key)
+        } else {
+            object.indexed_has(key.as_number())
+        }
+    }),
     is_cacheable_for_absence_of: |_, vm, property_key| !property_key.is_number() && *property_key != vm.names.length,
     internal_set: Array::internal_set,
     internal_define_own_property: Array::internal_define_own_property,
@@ -119,6 +127,8 @@ impl Array {
     }
 
     // 10.4.2.2 ArrayCreate ( length [ , proto ] ), https://tc39.es/ecma262/#sec-arraycreate
+    // OPTIMIZATION: Many callers pass a length of zero and the default prototype.
+    #[inline]
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,
@@ -584,9 +594,11 @@ pub fn sort_indexed_properties<'vm>(
             let property_key = PropertyKey::from_number(k);
 
             // b. If holes is skip-holes, then
-            let k_read = if holes == Holes::SkipHoles {
+            let k_value = if holes == Holes::SkipHoles {
                 // i. Let kRead be ? HasProperty(obj, Pk).
-                object.has_property(vm, &property_key)?
+                // d. If kRead is true, then
+                //    i. Let kValue be ? Get(obj, Pk).
+                object.get_if_present(vm, &property_key)?
             }
             // c. Else,
             else {
@@ -594,14 +606,12 @@ pub fn sort_indexed_properties<'vm>(
                 assert!(holes == Holes::ReadThroughHoles);
 
                 // ii. Let kRead be true.
-                true
+                // d. If kRead is true, then
+                //    i. Let kValue be ? Get(obj, Pk).
+                Some(object.get(vm, &property_key)?)
             };
 
-            // d. If kRead is true, then
-            if k_read {
-                // i. Let kValue be ? Get(obj, Pk).
-                let k_value = object.get(vm, &property_key)?;
-
+            if let Some(k_value) = k_value {
                 // ii. Append kValue to items.
                 items.push(k_value);
             }

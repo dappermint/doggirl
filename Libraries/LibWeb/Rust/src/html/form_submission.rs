@@ -28,7 +28,7 @@ use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::element_steps;
 use crate::dom::hooks;
-use crate::dom::hooks::FaceSubmissionValueKind;
+use crate::dom::hooks::DIRECTIONALITY_LTR;
 use crate::dom::hooks::FormNavigation;
 use crate::dom::hooks::FormPostResource;
 use crate::dom::hooks::FormStep;
@@ -42,6 +42,7 @@ use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::StringField;
 use crate::html::button::is_button;
+use crate::html::directionality::directionality;
 use crate::html::directionality::is_auto_directionality_form_associated_element;
 use crate::html::form::FORM_ENCTYPE_FORM_DATA;
 use crate::html::form::FORM_ENCTYPE_TEXT_PLAIN;
@@ -51,6 +52,8 @@ use crate::html::form::collect_submittable_elements;
 use crate::html::form::has_flag;
 use crate::html::form::name_attribute;
 use crate::html::form::set_flag;
+use crate::html::form_associated_custom_element::FormValue;
+use crate::html::form_associated_custom_element::submission_value;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
@@ -59,6 +62,7 @@ use crate::html::option;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::equals_ignoring_case;
+use crate::html::radio_button_group;
 use crate::html::select::for_each_option;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
@@ -101,6 +105,8 @@ pub struct EntryListOps {
     /// Creates an entry with the name and a new File object with an empty name, application/octet-stream as type, and
     /// an empty body, and appends it to the list.
     pub append_empty_file: unsafe fn(list: NonNull<c_void>, name: &Utf16String),
+    /// Appends each entry of the FormData object whose cell starts at `form_data` to the list.
+    pub append_entries: unsafe fn(list: NonNull<c_void>, form_data: NonNull<c_void>),
     /// The cell of the FormData object that the list is associated with.
     pub form_data: unsafe fn(list: NonNull<c_void>) -> NonNull<c_void>,
     /// A clone of the list.
@@ -170,6 +176,11 @@ impl EntryList {
         unsafe { (ops().append_empty_file)(self.0, name) }
     }
 
+    fn append_entries(&self, form_data: NonNull<c_void>) {
+        // SAFETY: The list is live, and the caller passes a live FormData object.
+        unsafe { (ops().append_entries)(self.0, form_data) }
+    }
+
     /// The cell of the FormData object that the list is associated with.
     fn form_data(&self) -> NonNull<c_void> {
         // SAFETY: The list is live.
@@ -232,10 +243,9 @@ fn non_empty_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: &st
 /// The value of `element`, a form control.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
 fn value_of(main_thread: &mut MainThread<'_>, element: NodeRef) -> Utf16String {
-    if let Some(form_value) = element_steps::form_value(element.class_id()) {
-        return form_value(main_thread, element).unwrap_or_default();
-    }
-    hooks::form_string(main_thread, element, FormString::Value).unwrap_or_default()
+    element_steps::form_value(element.class_id())
+        .and_then(|form_value| form_value(main_thread, element))
+        .unwrap_or_default()
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constructing-the-form-data-set
@@ -309,7 +319,7 @@ fn append_entries_of_field(
         || (matches!(
             input_type,
             Some(INPUT_TYPE_STATE_CHECKBOX | INPUT_TYPE_STATE_RADIO_BUTTON)
-        ) && !hooks::form_step(main_thread, field, FormStep::Checkedness, None, false))
+        ) && !radio_button_group::is_checked(field))
     {
         return;
     }
@@ -430,7 +440,7 @@ fn append_entries_of_field(
 
         // 2. Let dir be the string "ltr" if the directionality of the element is 'ltr', and "rtl" otherwise (i.e., when
         //    the directionality of the element is 'rtl').
-        let dir = if hooks::form_step(main_thread, field, FormStep::HasLtrDirectionality, None, false) {
+        let dir = if directionality(main_thread, field) == DIRECTIONALITY_LTR {
             Utf16String::from_ascii(b"ltr")
         } else {
             Utf16String::from_ascii(b"rtl")
@@ -449,12 +459,9 @@ fn construct_face_entry(main_thread: &mut MainThread<'_>, element: NodeRef, entr
     //       form-associated custom element is responsible to decide names of entries. They can be the name content
     //       attribute value, they can be strings based on the name content attribute value, or they can be unrelated
     //       to the name content attribute.
-    // NB: C++ appends the entries of such a submission value as it reads it.
-    let submission_value = hooks::face_submission_value(main_thread, element, entry_list.0);
-    // SAFETY: C++ hands over the string of a string submission value.
-    let string = (submission_value.kind == FaceSubmissionValueKind::String)
-        .then(|| unsafe { Utf16String::from_raw_owned(submission_value.string) });
-    if submission_value.kind == FaceSubmissionValueKind::Entries {
+    let submission_value = submission_value(element);
+    if let FormValue::Entries(form_data) = submission_value {
+        entry_list.append_entries(form_data);
         return;
     }
 
@@ -469,13 +476,10 @@ fn construct_face_entry(main_thread: &mut MainThread<'_>, element: NodeRef, entr
 
     // 3. If the element's submission value is not null, create an entry with the name attribute value and the
     //    submission value, and append it to entry list.
-    match submission_value.kind {
-        FaceSubmissionValueKind::File => entry_list.append_file(
-            &name,
-            NonNull::new(submission_value.file).expect("C++ lends the File of a file submission value"),
-        ),
-        FaceSubmissionValueKind::String => entry_list.append_string(&name, &string.unwrap_or_default()),
-        FaceSubmissionValueKind::Null | FaceSubmissionValueKind::Entries => {}
+    match submission_value {
+        FormValue::File(file) => entry_list.append_file(&name, file),
+        FormValue::String(string) => entry_list.append_string(&name, &string),
+        FormValue::Null | FormValue::Entries(_) => {}
     }
 }
 
@@ -602,7 +606,7 @@ pub(crate) fn submit_entry_list(
     // 25. If form document equals targetNavigable's active document, and form document has not yet completely loaded,
     //     then set historyHandling to "replace".
     let replace = active_document_is_form_document
-        && !hooks::form_step(main_thread, form_document, FormStep::IsCompletelyLoaded, None, false);
+        && !hooks::form_step(main_thread, form_document, FormStep::IsCompletelyLoaded, None);
 
     let submission = Submission {
         form,

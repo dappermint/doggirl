@@ -16,13 +16,13 @@ use num_bigint::Sign;
 use num_integer::Integer;
 use num_traits::{Signed, Zero};
 
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::{Executable, StaticPropertyLookupCacheSite};
 use crate::compile::{CompiledEval, EvalContext};
 use crate::gc::class::{Extends, GcCell, cast_ref};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::{CompilationType, EvalMode, Vm};
 use crate::layout::cell::Gc;
@@ -34,7 +34,7 @@ use crate::runtime::arguments_object::ArgumentsObject;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
-use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr, r#await};
+use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::CyclicModule;
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -1030,11 +1030,7 @@ pub fn new_call_environment(
     if shared_data.function_environment_has_this_binding() {
         return new_function_environment(vm, function, new_target).upcast();
     }
-    DeclarativeEnvironment::create_with_binding_capacity(
-        vm,
-        function.environment(),
-        shared_data.function_environment_bindings_count(),
-    )
+    DeclarativeEnvironment::create_with_shape(vm, function.environment(), shared_data.function_environment_shape())
 }
 
 // 9.1.2.4 NewFunctionEnvironment ( F, newTarget ), https://tc39.es/ecma262/#sec-newfunctionenvironment
@@ -1045,11 +1041,11 @@ pub fn new_function_environment(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
     let env = FunctionEnvironment::create(
         vm,
         function.environment(),
-        function.shared_data().function_environment_bindings_count(),
+        function.shared_data().function_environment_shape(),
     );
 
     // 2. Set env.[[FunctionObject]] to F.
@@ -1082,8 +1078,8 @@ pub fn new_function_environment_for_native_javascript_backed_function(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
-    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_bindings_count());
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
+    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_shape());
 
     // 2. Set env.[[FunctionObject]] to F.
     env.set_function_object(function.upcast());
@@ -1396,7 +1392,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     )?;
 
     if should_dump_bytecode() {
-        executable.dump();
+        executable.dump(None);
     }
 
     // 22. Let evalContext be a new ECMAScript code execution context.
@@ -2487,43 +2483,21 @@ pub fn get_dispose_method(
     value.get_method(vm, &PropertyKey::from(vm.well_known_symbols().dispose))
 }
 
-// 2.1.7 Dispose ( V, hint, method ), https://tc39.es/proposal-explicit-resource-management/#sec-dispose
-pub fn dispose(
-    vm: &Vm,
-    value: Value,
-    hint: InitializeBindingHint,
-    method: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<Value> {
-    // 1. If method is undefined, let result be undefined.
-    // 2. Else, let result be ? Call(method, V).
-    let result = match method {
-        None => Value::UNDEFINED,
-        Some(method) => call_function_object(vm, method, value, &[])?,
-    };
-
-    // 3. If hint is async-dispose, then
-    if hint == InitializeBindingHint::AsyncDispose {
-        // a. Perform ? Await(result).
-        r#await(vm, result)?;
-    }
-
-    // 4. Return undefined.
-    Ok(Value::UNDEFINED)
-}
-
-// 2.1.8 DisposeResources ( disposeCapability, completion ), https://tc39.es/proposal-explicit-resource-management/#sec-disposeresources
+// 7.5.4 DisposeResources ( disposableResourceStack, completion ), https://tc39.es/ecma262/#sec-disposeresources
 pub fn dispose_resources(
     vm: &Vm,
     dispose_capability: &GcRefCell<DisposeCapability>,
-    mut completion: Completion,
+    completion: Completion,
 ) -> Completion {
     // 1. Let needsAwait be false.
-    let mut needs_await = false;
-
     // 2. Let hasAwaited be false.
-    let mut has_awaited = false;
+    // NB: Every resource here has the sync-dispose kind, so neither changes and no step awaits. Resources that need an
+    //     Await are disposed of by DisposableResourceStack::async_dispose_resources_step().
 
-    // 3. For each element resource of disposeCapability.[[DisposableResourceStack]], in reverse list order, do
+    // 3. Let outputCompletion be completion.
+    let mut output_completion = completion;
+
+    // 4. For each element resource of disposableResourceStack, in reverse List order, do
     // NB: Disposing runs JavaScript, so each resource is copied out of the stack before it is disposed of. Nothing adds
     //     to or takes from the stack meanwhile: a DisposableStack is marked as disposed before its resources are
     //     disposed of, which no JavaScript can undo.
@@ -2543,98 +2517,76 @@ pub fn dispose_resources(
         // a. Let value be resource.[[ResourceValue]].
         let value = resource.resource_value;
 
-        // b. Let hint be resource.[[Hint]].
-        let hint = resource.hint;
+        // b. Let kind be resource.[[Kind]].
+        let kind = resource.hint;
+        assert!(kind == InitializeBindingHint::SyncDispose);
 
         // c. Let method be resource.[[DisposeMethod]].
         let method = resource.dispose_method;
 
-        // d. If hint is sync-dispose and needsAwait is true and hasAwaited is false, then
-        if hint == InitializeBindingHint::SyncDispose && needs_await && !has_awaited {
-            // i. Perform ! Await(undefined).
-            r#await(vm, Value::UNDEFINED).must();
-
-            // ii. Set needsAwait to false.
-            needs_await = false;
-        }
+        // d. If kind is sync-dispose, needsAwait is true, and hasAwaited is false, then
+        //    i. Perform ! Await(undefined).
+        //    ii. Set needsAwait to false.
 
         // e. If method is not undefined, then
         if let Some(method) = method {
             // i. Let result be Completion(Call(method, value)).
             let result = call_function_object(vm, method, value, &[]);
 
-            let mut result = result;
-
-            // ii. If result is a normal completion and hint is async-dispose, then
-            if let Ok(result_value) = result
-                && hint == InitializeBindingHint::AsyncDispose
-            {
-                // 1. Set result to Completion(Await(result.[[Value]])).
-                result = r#await(vm, result_value);
-
-                // 2. Set hasAwaited to true.
-                has_awaited = true;
-            }
+            // ii. If result is a normal completion and kind is async-dispose, then
+            //    1. Set result to Completion(Await(result.[[Value]])).
+            //    2. Set hasAwaited to true.
 
             // iii. If result is a throw completion, then
             if let Err(throw) = result {
-                // 1. If completion is a throw completion, then
-                if completion.is_error() {
+                // 1. If outputCompletion is a throw completion, then
+                if output_completion.is_error() {
                     // a. Set result to result.[[Value]].
-                    let result_value = throw.value();
+                    let result = throw.value();
 
-                    // b. Let suppressed be completion.[[Value]].
-                    let suppressed = completion.value();
+                    // b. Let suppressed be outputCompletion.[[Value]].
+                    let suppressed = output_completion.value();
 
                     // c. Let error be a newly created SuppressedError object.
                     let error =
                         SuppressedError::create(vm, vm.current_realm().expect("DisposeResources runs in a realm"));
 
                     // d. Perform CreateNonEnumerableDataPropertyOrThrow(error, "error", result).
-                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.error, result_value);
+                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.error, result);
 
                     // e. Perform CreateNonEnumerableDataPropertyOrThrow(error, "suppressed", suppressed).
                     error.create_non_enumerable_data_property_or_throw(vm, &vm.names.suppressed, suppressed);
 
-                    // f. Set completion to ThrowCompletion(error).
+                    // f. Set outputCompletion to ThrowCompletion(error).
                     crate::embedding::completion::log_exception_if_enabled(vm, Value::from_object(error));
-                    completion = Throw::new(Value::from_object(error)).into();
+                    output_completion = Throw::new(Value::from_object(error)).into();
                 }
                 // 2. Else,
                 else {
-                    // a. Set completion to result.
-                    completion = throw.into();
+                    // a. Set outputCompletion to result.
+                    output_completion = throw.into();
                 }
             }
         }
         // f. Else,
         else {
-            // i. Assert: hint is async-dispose.
-            assert!(hint == InitializeBindingHint::AsyncDispose);
-
+            // i. Assert: kind is async-dispose.
             // ii. Set needsAwait to true.
-            needs_await = true;
-
             // iii. NOTE: This can only indicate a case where either null or undefined was the initialized value of an
             //      await using declaration.
+            unreachable!("a sync-dispose resource has a dispose method");
         }
     }
 
-    // 4. If needsAwait is true and hasAwaited is false, then
-    if needs_await && !has_awaited {
-        // a. Perform ! Await(undefined).
-        r#await(vm, Value::UNDEFINED).must();
-    }
+    // 5. If needsAwait is true and hasAwaited is false, then
+    //    a. Perform ! Await(undefined).
 
-    // 5. NOTE: After disposeCapability has been disposed, it will never be used again. The contents of
-    //    disposeCapability.[[DisposableResourceStack]] can be discarded in implementations, such as by garbage
-    //    collection, at this point.
-
-    // 6. Set disposeCapability.[[DisposableResourceStack]] to a new empty List.
+    // 6. NOTE: At this point disposableResourceStack will never be used again. The contents of disposableResourceStack
+    //    can be discarded in implementations, such as by garbage collection.
     dispose_capability.borrow_mut(vm).disposable_resource_stack = None;
 
-    // 7. Return completion.
-    completion
+    // 7. Return ? outputCompletion.
+    output_completion
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1619,13 +1619,15 @@ void CanonicalTraversable::send_changing_navigable_continuation_task(HistoryOper
     VERIFY(changing_navigable.continuation.has_value());
     auto endpoint = changing_job_endpoint(changing_navigable);
     auto continuation = *changing_navigable.continuation;
+    changing_navigable.hold_parser_start = changing_navigable.populated_document && ExtensionWebNavigation::hold_parser_start(operation.operation_id, changing_navigable.navigable(), *endpoint, *changing_navigable.populated_document);
     endpoint->owe_reply({ OwedReply::Kind::ContinuationApplied, operation.operation_id, changing_navigable.id });
     endpoint->async_apply_changing_navigable_continuation(
         operation.operation_id, changing_navigable.id, changing_navigable.target_entry->identity(),
         continuation.history_object_length_and_index.script_history_length,
         continuation.history_object_length_and_index.script_history_index,
         move(continuation.entries_for_navigation_api),
-        changing_navigable.history_entry_updates);
+        changing_navigable.history_entry_updates,
+        changing_navigable.hold_parser_start);
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document-and-its-descendants
@@ -1653,13 +1655,15 @@ void CanonicalTraversable::send_displayed_document_unload_task(HistoryOperation&
     }
 
     auto continuation = *changing_navigable.continuation;
+    changing_navigable.hold_parser_start = changing_navigable.populated_document && ExtensionWebNavigation::hold_parser_start(operation.operation_id, changing_navigable.navigable(), *endpoint, *changing_navigable.populated_document);
     endpoint->owe_reply({ OwedReply::Kind::ContinuationApplied, operation.operation_id, changing_navigable.id });
     endpoint->async_unload_displayed_document_and_apply_changing_navigable_continuation(
         operation.operation_id, changing_navigable.id, changing_navigable.target_entry->identity(),
         continuation.history_object_length_and_index.script_history_length,
         continuation.history_object_length_and_index.script_history_index,
         move(continuation.entries_for_navigation_api),
-        changing_navigable.history_entry_updates);
+        changing_navigable.history_entry_updates,
+        changing_navigable.hold_parser_start);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#deactivate-a-document-for-a-cross-document-navigation
@@ -2671,6 +2675,11 @@ void CanonicalTraversable::finalize_a_cross_document_navigation(HistoryOperation
     // NB: The document populated for historyEntry waits in its document state until historyEntry is activated.
     auto document = history_entry->document_state->populated_document;
     if (!document) {
+        // NB: A navigation that ends without a document, as one to a 204 response does, ends with an error for
+        //     extensions, as other browsers do, under the URL that it was redirected to.
+        auto loader = navigation->loader();
+        auto response_url = loader ? loader->response_url() : Optional<URL::URL> {};
+        ExtensionWebNavigation::navigation_did_fail(*navigable, response_url.value_or(history_entry->url));
         navigable->did_cancel_navigation(parameters.navigation_id);
         finish_history_operation(operation.operation_id);
         return;
@@ -3039,6 +3048,8 @@ void CanonicalTraversable::did_receive_changing_navigable_continuation_applied(W
             did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value());
         else if (document)
             navigable.abandon_populated_document(changing_navigable->target_entry->document_state, *document);
+        if (changing_navigable->hold_parser_start)
+            ExtensionWebNavigation::continuation_with_held_parser_start_did_apply(source_page, operation_id, navigable_id, navigable.active_document().id());
         if (previous_entry_persisted_state.has_value())
             update_session_history_entry_persisted_state(navigable, *previous_entry_persisted_state);
         // A replacement document's creation operation also applies a top-level continuation, but it runs before
@@ -3049,6 +3060,9 @@ void CanonicalTraversable::did_receive_changing_navigable_continuation_applied(W
                 view->did_apply_top_level_history_traversal_step(operation_id);
         }
         operation->algorithm->process_changing_navigable_continuations();
+    } else {
+        // NB: The page applied the continuation all the same, and may hold the parser start of its document.
+        ExtensionWebNavigation::continuation_with_held_parser_start_did_apply(source_page, operation_id, navigable_id, {});
     }
 
     run_webdriver_commands_waiting_for_a_document();

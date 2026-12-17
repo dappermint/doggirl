@@ -803,6 +803,7 @@ impl<'a, W: Word> Artifact<'a, W> {
     }
 
     /// The offset within the code of the on-stack replacement entry point at `pc`, if there is one.
+    #[inline]
     pub fn osr_entry(self, pc: u32) -> Option<u32> {
         let index = self
             .section(Section::OsrPcs)
@@ -1027,10 +1028,6 @@ impl<'a, W: Word> SiteView<'a, W> {
             record,
             properties,
         }
-    }
-
-    pub fn objects(self) -> impl ExactSizeIterator<Item = ObjectView<'a, W>> {
-        (0..self.object_count()).map(move |index| self.object(index))
     }
 }
 

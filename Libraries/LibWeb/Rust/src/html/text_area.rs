@@ -11,6 +11,7 @@
 //! event has committed yet, and the parts of the shadow tree that shows the value.
 
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
+use crate::editing::history::forget_steps_for;
 use ak::Utf16StringUnits;
 use core::ptr::NonNull;
 
@@ -418,7 +419,7 @@ pub(crate) fn replace_range_of_api_value(
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-textarea-value
 pub(crate) fn set_value(main_thread: &mut MainThread<'_>, text_area: NodeRef, value: ak::Utf16String) {
     // INTEROP: Browsers forget the undo history of a text control when a script sets its value.
-    hooks::text_area_step(main_thread, text_area, TextAreaStep::ForgetUndoHistory);
+    forget_steps_for(main_thread, text_area);
 
     set_value_was_last_changed_by_user_edit(main_thread, text_area, false);
     if !replace_value(main_thread, text_area, value, CarriageReturns::Possible) {
@@ -627,7 +628,7 @@ fn create_shadow_tree_if_needed(main_thread: &mut MainThread<'_>, text_area: Nod
 
     // NOTE: If `children_changed()` was called before now, the raw value will hold the text content.
     //       Otherwise, it will get filled in whenever that does get called.
-    let text = create_text(main_thread, text_area.document(), api_value(text_area));
+    let text = create_text(main_thread, text_area, api_value(text_area));
     set_text_node(text_area, Some(text));
     handle_maxlength_attribute(main_thread, text_area);
     append(main_thread, inner_text, text);
@@ -668,7 +669,7 @@ fn create_placeholder_element_if_needed(main_thread: &mut MainThread<'_>, text_a
         hooks::ShadowHostPseudoElement::Placeholder,
     );
 
-    let placeholder_text_node = create_text(main_thread, text_area.document(), placeholder);
+    let placeholder_text_node = create_text(main_thread, text_area, placeholder);
     core.placeholder_text_node.set(Some(placeholder_text_node.pointer()));
     append(main_thread, placeholder_element, placeholder_text_node);
 }

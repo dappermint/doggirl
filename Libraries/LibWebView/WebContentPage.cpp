@@ -44,7 +44,9 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionCookies.h>
+#include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
@@ -207,7 +209,7 @@ using DownloadBody = Variant<ReadonlyBytes, NavigationLoader::ResponseBodyForDow
 
 // https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
 // Returns whether a download adopted the response body that RequestServer holds.
-static bool handle_as_a_download(IsPrivate is_private, URL::URL const& response_url, HTTP::HeaderList const& header_list, DownloadBody const& body, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin, FileDownloader::MayIssueOwnRequests may_issue_own_requests, FileDownloader::ResponseFinished report_download_finished)
+static bool handle_as_a_download(IsPrivate is_private, URL::URL const& response_url, HTTP::HeaderList const& header_list, DownloadBody const& body, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin, FileDownloader::MayIssueOwnRequests may_issue_own_requests, Optional<FileDownloader::RequestCredentials> retry_credentials, FileDownloader::ResponseFinished report_download_finished)
 {
     // 1. Let suggestedFilename be the result of getting the suggested filename for response.
     auto suggested_filename = Web::suggested_download_filename(response_url, header_list, proposed_filename, interface_origin);
@@ -279,7 +281,7 @@ static bool handle_as_a_download(IsPrivate is_private, URL::URL const& response_
         return false;
     }
     auto const& lease = body.get<NavigationLoader::ResponseBodyForDownload>();
-    auto download_id = file_downloader.adopt_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), lease.same_site_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, move(report_download_finished));
+    auto download_id = file_downloader.adopt_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), lease.same_site_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, retry_credentials, move(report_download_finished));
     return is_download_in_progress(file_downloader, download_id);
 }
 
@@ -795,6 +797,7 @@ void WebContentPage::close()
     ExtensionPorts::page_did_close(*this);
     ExtensionContentScripts::page_did_close(*this);
     ExtensionWebRequests::page_did_close(*this);
+    ExtensionWebNavigation::page_did_close(*this);
     // NB: What the user is being asked for a request of this page goes away with the page.
     // NB: A prompt that goes away can end its request, which takes the request out of the map.
     Vector<NonnullRefPtr<AuthenticatorManager::CeremonyCancellation>> cancellations;
@@ -1868,9 +1871,43 @@ void WebContentPage::did_request_file(ByteString path, i32 request_id)
         async_handle_file_return(0, file.release_value(), request_id);
 }
 
+namespace {
+
+// The document that sent a request of the API of an extension, with its navigable and its URL.
+struct ExtensionRequestSender {
+    CanonicalNavigable const& navigable;
+    CanonicalDocument const& document;
+    URL::URL const& url;
+};
+
+}
+
+// NB: A document sends requests before it is active too: the page runs its scripts, and the content scripts that run at
+//     document_start, as it creates it. The Hub takes a request of a document that the page hosts only if it is the
+//     active document of its navigable, or the document that the navigable commits next, and the predicate accepts
+//     it. Its URL is that of its history entry when it is active, and the URL it was created with before.
+static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage const& page, Web::HTML::CrossProcessId document_id, Function<bool(CanonicalNavigable const&, CanonicalDocument const&)> const& predicate)
+{
+    Optional<ExtensionRequestSender> sender;
+    page.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        if (page.hosts_active_document_of(navigable) && navigable.active_document().id() == document_id) {
+            if (predicate(navigable, navigable.active_document()))
+                sender = ExtensionRequestSender { navigable, navigable.active_document(), navigable.active_document_url() };
+            return IterationDecision::Break;
+        }
+        auto document = navigable.document_to_commit();
+        if (!document || document->id() != document_id)
+            return IterationDecision::Continue;
+        if (document->host() == &page && predicate(navigable, *document))
+            sender = ExtensionRequestSender { navigable, *document, document->creation_url() };
+        return IterationDecision::Break;
+    });
+    return sender;
+}
+
 // A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
 // extensions. The response does not tell a file the process may not load from one that does not exist.
-void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
+void WebContentPage::did_request_extension_resource(URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
 {
     auto extension = Application::extension_registry().extension_for_url(url);
     // FIXME: Let extensions run in private sessions once the user can allow them to.
@@ -1879,6 +1916,13 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
         return;
     }
     auto access = client().hosted_extension() == extension ? ExtensionResourceAccess::All : ExtensionResourceAccess::WebAccessibleOnly;
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#xhr_and_fetch
+    // NB: In Manifest V2, the content scripts of an extension load each of its files, with its origin, in a document in
+    //     which they run. The process can claim this for its own scripts too, so it can read the files of an extension
+    //     whose content scripts, which it has already, run in one of its documents.
+    if (access == ExtensionResourceAccess::WebAccessibleOnly && has_origin_of_url_unlike_client && client_document_id.has_value() && extension->manifest_version() == 2
+        && extension_request_sender(*this, *client_document_id, [&](CanonicalNavigable const& navigable, CanonicalDocument const& document) { return ExtensionContentScripts::run_in(*extension, *this, navigable, document); }).has_value())
+        access = ExtensionResourceAccess::All;
 
     // NB: The requester is the document that the process names, if this page hosts it or one was populated for this
     //     page to host, with the origin that the Hub knows it by. A request that names no such document comes from no
@@ -1925,40 +1969,6 @@ void WebContentPage::did_request_extension_resource(URL::URL url, ByteString met
             page->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
         });
     });
-}
-
-namespace {
-
-// The document that sent a request of the API of an extension, with its navigable and its URL.
-struct ExtensionRequestSender {
-    CanonicalNavigable const& navigable;
-    CanonicalDocument const& document;
-    URL::URL const& url;
-};
-
-}
-
-// NB: A document sends requests before it is active too: the page runs its scripts, and the content scripts that run at
-//     document_start, as it creates it. The Hub takes a request of a document that the page hosts only if it is the
-//     active document of its navigable, or the document that the navigable commits next, and the predicate accepts
-//     it. Its URL is that of its history entry when it is active, and the URL it was created with before.
-static Optional<ExtensionRequestSender> extension_request_sender(WebContentPage const& page, Web::HTML::CrossProcessId document_id, Function<bool(CanonicalNavigable const&, CanonicalDocument const&)> const& predicate)
-{
-    Optional<ExtensionRequestSender> sender;
-    page.traversable().for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
-        if (page.hosts_active_document_of(navigable) && navigable.active_document().id() == document_id) {
-            if (predicate(navigable, navigable.active_document()))
-                sender = ExtensionRequestSender { navigable, navigable.active_document(), navigable.active_document_url() };
-            return IterationDecision::Break;
-        }
-        auto document = navigable.document_to_commit();
-        if (!document || document->id() != document_id)
-            return IterationDecision::Continue;
-        if (document->host() == &page && predicate(navigable, *document))
-            sender = ExtensionRequestSender { navigable, *document, document->creation_url() };
-        return IterationDecision::Break;
-    });
-    return sender;
 }
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/MessageSender
@@ -2069,6 +2079,26 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    // NB: The downloads of extensions go to the downloads list of the session that is not private, which a page in a
+    //     private session does not add to.
+    if (namespace_name == "downloads"sv) {
+        if (client().is_private() == IsPrivate::Yes)
+            async_deliver_extension_api_response(document_id, {}, request_id, "downloads is not available in private browsing"_string, {});
+        else
+            ExtensionDownloads::handle_request(*this, *extension, document_id, request_id, function_name, arguments_json);
+        return;
+    }
+
+    // NB: Private sessions keep no history, and a page in one never reads the history of the others. The bookmarks are
+    //     read only outside them too, as they are what the user keeps, and so are the tabs closed outside them.
+    if (namespace_name.is_one_of("history"sv, "bookmarks"sv, "sessions"sv)) {
+        if (client().is_private() == IsPrivate::Yes)
+            async_deliver_extension_api_response(document_id, {}, request_id, MUST(String::formatted("{} is not available in private browsing", namespace_name)), {});
+        else
+            ExtensionPlaces::handle_request(*this, *extension, document_id, request_id, namespace_name, function_name, arguments_json);
+        return;
+    }
+
     if (namespace_name == "webNavigation"sv && function_name.is_one_of("getFrame"sv, "getAllFrames"sv)) {
         ExtensionWebNavigation::handle_frames_request(*this, *extension, document_id, request_id, function_name, arguments_json);
         return;
@@ -2111,11 +2141,27 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
         return;
     }
 
+    // NB: The functions of the search API load the search into a tab, as tabs.update() and tabs.create() do.
+    if (namespace_name == "search"sv && function_name.is_one_of("get"sv, "query"sv, "search"sv)) {
+        auto qualified_name = MUST(String::formatted("search.{}", function_name));
+        ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, request_id, qualified_name, arguments_json);
+        return;
+    }
+
     // NB: The functions of the scripting API that put content into tabs are run as those of the tabs API are, under
     //     their qualified names.
     if (namespace_name == "scripting"sv && function_name.is_one_of("executeScript"sv, "insertCSS"sv, "removeCSS"sv)) {
         auto qualified_name = MUST(String::formatted("scripting.{}", function_name));
         ExtensionTabs::handle_request(*this, *extension, sender->navigable, sender->url, document_id, request_id, qualified_name, arguments_json);
+        return;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/request
+    // NB: The Hub goes by the activation of the input that it delivered to the page, whatever the process claims. Each
+    //     request takes the activation, as the renderer does, so that a page cannot ask again without the user acting
+    //     again, and the two agree on what is left of it.
+    if (namespace_name == "permissions"sv && function_name == "request"sv && !consume_transient_user_activation()) {
+        async_deliver_extension_api_response(document_id, {}, request_id, "permissions.request may only be called from a user input handler"_string, {});
         return;
     }
 
@@ -2186,6 +2232,16 @@ void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId do
             instance.value()->ui_client().resolve_host(lookup.get_string("host"sv)->to_byte_string(), cache_use, move(on_resolved));
         break;
     }
+    case ExtensionAPIAnswer::Kind::RequestPermissions:
+        Application::the().request_extension_permissions(*extension, *this, document_id, request_id, answer.value);
+        break;
+    case ExtensionAPIAnswer::Kind::RemovePermissions:
+        if (!Application::the().remove_extension_permissions(*extension, answer.value)) {
+            async_deliver_extension_api_response(document_id, {}, request_id, "The permissions could not be removed"_string, {});
+            break;
+        }
+        async_deliver_extension_api_response(document_id, {}, request_id, {}, "true"_string);
+        break;
     }
 }
 
@@ -2259,6 +2315,8 @@ void WebContentPage::did_send_content_script_api_request(Web::HTML::CrossProcess
         break;
     case ExtensionAPIAnswer::Kind::Reload:
     case ExtensionAPIAnswer::Kind::ResolveHost:
+    case ExtensionAPIAnswer::Kind::RequestPermissions:
+    case ExtensionAPIAnswer::Kind::RemovePermissions:
         respond(MUST(String::formatted("{}.{}() is not available to content scripts", namespace_name, function_name)), {});
         break;
     }
@@ -2502,9 +2560,16 @@ void WebContentPage::did_check_responsiveness(u64 token)
     ResponsivenessWatch::page_did_answer_check(*this, token);
 }
 
+void WebContentPage::did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data)
+{
+    ExtensionWebRequests::did_control_response_filter(*this, document_id, filter_id, command, argument, data);
+}
+
 void WebContentPage::did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
 {
     if (!content_script_extension_uuid.has_value() && ExtensionWebRequests::did_reply_to_event(*this, document_id, token, has_response, response_json))
+        return;
+    if (!content_script_extension_uuid.has_value() && ExtensionWebNavigation::did_reply_to_commit(*this, document_id, token))
         return;
     if (ExtensionPorts::did_reply_to_connect(*this, document_id, content_script_extension_uuid, token, has_listeners))
         return;
@@ -3434,7 +3499,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
     }
 }
 
-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor, Web::HTML::InputMode input_mode)
 {
 
     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
@@ -3444,7 +3509,7 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
         return;
     if (caret_rect.has_value())
         caret_rect->translate_by(traversable.focused_navigable_host_offset());
-    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
+    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, input_mode });
 }
 
 void WebContentPage::did_change_theme_color(Gfx::Color color)
@@ -3461,11 +3526,34 @@ void WebContentPage::did_change_background_color(Gfx::Color color)
         view().did_change_background_color({}, color);
 }
 
+// NB: A page that may read the system clipboard gets no entries from it while it is empty. So outside a read that an
+//     extension's permission grants, empty data tells the page that it may not read the clipboard.
+static Optional<Vector<Web::Clipboard::SystemClipboardItem>> entries_or_denial(Vector<Web::Clipboard::SystemClipboardItem> items)
+{
+    if (items.is_empty())
+        return {};
+    return items;
+}
+
+// NB: As other browsers do, a page of an extension whose manifest asks for the permission reads or writes the system
+//     clipboard without the user's input. The Hub knows which extension the process acts for, so a process of web
+//     pages never gets this, whatever it claims.
+static bool extension_grants_clipboard_access(WebContentPage const& page, Optional<Web::HTML::CrossProcessId> document_id, StringView permission)
+{
+    if (!document_id.has_value())
+        return false;
+    auto extension = page.client().hosted_extension();
+    if (!extension || !extension->has_api_permission(permission))
+        return false;
+    auto document = page.hosted_document_with_id(*document_id);
+    return document && document->extension_uuid() == extension->uuid();
+}
+
 // NB: The system clipboard belongs to the user, so a page reaches it only right after the user's own input to it, as
 //     with a copy or paste shortcut, a click on a page control, or the browser's Paste command.
 void WebContentPage::did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id)
 {
-    if (!has_transient_user_activation()) {
+    if (!has_transient_user_activation() && !extension_grants_clipboard_access(*this, writing_document_id, "clipboardWrite"sv)) {
         if (!m_traversable)
             return;
         auto view = m_traversable->view();
@@ -3483,11 +3571,18 @@ void WebContentPage::did_insert_clipboard_item(Web::Clipboard::SystemClipboardIt
             return;
     }
 
+    // NB: A page of an extension that no view shows, like its background page, writes the clipboard of the browser,
+    //     which a view writes too.
+    auto* view = view_if_exists();
+    if (!view) {
+        Application::the().insert_clipboard_item(move(item));
+        return;
+    }
     if (writing_document_id.has_value()) {
         if (auto document = hosted_document_with_id(*writing_document_id))
-            view().did_insert_clipboard_item_written_by(document->origin(), item);
+            view->did_insert_clipboard_item_written_by(document->origin(), item);
     }
-    view().insert_clipboard_item(move(item));
+    view->insert_clipboard_item(move(item));
 }
 
 void WebContentPage::set_audibility(Audio::Audibility audibility)
@@ -3902,7 +3997,7 @@ void WebContentPage::did_request_clipboard_entries_for_paste(u64 request_id)
 {
     Vector<Web::Clipboard::SystemClipboardItem> items;
     if (!may_synthesize_input(*this) && !view().take_paste_shortcut_handled_by({}, *this)) {
-        async_retrieved_clipboard_entries(request_id, items);
+        async_retrieved_clipboard_entries(request_id, entries_or_denial(move(items)));
         return;
     }
     view().read_clipboard_item([page = NonnullRefPtr { *this }, request_id](Web::Clipboard::SystemClipboardItem item) {
@@ -3911,7 +4006,7 @@ void WebContentPage::did_request_clipboard_entries_for_paste(u64 request_id)
         Vector<Web::Clipboard::SystemClipboardItem> items;
         if (!item.system_clipboard_representations.is_empty())
             items.append(move(item));
-        page->async_retrieved_clipboard_entries(request_id, items);
+        page->async_retrieved_clipboard_entries(request_id, entries_or_denial(move(items)));
     });
 }
 
@@ -3919,8 +4014,25 @@ void WebContentPage::did_request_clipboard_entries(u64 request_id, Web::HTML::Cr
 {
     Vector<Web::Clipboard::SystemClipboardItem> items;
     auto document = hosted_document_with_id(reading_document_id);
+    if (document && extension_grants_clipboard_access(*this, reading_document_id, "clipboardRead"sv)) {
+        // NB: A page of an extension that no view shows, like its background page, reads the clipboard of the
+        //     browser, which a view reads too.
+        auto on_read = [page = NonnullRefPtr { *this }, request_id](Web::Clipboard::SystemClipboardItem item) {
+            if (!page->is_open())
+                return;
+            Vector<Web::Clipboard::SystemClipboardItem> items;
+            if (!item.system_clipboard_representations.is_empty())
+                items.append(move(item));
+            page->async_retrieved_clipboard_entries(request_id, move(items));
+        };
+        if (auto* view = view_if_exists())
+            view->read_clipboard_item(move(on_read));
+        else
+            Application::the().read_clipboard_item(move(on_read));
+        return;
+    }
     if (!document || !has_transient_user_activation()) {
-        async_retrieved_clipboard_entries(request_id, items);
+        async_retrieved_clipboard_entries(request_id, entries_or_denial(move(items)));
         return;
     }
     view().read_clipboard_item([page = NonnullRefPtr { *this }, request_id, reading_document_id, origin = document->origin()](Web::Clipboard::SystemClipboardItem item) mutable {
@@ -3928,13 +4040,13 @@ void WebContentPage::did_request_clipboard_entries(u64 request_id, Web::HTML::Cr
             return;
         auto* view = page->view_if_exists();
         if (!view || item.system_clipboard_representations.is_empty()) {
-            page->async_retrieved_clipboard_entries(request_id, {});
+            page->async_retrieved_clipboard_entries(request_id, OptionalNone {});
             return;
         }
         if (view->is_clipboard_data_written_by(item, origin)) {
             Vector<Web::Clipboard::SystemClipboardItem> items;
             items.append(move(item));
-            page->async_retrieved_clipboard_entries(request_id, items);
+            page->async_retrieved_clipboard_entries(request_id, entries_or_denial(move(items)));
             return;
         }
         // The clipboard is read again once the user presses Paste, so the page gets what the user is pasting.
@@ -3943,7 +4055,7 @@ void WebContentPage::did_request_clipboard_entries(u64 request_id, Web::HTML::Cr
                 return;
             auto* view = page->view_if_exists();
             if (!accepted || !view || !page->hosted_document_with_id(reading_document_id)) {
-                page->async_retrieved_clipboard_entries(request_id, {});
+                page->async_retrieved_clipboard_entries(request_id, OptionalNone {});
                 return;
             }
             view->read_clipboard_item([page, request_id](Web::Clipboard::SystemClipboardItem item) {
@@ -3952,7 +4064,7 @@ void WebContentPage::did_request_clipboard_entries(u64 request_id, Web::HTML::Cr
                 Vector<Web::Clipboard::SystemClipboardItem> items;
                 if (!item.system_clipboard_representations.is_empty())
                     items.append(move(item));
-                page->async_retrieved_clipboard_entries(request_id, items);
+                page->async_retrieved_clipboard_entries(request_id, entries_or_denial(move(items)));
             });
         });
     });
@@ -4246,12 +4358,13 @@ void WebContentPage::release_held_source_of_navigation(Utf16String const& naviga
     held_sources_of_navigation().remove(navigation_id);
 }
 
-static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& page, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame)
+static NonnullRefPtr<NetworkLoader> create_network_loader_for(WebContentPage& page, MayReadLocalFile may_read_local_file, Optional<NavigationFrame> frame, RefPtr<PartitionedRequestServerClient> previous_client = {})
 {
     auto content_blocking = Application::the().content_blocking_enabled() ? NetworkLoader::ContentBlocking::Enabled : NetworkLoader::ContentBlocking::Disabled;
     auto* performance_view = page.view_if_exists();
     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
-    auto network_loader = NetworkLoader::create(NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame), content_blocking, may_read_local_file);
+    auto client_provider = NetworkLoader::client_provider_for(page.client().session(), performance_owner, frame, move(previous_client));
+    auto network_loader = NetworkLoader::create(move(client_provider), content_blocking, may_read_local_file);
     if (Application::web_content_options().proxy_autoconfig_url.has_value())
         network_loader->set_uses_proxy_autoconfig();
     if (auto* view = page.view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
@@ -4303,7 +4416,7 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
 
     auto& session = client().session();
     // NB: The requests of the navigation are for the navigable, which the Hub names to extensions by its frame ID.
-    auto network_loader = create_network_loader(may_read_local_file, navigable.navigation_frame());
+    auto network_loader = create_network_loader_for(*this, may_read_local_file, navigable.navigation_frame(), navigable.active_document().navigation_client());
     auto extension_access = extension_navigation_access(client(), started_in_browser_ui, source, held_extension_uuid);
     extension_access.tab_id = ExtensionTabs::tab_of_page(*this);
     extension_access.frame = navigable.navigation_frame();
@@ -4704,7 +4817,11 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
                             }
                             report(decoded_size, timing, error);
                         };
-                        if (!handle_as_a_download(is_private, response_url, *header_list, lease_body, proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(stop_source_and_report))) {
+                        // NB: The credentials mode is "same-origin", so an opaque response came without credentials.
+                        auto retry_credentials = request->response_tainting() == Web::Fetch::Infrastructure::Request::ResponseTainting::Basic
+                            ? FileDownloader::RequestCredentials::SameOrigin
+                            : FileDownloader::RequestCredentials::Omit;
+                        if (!handle_as_a_download(is_private, response_url, *header_list, lease_body, proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, retry_credentials, move(stop_source_and_report))) {
                             handle->release_transfer_lease();
                             handle->stop();
                         }
@@ -4714,7 +4831,7 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
 
                 auto const& delivered_body = body.get<Web::Fetch::Engine::Delivered<Web::Fetch::Engine::NonNullLocalBodyHandle>>();
                 if (auto const* bytes = delivered_body.handle().get_pointer<Core::ImmutableBytes>()) {
-                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(report_download_finished));
+                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, {}, move(report_download_finished));
                     return;
                 }
                 auto const& channel = delivered_body.handle().get<NonnullRefPtr<Web::Fetch::Engine::FetchByteChannel>>();
@@ -4725,7 +4842,7 @@ void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnviron
                         report_download_finished(0, nullptr, "Response body could not be read"sv);
                         return;
                     }
-                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(report_download_finished));
+                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, {}, move(report_download_finished));
                 }); },
             // NB: Main fetch checks the request against its client's connect-src.
             .on_violation = [source_page = source->page, environment_id = fetch_client.id](Web::ContentSecurityPolicy::RequestViolation violation) {
@@ -4780,11 +4897,11 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
     if (auto const* bytes = navigation_params.response_body.get_pointer<ByteBuffer>()) {
-        handle_as_a_download(client().is_private(), response_url, *header_list, bytes->bytes(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(report_download_finished));
+        handle_as_a_download(client().is_private(), response_url, *header_list, bytes->bytes(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, {}, move(report_download_finished));
         return;
     }
     if (auto body = navigation_params.service_worker_response_body) {
-        handle_as_a_download(client().is_private(), response_url, *header_list, body.release_nonnull(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(report_download_finished));
+        handle_as_a_download(client().is_private(), response_url, *header_list, body.release_nonnull(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, {}, move(report_download_finished));
         return;
     }
 
@@ -4801,8 +4918,13 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
         }
         report(decoded_size, timing, error);
     };
+    // NB: A retry sends a GET request, which would not repeat a form submission.
+    Optional<FileDownloader::RequestCredentials> retry_credentials;
+    if (body->same_site_context.is_safe_method)
+        retry_credentials = FileDownloader::RequestCredentials::Include;
+
     // NB: A download that failed before adopting the response body leaves the loader to stop it.
-    if (handle_as_a_download(client().is_private(), response_url, *header_list, body.release_value(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(stop_source_and_report)))
+    if (handle_as_a_download(client().is_private(), response_url, *header_list, body.release_value(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, retry_credentials, move(stop_source_and_report)))
         loader.did_hand_response_body_to_a_download();
 
     //       6. Set saveExtraDocumentState to false.
@@ -5174,9 +5296,9 @@ void WebContentPage::did_request_prompt(Utf16String message, Utf16String default
         view().on_request_prompt(message, default_);
 }
 
-void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon, Web::HTML::FaviconChangeCause cause)
+void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause)
 {
-    if (!favicon.is_valid()) {
+    if (favicon.has_value() && !favicon->is_valid()) {
         dbgln("DidChangeFavicon: Received invalid favicon");
         return;
     }
@@ -5184,7 +5306,8 @@ void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, O
     if (displays_tab() && hosts_active_document_of(traversable()) && traversable().active_document().id() == document_id) {
         if (cause == Web::HTML::FaviconChangeCause::Page)
             maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
-        view().set_favicon({}, *favicon.bitmap(), icon_url, cause);
+        auto bitmap = favicon.map([](auto const& icon) -> Gfx::Bitmap const& { return *icon.bitmap(); });
+        view().set_favicon({}, bitmap, icon_url, cause);
     }
 }
 
@@ -5235,6 +5358,11 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
         //     activation of the input it delivered to the page.
         if (Application::the().blocks_pop_ups() && !has_transient_user_activation())
             return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
+
+        // --> If sandboxingFlagSet has the sandboxed auxiliary navigation browsing context flag set
+        // NB: The renderer checks this too. The Hub checks its own record of the active document's sandboxing.
+        if (has_flag(current_navigable->active_document().active_sandboxing_flag_set(), Web::HTML::SandboxingFlagSet::SandboxedAuxiliaryNavigation))
+            return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
     }
 
     auto root_navigable_id = Application::the().allocate_ui_process_cross_process_id();
@@ -5261,6 +5389,7 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
         return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, move(window_handle) };
     }
     traversable.represent_group_everywhere();
+    ExtensionTabs::view_did_open_from(view(), *traversable.view());
     if (auto source = hosted_navigable(current_navigable_id); source.has_value() && !picture_in_picture_navigable.has_value())
         ExtensionWebNavigation::navigation_target_did_open(*source, traversable);
 
@@ -5303,10 +5432,10 @@ void WebContentPage::did_close_select_dropdown()
         view->did_close_select_dropdown({}, *this);
 }
 
-void WebContentPage::did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, float item_font_size, Vector<Web::HTML::SelectItem> items)
+void WebContentPage::did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
-    if (auto target = view_position(local_root_id, content_position); target.has_value())
-        target->view.did_request_select_dropdown({}, *this, request_id, target->position, minimum_width, item_font_size, move(items));
+    if (auto target = view_position(local_root_id, select_rect.location()); target.has_value())
+        target->view.did_request_select_dropdown({}, *this, request_id, { target->position, select_rect.size() }, item_font_size, move(items));
 }
 
 void WebContentPage::did_request_primary_paste()

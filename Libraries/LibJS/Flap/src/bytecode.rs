@@ -166,15 +166,12 @@ fn bytecode_field_type_matches(field: &crate::metadata::Field, parameter_type: &
         "bool" => *parameter_type == Type::Bool || *parameter_type == Type::U8,
         "u8" => *parameter_type == Type::U8,
         "u16" => *parameter_type == Type::U16,
-        "u32"
-        | "EnvironmentShapeCacheIndex"
-        | "IdentifierTableIndex"
-        | "ObjectPropertyIteratorCacheIndex"
+        "u32" | "ObjectPropertyIteratorCacheIndex" | "TemplateObjectCacheIndex" => *parameter_type == Type::U32,
+        "IdentifierTableIndex"
         | "PropertyKeyTableIndex"
         | "StringTableIndex"
-        | "TemplateObjectCacheIndex"
         | "Optional<IdentifierTableIndex>"
-        | "Optional<StringTableIndex>" => *parameter_type == Type::U32,
+        | "Optional<StringTableIndex>" => *parameter_type == Type::U16,
         "ArithFeedbackIndex" => *parameter_type == Type::ArithFeedbackIndex,
         "ValueFeedbackIndex" => *parameter_type == Type::ValueFeedbackIndex,
         "CallFeedbackIndex" => *parameter_type == Type::CallFeedbackIndex,
@@ -182,15 +179,16 @@ fn bytecode_field_type_matches(field: &crate::metadata::Field, parameter_type: &
         "u64" => *parameter_type == Type::U64,
         "i32" => *parameter_type == Type::InlineInt32,
         "Operand" | "Optional<Operand>" => *parameter_type == Type::Operand,
-        "Label" | "Optional<Label>" => *parameter_type == Type::BytecodeOffset,
+        "Label" => *parameter_type == Type::BytecodeOffset,
         "EnvironmentCoordinate" => *parameter_type == Type::EnvironmentCoordinate,
         "EnvironmentCoordinateCacheIndex" => *parameter_type == Type::EnvironmentCoordinateCacheIndex,
         "ObjectShapeCacheIndex" => *parameter_type == Type::ObjectShapeCacheIndex,
         "GlobalVariableCacheIndex" => *parameter_type == Type::GlobalVariableCacheIndex,
         "PropertyLookupCacheIndex" => *parameter_type == Type::PropertyLookupCacheIndex,
         "ProfiledPropertyLookupCacheIndex" => *parameter_type == Type::ProfiledPropertyLookupCacheIndex,
-        "Completion::Type" | "IteratorHint" | "EnvironmentMode" | "PutKind" | "ArgumentsKind"
-        | "FunctionNamePrefix" => *parameter_type == Type::U8,
+        "Completion::Type" | "GetIteratorMode" | "PutKind" | "ArgumentsKind" | "FunctionNamePrefix" => {
+            *parameter_type == Type::U8
+        }
         _ => false,
     }
 }

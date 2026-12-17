@@ -15,7 +15,6 @@ mod tls_server;
 
 mod alternative_services;
 mod certificate_exceptions;
-mod content_coding_retry;
 mod cookie_responses;
 mod disk_cache_waiters;
 mod dns_over_https;
@@ -27,5 +26,7 @@ mod network_usage;
 #[cfg(target_os = "linux")]
 mod proxy_host_resolution;
 mod request_timing_info;
+mod response_body_filter;
 mod site_binding;
+mod supplied_credentials;
 mod unspecified_addresses;

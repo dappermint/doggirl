@@ -279,9 +279,7 @@ impl Allocator {
             (*descriptor).generation = u8::from(self.config.large);
             AtomicPtr::from_ptr(&raw mut (*descriptor).evacuation).store(core::ptr::null_mut(), Ordering::Relaxed);
             (*descriptor).allocated = [0; CELL_BITMAP_WORDS];
-        }
-        for word in 0..CELL_BITMAP_WORDS {
-            self.mark_word(block, word).store(0, Ordering::Relaxed);
+            (*descriptor).clear_marks();
         }
         // SAFETY: The block is ours now, and its header is for C++ to fill in.
         unsafe { (self.config.initialize_block)(self.config.context, block as *mut c_void) };
@@ -677,33 +675,43 @@ impl Allocator {
             (*descriptor).pending_sweep = false;
             (*descriptor).being_swept = true;
         }
-        let kept = if unsafe { (*descriptor).kept_by_pins } {
-            self.lists.borrow().kept_by_pins.get(&block).copied()
-        } else {
-            None
-        };
+        // SAFETY: Only the thread that owns the block changes which of its cells are pinned.
+        let kept = unsafe { (*descriptor).kept_by_pins }.then(|| self.lists.borrow().kept_by_pins[&block]);
         let mut kept_cell_died = false;
         let word_count = self.bitmap_word_count;
         // SAFETY: As above.
         let cell_size = unsafe { (*descriptor).cell_size } as usize;
         let collected_before = stats.collected_cells;
+        // A block being swept keeps its descriptor. Borrow it only for the read, since a
+        // destructor can call back into the allocator before we read the next word.
+        let dead_cells = move |word: usize| {
+            // SAFETY: As above. Only this thread changes the allocated bits, and the marks are atomic.
+            let descriptor = unsafe { &*descriptor };
+            descriptor.allocated[word] & !descriptor.mark_word(word).load(Ordering::Relaxed)
+        };
         if self.frees_without_touching_cells(descriptor) {
             // OPTIMIZATION: Cells without a destructor need nothing done but their allocated bits cleared, so the sweep
             //               never reads the cells that died, whose cache misses were most of its time.
-            let allocated = self.allocated(block);
             let mut live = 0usize;
             for word in 0..word_count {
-                let alloc = allocated[word];
-                let mark = self.mark_word(block, word).load(Ordering::Relaxed);
+                // SAFETY: Only this thread accesses the allocated bits and clears marks during sweep.
+                let (alloc, mark) = unsafe {
+                    (
+                        (*descriptor).allocated[word],
+                        (*descriptor).mark_word(word).load(Ordering::Relaxed),
+                    )
+                };
                 let surviving = alloc & mark;
                 let dead = alloc ^ surviving;
                 if mark != 0 {
-                    self.mark_word(block, word).store(0, Ordering::Relaxed);
+                    // SAFETY: As above.
+                    unsafe { (*descriptor).mark_word(word).store(0, Ordering::Relaxed) };
                 }
                 live += surviving.count_ones() as usize;
                 if dead != 0 {
-                    kept_cell_died |= kept.is_some_and(|kept| kept[word] & dead != 0);
-                    allocated[word] = surviving;
+                    kept_cell_died |= kept.as_ref().is_some_and(|kept| kept[word] & dead != 0);
+                    // SAFETY: Only this thread writes the allocated bits of its block.
+                    unsafe { (*descriptor).allocated[word] = surviving };
                     stats.collected_cells += dead.count_ones() as usize;
                 }
             }
@@ -768,7 +776,7 @@ impl Allocator {
                     sweep_depth_guard = Some(SweepDepthGuard::enter(self.config.block_sweeps_in_progress));
                 }
                 dead_count += dead.count_ones() as usize;
-                kept_cell_died |= kept.is_some_and(|kept| kept[word] & dead != 0);
+                kept_cell_died |= kept.as_ref().is_some_and(|kept| kept[word] & dead != 0);
                 #[cfg(debug_assertions)]
                 if state_offset != 0 {
                     let mut check_dead = dead;
@@ -855,10 +863,12 @@ impl Allocator {
             let mut sweep_depth_guard: Option<SweepDepthGuard> = None;
 
             for word in 0..word_count {
-                let not_marked = !self.mark_word(block, word).load(Ordering::Relaxed);
+                // SAFETY: As above.
+                let not_marked = !unsafe { (*descriptor).mark_word(word).load(Ordering::Relaxed) };
                 loop {
                     // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
-                    let dead = self.allocated(block)[word] & not_marked;
+                    // SAFETY: As above.
+                    let dead = unsafe { (*descriptor).allocated[word] } & not_marked;
                     if dead == 0 {
                         break;
                     }
@@ -866,7 +876,7 @@ impl Allocator {
                         sweep_depth_guard = Some(SweepDepthGuard::enter(self.config.block_sweeps_in_progress));
                     }
                     let index = word * 64 + dead.trailing_zeros() as usize;
-                    kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
+                    kept_cell_died |= kept.as_ref().is_some_and(|kept| bitmap::get(kept, index));
                     let cell = cell_base + index * stride;
                     // SAFETY: The cell is allocated.
                     let moved_since_hashed = check_moved_hash && unsafe { has_moved_since_hashed(cell) };
@@ -883,7 +893,8 @@ impl Allocator {
                         // SAFETY: The cell is one of the heap's, and moved since it was hashed.
                         unsafe { forget_identity_hash(self.config.heap, cell) };
                     }
-                    bitmap::clear(self.allocated(block), index);
+                    // SAFETY: As above. The destructor has returned and the cell is still allocated.
+                    unsafe { bitmap::clear(&mut (*descriptor).allocated, index) };
                     stats.collected_cells += 1;
                 }
             }
@@ -900,12 +911,12 @@ impl Allocator {
             for word in 0..word_count {
                 loop {
                     // NB: Read again after each destructor, which may have allocated or freed cells elsewhere.
-                    let dead = self.allocated(block)[word] & !self.mark_word(block, word).load(Ordering::Relaxed);
+                    let dead = dead_cells(word);
                     if dead == 0 {
                         break;
                     }
                     let index = word * 64 + dead.trailing_zeros() as usize;
-                    kept_cell_died |= kept.is_some_and(|kept| bitmap::get(&kept, index));
+                    kept_cell_died |= kept.as_ref().is_some_and(|kept| bitmap::get(kept, index));
                     let cell = self.cell_address(block, index);
                     // SAFETY: The cell is allocated.
                     let moved_since_hashed = check_moved_hash && unsafe { has_moved_since_hashed(cell) };
@@ -916,7 +927,8 @@ impl Allocator {
                         // SAFETY: The cell is one of the heap's, and moved since it was hashed.
                         unsafe { forget_identity_hash(self.config.heap, cell) };
                     }
-                    bitmap::clear(self.allocated(block), index);
+                    // SAFETY: As above. The destructor has returned and the cell is still allocated.
+                    unsafe { bitmap::clear(&mut (*descriptor).allocated, index) };
                     stats.collected_cells += 1;
                 }
             }
@@ -931,11 +943,16 @@ impl Allocator {
             self.forget_cells_kept_by_pins(block);
         }
         stats.swept_blocks += 1;
-        let live: usize = self.allocated(block)[..word_count]
-            .iter()
-            .map(|word| word.count_ones() as usize)
-            .sum();
-        self.clear_marks(block);
+        // SAFETY: As above. The sweep has finished with the marks of this block.
+        let live: usize = unsafe {
+            for word in 0..word_count {
+                (*descriptor).mark_word(word).store(0, Ordering::Relaxed);
+            }
+            (&(*descriptor).allocated)[..word_count]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum()
+        };
         if live == 0 {
             stats.freed_blocks += self.release_block(block, defer_decommit, batched_freed);
             return;
@@ -1001,12 +1018,6 @@ impl Allocator {
                     unsafe { finalize(cell as *mut c_void) };
                 }
             }
-        }
-    }
-
-    fn clear_marks(&self, block: usize) {
-        for word in 0..self.bitmap_word_count {
-            self.mark_word(block, word).store(0, Ordering::Relaxed);
         }
     }
 

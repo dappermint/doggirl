@@ -96,9 +96,9 @@ bool css_box_references_clip_path(DOM::Element const& element, Utf16FlyString co
 // What an <svg>'s natural size is negotiated from: its width and height where they are a <length>, which layout
 // resolves against the box's style, and the aspect ratio its active SVG view or viewBox gives it. Everything else an SVG
 // element's attributes parse to, rust_svg_publish_attribute_facts() writes.
-static RustFFI::FfiSvgAttributeFacts build_svg_attribute_facts(DOM::Element& dom_node)
+static RustFFI::FfiSvgViewportFacts build_svg_viewport_facts(DOM::Element& dom_node)
 {
-    RustFFI::FfiSvgAttributeFacts facts {};
+    RustFFI::FfiSvgViewportFacts facts {};
     auto const* svg_element = as_if<SVG::SVGSVGElement>(dom_node);
     if (!svg_element)
         return facts;
@@ -121,24 +121,12 @@ static RustFFI::FfiSvgAttributeFacts build_svg_attribute_facts(DOM::Element& dom
     return facts;
 }
 
-void publish_element_scroll_offset(DOM::Element const& element)
-{
-    if (element.style_node_id().value() == 0)
-        return;
-    auto& document = const_cast<DOM::Document&>(element.document());
-    auto offset = element.scroll_offset({});
-    // Nothing has scrolled anything before a layout tree exists, so there is no offset to forget.
-    if (!document.layout_node_arena_if_created() && offset.is_zero())
-        return;
-    RustFFI::render_state_set_element_scroll_offset(document.layout_node_arena().host(), element.style_node_id().value(), offset);
-}
-
 // The publication is keyed by the element's style node rather than by a row, because an element that draws nothing
 // itself has no row at all, while a mask, a clip or a pattern has one row per referencing element.
 void publish_svg_attribute_facts(DOM::Element& element)
 {
     VERIFY(element.style_node_id() != 0);
-    auto facts = build_svg_attribute_facts(element);
+    auto facts = build_svg_viewport_facts(element);
     RustFFI::rust_svg_publish_attribute_facts(element.document().layout_node_arena().host(), &element, &facts);
 }
 
@@ -170,6 +158,13 @@ bool publish_svg_style_references(DOM::Element& element, CSS::InstalledStyle con
     auto old_url = clip_path_url(old_groups);
     auto new_url = clip_path_url(new_groups);
     return old_url.has_value() != new_url.has_value() || (old_url.has_value() && old_url->url() != new_url->url());
+}
+
+void RustFFI::web_svg_set_referenced_marker_ids(DOM::Node const* element, uintptr_t start, uintptr_t mid, uintptr_t end)
+{
+    auto id = [](uintptr_t raw) { return raw ? Utf16FlyString::from_raw(raw) : Utf16FlyString {}; };
+    auto& svg_element = const_cast<SVG::SVGElement&>(as<SVG::SVGElement>(*element));
+    svg_element.set_referenced_marker_ids({ id(start), id(mid), id(end) });
 }
 
 void publish_pseudo_element_clip_path_references(DOM::Element& element)

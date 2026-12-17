@@ -12,9 +12,10 @@
 //! hooks::text_control_did_fire_user_edit_input_event().
 //!
 //! The moves of the selection end of a text control that the user makes with the keyboard and the mouse live here too,
-//! but for those that read the layout, which C++ makes.
+//! but for the page that a move by a page goes, which C++ works out.
 
-use crate::dom::character_data::units_of_view;
+use crate::css::css_pixels::CssPixels;
+use crate::dom::cssom_view::{self, host_of};
 use crate::dom::dispatch;
 use crate::dom::hooks;
 use crate::dom::hooks::TextControlStep;
@@ -33,6 +34,7 @@ use crate::editing::history;
 use crate::editing::history::UndoStepCategory;
 use crate::html::autocomplete::credential_type_is_webauthn;
 use crate::html::input_shadow_tree;
+use crate::html::key_input::{InputEventsTarget, InputEventsTargetMovement};
 use crate::html::text_area;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
 use crate::html::text_control::SELECTION_DIRECTION_BACKWARD;
@@ -48,9 +50,14 @@ use crate::html::text_control::relevant_value;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
+use crate::painting::ffi::{TextCaretMovement, text_caret_move};
 use crate::selection::caret_navigation::CachedSegmenter;
+use crate::selection::caret_navigation::SelectionAlteration;
+use crate::selection::caret_navigation::SelectionGranularity;
 use crate::selection::caret_navigation::grapheme_boundary;
+use crate::selection::caret_navigation::move_caret_for_editing;
 use crate::selection::caret_navigation::should_continue_beyond_word;
+use crate::selection::caret_navigation::{SelectionDirection, text_location_after_character_step};
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -143,7 +150,7 @@ pub(crate) fn handle_insert(
 /// `input_type`. `data_string` is the string with those code units, where the caller has one.
 // OPTIMIZATION: Only the part of `data` that fits the maximum length is copied, and nothing where it all fits in a
 //               string the caller has.
-fn handle_insert_of_units(
+pub(crate) fn handle_insert_of_units(
     main_thread: &mut MainThread<'_>,
     control: NodeRef,
     input_type: &ak::Utf16FlyString,
@@ -268,6 +275,32 @@ pub(crate) fn deletion_target_range(
                 if !should_continue_beyond_word(word) {
                     break;
                 }
+            }
+        } else if is_input_type("deleteSoftLineBackward") {
+            if start > 0 && text.read(main_thread).data().units().code_unit_at(start - 1) == u16::from(b'\n') {
+                start -= 1;
+            } else if control.class_id() == NodeClassId::HTMLInputElement {
+                start = 0;
+            } else {
+                let downstream = core.selection_end_affinity.get() == TEXT_AFFINITY_DOWNSTREAM;
+                let (node, offset, _) = move_caret_for_editing(
+                    main_thread,
+                    control.document(),
+                    (text, start, downstream),
+                    SelectionAlteration::Extend,
+                    SelectionDirection::Backward,
+                    SelectionGranularity::LineBoundary,
+                    None,
+                    0,
+                )?;
+                if node != text || offset > start {
+                    return None;
+                }
+                start = if offset == start {
+                    grapheme_boundary(main_thread, text, start, false).unwrap_or(start)
+                } else {
+                    offset
+                };
             }
         } else if is_input_type("deleteHardLineForward") {
             end = end_of_line(text.read(main_thread).data().units(), end);
@@ -417,86 +450,11 @@ pub(crate) fn edit_text_control(
             &input_type("insertParagraph"),
             &ak::Utf16String::from_ascii(b"\n"),
         ),
-        EditingCommand::SelectAll => hooks::text_control_step(
-            main_thread,
-            control,
-            TextControlStep::SelectAll,
-            false,
-            SelectionSource::Ui,
-        ),
+        EditingCommand::SelectAll => InputEventsTarget::of_node(control).select_all(main_thread),
         _ => unreachable!("only the commands that make sense for plain text apply to a text control"),
     }
 
     text_control_core(&control).set(TEXT_CONTROL_CURSOR_REVEAL_IN_NEXT_RENDERING_UPDATE, false);
-}
-
-/// Inserts the code units of a view, `length` Latin-1 code units at `latin1` where it is not null, or UTF-16 code units
-/// at `utf16`, in place of the selection of `control`, as the user does, with the input type whose raw word is
-/// `input_type`, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, the word must be that of a live string, the code units live
-/// for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_handle_insert(
-    control: &NodeCell,
-    input_type: usize,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    // SAFETY: Guaranteed by the caller.
-    let (input_type, data) = unsafe {
-        (
-            ak::Utf16FlyString::from_raw_borrowed(input_type),
-            units_of_view(latin1, utf16, length),
-        )
-    };
-    handle_insert_of_units(&mut main_thread, control, &input_type, data, None);
-}
-
-/// Deletes the part of the value of `control` that deleting with the input type whose raw word is `input_type` removes,
-/// as the user does, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, the word must be that of a live string, and the call must be
-/// made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_handle_delete(control: &NodeCell, input_type: usize) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    // SAFETY: Guaranteed by the caller.
-    let input_type = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type) };
-    handle_delete(&mut main_thread, control, &input_type);
-}
-
-/// Writes the offsets of the data of the text node of `control` that deleting with the input type whose raw word is
-/// `input_type` removes to `start` and `end`, and answers whether there is anything to delete, for C++.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, the word must be that of a live string, and the call must be
-/// made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_deletion_target_range(
-    control: &NodeCell,
-    input_type: usize,
-    start: &mut usize,
-    end: &mut usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    // SAFETY: Guaranteed by the caller.
-    let input_type = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type) };
-    let Some(range) = deletion_target_range(&mut main_thread, control, &input_type) else {
-        return false;
-    };
-    (*start, *end) = range;
-    true
 }
 
 /// The affinity of a selection end that renders on the edge of the text that comes before it, as C++'s TextAffinity
@@ -505,7 +463,7 @@ const TEXT_AFFINITY_UPSTREAM: u8 = 1;
 
 /// Moves the selection end of `control` to `offset`, with the affinity `affinity`, a TEXT_AFFINITY_*, and its start
 /// along with it where `collapse` says so.
-fn move_selection_end_to(
+pub(crate) fn move_selection_end_to(
     main_thread: &mut MainThread<'_>,
     control: NodeRef,
     offset: u32,
@@ -538,11 +496,9 @@ fn move_selection_end_to(
     history::selection_changed(main_thread, control.document());
 }
 
-/// A move of the selection end of a text control that reads no layout, see rust_html_text_control_move_cursor().
-#[expect(dead_code, reason = "C++ constructs the variants")]
-#[repr(u8)]
+/// A move of the selection end of a text control that reads no layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextControlCaretMovement {
+enum TextControlCaretMovement {
     Start,
     End,
     StartOfParagraph,
@@ -628,42 +584,211 @@ fn move_cursor(
     true
 }
 
-/// Moves the selection end of `control` as `movement` says, and its start along with it where `collapse` says so, and
-/// answers whether the control has a text node to move it in, for C++, which then says that the selection changed.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_move_cursor(
-    control: &NodeCell,
-    movement: TextControlCaretMovement,
-    collapse: bool,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    move_cursor(&mut main_thread, control, movement, collapse)
+/// Responds to a change of the selection of `control` that the user made.
+pub(crate) fn selection_was_changed_by_user(main_thread: &mut MainThread<'_>, control: NodeRef) {
+    hooks::text_control_step(
+        main_thread,
+        control,
+        TextControlStep::SelectionWasChangedBySource,
+        false,
+        SelectionSource::Ui,
+    );
 }
 
-/// Moves the selection end of `control` to `offset`, with the affinity downstream or upstream as `downstream` says, and
-/// its start along with it where `collapse` says so, for C++, which moves it where the layout says.
-///
-/// # Safety
-///
-/// The element must be a live input or textarea element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_move_selection_end_to(
-    control: &NodeCell,
-    offset: u32,
-    downstream: bool,
+/// Moves the selection end of `control` as `movement` says, along the lines of its text as the layout has them, to at
+/// most `page_distance` away for a move by a page, and its start along with it where `collapse` says so.
+fn move_cursor_on_lines(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    movement: TextCaretMovement,
     collapse: bool,
+    page_distance: CssPixels,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
-    let affinity = if downstream {
+    let Some(text) = text_node(&control) else {
+        return;
+    };
+    hooks::update_layout_for_caret_navigation(main_thread, text);
+    let core = text_control_core(&control);
+    let moved = {
+        let Some(host) = host_of(main_thread, text) else {
+            return;
+        };
+        let Some(row) = cssom_view::layout_node(main_thread, host, text) else {
+            return;
+        };
+        let inline_coordinate = core
+            .has(TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE)
+            .then(|| CssPixels::from_raw(core.line_move_inline_coordinate.get()));
+        text_caret_move(
+            host,
+            row,
+            core.selection_end.get() as usize,
+            core.selection_end_affinity.get() == TEXT_AFFINITY_DOWNSTREAM,
+            text.read(main_thread).length(),
+            movement,
+            inline_coordinate,
+            page_distance,
+        )
+    };
+    let Some(moved) = moved else {
+        return;
+    };
+    move_selection_end_to(
+        main_thread,
+        control,
+        to_offset(moved.offset),
+        affinity_of(moved.downstream),
+        collapse,
+    );
+    if let Some(inline_coordinate) = moved.inline_coordinate {
+        core.set(TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE, true);
+        core.line_move_inline_coordinate.set(inline_coordinate.raw_value());
+    }
+    selection_was_changed_by_user(main_thread, control);
+}
+
+fn affinity_of(downstream: bool) -> u8 {
+    if downstream {
         TEXT_AFFINITY_DOWNSTREAM
     } else {
         TEXT_AFFINITY_UPSTREAM
+    }
+}
+
+/// Moves the selection end of `control` by a grapheme in `direction`, or collapses a selection that is not collapsed
+/// to its edge in `direction` where `collapse` says so.
+fn move_cursor_by_character(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    direction: SelectionDirection,
+    collapse: bool,
+) {
+    let Some(text) = text_node(&control) else {
+        return;
     };
-    move_selection_end_to(&mut main_thread, control, offset, affinity, collapse);
+    let core = text_control_core(&control);
+    let (start, end) = (core.selection_start.get(), core.selection_end.get());
+    let forward = direction == SelectionDirection::Forward;
+    if collapse && start != end {
+        let offset = if forward { start.max(end) } else { start.min(end) };
+        move_selection_end_to(main_thread, control, offset, TEXT_AFFINITY_DOWNSTREAM, true);
+    } else if let Some((offset, downstream)) = text_location_after_character_step(
+        main_thread,
+        text,
+        end as usize,
+        core.selection_end_affinity.get() == TEXT_AFFINITY_DOWNSTREAM,
+        direction,
+    ) {
+        move_selection_end_to(
+            main_thread,
+            control,
+            to_offset(offset),
+            affinity_of(downstream),
+            collapse,
+        );
+    }
+    selection_was_changed_by_user(main_thread, control);
+}
+
+/// Moves the selection end of `control` as the user moves its cursor with `movement`, and its start along with it
+/// where `collapse` says so.
+pub(crate) fn move_cursor_for_user(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    movement: InputEventsTargetMovement,
+    collapse: bool,
+) {
+    use InputEventsTargetMovement as Movement;
+    let on_lines = |movement| (movement, CssPixels::from_raw(0));
+    let (lines_movement, page_distance) = match movement {
+        Movement::Start | Movement::StartOfDocument => {
+            return move_cursor_without_layout(main_thread, control, TextControlCaretMovement::Start, collapse);
+        }
+        Movement::End | Movement::EndOfDocument => {
+            return move_cursor_without_layout(main_thread, control, TextControlCaretMovement::End, collapse);
+        }
+        Movement::StartOfParagraph => {
+            return move_cursor_without_layout(
+                main_thread,
+                control,
+                TextControlCaretMovement::StartOfParagraph,
+                collapse,
+            );
+        }
+        Movement::EndOfParagraph => {
+            return move_cursor_without_layout(
+                main_thread,
+                control,
+                TextControlCaretMovement::EndOfParagraph,
+                collapse,
+            );
+        }
+        Movement::NextWord => {
+            return move_cursor_without_layout(main_thread, control, TextControlCaretMovement::NextWord, collapse);
+        }
+        Movement::PreviousWord => {
+            return move_cursor_without_layout(main_thread, control, TextControlCaretMovement::PreviousWord, collapse);
+        }
+        Movement::NextCharacter => {
+            return move_cursor_by_character(main_thread, control, SelectionDirection::Forward, collapse);
+        }
+        Movement::PreviousCharacter => {
+            return move_cursor_by_character(main_thread, control, SelectionDirection::Backward, collapse);
+        }
+        Movement::PreviousPage | Movement::NextPage => {
+            let step = if movement == Movement::NextPage {
+                TextControlStep::MoveCursorToNextPage
+            } else {
+                TextControlStep::MoveCursorToPreviousPage
+            };
+            return hooks::text_control_step(main_thread, control, step, collapse, SelectionSource::Ui);
+        }
+        Movement::StartOfCurrentLine => on_lines(TextCaretMovement::LineStart),
+        Movement::EndOfCurrentLine => on_lines(TextCaretMovement::LineEnd),
+        Movement::LeftEndOfLine => on_lines(TextCaretMovement::LineLeft),
+        Movement::RightEndOfLine => on_lines(TextCaretMovement::LineRight),
+        Movement::NextLine => on_lines(TextCaretMovement::NextLine),
+        Movement::PreviousLine => on_lines(TextCaretMovement::PreviousLine),
+    };
+    move_cursor_on_lines(main_thread, control, lines_movement, collapse, page_distance);
+}
+
+fn move_cursor_without_layout(
+    main_thread: &mut MainThread<'_>,
+    control: NodeRef,
+    movement: TextControlCaretMovement,
+    collapse: bool,
+) {
+    if move_cursor(main_thread, control, movement, collapse) {
+        selection_was_changed_by_user(main_thread, control);
+    }
+}
+
+/// Moves the selection end of `control` by a page of `page_distance` raw CSS pixels, forward where `forward` says so,
+/// and its start along with it where `collapse` says so, for C++, which works out the page and scrolls by it.
+///
+/// # Safety
+///
+/// The element must be a live input or textarea element, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_text_control_move_cursor_by_page(
+    control: &NodeCell,
+    forward: bool,
+    collapse: bool,
+    page_distance: i32,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, control) = unsafe { main_thread_and_node(control) };
+    let movement = if forward {
+        TextCaretMovement::NextPage
+    } else {
+        TextCaretMovement::PreviousPage
+    };
+    move_cursor_on_lines(
+        &mut main_thread,
+        control,
+        movement,
+        collapse,
+        CssPixels::from_raw(page_distance),
+    );
 }

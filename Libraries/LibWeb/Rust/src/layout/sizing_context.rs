@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::geometry::ContentBlockSizeMeasurement;
 use super::*;
 
 pub(crate) struct AtomicRootInlineSizeResolution {
@@ -1474,6 +1475,8 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         //          TableFormattingContext::cell_block_size_is_definite_after_row_sizing), and 0 otherwise.
         //
         // 3. If element has a computed value of the height property that is not auto, then return element.
+        // AD-HOC: Also stop at an auto height made definite by the preferred aspect ratio, so percentage heights
+        //         resolve against that size as defined in CSS Sizing.
         //
         // 4. If element has a computed value of the position property that is absolute, or if element is a
         //    not a block container or a table wrapper box, then return element.
@@ -1509,7 +1512,9 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             None
         } else if facts.lays_out_in_columns() {
             None
-        } else if facts.parent_is_flex_or_grid_container() && metrics.has_definite_block_size() {
+        } else if metrics.has_definite_block_size()
+            && (facts.parent_is_flex_or_grid_container() || facts.has_preferred_aspect_ratio())
+        {
             Some(metrics.content_block_size())
         } else {
             constraints.quirks_mode_percentage_basis_block_size
@@ -2224,10 +2229,11 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         );
         // NB: This measures the block size of the contents of the box. A flex or grid container whose max-height is an
         //     intrinsic size keyword would otherwise resolve it inside, which asks for this measurement again.
-        input.sizing.root_is_measured_for_its_content_block_size = matches!(
+        input.sizing.content_block_size_measurement = matches!(
             formatting_context::independent_formatting_context_type(node, &self.pass),
             formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
-        );
+        )
+        .then_some(ContentBlockSizeMeasurement::WithLayout);
         let result = formatting_context::lay_out_measurement_root_for_its_result(self.pass, node, root, input);
         result
             .content_block_size_for_aspect_ratio_minimum
@@ -3012,6 +3018,17 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             .intrinsic_inline_size_measurement_cache_put(node, key, value);
     }
 
+    fn intrinsic_inline_sizing_space_from_containing_block(constraints: ContainingBlockConstraints) -> AvailableSpace {
+        AvailableSpace {
+            inline_size: AvailableSize::MaxContent,
+            block_size: constraints
+                .percentage_basis_block_size
+                .map_or(AvailableSize::Indefinite, |size| {
+                    AvailableSize::definite(clamp_to_max_dimension_value(size))
+                }),
+        }
+    }
+
     fn transferred_intrinsic_inline_sizing_space(
         &self,
         sized: SizedBox<'_>,
@@ -3022,12 +3039,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         //     own size, which a layout may already have given it, is no percentage basis for its width or height here.
         //     Its containing block's is.
         if self.facts(sized.node).is_replaced_box() {
-            return AvailableSpace {
-                inline_size: AvailableSize::MaxContent,
-                block_size: constraints
-                    .percentage_basis_block_size
-                    .map_or(AvailableSize::Indefinite, AvailableSize::definite),
-            };
+            return Self::intrinsic_inline_sizing_space_from_containing_block(constraints);
         }
         sized
             .metrics()
@@ -3087,25 +3099,38 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         self.content_inline_size_from_aspect_ratio(sized, block_size)
     }
 
-    fn calculate_transferred_inline_size_for_replaced_element(
+    fn calculate_transferred_inline_size(
         &self,
         sized: SizedBox<'_>,
         constraints: ContainingBlockConstraints,
     ) -> Option<CssPixels> {
         let node = sized.node;
         let style = self.style(node);
-        if self.facts(node).is_replaced_box()
-            && self.facts(node).has_preferred_aspect_ratio()
+        let facts = self.facts(node);
+        if facts.has_preferred_aspect_ratio()
             && style.width().is_intrinsic_sizing_constraint()
+            && (facts.is_replaced_box() || node_facts::has_flag(facts.data(), NodeFlag::IsGridItem))
             && self.preferred_block_size(node, constraints).is_length_percentage()
         {
-            let available = self.transferred_intrinsic_inline_sizing_space(sized, constraints);
+            let available = Self::intrinsic_inline_sizing_space_from_containing_block(constraints);
             if !self.should_treat_block_size_as_auto(sized, available, constraints) {
                 // A definite block size in the item's metrics has already resolved its percentage against the container.
                 // NB: But it had its minimum applied before its maximum, so clamp it again, with the minimum taking
                 //     precedence over a smaller maximum.
                 let block_size = match self.definite_block_size_of_replaced_box_in_held_metrics(sized) {
                     Some(held) => self.clamp_block_size_to_min_max(sized, held, available, constraints),
+                    None if !facts.is_replaced_box()
+                        && (style.min_height().is_intrinsic_sizing_constraint()
+                            || style.max_height().is_intrinsic_sizing_constraint()) =>
+                    {
+                        let height = self.calculate_inner_block_size(sized, available, style.height(), constraints);
+                        let width = self.content_inline_size_from_aspect_ratio(sized, height);
+                        let space = AvailableSpace {
+                            inline_size: AvailableSize::definite(clamp_to_max_dimension_value(width)),
+                            ..available
+                        };
+                        self.clamp_block_size_to_min_max(sized, height, space, constraints)
+                    }
                     None => self.compute_block_size_for_replaced_element(sized, available, constraints),
                 };
                 return Some(self.content_inline_size_from_aspect_ratio(sized, block_size));
@@ -3532,7 +3557,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             }
             return answered_from_style(minimum);
         }
-        if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
+        if let Some(transferred) = self.calculate_transferred_inline_size(sized, constraints) {
             return answered_from_style(transferred);
         }
         if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
@@ -3583,7 +3608,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         let style = self.style(node);
         let answered_from_style = |size| Some(self.content_inline_size_answered_from_style(node, block_size, size));
         let mut auto_size = self.auto_content_size(node);
-        if let Some(transferred) = self.calculate_transferred_inline_size_for_replaced_element(sized, constraints) {
+        if let Some(transferred) = self.calculate_transferred_inline_size(sized, constraints) {
             return answered_from_style(transferred);
         }
         if let Some(transferred) = self.inline_size_transferred_from_assigned_block_size(sized, block_size) {
@@ -3942,7 +3967,12 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             formatting_context::lay_out_shape_for_its_result(self.pass, shape)
         } else {
             let _trace = self.pass.layout_trace().intrinsic_size_miss(node, kind);
-            self.measure_block_size_with_normal_layout(node, inline_size, constraints)
+            self.measure_block_size_with_normal_layout(
+                node,
+                inline_size,
+                constraints,
+                ContentBlockSizeMeasurement::SizeOnly,
+            )
         };
         let value = clamp_to_max_dimension_value(result.automatic_content_block_size);
         self.max_content_block_size_cache_put(
@@ -3992,7 +4022,14 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         let shape = self
             .child_run_shapes
             .and_then(|child_run_shapes| child_run_shapes.child_run_shape_at(node, inline_size, constraints))
-            .unwrap_or_else(|| self.normal_layout_measurement_shape(node, inline_size, constraints));
+            .unwrap_or_else(|| {
+                self.normal_layout_measurement_shape(
+                    node,
+                    inline_size,
+                    constraints,
+                    ContentBlockSizeMeasurement::SizeOnly,
+                )
+            });
         (!formatting_context::shape_would_reuse_stored_run(&self.pass, &shape)).then_some(shape)
     }
 
@@ -4001,6 +4038,7 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         node: Node,
         inline_size: CssPixels,
         constraints: ContainingBlockConstraints,
+        measurement: ContentBlockSizeMeasurement,
     ) -> formatting_context::ChildRunShape {
         let mut root = used_values::cells_before_sizing(&self.pass, node, constraints);
         root.has_definite_block_size = false;
@@ -4013,10 +4051,24 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
             constraints,
             ParticipationInParentFormattingContext::Root,
         );
-        input.sizing.root_is_measured_for_its_content_block_size = matches!(
-            formatting_context::independent_formatting_context_type(node, &self.pass),
-            formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
-        );
+        // A root that passes on its containing block's percentage basis may need to lay out
+        // its descendants to discover a dependency of the measurement on that basis.
+        input.sizing.content_block_size_measurement =
+            match formatting_context::independent_formatting_context_type(node, &self.pass) {
+                formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid => {
+                    Some(
+                        if self.facts(node).document_in_quirks_mode()
+                            || self.passes_percentage_block_size_through_to_children(node)
+                        {
+                            ContentBlockSizeMeasurement::WithLayout
+                        } else {
+                            measurement
+                        },
+                    )
+                }
+
+                _ => None,
+            };
         formatting_context::ChildRunShape::of_measurement_root(&self.pass, node, root, input)
     }
 
@@ -4039,7 +4091,12 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         {
             return None;
         }
-        let result = self.measure_block_size_with_normal_layout(node, inline_size, constraints);
+        let result = self.measure_block_size_with_normal_layout(
+            node,
+            inline_size,
+            constraints,
+            ContentBlockSizeMeasurement::WithLayout,
+        );
         Some((
             result.baselines,
             natural_block_size.unwrap_or(result.automatic_content_block_size),
@@ -4051,10 +4108,11 @@ impl<'pass, 'container> SizingContext<'pass, 'container> {
         node: Node,
         inline_size: CssPixels,
         constraints: ContainingBlockConstraints,
+        measurement: ContentBlockSizeMeasurement,
     ) -> formatting_context::ChildLayoutResult {
         formatting_context::lay_out_shape_for_its_result(
             self.pass,
-            self.normal_layout_measurement_shape(node, inline_size, constraints),
+            self.normal_layout_measurement_shape(node, inline_size, constraints, measurement),
         )
     }
 

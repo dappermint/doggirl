@@ -27,7 +27,7 @@ use crate::css::css_string::CssString;
 use crate::css::style::RetainedState;
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::counters::{
-    Counter, CounterOwner, CountersSet, CountersSets, LIST_ITEM_COUNTER_NAME, reversed_counter_start_value,
+    Counter, CounterOwner, CountersSet, CountersSets, list_item_counter_name, reversed_counter_start_value,
     sibling_counter_is_shadowed, style_containment_scopes_out, style_has_implicit_list_item_increment,
 };
 use crate::layout::layout_node_arena::LayoutNodeArena;
@@ -311,14 +311,13 @@ impl PlacedOwner {
 pub(crate) struct CounterSource(Compare);
 
 /// The counters part of the state of a walk.
-pub(crate) struct CounterWalk {
+pub(crate) struct CounterWalk<'a> {
     plan: CounterPlan,
     levels: Vec<Level>,
     /// How many changes and holes the tape has.
     changes: u64,
     /// Where the next counter's name comes from, shared by the jobs of the build.
-    ids: Arc<AtomicU32>,
-    list_item_name: CssString,
+    ids: &'a AtomicU32,
     /// Whether the walk lists owners that a build before stored a set for which it no longer needs.
     removes_stale_sets: bool,
     /// Whether any owner may hold a counter: some record may change one, or a build before stored a set. A walk that
@@ -326,14 +325,13 @@ pub(crate) struct CounterWalk {
     resolves_counters: bool,
 }
 
-impl CounterWalk {
-    pub(crate) fn new(ids: Arc<AtomicU32>, removes_stale_sets: bool, resolves_counters: bool) -> Self {
+impl<'a> CounterWalk<'a> {
+    pub(crate) fn new(ids: &'a AtomicU32, removes_stale_sets: bool, resolves_counters: bool) -> Self {
         Self {
             plan: CounterPlan::default(),
             levels: Vec::new(),
             changes: 0,
             ids,
-            list_item_name: CssString::from_utf16(&LIST_ITEM_COUNTER_NAME),
             removes_stale_sets,
             resolves_counters,
         }
@@ -716,15 +714,7 @@ impl CounterWalk {
                         counters_of(&parent_set).iter().chain(&layer).cloned().collect(),
                     ))
                 };
-                let mut scan = CounterWalk {
-                    plan: CounterPlan::default(),
-                    levels: Vec::new(),
-                    changes: 0,
-                    ids: self.ids.clone(),
-                    list_item_name: self.list_item_name.clone(),
-                    removes_stale_sets: false,
-                    resolves_counters: true,
-                };
+                let mut scan = CounterWalk::new(self.ids, false, true);
                 let mut step = OwnStep {
                     walk: &mut scan,
                     parent_count: counters_of(&parent_set).len(),
@@ -765,13 +755,13 @@ impl CounterWalk {
 
 /// The own step of one owner: what its `counter-reset`, `counter-increment`, `counter-set` and list item do, in the
 /// order counter resolution does them, and what the counters its content uses instantiate.
-struct OwnStep<'w, 's> {
-    walk: &'w mut CounterWalk,
+struct OwnStep<'step, 'walk> {
+    walk: &'step mut CounterWalk<'walk>,
     /// How many of the inherited counters are those of the parent element's set.
     parent_count: usize,
     /// The owner's counters, once a step instantiated one.
     counters: Option<Vec<WalkCounter>>,
-    inherited: &'s WalkSet,
+    inherited: &'step WalkSet,
     owner: CounterOwner,
     /// Whether the step records what it changes on the tape, as the walk does and a look ahead at the steps of a run's
     /// children does not.
@@ -918,12 +908,10 @@ impl OwnStep<'_, '_> {
             }
 
             if style_has_implicit_list_item_increment(style) {
-                let list_item_name = self.walk.list_item_name.clone();
-                self.scope_to_style_containment(engine, &list_item_name, &mut containment_boundary);
-                let reversed = self
-                    .innermost(list_item_name.units())
-                    .is_some_and(|counter| counter.reversed);
-                self.increment(&list_item_name, if reversed { -1 } else { 1 });
+                let name = list_item_counter_name();
+                self.scope_to_style_containment(engine, name, &mut containment_boundary);
+                let reversed = self.innermost(name.units()).is_some_and(|counter| counter.reversed);
+                self.increment(name, if reversed { -1 } else { 1 });
             }
 
             // 4. Counter values are explicitly set (counter-set).

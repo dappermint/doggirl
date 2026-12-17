@@ -158,7 +158,7 @@ pub fn allocate(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
     };
     let storage = heap.allocate_storage_with_size_class(
         size_classes(heap)[index],
-        |_| ValueStorage {
+        ValueStorage {
             header: CellHeader::for_class(ValueStorage::CLASS),
             _padding: [0; 1],
             capacity: SIZE_CLASS_CAPACITIES[index],
@@ -191,7 +191,7 @@ pub fn allocate_from_slice_with_capacity(heap: &Heap, values: &[Value], capacity
     let storage = unsafe {
         heap.allocate_storage_with_size_class_init_tail(
             size_classes(heap)[index],
-            |_| ValueStorage {
+            ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
                 _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
@@ -242,7 +242,7 @@ pub fn allocate_initialized_with(
     let storage = unsafe {
         heap.allocate_storage_with_size_class_init_tail(
             size_classes(heap)[index],
-            |_| ValueStorage {
+            ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
                 _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
@@ -278,7 +278,7 @@ pub fn allocate_with_prefix_fill(heap: &Heap, prefix_len: u32, prefix_fill: Valu
     let storage = unsafe {
         heap.allocate_storage_with_size_class_init_tail(
             size_classes(heap)[index],
-            |_| ValueStorage {
+            ValueStorage {
                 header: CellHeader::for_class(ValueStorage::CLASS),
                 _padding: [0; 1],
                 capacity: SIZE_CLASS_CAPACITIES[index],
@@ -313,7 +313,7 @@ fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
     let size = libgc_api::capi::gc_large_cell_capacity(VALUES_OFFSET + capacity as usize * size_of::<Value>());
     let storage = heap.allocate_large_storage(
         size,
-        |_| ValueStorage {
+        ValueStorage {
             header: CellHeader::for_class(ValueStorage::CLASS),
             _padding: [0; 1],
             capacity,
@@ -353,4 +353,18 @@ pub unsafe fn capacity(values: *const Value) -> u32 {
 pub unsafe fn cell(values: *mut Value) -> Gc<ValueStorage> {
     // SAFETY: The storage starts VALUES_OFFSET bytes in front of the values.
     unsafe { Gc::from_non_null(core::ptr::NonNull::new_unchecked(values.cast::<u8>().sub(VALUES_OFFSET)).cast()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_capacity_uses_the_smallest_size_class_that_fits() {
+        for capacity in 0..=MAX_CELL_CAPACITY {
+            let index = usize::from(SIZE_CLASS_INDICES[capacity as usize]);
+            assert!(SIZE_CLASS_CAPACITIES[index] >= capacity);
+            assert!(index == 0 || SIZE_CLASS_CAPACITIES[index - 1] < capacity);
+        }
+    }
 }

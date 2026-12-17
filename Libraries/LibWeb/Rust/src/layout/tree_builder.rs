@@ -12,14 +12,14 @@ use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
     ElementBoxKind, FfiDemandedPseudoElement, FfiPseudoElementRecordDemand, answer_record_demand,
-    element_adjustment_fact,
+    element_adjustment_fact, element_construction_fact,
 };
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
 use crate::css::style::tree::StyleNodeID;
 use crate::layout::layout_node_arena::{LayoutNodeArena, OwedImageResources, StaleWalkFacts};
 use crate::layout::node_data::{
-    GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_FIRST_LETTER,
+    ElementFact, GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, GENERATED_FOR_FIRST_LETTER,
     GENERATED_FOR_MARKER, NodeData, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
 };
 use crate::layout::quote_depth::QuoteDepthCursor;
@@ -97,12 +97,26 @@ pub enum ElementLayoutKind {
     SvgMask,
     SvgClipPath,
     SvgPattern,
+    SvgMarker,
     Normal,
+}
+
+pub(crate) fn used_display_of_node(data: &NodeData, display: FfiDisplay) -> FfiDisplay {
+    if data.is_rendered_legend() {
+        return display.blockified();
+    }
+    used_display_of_box(data.kind.get(), data.flags.get(), display)
 }
 
 /// The display the box of `kind`, with construction flags `flags`, uses for `display`, the computed display of its
 /// element or pseudo-element.
 pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDisplay) -> FfiDisplay {
+    // https://svgwg.org/svg2-draft/painting.html#RenderingMarkers
+    // ‘marker’ elements are available for referencing even when the display property on the ‘marker’ element or any of
+    // its ancestors is set to none.
+    if kind == NodeKind::SVGMarkerBox {
+        return FfiDisplay::inline();
+    }
     use crate::css::css_enums::{display_inside, display_outside};
     let flow = |outside| FfiDisplay::outside_and_inside(outside, display_inside::FLOW, false);
     // https://drafts.csswg.org/css-content-3/#content-property
@@ -201,6 +215,13 @@ pub(crate) fn node_kind_for_display(display: FfiDisplay) -> Option<NodeKind> {
     Some(NodeKind::InlineNode)
 }
 
+pub(crate) fn node_kind_for_legend(display: FfiDisplay) -> Option<NodeKind> {
+    match node_kind_for_display(display)? {
+        NodeKind::BlockContainer if display.is_block_outside() => Some(NodeKind::LegendBox),
+        kind => Some(kind),
+    }
+}
+
 /// The kind of principal box an element asks for. The element's own type and state decided its
 /// box kind at style time; its computed display decides the box for the kinds that leave the
 /// choice to it, and `appearance: none` suppresses an input's native widget.
@@ -219,7 +240,7 @@ pub(crate) fn node_kind_for_element_box_kind(
         ElementBoxKind::Break => NodeKind::BreakNode,
         ElementBoxKind::WordBreakOpportunity => NodeKind::WordBreakOpportunityNode,
         ElementBoxKind::FieldSet => NodeKind::FieldSetBox,
-        ElementBoxKind::Legend => NodeKind::LegendBox,
+        ElementBoxKind::Legend => return node_kind_for_legend(display),
         ElementBoxKind::Audio => NodeKind::AudioBox,
         ElementBoxKind::Video => NodeKind::VideoBox,
         ElementBoxKind::Canvas => NodeKind::CanvasBox,
@@ -245,14 +266,17 @@ pub(crate) fn node_kind_for_element_box_kind(
 pub(crate) fn element_layout_kind(
     has_content_replacement: bool,
     element_type_facts: u32,
-    layout_svg_mask_or_clip_path: bool,
+    construction_facts: u32,
+    layout_svg_resource_with_forced_root: bool,
     layout_svg_pattern: bool,
 ) -> ElementLayoutKind {
     let has = |fact: u32| element_type_facts & fact != 0;
     if has_content_replacement {
         ElementLayoutKind::ContentReplacement
-    } else if layout_svg_mask_or_clip_path {
-        if has(element_adjustment_fact::IS_SVG_MASK_ELEMENT) {
+    } else if layout_svg_resource_with_forced_root {
+        if construction_facts & element_construction_fact::IS_SVG_MARKER_ELEMENT != 0 {
+            ElementLayoutKind::SvgMarker
+        } else if has(element_adjustment_fact::IS_SVG_MASK_ELEMENT) {
             ElementLayoutKind::SvgMask
         } else {
             assert!(has(element_adjustment_fact::IS_SVG_CLIP_PATH_ELEMENT));
@@ -1209,7 +1233,7 @@ impl<'a> TreeBuilderHost<'a> {
             return;
         };
         let data = self.data(node);
-        let used_display = used_display_of_box(data.kind.get(), data.flags.get(), display);
+        let used_display = used_display_of_node(data, display);
         if used_display != display {
             let host_calls = self.host_calls();
             self.arena_mut().update_layout_style(host_calls, node, |style, _| {
@@ -1218,10 +1242,26 @@ impl<'a> TreeBuilderHost<'a> {
         }
     }
 
+    fn mark_rendered_legend(&mut self, slot: NodeSlotId) {
+        let facts = self.data(slot).element_facts.get();
+        self.arena_mut()
+            .write_shape(slot)
+            .set_element_facts(facts | ElementFact::RendersFieldsetLegend as u8);
+    }
+
     /// The row an element's principal box of `kind` is built in, stamped with `record`, the style
     /// record the element published, and the display its box uses.
-    fn create_element_box(&mut self, element: StyleNodeID, kind: NodeKind, record: u64) -> NodeSlotId {
+    fn create_element_box(
+        &mut self,
+        element: StyleNodeID,
+        kind: NodeKind,
+        record: u64,
+        is_rendered_legend: bool,
+    ) -> NodeSlotId {
         let slot = self.stamp_dom_box(kind, Some(element));
+        if is_rendered_legend {
+            self.mark_rendered_legend(slot);
+        }
         self.arena_mut().stamp_published_style(slot, record);
         if kind == NodeKind::ImageBox {
             self.arena_mut()
@@ -1314,9 +1354,8 @@ impl<'a> TreeBuilderHost<'a> {
     /// rules style no `::selection` still holds one inherited from an ancestor's, which the
     /// published pseudo-element mask does not show.
     fn holds_highlight_style(&self, element: StyleNodeID) -> bool {
-        self.arena().with_style_store(|engine| {
-            crate::layout::tree_plan::planner::element_holds_highlight_style(engine, element)
-        })
+        self.arena()
+            .with_style_store(|engine| engine.publishes_highlight_style(element))
     }
 
     /// The row the document's viewport is built in, stamped out of its kind and the document's
@@ -1366,6 +1405,14 @@ impl<'a> TreeBuilderHost<'a> {
         let derived = self
             .arena_mut()
             .derive_anonymous_style_record(parent_style_record, style_kind, overrides);
+        self.create_anonymous_box_with_style(derived, node_kind)
+    }
+
+    fn create_anonymous_box_with_style(
+        &mut self,
+        derived: DerivedStyleRecord,
+        node_kind: NodeKind,
+    ) -> UnplacedLayoutNode {
         let slot = self.arena.allocate_unbound();
         self.arena_mut().stamp_anonymous_box(slot, node_kind, derived);
         self.arena_mut().refresh_insets_use_anchor_functions_flag(slot);
@@ -2074,7 +2121,7 @@ fn fixup_tables_in_child_lists(
 
 #[cfg(test)]
 mod tests {
-    use crate::css::style::bridge::element_adjustment_fact;
+    use crate::css::style::bridge::{element_adjustment_fact, element_construction_fact};
     use crate::layout::node_data::NodeSlotId;
     use crate::layout::tree_builder::{
         CodePointCategoryFacts, ComputedContentType, ElementLayoutKind, FfiPseudoElement, PseudoElementDecision,
@@ -2354,18 +2401,25 @@ mod tests {
 
     #[test]
     fn specialized_element_layout_kinds() {
-        assert_eq!(element_layout_kind(false, 0, false, false), ElementLayoutKind::Normal);
         assert_eq!(
-            element_layout_kind(true, 0, false, false),
+            element_layout_kind(false, 0, 0, false, false),
+            ElementLayoutKind::Normal
+        );
+        assert_eq!(
+            element_layout_kind(true, 0, 0, false, false),
             ElementLayoutKind::ContentReplacement
         );
         assert_eq!(
-            element_layout_kind(false, element_adjustment_fact::IS_SVG_MASK_ELEMENT, true, false),
+            element_layout_kind(false, element_adjustment_fact::IS_SVG_MASK_ELEMENT, 0, true, false),
             ElementLayoutKind::SvgMask
         );
         assert_eq!(
-            element_layout_kind(false, element_adjustment_fact::IS_SVG_PATTERN_ELEMENT, false, true),
+            element_layout_kind(false, element_adjustment_fact::IS_SVG_PATTERN_ELEMENT, 0, false, true),
             ElementLayoutKind::SvgPattern
+        );
+        assert_eq!(
+            element_layout_kind(false, 0, element_construction_fact::IS_SVG_MARKER_ELEMENT, true, false),
+            ElementLayoutKind::SvgMarker
         );
     }
 

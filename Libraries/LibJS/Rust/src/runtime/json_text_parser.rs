@@ -31,14 +31,19 @@ use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
-use crate::utf16::{Utf16View, is_json_special_code_unit, json_special_code_unit_lanes};
+use crate::utf16::{
+    Utf16View, is_json_special_code_unit, json_special_byte_lanes, utf16_json_special_code_unit_position,
+};
 
 /// The code units of a JSON text: ASCII bytes or UTF-16 code units.
-trait CodeUnit: Copy + Eq + Into<u32> + 'static {
+trait CodeUnit: Copy + Eq + From<u8> + Into<u32> + 'static {
     fn make_string(units: &[Self]) -> Utf16String;
     fn make_primitive_string(vm: &Vm, units: &[Self]) -> Gc<PrimitiveString>;
     fn make_fly_string(units: &[Self]) -> Utf16FlyString;
     fn equals_utf16_view(units: &[Self], view: Utf16View<'_>) -> bool;
+
+    /// Read the ends of a string value in whole words, including any numeric suffix.
+    fn fingerprint(units: &[Self]) -> [u64; 2];
 
     /// The position of the first unit at or after `position` that is a quotation mark, a reverse solidus or a
     /// control character, or the length of `units` if there is none.
@@ -124,11 +129,24 @@ impl CodeUnit for u8 {
         }
     }
 
+    fn fingerprint(units: &[u8]) -> [u64; 2] {
+        if let (Some(first), Some(last)) = (units.first_chunk(), units.last_chunk()) {
+            return [u64::from_ne_bytes(*first), u64::from_ne_bytes(*last)];
+        }
+        if let (Some(first), Some(last)) = (units.first_chunk(), units.last_chunk()) {
+            return [
+                u64::from(u32::from_ne_bytes(*first)),
+                u64::from(u32::from_ne_bytes(*last)),
+            ];
+        }
+        short_fingerprint(units)
+    }
+
     fn skip_ordinary_string_units(units: &[u8], mut position: usize) -> usize {
         let (chunks, remainder) = units[position..].as_chunks::<8>();
         for (index, chunk) in chunks.iter().enumerate() {
             let word = u64::from_le_bytes(*chunk);
-            let special_lanes = json_special_code_unit_lanes(word, 0x0101_0101_0101_0101);
+            let special_lanes = json_special_byte_lanes(word);
             if special_lanes != 0 {
                 return position + index * 8 + (special_lanes.trailing_zeros() / 8) as usize;
             }
@@ -181,27 +199,30 @@ impl CodeUnit for u16 {
         }
     }
 
-    fn skip_ordinary_string_units(units: &[u16], mut position: usize) -> usize {
-        let (chunks, remainder) = units[position..].as_chunks::<4>();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let word = u64::from(chunk[0])
-                | (u64::from(chunk[1]) << 16)
-                | (u64::from(chunk[2]) << 32)
-                | (u64::from(chunk[3]) << 48);
-            let special_lanes = json_special_code_unit_lanes(word, 0x0001_0001_0001_0001);
-            if special_lanes != 0 {
-                return position + index * 4 + (special_lanes.trailing_zeros() / 16) as usize;
-            }
+    fn fingerprint(units: &[u16]) -> [u64; 2] {
+        let word = |&[a, b, c, d]: &[u16; 4]| {
+            u64::from(a) | (u64::from(b) << 16) | (u64::from(c) << 32) | (u64::from(d) << 48)
+        };
+        if let (Some(first), Some(last)) = (units.first_chunk(), units.last_chunk()) {
+            return [word(first), word(last)];
         }
-        position += chunks.len() * 4;
-        for &unit in remainder {
-            if is_json_special_code_unit(u32::from(unit)) {
-                break;
-            }
-            position += 1;
-        }
-        position
+        short_fingerprint(units)
     }
+
+    fn skip_ordinary_string_units(units: &[u16], position: usize) -> usize {
+        utf16_json_special_code_unit_position::<false>(&units[position..])
+            .map_or(units.len(), |offset| position + offset)
+    }
+}
+
+/// Pack up to three code units in a single word.
+fn short_fingerprint<C: CodeUnit>(units: &[C]) -> [u64; 2] {
+    debug_assert!(units.len() < 4);
+    let mut word = 0;
+    for &unit in units {
+        word = (word << 16) | u64::from(Into::<u32>::into(unit));
+    }
+    [word, 0]
 }
 
 /// What JSON.parse keeps between the texts it parses: the property keys and the shapes of the objects of the texts it
@@ -270,12 +291,20 @@ fn are_code_units_of<C: CodeUnit>(units: &[C], key: &PropertyKey) -> bool {
     C::equals_utf16_view(units, Utf16View::of_fly_string(key.as_string()))
 }
 
-/// For ASCII text the two words hold the entire value, padded with zeros. For UTF-16 text they
-/// hold a sample of the value, so a hit must also compare the string itself.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CachedStringLength {
+    #[default]
+    Empty,
+    Ascii(u8),
+    Utf16(u8),
+}
+
+/// The two words hold the first and last bytes of the value, which may overlap.
+/// The length distinguishes ASCII and UTF-16 inputs with the same fingerprint.
 #[derive(Clone, Copy, Default)]
 struct StringValueEntry {
     units: [u64; 2],
-    length: u8,
+    length: CachedStringLength,
     string: Option<Gc<PrimitiveString>>,
 }
 
@@ -297,7 +326,7 @@ impl Default for StringValueCache {
                 [const {
                     Cell::new(StringValueEntry {
                         units: [0; 2],
-                        length: 0,
+                        length: CachedStringLength::Empty,
                         string: None,
                     })
                 }; Self::ENTRY_COUNT],
@@ -308,8 +337,6 @@ impl Default for StringValueCache {
 
 impl StringValueCache {
     const ENTRY_COUNT: usize = 512;
-    /// NB: Longer values rarely repeat, and cost more to look up than they save.
-    const MAX_CACHED_LENGTH: usize = 16;
 
     fn get_or_create<C: CodeUnit>(&self, vm: &Vm, units: &[C]) -> Gc<PrimitiveString> {
         if units.is_empty() {
@@ -321,60 +348,31 @@ impl StringValueCache {
                 return vm.single_ascii_character_string(unit as u8);
             }
         }
-        if size_of::<C>() == 2 && (4..=32).contains(&units.len()) {
-            // Use the first and last four code units as a fingerprint. This also distinguishes values
-            // that differ only by a numeric suffix, without packing each UTF-16 code unit into a byte.
-            let word = |units: &[C]| {
-                let unit = |i: usize| u64::from(Into::<u32>::into(units[i]));
-                unit(0) | (unit(1) << 16) | (unit(2) << 32) | (unit(3) << 48)
-            };
-            let packed = [word(units), word(&units[units.len() - 4..])];
-            let entry = self.entry(packed, units.len());
-            let cached = entry.get();
-            if cached.units == packed
-                && let Some(string) = cached.string
-                && C::equals_utf16_view(units, string.utf16_string_view())
-            {
-                return string;
-            }
-
-            let string = C::make_primitive_string(vm, units);
-            // Zero is never the length of a cached ASCII value.
-            entry.set(StringValueEntry {
-                units: packed,
-                length: 0,
-                string: Some(string),
-            });
-            return string;
-        }
-        if units.len() > Self::MAX_CACHED_LENGTH {
+        // NB: Longer byte strings rarely repeat and are cheap to create, so only cache the
+        //     ones the fingerprint holds in full. UTF-16 values cost more to convert.
+        let max_length = if size_of::<C>() == 1 { 16 } else { 32 };
+        if units.len() > max_length {
             return C::make_primitive_string(vm, units);
         }
 
-        let mut bytes = [0u8; Self::MAX_CACHED_LENGTH];
-        let mut all_units = 0u32;
-        for (byte, &unit) in bytes.iter_mut().zip(units) {
-            let unit: u32 = unit.into();
-            all_units |= unit;
-            *byte = unit as u8;
-        }
-        if all_units >= 0x80 {
-            return C::make_primitive_string(vm, units);
-        }
-        let packed = u128::from_le_bytes(bytes);
-        let packed = [packed as u64, (packed >> 64) as u64];
-        let length = units.len() as u8;
-
+        let packed = C::fingerprint(units);
+        let length = if size_of::<C>() == 1 {
+            CachedStringLength::Ascii(units.len() as u8)
+        } else {
+            CachedStringLength::Utf16(units.len() as u8)
+        };
         let entry = self.entry(packed, units.len());
         let cached = entry.get();
         if cached.units == packed
             && cached.length == length
             && let Some(string) = cached.string
+            // The fingerprint covers the whole value up to 16 bytes.
+            && (core::mem::size_of_val(units) <= 16 || C::equals_utf16_view(units, string.utf16_string_view()))
         {
             return string;
         }
 
-        let string = PrimitiveString::create_from_ascii(vm, &bytes[..units.len()]);
+        let string = C::make_primitive_string(vm, units);
         entry.set(StringValueEntry {
             units: packed,
             length,
@@ -609,15 +607,15 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
         Ok(())
     }
 
-    fn consume_literal(&mut self, literal: &[u8]) -> ThrowCompletionOr<()> {
-        for byte in literal {
-            self.consume(*byte)?;
+    fn consume_literal<const N: usize>(&mut self, literal: &[u8; N]) -> ThrowCompletionOr<()> {
+        if !self.units[self.position..].starts_with(&literal.map(C::from)) {
+            return json_malformed(self.vm);
         }
+        self.position += N;
         Ok(())
     }
 
     fn parse_text(mut self) -> ThrowCompletionOr<Value> {
-        self.skip_whitespace();
         let value = self.parse_value()?;
         self.skip_whitespace();
         if self.position != self.units.len() {
@@ -627,6 +625,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
     }
 
     fn parse_value(&mut self) -> ThrowCompletionOr<Value> {
+        self.skip_whitespace();
         match self.peek() {
             Some(0x7B) => self.parse_object(),
             Some(0x5B) => self.parse_array(),
@@ -654,7 +653,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                 self.consume_literal(b"null")?;
                 Ok(Value::NULL)
             }
-            Some(0x2D | 0x30..=0x39) => self.parse_number(),
+            Some(first @ (0x2D | 0x30..=0x39)) => self.parse_number(first),
             _ => json_malformed(self.vm),
         }
     }
@@ -710,7 +709,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                     break;
                 }
                 self.position += prefix.len();
-                self.skip_whitespace();
                 let value = self.parse_value()?;
                 self.values.borrow_mut().push(value);
                 matched_count = index + 1;
@@ -774,7 +772,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
             };
             self.skip_whitespace();
             self.consume(b':')?;
-            self.skip_whitespace();
 
             if can_predict {
                 if prefix_count < PredictedObjectShape::MAX_PROPERTIES
@@ -850,7 +847,6 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
             match self.peek() {
                 Some(0x2C) => {
                     self.position += 1;
-                    self.skip_whitespace();
                 }
                 Some(0x5D) => {
                     self.position += 1;
@@ -862,7 +858,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
 
         // NB: The elements become the packed indexed storage of the array in one step.
         let array = Array::create(self.vm, self.realm, 0, None).must();
-        array.set_indexed_property_elements(&self.values.borrow()[first_value..]);
+        array.set_packed_indexed_property_elements(&self.values.borrow()[first_value..]);
         self.values.borrow_mut().truncate(first_value);
         Ok(Value::from_object(array))
     }
@@ -944,7 +940,7 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
     }
 
     #[inline]
-    fn parse_number(&mut self) -> ThrowCompletionOr<Value> {
+    fn parse_number(&mut self, first: u32) -> ThrowCompletionOr<Value> {
         /// The powers of ten that a double holds exactly, up to the one that the digits below can need.
         const POWERS_OF_TEN: [f64; 16] = [
             1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -960,21 +956,21 @@ impl<'a, 'vm, C: CodeUnit> Parser<'a, 'vm, C> {
                 .filter(|unit| (0x30..=0x39).contains(unit))
                 .map(|unit| u64::from(unit - 0x30))
         };
-        let mut position = start;
+        let is_negative = first == 0x2D;
+        let integer_start = start + usize::from(is_negative);
 
-        let is_negative = unit_at(position) == Some(0x2D);
-        if is_negative {
-            position += 1;
-        }
-
-        // Integer part: 0, or a digit other than 0 followed by digits.
+        // The first code unit is either a minus sign or the first digit.
         // NB: The digits are collected as a number while they are found, which is the number they spell as long as
         //     there are few enough of them. More of them wrap, and are parsed again below.
-        let integer_start = position;
-        let Some(mut digits) = digit_at(position) else {
-            return json_malformed(self.vm);
+        let mut digits = if is_negative {
+            let Some(digit) = digit_at(integer_start) else {
+                return json_malformed(self.vm);
+            };
+            digit
+        } else {
+            u64::from(first - 0x30)
         };
-        position += 1;
+        let mut position = integer_start + 1;
         if digits != 0 {
             while let Some(digit) = digit_at(position) {
                 digits = digits.wrapping_mul(10).wrapping_add(digit);

@@ -11,14 +11,24 @@
 //! C++ brings layout up to date for a read and answers the facts of the element's document and its navigable, see
 //! [`hooks::prepare_geometry_read`]. Each algorithm then reads the rows of the document's layout itself.
 
-use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
+use core::cell::{Cell, UnsafeCell};
+
+use libgc_api::Trace;
+
+use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelPoint};
+use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::dom::dispatch::{self, EVENT_INIT_BUBBLES};
+use crate::dom::event_target::{EventTargetCell, EventTargetMember, EventTargetRef};
 use crate::dom::hooks::{self, GeometryRead, GeometryReadFacts, ScrollStep, ScrollStepArguments};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RangeCell, range_boundary_points, range_contains_node};
+use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
+use crate::html::input_shadow_tree;
 use crate::layout::FfiCssPixelRect;
+use crate::layout::layout_changes::set_element_scroll_offset;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::script_entries::{TextRange, text_range_rects};
 use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow};
@@ -30,7 +40,6 @@ use crate::painting::{client_rects, paintable_geometry, style_queries};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
-use core::ptr::NonNull;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -580,10 +589,6 @@ fn scroll_window(
     hooks::scroll_step(main_thread, element, ScrollStep::ScrollWindow, &arguments, promise);
 }
 
-unsafe extern "C" {
-    fn web_html_input_element_scrolling_box_element(element: NonNull<NodeCell>) -> Option<NonNull<NodeCell>>;
-}
-
 /// The element whose box scrolls for the scrolling members of `element`.
 /// INTEROP: The text of a text field scrolls in a box inside the field, which other engines scroll for the field's
 ///          scrollTop, scrollLeft, scroll(), scrollTo() and scrollBy().
@@ -593,12 +598,7 @@ fn element_for_scrolling(main_thread: &mut MainThread<'_>, element: NodeRef) -> 
     }
     // NB: A field makes the box its text is in as layout is brought up to date for it.
     hooks::prepare_geometry_read(main_thread, element, GeometryRead::ScrollLeft);
-    // SAFETY: The element is a live input element, and the call is made on the main thread.
-    let inner = unsafe { web_html_input_element_scrolling_box_element(NonNull::from(element.cell())) };
-    // SAFETY: The input element keeps its inner text element alive.
-    inner.map_or(element, |inner| unsafe {
-        NodeRef::from_cell(inner.as_ref(), main_thread)
-    })
+    input_shadow_tree::inner_text_element(element).unwrap_or(element)
 }
 
 /// The host and row of the scrolling box of `element`, its effective zoom and whether it has a committed box, or none if
@@ -802,10 +802,11 @@ fn scroll(
         && y == 0.0
         && !is_body
         && !is_root
+        && element_scroll_offset(element).is_zero()
         && hooks::scroll_step(
             main_thread,
             element,
-            ScrollStep::IsUnscrolledAndDoesNotSnap,
+            ScrollStep::DoesNotSnap,
             &ScrollStepArguments::default(),
             core::ptr::null_mut(),
         )
@@ -1610,4 +1611,276 @@ fn resize_element(
             Some(&ak::Utf16String::from_ascii(value.as_bytes())),
         );
     }
+}
+
+/// What an element has scrolled to, and the edges the most recent relative scroll of its scrolling box went toward, as
+/// scroll-state(scrolled) reads them.
+/// https://drafts.csswg.org/css-conditional-5/#scrolled
+#[derive(Default)]
+pub(crate) struct ElementScrollState {
+    offset: Cell<CssPixelPoint>,
+    last_relative_scroll_direction: Cell<u8>,
+}
+
+fn element_scroll_state<'a>(element: NodeRef) -> Option<&'a ElementScrollState> {
+    rare_extras(element)?
+        .rarer()?
+        .element_scroll
+        .get()
+        .map(|state| &**state)
+}
+
+/// What `element` itself has scrolled to.
+pub(crate) fn element_scroll_offset(element: NodeRef) -> CssPixelPoint {
+    element_scroll_state(element).map_or_else(CssPixelPoint::default, |state| state.offset.get())
+}
+
+pub(crate) fn last_relative_scroll_direction(element: NodeRef) -> u8 {
+    element_scroll_state(element).map_or(0, |state| state.last_relative_scroll_direction.get())
+}
+
+pub(crate) fn set_last_relative_scroll_direction(main_thread: &mut MainThread<'_>, element: NodeRef, direction: u8) {
+    if direction == last_relative_scroll_direction(element) {
+        return;
+    }
+    let rarer = ensure_rare_extras(main_thread, element).ensure_rarer();
+    rarer
+        .element_scroll
+        .get_or_init(Box::default)
+        .last_relative_scroll_direction
+        .set(direction);
+}
+
+/// Stores what `element` has scrolled to and publishes it to its document's layout, unless it is there already.
+fn store_element_scroll_offset(main_thread: &mut MainThread<'_>, element: NodeRef, offset: CssPixelPoint) -> bool {
+    if element_scroll_offset(element) == offset {
+        return false;
+    }
+    if !offset.is_zero() {
+        let rarer = ensure_rare_extras(main_thread, element).ensure_rarer();
+        rarer.element_scroll.get_or_init(Box::default).offset.set(offset);
+    } else if let Some(state) = element_scroll_state(element) {
+        state.offset.set(CssPixelPoint::default());
+    }
+    publish_element_scroll_offset(main_thread, element);
+    true
+}
+
+/// Publishes what `element` has scrolled to to the layout of its document, which holds it against the element's
+/// identity for the rows a build stamps for it.
+fn publish_element_scroll_offset(main_thread: &MainThread<'_>, element: NodeRef) {
+    let Some(style_node_id) = element.read(main_thread).core().style_node_id() else {
+        return;
+    };
+    let offset = element_scroll_offset(element);
+    let host = match host_of(main_thread, element) {
+        Some(host) if host.host_tables().has_layout_arena() => host,
+        // Nothing has scrolled anything before a layout tree exists, so there is no offset to forget.
+        _ if offset.is_zero() => return,
+        _ => match layout_node_arena_host(element.document(), true) {
+            Some(host) => host,
+            None => return,
+        },
+    };
+    set_element_scroll_offset(host, style_node_id, offset);
+}
+
+/// Stores what `element` has scrolled to, for C++. Returns whether that changed it.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_element_store_scroll_offset(element: &NodeCell, offset: FfiCssPixelPoint) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(
+        unsafe { crate::dom::bindings::OnMainThreadByContract::new() },
+        element,
+    );
+    store_element_scroll_offset(&mut main_thread, element, offset.into())
+}
+
+/// What `element` itself has scrolled to, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_element_scroll_offset(element: &NodeCell, offset: &mut FfiCssPixelPoint) {
+    // SAFETY: Guaranteed by the caller.
+    let element = crate::dom::bindings::node(unsafe { crate::dom::bindings::OnMainThreadByContract::new() }, element);
+    *offset = element_scroll_offset(element).into();
+}
+
+/// Publishes what `element` has scrolled to, if anything, as it is given a new identity, for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_element_publish_scroll_offset(element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, element) = crate::dom::bindings::main_thread_and_node(
+        unsafe { crate::dom::bindings::OnMainThreadByContract::new() },
+        element,
+    );
+    if !element_scroll_offset(element).is_zero() {
+        publish_element_scroll_offset(&main_thread, element);
+    }
+}
+
+/// The type of a pending scroll event.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingScrollEventType {
+    Scroll,
+    ScrollEnd,
+}
+
+struct PendingScrollEvent {
+    target: EventTargetMember,
+    event_type: PendingScrollEventType,
+}
+
+// https://drafts.csswg.org/cssom-view-1/#document-pending-scroll-events
+// Each Document has an associated list of pending scroll events, which stores pairs of (EventTarget, DOMString),
+// initially empty.
+#[derive(Default)]
+pub(crate) struct PendingScrollEvents {
+    events: UnsafeCell<Vec<PendingScrollEvent>>,
+    /// NB: The events the scroll steps took out of the list stay here while they fire, as a target removed from its
+    ///     document may be referenced only by them.
+    firing: UnsafeCell<Vec<PendingScrollEvent>>,
+}
+
+// SAFETY: Visits the targets in place, in memory that the document owns, which only the algorithms here grow, write
+//         and free while it lives, never a finalizer or sweep callback.
+unsafe impl Trace for PendingScrollEvents {
+    #[inline(always)]
+    fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
+        // SAFETY: Nothing writes the lists while the collector runs.
+        let (pending, firing) = unsafe { (&*self.events.get(), &*self.firing.get()) };
+        for event in pending.iter().chain(firing) {
+            event.target.trace(visitor);
+        }
+    }
+}
+
+/// Appends (`target`, `event_type`) to the pending scroll events of `document`, unless it is already in them. Returns
+/// whether it was appended.
+pub fn append_pending_scroll_event(
+    cx: impl OnMainThread,
+    document: &NodeCell,
+    target: &EventTargetCell,
+    event_type: PendingScrollEventType,
+) -> bool {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    // SAFETY: The caller keeps the target alive for the call.
+    let target = unsafe { EventTargetRef::from_cell(target, &main_thread) };
+    let events = &crate::css::scroll_state::ensure_scroll_state(&mut main_thread, document).pending_scroll_events;
+    // SAFETY: Nothing borrows the list across a call out of this module.
+    let pending = unsafe { &mut *events.events.get() };
+    if pending
+        .iter()
+        .any(|event| event.event_type == event_type && event.target.holds(target))
+    {
+        return false;
+    }
+    pending.push(PendingScrollEvent {
+        target: EventTargetMember::null(),
+        event_type,
+    });
+    pending.last().expect("the event was pushed").target.set(Some(target));
+    true
+}
+
+/// https://drafts.csswg.org/cssom-view-1/#document-run-the-scroll-steps
+fn run_the_scroll_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    let Some(events) = crate::css::scroll_state::scroll_state(document).map(|state| &state.pending_scroll_events)
+    else {
+        return;
+    };
+
+    // FIXME: 1. For each scrolling box box that was scrolled:
+    //        ...
+
+    // 2. For each item (target, type) in doc’s pending scroll events, in the order they were added to the list, run
+    //    these substeps:
+    // SAFETY: Nothing borrows the lists across a call out of this module.
+    let (start, end) = unsafe {
+        let firing = &mut *events.firing.get();
+        let start = firing.len();
+        firing.append(&mut *events.events.get());
+        (start, firing.len())
+    };
+    for index in start..end {
+        // SAFETY: Firing only appends to the list past `end`, and takes those events out again before it returns.
+        let (target, event_type) = unsafe {
+            let event = &(&*events.firing.get())[index];
+            (
+                EventTargetRef::from_member(&event.target).expect("a pending scroll event has a target"),
+                event.event_type,
+            )
+        };
+        let scrollend;
+        let event_type = match event_type {
+            PendingScrollEventType::Scroll => dispatch::SCROLL,
+            PendingScrollEventType::ScrollEnd => {
+                scrollend = ak::Utf16FlyString::from_utf8("scrollend");
+                scrollend.raw_identity()
+            }
+        };
+        // 1. If target is a Document, and type is "scroll" or "scrollend", fire an event named type that bubbles at target.
+        if target.as_node().is_some_and(NodeRef::is_document) {
+            dispatch::fire_an_event_at(main_thread, document, target, event_type, EVENT_INIT_BUBBLES);
+        }
+        // FIXME: 2. Otherwise, if type is "scrollsnapchange", then:
+        // FIXME: 3. Otherwise, if type is "scrollsnapchanging", then:
+        // 4. Otherwise, fire an event named type at target.
+        else {
+            dispatch::fire_an_event_at(main_thread, document, target, event_type, 0);
+        }
+    }
+
+    // 3. Empty doc’s pending scroll events.
+    // AD-HOC: The list was emptied as its events were taken out in step 2, so that the events added while those fire
+    //         are kept for the next time.
+    // SAFETY: Nothing borrows the list across a call out of this module.
+    unsafe { (&mut *events.firing.get()).truncate(start) };
+}
+
+/// Appends (`target`, `event_type`) to the pending scroll events of `document`, for C++. Returns whether it was
+/// appended.
+///
+/// # Safety
+///
+/// The document and the target must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_append_pending_scroll_event(
+    document: &NodeCell,
+    target: &EventTargetCell,
+    event_type: PendingScrollEventType,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    append_pending_scroll_event(
+        unsafe { crate::dom::bindings::OnMainThreadByContract::new() },
+        document,
+        target,
+        event_type,
+    )
+}
+
+/// Runs the scroll steps of `document`, for C++.
+///
+/// # Safety
+///
+/// The document must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_run_the_scroll_steps(document: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(
+        unsafe { crate::dom::bindings::OnMainThreadByContract::new() },
+        document,
+    );
+    run_the_scroll_steps(&mut main_thread, document);
 }

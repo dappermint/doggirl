@@ -16,7 +16,6 @@
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/EditingHostManager.h>
 #include <LibWeb/DOM/ElementRareData.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/LiveNodeList.h>
@@ -25,11 +24,8 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/SubtreeInsertionScope.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/ElementInternals.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
-#include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDetailsElement.h>
@@ -70,17 +66,12 @@
 
 namespace Web::HTML {
 
-struct HTMLElement::RareData final
-    : DOM::Element::RareData
-    , FormAssociatedElement::RareData {
+struct HTMLElement::RareData final : DOM::Element::RareData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ptr<DOM::NodeList> labels;
-
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#attached-internals
-    GC::Ptr<ElementInternals> attached_internals;
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#internal-content-attribute-map
     OrderedHashMap<Utf16FlyString, Utf16String> internal_content_attribute_map;
@@ -89,9 +80,7 @@ struct HTMLElement::RareData final
 void HTMLElement::RareData::visit_edges(Cell::Visitor& visitor)
 {
     DOM::Element::RareData::visit_edges(visitor);
-    FormAssociatedElement::RareData::visit_edges(visitor);
     visitor.visit(labels);
-    visitor.visit(attached_internals);
 }
 
 OwnPtr<DOM::Node::RareData> HTMLElement::create_rare_data() const
@@ -112,21 +101,6 @@ HTMLElement::RareData* HTMLElement::html_element_rare_data()
 HTMLElement::RareData const* HTMLElement::html_element_rare_data() const
 {
     return static_cast<RareData const*>(rare_data());
-}
-
-FormAssociatedElement::RareData* HTMLElement::form_associated_rare_data()
-{
-    return html_element_rare_data();
-}
-
-FormAssociatedElement::RareData const* HTMLElement::form_associated_rare_data() const
-{
-    return html_element_rare_data();
-}
-
-FormAssociatedElement::RareData& HTMLElement::ensure_form_associated_rare_data()
-{
-    return ensure_html_element_rare_data();
 }
 
 // https://w3c.github.io/webdriver/#dfn-clear-algorithm
@@ -449,12 +423,12 @@ void HTMLElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16St
                 CSS::StyleEngineFFI::style_engine_record_element_state_moved(state.element.ptr(), CSS::StyleEngineFFI::FfiStateFact::ReadWrite, state.value);
         }
     } else if (name == HTML::AttributeNames::inert) {
-        // https://html.spec.whatwg.org/multipage/interaction.html#the-inert-attribute
-        // The inert attribute is a boolean attribute that indicates, by its presence, that the element and all its flat tree descendants which don't otherwise escape inertness
-        // (such as modal dialogs) are to be made inert by the user agent.
-        if (value.has_value())
-            document().set_has_inert_element();
-        update_inertness(*this, blocking_modal_dialog(document()));
+        // NB: libweb_rust updates the inertness, see Rust/src/html/inertness.rs.
+        DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InertAttributeChanged);
+    } else if (name == HTML::AttributeNames::inputmode) {
+        // NB: The input mode of the focused area is part of the input method state, which asks the UI for a keyboard.
+        if (document().focused_area().ptr() == this)
+            document().page().client().page_did_change_input_method_context();
     }
 
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then return.
@@ -505,21 +479,6 @@ void HTMLElement::disabled_state_may_have_changed()
         CSS::Invalidation::invalidate_style_after_validity_change(*this);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
-// NB: Inertness reaches into shadow trees, so this looks past a shadow root to its host.
-static bool nearest_html_element_is_inert(DOM::Node const* node)
-{
-    for (; node; node = node->parent_or_shadow_host_node()) {
-        if (auto const* html_element = as_if<HTMLElement>(*node))
-            return html_element->is_inert();
-        // NB: A node connected to a document blocked by a modal dialog is inert, whether or not an HTML element is above
-        //     it, as in a document whose document element is an svg element.
-        if (auto const* document = as_if<DOM::Document>(*node))
-            return HTMLElement::blocking_modal_dialog(*document);
-    }
-    return false;
-}
-
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#blocked-by-a-modal-dialog
 // NB: A document is blocked by the topmost modal dialog in its top layer.
 HTMLElement const* HTMLElement::blocking_modal_dialog(DOM::Document const& document)
@@ -532,131 +491,17 @@ HTMLElement const* HTMLElement::blocking_modal_dialog(DOM::Document const& docum
     return nullptr;
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
-static bool inherits_inertness(HTMLElement const& element, HTMLElement const* blocking_modal_dialog)
+void HTMLElement::rust_inertness_step(DOM::Node* node, DOM::RustFFI::InertnessStep step)
 {
-    // While a document is blocked by a modal dialog, every node connected to it is inert, except the dialog
-    // and its flat tree descendants, which escape inertness.
-    if (&element == blocking_modal_dialog)
-        return false;
-    // NB: Inertness passes down the flat tree, so an element a slot in the dialog shows escapes inertness with it.
-    // OPTIMIZATION: The nearest HTML element above has its inertness worked out already, as update_inertness() visits
-    //               shadow trees, and so slots, before the children of their hosts, and ancestors first.
-    for (auto const* node = element.flat_tree_parent(); node; node = node->flat_tree_parent()) {
-        if (auto const* html_element = as_if<HTMLElement>(*node))
-            return html_element->is_inert();
-    }
-    return blocking_modal_dialog && element.is_connected();
-}
-
-static bool should_be_inert(HTMLElement const& element, HTMLElement const* blocking_modal_dialog)
-{
-    return element.has_attribute(HTML::AttributeNames::inert) || inherits_inertness(element, blocking_modal_dialog);
-}
-
-static bool inertness_changes_with_parent(HTMLElement const& element, HTMLElement const* blocking_modal_dialog)
-{
-    // An element with the inert attribute stays inert wherever it goes. For an element that isn't
-    // inert, first check whether the new parent would make it so.
-    if (element.is_inert())
-        return !should_be_inert(element, blocking_modal_dialog);
-    return inherits_inertness(element, blocking_modal_dialog) && !element.has_attribute(HTML::AttributeNames::inert);
-}
-
-void HTMLElement::update_inertness_after_modal_blocking_change(HTMLElement& dialog)
-{
-    // NB: The top layer is up to date with the dialog's is modal flag, so the non-HTML nodes whose inertness the walk
-    //     publishes read the same blocking dialog from it. The document element may be no HTML element, as in an SVG
-    //     document, so the walk starts at the document.
-    auto& document = dialog.document();
-    update_inertness(document, blocking_modal_dialog(document));
-}
-
-void HTMLElement::update_inertness_after_assigned_slot_change(DOM::Node& slottable, DOM::Node* old_slot, DOM::Node* new_slot)
-{
-    // NB: Inertness passes down the flat tree, so a slottable takes the inertness of the slot it is assigned to, or of
-    //     its host where it has none. The children of a slot are its fallback content, which is in the flat tree below
-    //     the slot only while no slottable is assigned to it, so their inertness follows its assignment too.
-    auto const* blocking_dialog = blocking_modal_dialog(slottable.document());
-    update_inertness_where_stale(slottable, blocking_dialog);
-    for (auto* slot : { old_slot, new_slot }) {
-        if (!slot)
-            continue;
-        for (auto* child = slot->first_child(); child; child = child->next_sibling())
-            update_inertness_where_stale(*child, blocking_dialog);
-    }
-}
-
-// Updates the inertness of node, a node whose flat tree parent may have changed or changed its inertness, and of its
-// flat tree descendants.
-void HTMLElement::update_inertness_where_stale(DOM::Node& node, HTMLElement const* blocking_modal_dialog)
-{
-    // NB: Text takes the inertness of its flat tree parent when asked, but the paint facts it published keep it.
-    if (is<DOM::Text>(node)) {
-        node.publish_dom_paint_facts();
+    switch (step) {
+    case DOM::RustFFI::InertnessStep::PublishDomPaintFacts:
+        node->publish_dom_paint_facts();
+        return;
+    case DOM::RustFFI::InertnessStep::KeyboardScrollEditabilityChanged:
+        node->document().page().keyboard_scroll_editability_changed(as<DOM::Document>(*node));
         return;
     }
-    if (!is<DOM::Element>(node))
-        return;
-    // OPTIMIZATION: An HTML element whose inertness stays as it is keeps that of its flat tree descendants as it is too.
-    if (auto* html_element = as_if<HTMLElement>(node); html_element && html_element->is_inert() == should_be_inert(*html_element, blocking_modal_dialog))
-        return;
-    update_inertness(node, blocking_modal_dialog);
-}
-
-// Updates the inertness of the HTML elements among the shadow-including inclusive descendants of root.
-void HTMLElement::update_inertness(DOM::Node& root, HTMLElement const* blocking_modal_dialog)
-{
-    // NB: An inert element behaves as if it were not editable, which :read-write and :read-only tell.
-    struct PreviousReadWriteState {
-        GC::Ptr<DOM::Element> element;
-        bool value;
-
-        void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(element); }
-    };
-    GC::RootVector<PreviousReadWriteState> previous_read_write_states;
-    root.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
-        if (auto* element = as_if<DOM::Element>(node))
-            previous_read_write_states.append({ *element, CSS::StyleEngineFFI::style_engine_element_matches_state(element, CSS::StyleEngineFFI::FfiStateFact::ReadWrite) });
-        return TraversalDecision::Continue;
-    });
-
-    // NB: The nodes assigned to a slot in the walk are in the flat tree below it, but outside the walk where the walk
-    //     starts in the shadow tree, so they are updated once the slot is. The walk visits them itself where it visits
-    //     the slot's host.
-    GC::RootHashTable<HTMLSlotElement const*> walked_slots;
-    GC::RootHashTable<DOM::ShadowRoot const*> seen_shadow_roots;
-    GC::RootVector<GC::Ref<DOM::Element>> hosts_outside_walk;
-    root.for_each_shadow_including_inclusive_descendant([&](DOM::Node& node) {
-        auto* element = as_if<HTMLElement>(node);
-        if (!element) {
-            node.publish_dom_paint_facts();
-            return TraversalDecision::Continue;
-        }
-        if (auto* slot = as_if<HTMLSlotElement>(*element)) {
-            walked_slots.set(slot);
-            if (auto* shadow_root = as_if<DOM::ShadowRoot>(slot->root()); shadow_root && shadow_root->host()
-                && seen_shadow_roots.set(shadow_root) == HashSetResult::InsertedNewEntry
-                && !root.is_shadow_including_inclusive_ancestor_of(*shadow_root->host())) {
-                hosts_outside_walk.append(*shadow_root->host());
-            }
-        }
-        auto is_inert = should_be_inert(*element, blocking_modal_dialog);
-        if (element->is_inert() != is_inert) {
-            element->set_inert(is_inert);
-            element->publish_dom_paint_facts();
-        }
-        return TraversalDecision::Continue;
-    });
-    for (auto const& host : hosts_outside_walk) {
-        for (auto* child = host->first_child(); child; child = child->next_sibling()) {
-            if (auto slot = DOM::assigned_slot_for_node(*child); slot && walked_slots.contains(slot.ptr()))
-                update_inertness_where_stale(*child, blocking_modal_dialog);
-        }
-    }
-    for (auto const& state : previous_read_write_states)
-        CSS::StyleEngineFFI::style_engine_record_element_state_moved(state.element.ptr(), CSS::StyleEngineFFI::FfiStateFact::ReadWrite, state.value);
-    root.document().page().keyboard_scroll_editability_changed(root.document());
+    VERIFY_NOT_REACHED();
 }
 
 WebIDL::ExceptionOr<void> HTMLElement::cloned(Web::DOM::Node& copy, bool clone_children) const
@@ -674,11 +519,7 @@ void HTMLElement::inserted()
     Base::inserted();
     HTMLOrSVGOrMathMLElement::inserted();
 
-    // OPTIMIZATION: The inserted descendants of an element that this update reached already have the inertness they
-    //               should, so they skip the walk over their own subtrees.
-    auto const* blocking_modal_dialog = HTMLElement::blocking_modal_dialog(document());
-    if (inertness_changes_with_parent(*this, blocking_modal_dialog))
-        update_inertness(*this, blocking_modal_dialog);
+    DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InsertedOrMoved);
 
     if (is_form_associated_element()) {
         // NB: libweb_rust runs the insertion steps of a form-associated element, see Rust/src/html/form_owner.rs.
@@ -816,17 +657,31 @@ bool HTMLElement::input_element_is_devolvable_widget() const
     }
 }
 
-OrderedHashMap<Utf16FlyString, Utf16String>& HTMLElement::internal_content_attribute_map()
-{
-    return ensure_html_element_rare_data().internal_content_attribute_map;
-}
-
 Optional<Utf16String> HTMLElement::internal_content_attribute(Utf16FlyString const& name) const
 {
     auto const* rare_data = html_element_rare_data();
     if (!rare_data)
         return {};
     return rare_data->internal_content_attribute_map.get(name).copy();
+}
+
+void HTMLElement::set_internal_content_attribute(Utf16FlyString const& name, Optional<Utf16String> value)
+{
+    auto& internal_content_attribute_map = ensure_html_element_rare_data().internal_content_attribute_map;
+    if (value.has_value())
+        internal_content_attribute_map.set(name, value.release_value());
+    else
+        internal_content_attribute_map.remove(name);
+
+    // AD-HOC: A change to the internal content attribute map changes the default ARIA semantics of the element, so ask
+    //         the client to rebuild the accessibility tree, as a DOM mutation does in the mutation_side_effects hook of
+    //         DOM/Node.cpp.
+    auto& page = document().page();
+    if (page.accessibility_interested()) {
+        // Default ARIA semantics can change the element's role, and so its descendants' roles, as its role attribute can.
+        document().invalidate_cached_accessibility_data(*this, ARIA::AttributeNames::role);
+        page.client().page_did_change_accessibility_tree();
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -849,19 +704,41 @@ Optional<Utf16String> HTMLElement::default_aria_state_or_property_value(Utf16Fly
     //       result of running it.
     // NB: The associated elements are given by default_aria_state_or_property_elements(). They are also stored with an
     //     empty string value in the internal content attribute map, so we return no value for them here.
-    if (auto const* rare_data = html_element_rare_data(); rare_data && rare_data->attached_internals) {
 #define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)      \
     if (state_or_property == ARIA::AttributeNames::referencing_attribute) \
         return {};
-        ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
-        ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
+    ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
+    ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
-    }
 
     // 2. If element's internal content attribute map[stateOrProperty] exists, then return it.
     // 3. Return the default value for stateOrProperty.
     // NB: The caller falls back to the default value when we return no value.
     return internal_content_attribute(state_or_property);
+}
+
+extern "C" {
+// Defined in Bindings/Rust/src/html/element_internals.rs.
+DOM::Element* web_html_element_internals_attr_associated_element(void* internals, FlatPtr content_attribute);
+bool web_html_element_internals_attr_associated_elements(void* internals, FlatPtr content_attribute, GC::RootVector<GC::Ref<DOM::Element>>& elements, void (*append)(GC::RootVector<GC::Ref<DOM::Element>>&, DOM::Element&));
+
+// Called by Bindings/Rust/src/html/element_internals.rs.
+FlatPtr web_html_element_internal_content_attribute(HTMLElement const*, FlatPtr name);
+void web_html_element_set_internal_content_attribute(HTMLElement*, FlatPtr name, FlatPtr value);
+
+FlatPtr web_html_element_internal_content_attribute(HTMLElement const* element, FlatPtr name)
+{
+    auto value = element->internal_content_attribute(Utf16FlyString::from_raw(name));
+    return value.has_value() ? value.release_value().into_raw() : 0;
+}
+
+void web_html_element_set_internal_content_attribute(HTMLElement* element, FlatPtr name, FlatPtr value)
+{
+    Optional<Utf16String> new_value;
+    if (value)
+        new_value = Utf16String::adopt_raw(value);
+    element->set_internal_content_attribute(Utf16FlyString::from_raw(name), move(new_value));
+}
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#wai-aria
@@ -873,28 +750,31 @@ Optional<GC::RootVector<GC::Ref<DOM::Element>>> HTMLElement::default_aria_state_
         return {};
 
     // 1. If element's attached internals is non-null:
-    auto const* rare_data = html_element_rare_data();
-    if (!rare_data || !rare_data->attached_internals)
+    auto* internals = DOM::RustFFI::rust_html_attached_internals(this);
+    if (!internals)
         return {};
-    auto const& internals = *rare_data->attached_internals;
 
     //    1. If element's attached internals's get the stateOrProperty-associated element exists, then return the
     //       result of running it.
-#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                 \
-    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                          \
-        GC::RootVector<GC::Ref<DOM::Element>> elements;                                                              \
-        if (auto element = internals.get_the_attribute_associated_element(state_or_property, internals.attribute())) \
-            elements.append(*element);                                                                               \
-        return elements;                                                                                             \
+    GC::RootVector<GC::Ref<DOM::Element>> elements;
+#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                         \
+    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                                  \
+        if (auto* element = web_html_element_internals_attr_associated_element(internals, state_or_property.raw_identity())) \
+            elements.append(*element);                                                                                       \
+        return elements;                                                                                                     \
     }
     ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
     //    2. If element's attached internals's get the stateOrProperty-associated elements exists, then return the
     //       result of running it.
-#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)      \
-    if (state_or_property == ARIA::AttributeNames::referencing_attribute) \
-        return internals.get_the_attribute_associated_elements(state_or_property, internals.attribute());
+    auto append_element = [](GC::RootVector<GC::Ref<DOM::Element>>& elements, DOM::Element& element) { elements.append(element); };
+#define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute)                                                                     \
+    if (state_or_property == ARIA::AttributeNames::referencing_attribute) {                                                              \
+        if (!web_html_element_internals_attr_associated_elements(internals, state_or_property.raw_identity(), elements, append_element)) \
+            return {};                                                                                                                   \
+        return elements;                                                                                                                 \
+    }
     ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
@@ -953,42 +833,6 @@ u8 HTMLElement::rust_aria_step(DOM::Node* node, DOM::RustFFI::AriaStep step)
     VERIFY_NOT_REACHED();
 }
 
-// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-attachinternals
-WebIDL::ExceptionOr<GC::Ref<ElementInternals>> HTMLElement::attach_internals()
-{
-    // 1. If this's is value is not null, then throw a "NotSupportedError" DOMException.
-    if (is_value().has_value())
-        return WebIDL::NotSupportedError::create("ElementInternals cannot be attached to a customized built-in element"_utf16);
-
-    // 2. Let definition be the result of looking up a custom element definition given this's custom element registry,
-    //    this's namespace, this's local name, and null.
-    auto definition = look_up_a_custom_element_definition(*this);
-
-    // 3. If definition is null, then throw an "NotSupportedError" DOMException.
-    if (!definition)
-        return WebIDL::NotSupportedError::create("ElementInternals cannot be attached to an element that is not a custom element"_utf16);
-
-    // 4. If definition's disable internals is true, then throw a "NotSupportedError" DOMException.
-    if (definition->disable_internals())
-        return WebIDL::NotSupportedError::create("ElementInternals are disabled for this custom element"_utf16);
-
-    // 5. If this's attached internals is non-null, then throw an "NotSupportedError" DOMException.
-    if (auto* rare_data = html_element_rare_data(); rare_data && rare_data->attached_internals)
-        return WebIDL::NotSupportedError::create("ElementInternals already attached"_utf16);
-
-    // 6. If this's custom element state is not "precustomized" or "custom", then throw a "NotSupportedError" DOMException.
-    if (!first_is_one_of(custom_element_state(), DOM::CustomElementState::Precustomized, DOM::CustomElementState::Custom))
-        return WebIDL::NotSupportedError::create("Custom element is in an invalid state to attach ElementInternals"_utf16);
-
-    // 7. Set this's attached internals to a new ElementInternals instance whose target element is this.
-    auto internals = ElementInternals::create(*this);
-
-    ensure_html_element_rare_data().attached_internals = internals;
-
-    // 8. Return this's attached internals.
-    return { internals };
-}
-
 void HTMLElement::did_receive_focus()
 {
     // NB: The images that use the image map of a focused area element paint its focus outline.
@@ -1000,45 +844,7 @@ void HTMLElement::did_receive_focus()
     if (auto* select = as_if<HTMLSelectElement>(*this))
         forget_select_type_ahead(*select);
 
-    if (!first_is_one_of(content_editable_state(), ContentEditableState::True, ContentEditableState::PlaintextOnly))
-        return;
-
-    auto editing_host = document().editing_host_manager();
-    editing_host->set_active_contenteditable_element(this);
-
-    // Don't update the selection if we're already part of the active range.
-    if (auto range = document().get_selection()->range()) {
-        if (is_inclusive_ancestor_of(range->start_container()) || is_inclusive_ancestor_of(range->end_container()))
-            return;
-    }
-
-    // AD-HOC: Place the cursor at the first valid caret position inside the editing host, matching other browsers:
-    //         the start of the first non-whitespace text node, or before the first <br> when there is no text. This
-    //         matters for editor frameworks (e.g. Draft.js) that only reconcile DOM mutations occurring inside their
-    //         rendered leaf elements.
-    DOM::Text* first_text = nullptr;
-    for_each_in_inclusive_subtree_of_type<DOM::Text>([&](auto& node) {
-        if (node.data().is_ascii_whitespace())
-            return TraversalDecision::Continue;
-        first_text = &node;
-        return TraversalDecision::Break;
-    });
-    if (first_text) {
-        editing_host->set_selection_anchor(*first_text, 0);
-        return;
-    }
-
-    HTMLBRElement* first_br = nullptr;
-    for_each_in_inclusive_subtree_of_type<HTMLBRElement>([&](auto& node) {
-        first_br = &node;
-        return TraversalDecision::Break;
-    });
-    if (first_br && first_br->parent()) {
-        editing_host->set_selection_anchor(*first_br->parent(), first_br->index());
-        return;
-    }
-
-    editing_host->set_selection_anchor(*this, 0);
+    DOM::RustFFI::rust_html_editing_host_focus_changed(this, true);
 }
 
 void HTMLElement::did_lose_focus()
@@ -1048,10 +854,7 @@ void HTMLElement::did_lose_focus()
         return;
     }
 
-    if (!first_is_one_of(content_editable_state(), ContentEditableState::True, ContentEditableState::PlaintextOnly))
-        return;
-
-    document().editing_host_manager()->set_active_contenteditable_element(nullptr);
+    DOM::RustFFI::rust_html_editing_host_focus_changed(this, false);
 }
 
 // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-remove-ext
@@ -1070,7 +873,10 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     //    no longer in the same tree, then reset the form owner of removedNode.
     // FIXME: Follow the spec here.
     if (is_form_associated_element()) {
-        DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
+        // A form owner lives in the element's rare data. Only a form-associated
+        // custom element also needs to update its disabled state here.
+        if (rare_data() || is_form_associated_custom_element())
+            DOM::RustFFI::rust_html_form_associated_element_was_removed(this);
 
         // The control took its constraints out of the form and fieldsets it was under, and they
         // answer for `:valid`/`:invalid` on behalf of what is left.
@@ -1086,12 +892,9 @@ void HTMLElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor
     if (popover_visibility_state() == PopoverVisibilityState::Showing)
         DOM::RustFFI::rust_html_popover_removing_steps(this);
 
-    // AD-HOC: Update inertness
-    // NB: The topmost inert element of the removed subtree that has no inert attribute took its inertness from where it
-    //     was, or from a modal dialog, which no longer blocks it. The removing steps of the document element find no
-    //     HTML element above it either.
-    if (is_inert() && !has_attribute(HTML::AttributeNames::inert) && !nearest_html_element_is_inert(parent_or_shadow_host_node()))
-        update_inertness(*this, blocking_modal_dialog(document()));
+    // A removal can take away inherited inertness only from an inert element.
+    if (is_inert())
+        DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::Removed);
 }
 
 // https://html.spec.whatwg.org/multipage/infrastructure.html#dom-trees:concept-node-move-ext
@@ -1118,11 +921,7 @@ void HTMLElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<DOM::Node> o
     }
 
     // AD-HOC: Update inertness
-    // NB: The element's inertness follows the flat tree, where a slot can place it inside a modal dialog its DOM
-    //     ancestors are outside of, so it is compared with what it should be rather than with its DOM parent's.
-    auto const* blocking_modal_dialog = HTMLElement::blocking_modal_dialog(document());
-    if (inertness_changes_with_parent(*this, blocking_modal_dialog))
-        update_inertness(*this, blocking_modal_dialog);
+    DOM::RustFFI::rust_html_update_inertness(this, DOM::RustFFI::InertnessUpdate::InsertedOrMoved);
 }
 
 bool HTMLElement::spellcheck() const

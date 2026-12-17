@@ -91,12 +91,6 @@ public:
 
     void const* memory() const { return m_data; }
     size_t allocation_size() const;
-    Optional<size_t> cached_attribute_values_external_memory_size() const
-    {
-        if (!m_data || m_data->attr_values_external_bytes == NumericLimits<u16>::max())
-            return {};
-        return m_data->attr_values_external_bytes;
-    }
 
     // The field of the element's NamedNodeMap, which the list has once script asked for the map, or null.
     GC::Member<NamedNodeMap>* attribute_map_slot() const;
@@ -110,7 +104,7 @@ private:
         u32 reference_count;
         bool inline_declarations_are_shareable;
         bool inline_declarations_were_adopted;
-        u16 attr_values_external_bytes;
+        u8 padding[2];
         Optional<Utf16FlyString> id;
         ClassNames classes;
         CSS::Parser::ValueParserFFI::DeclarationBlock* inline_declarations;

@@ -21,6 +21,7 @@
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/NotificationBar.h>
+#include <UI/Qt/PageHost.h>
 #include <UI/Qt/PlainText.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WindowToolbar.h>
@@ -121,6 +122,8 @@ public:
     int horizontal_tabs_end_offset() const;
     // A horizontal tab that closes shrinks away as the others close the gap.
     void prepare_for_tab_removal(int index);
+
+    bool has_tab_at(QPoint const& position) const { return tab_index_at(position) >= 0; }
 
     int drop_index_at(QPoint const&) const;
     void update_drop_preview(QPoint const&);
@@ -348,6 +351,10 @@ public:
 
     Tab* tab(int index) const { return as<Tab>(m_stacked_widget->widget(index)); }
     void set_current_tab(Tab*);
+    // Has the page area show the page of a tab, or nothing. Until that page has a frame, the page area goes on
+    // showing the page it shows now, for a short time.
+    void show_page_of(Tab*);
+    PageHost const& page_host() const { return *m_page_host; }
 
     WindowToolbar& toolbar() const { return *m_toolbar; }
     BookmarksBar& bookmarks_bar() const { return m_bookmarks_bar->bar(); }
@@ -485,6 +492,10 @@ private:
     void size_hidden_pages_like_the_current_one();
 
     QStackedWidget* m_stacked_widget { nullptr };
+    // Covers the page area with the page of one of the tabs.
+    OwnPtr<PageHost> m_page_host;
+    void did_get_view_of(Tab&);
+    void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
     bool m_show_all_tabs_button { true };

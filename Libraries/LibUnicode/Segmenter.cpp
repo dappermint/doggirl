@@ -594,16 +594,26 @@ public:
 
     virtual Optional<size_t> next_boundary(size_t boundary, Inclusive inclusive) override
     {
-        auto icu_boundary = align_boundary(boundary);
-
         // When scanning forward from a known-valid forward cursor, stepping with next() stays inside ICU's forward
         // BreakCache instead of calling isBoundary()/following() which re-seek and can trigger handleSafePrevious().
         // NB: preceding(0) leaves current() at 0 with ICU's internal fDone flag set, so only step forward while
         //     m_can_step_forward guarantees the iterator is not in that done state.
-        if (m_can_step_forward) {
-            auto current = m_segmenter->current();
+        auto current = m_can_step_forward ? m_segmenter->current() : icu::BreakIterator::DONE;
+        if (current != icu::BreakIterator::DONE && current >= 0 && static_cast<size_t>(current) == boundary) {
+            // A caller walking the text in order starts at the boundary we just returned.
+            // ICU is already in place and the offset is at the start of a code point.
+            if (inclusive == Inclusive::Yes)
+                return boundary;
+            if (auto next = m_segmenter->next(); next != icu::BreakIterator::DONE)
+                return static_cast<size_t>(next);
+            m_can_step_forward = false;
+            return {};
+        }
+
+        auto icu_boundary = align_boundary(boundary);
+        if (current != icu::BreakIterator::DONE) {
             constexpr i32 max_forward_step = 64;
-            if (current != icu::BreakIterator::DONE && current <= icu_boundary && icu_boundary - current <= max_forward_step) {
+            if (current <= icu_boundary && icu_boundary - current <= max_forward_step) {
                 if (inclusive == Inclusive::Yes && current == icu_boundary)
                     return static_cast<size_t>(current);
                 while (true) {

@@ -154,6 +154,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | Float64Binary, Float64Compare, Float64ToInt32, Float64ToUint8Clamped | Float64 arithmetic, comparison as a bool (false for NaN but in inequalities), ToInt32, and ToUint8Clamp. | | | | cse |
 | IsCallable | Whether input 0 is a function object. | | | | cse |
 | Typeof, TypeofIs | `typeof` of input 0, or whether it is one kind. | | | | cse |
+| StrictlyEquals | Strict equality or inequality of tagged values, through the runtime, preserving every register. | | | | cse |
 | ToBoolean | Truthiness through the runtime's `to_boolean`; the slow path of `BranchTruthy`. | | | | call, cse |
 | CallFloat64Function | `Math.exp`, `log`, `sin`, `cos`, `tan` and `pow` of float64 values, through the runtime's function of doubles for each, which only computes. | | | | call, cse |
 | PrimitiveToString, ToObject | ToString of a primitive, and ToObject of a primitive (but undefined and null) as a builtin of the running realm makes it (else the empty value), through the runtime. | | | | call, allocates |
@@ -202,8 +203,8 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | **Strings and for-in** | | | | | |
 | StringLength, LoadStringCodeUnit | The length of a string, and a code unit of a readable string at an index in bounds, which the refinements of their branches establish. Strings never change. | | | | cse |
 | SingleCharacterString | The VM's string of an ASCII code unit (refined below 128). | | | | cse |
-| StringsEqual | Whether two strings are equal, as a tagged boolean, or the empty value where only the slow path can tell. | | | | cse |
-| StringEqualsValue | Whether a string equals a value, as a tagged boolean. Compares contents out of line with the SameValue helper when needed. | | | | cse |
+| StringsEqual | Equality or inequality of two strings. May compare their contents out of line through the runtime. | | | | cse |
+| StringEqualsValue | StringsEqual for a string and a value, which need not be a string. | | | | cse |
 | ConcatenateStrings | The concatenation of two strings, a rope or a cached short string, or the empty value where only the slow path makes it. If it is a `key` (`ConcatenateKeyStrings` in dumps), it is the string that the same two strings made when it became a property key before, where the VM remembers that, which the caches of keyed accesses know. | | | | allocates |
 | IntegerToString | The VM's cached string of an int32, or the empty value. | | | | cse |
 | LoadPropertyIteratorKeyCount, LoadPropertyIteratorKey | The keys of a property iterator cache, at an index refined to be in bounds. The keys never change. | | | | cse |
@@ -221,7 +222,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | **Frames and environments** | | | | | |
 | InitializeFrame, EnsureFrameInitialized | The `Enter` bytecode: publishes the frame, empties the registers and locals, copies the constants (the second only if the frame is not initialized yet). | | | Frame | |
 | PublishFrame | Makes the frame the running execution context, which direct calls leave to their callee's code. | | | Frame | |
-| Suspend | Records where the frame's generator or async function resumes (a continuation, or none once it completes) and what the value it returns is (yielded, an iterator result, or awaited), right before the `Return` of a `Yield`, `YieldIteratorResult` or `Await` (section 4.1). | | Frame | Frame | |
+| Suspend | Records where the frame's generator or async function resumes and what the value it returns is (yielded, an iterator result, or awaited), right before the `Return` of a `Yield`, `YieldIteratorResult` or `Await` (section 4.1). | | Frame | Frame | |
 | LoadFrameField | A field of the running execution context (an environment, the realm, the executable) as a pointer. The builder loads each once per path, until an instruction may replace it. | | Frame | | |
 | SetLexicalEnvironment | Makes a cell value the frame's lexical environment; its value is the environment's pointer. | | Frame | Frame | |
 | LeavePrivateEnvironment | Makes the private environment's outer one the frame's. | | Frame | Frame | |
@@ -230,7 +231,6 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | LoadOuterEnvironment | The outer environment of an environment, which never changes. | | | | cse |
 | LoadEnvironmentBinding | A binding of a declarative environment, or the empty value while it is uninitialized. | | Bindings | | |
 | StoreEnvironmentBinding | Stores a binding of a declarative environment. | | | Bindings | |
-| AppendEnvironmentBinding | Appends the uninitialized binding a declarative environment's shape has next, where a branch on `NextBindingOfShape` found room. | | | Bindings | |
 | ArgumentCount | The running frame's passed argument count. | | Frame | | cse |
 | LoadArgument | `arguments[i]` of an arguments object never created; exits out of range. | E | Frame | | cse |
 | SliceArguments | `Array.prototype.slice.call(arguments, start)` of an arguments object never created. | E | Frame | | call, allocates |
@@ -243,7 +243,7 @@ Exits: E = eager, L = lazy. Every node that can exit has a frame state. "Call" m
 | SlowPathOutput | A further output of the `CallSlowPath` right before it, which is its input (the verifier checks that it follows it). | | | | |
 | Generic | One instruction through its slow path, on frame memory only. Left for instructions that read the whole frame (`eval`, `CreateArguments`, ...) and reads of an arguments object never created. | L, throws per opcode | Any | Any | call, allocates |
 | **Control** | | | | | |
-| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `ProxyObject`, `BindingMutable` (whether a binding of a declarative environment is mutable, which never changes) and `NextBindingOfShape` (whether an environment can append the binding its shape has next). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
+| Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values) and `ProxyObject`. Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. | | | | |
 | ShapeSwitch | Continues at the case of the object's shape; exits for other shapes. Each case starts with a `Refine` on `Shape` of the object. | E | Named | | |
 | Return | Returns input 0. | | | | |
 | Exit | Exits to the interpreter unconditionally. | E | | | |
@@ -550,6 +550,16 @@ before, loads of the binding stay plain loads; for a captured binding, that hold
 loads. Closures are counted where they are created (`SharedFunctionInstanceData::closure_count()`),
 so compiled code only copies closure templates of functions that have several closures already.
 
+**Imports.** An executable belongs to one module, whose imports name the same bindings for good once
+the module is linked, as do the exports of a module namespace object. The snapshot records what each
+import that the code reads gives (`ExecutableSnapshot::imports`), and each export that it reads from
+an imported namespace object (`ExecutableSnapshot::namespace_exports`), which needs no property
+lookup cache. Namespace objects, and the values of initialized immutable bindings, are constants
+without any check. A mutable binding, like that of a function declaration, is loaded from the
+environment of the module that declares it, as `LoadEnvironmentBinding` of a constant environment,
+so that stores of code inlined from that module are known to change it, and an object that it held is
+speculated on as above. Reads of bindings that were not initialized yet stay generic.
+
 **Methods of prototypes.** A property lookup cache entry that found an object in a prototype (like
 a method) is a constant to the builder. Where the prototype's shape watches the property's slot
 (`PropertyCacheEntrySnapshot::prototype_property_watchpoint`), the code depends on the slot's
@@ -690,11 +700,15 @@ embedder gives a hint key, as the browser does for scripts in its cache of compi
 table per process (`Libraries/LibJS/Rust/src/jit_hints.rs` and `jit/hints.rs`). A hint is found by
 the partition of the HTTP cache, a fingerprint of the script's content, the function's row in the
 script and its bytecode length, so the same content compiled again in the same partition finds it.
-It says whether the function got code, after how many invocations its feedback last changed before
-that, whether it was refused, a compile floor, and up to fourteen exit sites. A function with a hint
-compiles a few invocations after its feedback settled in the last run, subject to the floor.
-Since function entry charges the budget before the body runs, the hint leaves more than one
-boosted call's worth of budget for collecting feedback. The regular budget still caps this.
+It says whether the function got code, an 11-bit fingerprint of the feedback that code used,
+whether compilation was refused, a compile floor, and up to fourteen exit sites. The fingerprint
+describes cache tiers, property offsets, call patterns and observed types. It holds no identities.
+The invocation finishing warm-up starts collecting feedback. On the next entry the JIT checks for
+a match, then checks at increasing intervals if the feedback differs, up to the regular threshold.
+Without warm-up, the first check leaves more than one boosted call's worth of profiling budget,
+since entry charges the budget before the body runs. A match, including a collision, only changes
+when the compiler takes its snapshot. The compiler still needs the current executable's feedback.
+
 The first code leaves out the speculations that exited
 before, and a refused function stays refused. Only a refusal for what the code is, like bytecode the
 JIT does not handle, goes into the hint, never one for what happened in a run, like too many
@@ -705,9 +719,8 @@ The hint keeps the count in the site's feedback byte. With `dump-feedback`, a hi
 leaves alone when a function is compiled and whether it is refused. When code compiled early from a
 hint is discarded because a speculation failed, the floor rises to 100 invocations after the point
 where that code was compiled, but not past the tier-up threshold. A floor past 1016 invocations does
-not fit, and then the function is never compiled earlier than without the hint. The floor is kept
-apart from the count, which the first code of every executable of the function replaces, and a hint
-with a floor is kept.
+not fit, and then the function is never compiled earlier than without the hint. A function with a floor compiles at the floor,
+subject to the regular budget. Each successful install replaces the fingerprint and keeps the floor.
 
 Where an exit met a type, element kind or callee that the feedback keeps, the hint also keeps 8
 bits of that feedback, which the next run ORs into its own before the first compile, so that its

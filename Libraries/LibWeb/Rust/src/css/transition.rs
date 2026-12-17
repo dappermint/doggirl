@@ -191,22 +191,22 @@ fn decide_transition(
     input: &TransitionProperty,
     values_originate_from_current_color: bool,
 ) -> FfiTransitionAction {
-    let before_change_value_differs = input.has_matching_transition
-        && !values_originate_from_current_color
-        && !values_equal(input.before_change_value, input.after_change_value);
     let existing_end_value_differs = input.has_matching_transition
         && (input.has_running_transition || input.has_completed_transition)
         && !values_equal(input.existing_end_value, input.after_change_value);
-    let current_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.current_value, input.after_change_value);
-    let reversing_start_value_equals_after = input.has_matching_transition
-        && input.has_running_transition
-        && values_equal(input.reversing_adjusted_start_value, input.after_change_value);
-
     // https://drafts.csswg.org/css-transitions/#transition-combined-duration
     // Define the combined duration of the transition as the sum of max(matching transition duration, 0s) and the matching transition delay.
     let combined_duration = input.duration.max(0.0) + input.delay;
+    // Checking transitionability can interpolate the two values. Wait until we know which pair the algorithm needs.
+    let can_transition_from = |value| {
+        property_values_are_transitionable(
+            context,
+            input.property_id,
+            value,
+            input.after_change_value,
+            input.allow_discrete,
+        )
+    };
     let mut action = FfiTransitionAction {
         property_id: input.property_id,
         custom_name: 0,
@@ -232,16 +232,11 @@ fn decide_transition(
     // - the combined duration is greater than 0s,
     if !input.has_running_transition
         && input.has_matching_transition
-        && before_change_value_differs
         && (!input.has_completed_transition || existing_end_value_differs)
         && combined_duration > 0.0
-        && property_values_are_transitionable(
-            context,
-            input.property_id,
-            input.before_change_value,
-            input.after_change_value,
-            input.allow_discrete,
-        )
+        && !values_originate_from_current_color
+        && !values_equal(input.before_change_value, input.after_change_value)
+        && can_transition_from(input.before_change_value)
     {
         // then implementations must remove the completed transition (if present) from the set of completed transitions
         // and start a transition whose:
@@ -286,15 +281,9 @@ fn decide_transition(
         //    these two values are not transitionable, then implementations must cancel the running transition.
         // 2. Otherwise, if the combined duration is less than or equal to 0s, or if the current value of the property in the running transition is
         //    not transitionable with the value of the property in the after-change style, then implementations must cancel the running transition.
-        if current_value_equals_after
+        if values_equal(input.current_value, input.after_change_value)
             || combined_duration <= 0.0
-            || !property_values_are_transitionable(
-                context,
-                input.property_id,
-                input.current_value,
-                input.after_change_value,
-                input.allow_discrete,
-            )
+            || !can_transition_from(input.current_value)
         {
             action.kind = FfiTransitionActionKind::Cancel;
             return action;
@@ -302,7 +291,7 @@ fn decide_transition(
 
         // 3. Otherwise, if the reversing-adjusted start value of the running transition is the same as the value of the property in the after-change style
         //    (see the section on reversing of transitions for why these case exists),
-        if reversing_start_value_equals_after {
+        if values_equal(input.reversing_adjusted_start_value, input.after_change_value) {
             // implementations must cancel the running transition and start a new transition whose:
             // - reversing-adjusted start value is the end value of the running transition,
             // - reversing shortening factor is the absolute value, clamped to the range [0, 1], of the sum of:
@@ -493,11 +482,11 @@ pub(crate) fn is_noop_without_engine_unoverlaid_records(
     let before_longhands = crate::css::style::ViewLonghands::of_record(before);
     let to_compare = before_longhands
         .shared_with(after_longhands)
-        .map(|shared| shared.longhands_to_compare());
+        .longhands_to_compare(Default::default());
     !crate::css::style_compute::has_active_changed_longhand_transition(
         before_longhands,
         after_longhands,
-        to_compare.as_ref(),
+        Some(&to_compare),
         values_equal,
     )
 }
@@ -558,33 +547,15 @@ impl TransitionDecision {
                 return None;
             }
         }
-        let mut to_compare = before_longhands.shared_with(after_longhands).map(|shared| {
-            let before_bits = before_longhands.value_groups().inherited_bits();
-            let after_bits = after_longhands.value_groups().inherited_bits();
-            if before_bits.writing_mode() == after_bits.writing_mode()
-                && before_bits.direction() == after_bits.direction()
-            {
-                shared.longhands_to_compare_for_flow(before_bits.writing_mode(), before_bits.direction())
-            } else {
-                shared.longhands_to_compare()
-            }
-        });
-        if let Some(words) = to_compare.as_mut() {
-            for overlay in [before_overlay, after_overlay].into_iter().flatten() {
-                for entry in overlay.entries() {
-                    if let Some(index) = entry.property.checked_sub(FIRST_LONGHAND_PROPERTY_ID) {
-                        let word = usize::from(index) / 64;
-                        if word < words.len() {
-                            words[word] |= 1u64 << (index % 64);
-                        }
-                    }
-                }
-            }
-        }
-        if existing.is_empty()
-            && let Some(words) = to_compare
-            && words.iter().all(|&word| word == 0)
-        {
+        let animated = [before_overlay, after_overlay]
+            .into_iter()
+            .flatten()
+            .flat_map(|overlay| overlay.entries())
+            .map(|entry| entry.property);
+        let to_compare = before_longhands
+            .shared_with(after_longhands)
+            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
+        if existing.is_empty() && to_compare.iter().all(|&word| word == 0) {
             return Some(Vec::new());
         }
         let context = std::cell::OnceCell::new();
@@ -646,9 +617,9 @@ impl TransitionDecision {
             let positive_duration = template.duration.max(0.0) + template.delay > 0.0;
             if !positive_duration && existing.is_empty() {
                 handled_all_via_bitset = true;
-            } else if let Some(base_words) = to_compare {
+            } else {
                 let mut words = if positive_duration {
-                    base_words
+                    to_compare
                 } else {
                     [0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]
                 };
@@ -723,8 +694,7 @@ impl TransitionDecision {
                     if entry.duration.max(0.0) + entry.delay <= 0.0 {
                         return std::ops::ControlFlow::Continue(());
                     }
-                    if let Some(to_compare) = to_compare
-                        && let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
+                    if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
                         && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
                     {
                         return std::ops::ControlFlow::Continue(());
@@ -904,29 +874,14 @@ impl TransitionDecision {
         {
             return Vec::new();
         }
-        let mut to_compare = before_longhands.shared_with(after_longhands).map(|shared| {
-            let before_bits = before_longhands.value_groups().inherited_bits();
-            let after_bits = after_longhands.value_groups().inherited_bits();
-            if before_bits.writing_mode() == after_bits.writing_mode()
-                && before_bits.direction() == after_bits.direction()
-            {
-                shared.longhands_to_compare_for_flow(before_bits.writing_mode(), before_bits.direction())
-            } else {
-                shared.longhands_to_compare()
-            }
-        });
-        if let Some(words) = to_compare.as_mut() {
-            for overlay in [before_overlay, after_overlay].into_iter().flatten() {
-                for entry in overlay.entries() {
-                    if let Some(index) = entry.property.checked_sub(FIRST_LONGHAND_PROPERTY_ID) {
-                        let word = usize::from(index) / 64;
-                        if word < words.len() {
-                            words[word] |= 1u64 << (index % 64);
-                        }
-                    }
-                }
-            }
-        }
+        let animated = [before_overlay, after_overlay]
+            .into_iter()
+            .flatten()
+            .flat_map(|overlay| overlay.entries())
+            .map(|entry| entry.property);
+        let to_compare = before_longhands
+            .shared_with(after_longhands)
+            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
         let context = std::cell::OnceCell::new();
         let get_context = || context.get_or_init(|| self.animation_context(engine, reference_box, after_overlay));
         let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
@@ -979,9 +934,9 @@ impl TransitionDecision {
             let positive_duration = template.duration.max(0.0) + template.delay > 0.0;
             if !positive_duration && existing.is_empty() {
                 handled_all_via_bitset = true;
-            } else if let Some(base_words) = to_compare {
+            } else {
                 let mut words = if positive_duration {
-                    base_words
+                    to_compare
                 } else {
                     [0u64; crate::css::property_metadata::LONGHAND_WORD_COUNT]
                 };
@@ -1055,8 +1010,7 @@ impl TransitionDecision {
                     if entry.duration.max(0.0) + entry.delay <= 0.0 {
                         return std::ops::ControlFlow::Continue(());
                     }
-                    if let Some(to_compare) = to_compare
-                        && let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
+                    if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
                         && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
                         && (!after_longhands.is_inherited(property_id)
                             || element.is_none_or(|element| !inherits_animated_values(element)))
@@ -1216,31 +1170,16 @@ impl TransitionDecision {
         {
             return Vec::new();
         }
-        // Properties in style groups shared between before and after hold identical computed values, so without
-        // overlays, existing transitions, or inherited animations they cannot start a transition.
-        let mut to_compare = before_longhands.shared_with(after_longhands).map(|shared| {
-            let before_bits = before_longhands.value_groups().inherited_bits();
-            let after_bits = after_longhands.value_groups().inherited_bits();
-            if before_bits.writing_mode() == after_bits.writing_mode()
-                && before_bits.direction() == after_bits.direction()
-            {
-                shared.longhands_to_compare_for_flow(before_bits.writing_mode(), before_bits.direction())
-            } else {
-                shared.longhands_to_compare()
-            }
-        });
-        if let Some(words) = to_compare.as_mut() {
-            for overlay in [before_overlay, after_overlay].into_iter().flatten() {
-                for entry in overlay.entries() {
-                    if let Some(index) = entry.property.checked_sub(FIRST_LONGHAND_PROPERTY_ID) {
-                        let word = usize::from(index) / 64;
-                        if word < words.len() {
-                            words[word] |= 1u64 << (index % 64);
-                        }
-                    }
-                }
-            }
-        }
+        // Properties whose slots and bitfields agree between before and after hold identical computed values, so
+        // without overlays, existing transitions, or inherited animations they cannot start a transition.
+        let animated = [before_overlay, after_overlay]
+            .into_iter()
+            .flatten()
+            .flat_map(|overlay| overlay.entries())
+            .map(|entry| entry.property);
+        let to_compare = before_longhands
+            .shared_with(after_longhands)
+            .longhands_to_compare(crate::css::computed_values::longhand_mask(animated));
         let context = std::cell::OnceCell::new();
         let get_context = || context.get_or_init(|| self.animation_context(engine, reference_box, after_overlay));
         let existing_for = |property_id| existing.iter().find(|existing| existing.property_id == property_id);
@@ -1296,8 +1235,7 @@ impl TransitionDecision {
                 if entry.duration.max(0.0) + entry.delay <= 0.0 {
                     continue;
                 }
-                if let Some(to_compare) = to_compare
-                    && let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
+                if let Some(index) = property_id.checked_sub(FIRST_LONGHAND_PROPERTY_ID)
                     && to_compare[usize::from(index) / 64] & (1u64 << (index % 64)) == 0
                     && (!after_longhands.is_inherited(property_id)
                         || element.is_none_or(|element| !inherits_animated_values(element)))
@@ -1646,6 +1584,7 @@ impl RowTransitions {
                 for transition in &running {
                     if let Some(current_key) = transition.key {
                         composed.push(crate::css::animation::SampledAnimationEffect {
+                            accumulated_iterations: 0.0,
                             description: transition.description.clone(),
                             current_key,
                         });
@@ -1814,6 +1753,7 @@ impl FreshTransitionSample {
         let mut composed = crate::css::style_compute::SampledEffects::new();
         for effect in &fresh {
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key: effect.key()?,
             });
@@ -2324,6 +2264,7 @@ impl HoverTransitions {
                 continue;
             };
             composed.push(crate::css::animation::SampledAnimationEffect {
+                accumulated_iterations: 0.0,
                 description: effect.description().clone(),
                 current_key,
             });

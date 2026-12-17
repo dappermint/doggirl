@@ -7,7 +7,7 @@
 //! Yield, await and yield*, and disposing of resources, which can take awaiting.
 
 use libjs_abi::CompletionType;
-use libjs_abi::IteratorHint;
+use libjs_abi::GetIteratorMode;
 
 use crate::ast::BinaryOp;
 use crate::bytecode::instruction::typed as op;
@@ -17,39 +17,6 @@ use crate::utf16::Utf16View;
 use super::context::Generator;
 use super::stream::Exit;
 use super::stream::OpenIterator;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum YieldBehavior {
-    Normal,
-    AwaitValue,
-    IteratorResult,
-}
-
-/// Where code goes on after a yield: `resumed` with the completion still in the accumulator, and `received` once
-/// the completion registers hold its fields.
-#[derive(Clone, Copy)]
-struct YieldContinuation {
-    resumed: Label,
-    received: Label,
-}
-
-impl YieldContinuation {
-    fn new(generator: &mut Generator<'_>) -> Self {
-        Self {
-            resumed: generator.new_label(),
-            received: generator.new_label(),
-        }
-    }
-
-    fn bind(self, generator: &mut Generator<'_>, received: CompletionRegisters) {
-        // NB: Only a sync generator resumes at `resumed`. An async one reads the completion while unwrapping it.
-        if !generator.is_in_async_generator_function() {
-            generator.bind_label(self.resumed);
-            received.receive(generator);
-        }
-        generator.bind_label(self.received);
-    }
-}
 
 /// The registers that hold a completion that a suspended function was resumed with, and its fields.
 #[derive(Clone, Copy)]
@@ -128,20 +95,19 @@ pub(super) fn generate_yield_of_value(
         return generate_yield_from(generator, value, received);
     }
 
-    let continuation = YieldContinuation::new(generator);
-    generate_yield(
-        generator,
-        continuation,
-        value,
-        received,
-        if generator.is_in_async_generator_function() {
-            YieldBehavior::AwaitValue
-        } else {
-            YieldBehavior::Normal
-        },
-    );
-
-    continuation.bind(generator, received);
+    let continuation = generator.new_label();
+    if generator.is_in_async_generator_function() {
+        let awaited = generate_await_with_completions(generator, value, received);
+        generate_async_generator_yield(generator, continuation, awaited, received);
+        generator.bind_label(continuation);
+    } else {
+        generator.put(op::Yield {
+            continuation_label: continuation,
+            value,
+        });
+        generator.bind_label(continuation);
+        received.receive(generator);
+    }
 
     let normal_block = generator.new_label();
     let throw_cont = generator.new_label();
@@ -212,10 +178,11 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     let inner_result = generator.held_register();
     let done = generator.held_register();
     let return_value = generator.held_register();
-    let hint = if is_async {
-        IteratorHint::Async
+    // NB: Not in fast array mode, as yield* passes the iterator to calls of its methods.
+    let mode = if is_async {
+        GetIteratorMode::Async
     } else {
-        IteratorHint::Sync
+        GetIteratorMode::Sync
     } as u8;
     let cache = generator.next_property_lookup_cache();
     generator.put(op::GetIterator {
@@ -224,9 +191,7 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
         // NB: The iterator of yield* is never done before its first step, and `done` gets written before it is read.
         dst_iterator_done: done,
         iterable: value,
-        hint,
-        // NB: yield* passes the iterator to calls of its methods.
-        fast_array_mode_allowed: false,
+        mode,
         cache,
     });
 
@@ -237,7 +202,7 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     generator.emit_mov(received.value, undef);
 
     // 7. Repeat,
-    let continuation = YieldContinuation::new(generator);
+    let continuation = generator.new_label();
     let loop_end_block = generator.new_label();
     let type_is_normal_block = generator.new_label();
     let is_type_throw_block = generator.new_label();
@@ -284,16 +249,15 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     // vi. If _generatorKind_ is ~async~, set _received_ to Completion(AsyncGeneratorYield(? IteratorValue(_innerResult_))).
     // vii. Else, set _received_ to Completion(GeneratorYield(_innerResult_)).
     generator.bind_label(inner_result_not_done_block);
-    {
-        let (yield_value, yield_behavior) = if is_async {
-            let current_value = generator.held_register();
-            emit_get_by_known_name(generator, current_value, inner_result, utf16!("value").into());
-            (current_value, YieldBehavior::Normal)
-        } else {
-            (inner_result, YieldBehavior::IteratorResult)
-        };
-
-        generate_yield(generator, continuation, yield_value, received, yield_behavior);
+    if is_async {
+        let current_value = generator.held_register();
+        emit_get_by_known_name(generator, current_value, inner_result, utf16!("value").into());
+        generate_async_generator_yield(generator, continuation, current_value, received);
+    } else {
+        generator.put(op::YieldIteratorResult {
+            continuation_label: continuation,
+            value: inner_result,
+        });
     }
     generator.release_held_registers(branch_registers);
 
@@ -456,7 +420,11 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     // =========================================================================
     // Continuation block: resume after any yield, extract completion, and branch on received.[[Type]].
     // =========================================================================
-    continuation.bind(generator, received);
+    generator.bind_label(continuation);
+    // NB: An async generator reads the completion while unwrapping it.
+    if !is_async {
+        received.receive(generator);
+    }
     received.jump_if_type(
         generator,
         CompletionType::Normal,
@@ -471,45 +439,18 @@ fn generate_yield_from(generator: &mut Generator<'_>, value: Operand, received: 
     return_value
 }
 
-/// Unified yield function.
-///
-/// For non-async generators: just emits a Yield instruction.
-/// For async generators: optionally awaits the argument first, then yields,
-/// then handles AsyncGeneratorUnwrapYieldResumption (check return type,
-/// await return value, re-classify).
-/// Goes on at `continuation`, and for an async generator with the completion fields read.
-fn generate_yield(
+/// Yields `argument` from an async generator and unwraps what it gets resumed with (AsyncGeneratorUnwrapYieldResumption).
+/// Goes on at `continuation` with the completion in `received`.
+fn generate_async_generator_yield(
     generator: &mut Generator<'_>,
-    continuation: YieldContinuation,
+    continuation: Label,
     argument: Operand,
     received: CompletionRegisters,
-    yield_behavior: YieldBehavior,
 ) {
-    if !generator.is_in_async_generator_function() {
-        if yield_behavior == YieldBehavior::IteratorResult {
-            generator.put(op::YieldIteratorResult {
-                continuation_label: continuation.resumed,
-                value: argument,
-            });
-        } else {
-            generator.put(op::Yield {
-                continuation_label: Some(continuation.resumed),
-                value: argument,
-            });
-        }
-        return;
-    }
-
-    let argument = if yield_behavior == YieldBehavior::AwaitValue {
-        generate_await_with_completions(generator, argument, received)
-    } else {
-        argument
-    };
-
     // Yield, then UnwrapYieldResumption.
     let unwrap_block = generator.new_label();
     generator.put(op::Yield {
-        continuation_label: Some(unwrap_block),
+        continuation_label: unwrap_block,
         value: argument,
     });
     generator.bind_label(unwrap_block);
@@ -518,7 +459,7 @@ fn generate_yield(
 
     // If resumptionValue.[[Type]] is not return, jump to continuation.
     let return_block = generator.new_label();
-    received.jump_if_type(generator, CompletionType::Return, return_block, continuation.received);
+    received.jump_if_type(generator, CompletionType::Return, return_block, continuation);
 
     // Return path: Await(resumptionValue.[[Value]]).
     generator.bind_label(return_block);
@@ -527,45 +468,33 @@ fn generate_yield(
 
     // If awaited.[[Type]] is throw, jump to continuation.
     let awaited_normal_block = generator.new_label();
-    received.jump_if_type(
-        generator,
-        CompletionType::Throw,
-        continuation.received,
-        awaited_normal_block,
-    );
+    received.jump_if_type(generator, CompletionType::Throw, continuation, awaited_normal_block);
 
     // awaited.[[Type]] is normal: set type to Return and jump to continuation.
     generator.bind_label(awaited_normal_block);
     let return_type = generator.add_constant_number(f64::from(CompletionType::Return as u8));
     generator.emit_mov(received.completion_type, return_type);
-    generator.jump(continuation.received);
-}
-
-/// How the resources of a scope are disposed of, if the scope has `using` or `await using` declarations.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DisposalKind {
-    Sync,
-    Async,
+    generator.jump(continuation);
 }
 
 /// Disposes of the resources in `stack`, which replaces the completion with a throw completion if a dispose method throws.
 // https://tc39.es/ecma262/#sec-disposeresources
 pub(super) fn emit_dispose_resources(
     generator: &mut Generator<'_>,
-    kind: DisposalKind,
+    kind: DisposableResourceKind,
     stack: Operand,
     completion_type: Operand,
     completion_value: Operand,
 ) {
     match kind {
-        DisposalKind::Sync => {
+        DisposableResourceKind::SyncDispose => {
             generator.put(op::DisposeResources {
                 stack,
                 completion_type,
                 completion_value,
             });
         }
-        DisposalKind::Async => {
+        DisposableResourceKind::AsyncDispose => {
             // NB: DisposeResources awaits between some of its steps here, so the bytecode performs it one step at a
             //     time, with an Await after each step that asks for one.
             let awaited = CompletionRegisters::allocate(generator);

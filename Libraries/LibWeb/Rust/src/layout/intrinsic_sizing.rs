@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use super::geometry::ContentBlockSizeMeasurement;
 use super::*;
 use ak::character_types::is_ascii_space;
 
@@ -131,8 +132,7 @@ pub(super) fn content_sizes_of_inline_content(
                 run.pass,
                 &parent,
             );
-            let iterator = inline_level_iterator::InlineLevelIterator::for_intrinsic_inline_size(&mut context);
-            context.content_sizes_from_items(iterator.items(), iterator.prepared_content())
+            context.content_inline_sizes()
         };
         if !facts.lays_out_in_columns() {
             return sizes;
@@ -678,10 +678,11 @@ pub(super) fn content_sizes_of_orthogonal_flow(
         constraints_in_own_frame,
         ParticipationInParentFormattingContext::Root,
     );
-    input.sizing.root_is_measured_for_its_content_block_size = matches!(
+    input.sizing.content_block_size_measurement = matches!(
         formatting_context::independent_formatting_context_type(node, &pass_in_own_frame),
         formatting_context::FormattingContextType::Flex | formatting_context::FormattingContextType::Grid
-    );
+    )
+    .then_some(ContentBlockSizeMeasurement::WithLayout);
     let result =
         formatting_context::lay_out_measurement_root_for_its_result(pass_in_own_frame, node, root_cells, input);
     let size = result.automatic_content_block_size;

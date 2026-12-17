@@ -6,6 +6,8 @@
 
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/JsonObject.h>
+#include <AK/JsonValue.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibGC/Weak.h>
@@ -119,8 +121,37 @@ void document_has_content_scripts(DOM::Document& document, Vector<ContentScripts
     documents().set(document.id(), { document, move(scripts), Ran::Nothing });
 }
 
-// Makes the script of the extension with the file, to run in the extension's wrapper world of the document, or in the
-// page's own world, or nothing if the document is no longer fully active.
+// The realm that the document's Window has in the world of the user script with the number of its registration.
+// NB: Each user script has a world of its own, so that it shares no object with the content scripts of its extension,
+//     which have the API of the extension, or with another user script.
+static GC::Cell& user_script_realm(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial, u64 user_script_number)
+{
+    auto world_name = Utf16String::formatted("{}/{}/user/{}", extension_uuid, extension_load_serial, user_script_number);
+    auto& world = HTML::relevant_agent(document).extension_world(world_name);
+    return *web_bindings_realm_of_wrapper_world_for_window(document.window().ptr(), &world);
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_scripts#xhr_and_fetch
+// In Manifest V2, the requests of content scripts to the files of their extension have the extension's origin, and the
+// Hub lets them load every file of it. In Manifest V3, they have the page's origin, as the page's own requests do.
+// NB: The world of a load of an extension has the same bootstrap data in every document, so it decides once.
+static Optional<URL::Origin> origin_of_extension_world(String const& api_bootstrap_json)
+{
+    auto bootstrap = JsonValue::from_string(api_bootstrap_json);
+    if (bootstrap.is_error() || !bootstrap.value().is_object())
+        return {};
+    auto const& object = bootstrap.value().as_object();
+    auto manifest = object.get_object("manifest"sv);
+    if (!manifest.has_value() || manifest->get_integer<u64>("manifest_version"sv) != 2u)
+        return {};
+    auto base_url = object.get_string("baseURL"sv).map([](auto const& url) { return URL::Parser::basic_parse(url); });
+    if (!base_url.has_value() || !base_url->has_value())
+        return {};
+    return (*base_url)->origin();
+}
+
+// Makes the script of the extension with the file, to run in the extension's wrapper world of the document, in the
+// page's own world, or in the world of a user script, or nothing if the document is no longer fully active.
 static GC::Ptr<HTML::ClassicScript> create_script(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial, String const& api_bootstrap_json, ContentScriptFile const& file)
 {
     auto window = document.window();
@@ -138,10 +169,18 @@ static GC::Ptr<HTML::ClassicScript> create_script(DOM::Document& document, Strin
             return {};
         return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No);
     }
+    if (file.world == ContentScriptWorld::UserScript) {
+        if (!content_script_load_is_current(document, extension_uuid, extension_load_serial))
+            return {};
+        auto& world_realm = user_script_realm(document, extension_uuid, extension_load_serial, file.user_script_number);
+        return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, &world_realm);
+    }
     // NB: Each load of the extension has a world of its own, so that the scripts of a load that was replaced share no
     //     object with those of the load that replaced it.
     auto world_name = Utf16String::formatted("{}/{}", extension_uuid, extension_load_serial);
     auto& world = HTML::relevant_agent(document).extension_world(world_name);
+    if (!world.origin_is_decided())
+        world.decide_origin(origin_of_extension_world(api_bootstrap_json));
     auto* world_realm = web_bindings_realm_of_wrapper_world_for_window(window.ptr(), &world);
     // NB: The scripts of the extension get their API before the first of them runs. Those of a load that was replaced
     //     in the document do not run.
@@ -150,9 +189,43 @@ static GC::Ptr<HTML::ClassicScript> create_script(DOM::Document& document, Strin
     return HTML::ClassicScript::create(file.url.to_byte_string(), Utf16String::from_utf8(file.source), settings, move(base_url), 1, HTML::ClassicScript::MutedErrors::No, HTML::ScriptRegistry::IsInlineSource::No, world_realm);
 }
 
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/user_scripts
+// Runs the API script of the user scripts of the extension once in the document, as a content script of the extension,
+// and lets it see the user script whose first file this is with userScripts.onBeforeScript. Returns whether the user
+// script may still run.
+static bool prepare_user_script(DOM::Document& document, ContentScriptsOfExtension const& scripts, ContentScriptFile const& file)
+{
+    if (!scripts.user_script_api_script.has_value())
+        return true;
+    // NB: The API script runs once in the document, so it is only compiled for its first turn.
+    if (!user_script_api_script_ran(document, scripts.extension_uuid)) {
+        auto api_script = create_script(document, scripts.extension_uuid, scripts.extension_load_serial, scripts.api_bootstrap_json, *scripts.user_script_api_script);
+        if (!api_script)
+            return false;
+        if (take_user_script_api_script_turn(document, scripts.extension_uuid)) {
+            (void)api_script->run();
+            // NB: The API script may have made the document inactive.
+            if (!document.is_fully_active())
+                return false;
+        }
+    }
+    // NB: A load that another one replaced in the document meanwhile hands its user script to no handler.
+    if (!content_script_load_is_current(document, scripts.extension_uuid, scripts.extension_load_serial))
+        return false;
+    fire_before_user_script(document, scripts.extension_uuid, user_script_realm(document, scripts.extension_uuid, scripts.extension_load_serial, file.user_script_number), file.user_script_metadata_json);
+    return document.is_fully_active();
+}
+
 static void run_scripts(DOM::Document& document, ContentScriptsOfExtension const& scripts, Vector<ContentScriptFile> const& files)
 {
+    u64 user_script_number = 0;
     for (auto const& file : files) {
+        // NB: The files of a user script come one after another.
+        if (file.world == ContentScriptWorld::UserScript && file.user_script_number != user_script_number) {
+            user_script_number = file.user_script_number;
+            if (!prepare_user_script(document, scripts, file))
+                return;
+        }
         // NB: A script before this one may have made the document inactive.
         auto script = create_script(document, scripts.extension_uuid, scripts.extension_load_serial, scripts.api_bootstrap_json, file);
         if (!script)
@@ -246,8 +319,11 @@ static void inject_now(DOM::Document& document, ContentInjection const& injectio
 static bool time_came(DOM::Document const& document, ContentInjectionTime time)
 {
     switch (time) {
+    // INTEROP: A script that runs at document_start in a document whose parser has yet to start, as one whose parser
+    //          start is held, waits for its document element, as content scripts do, so that it can add elements to
+    //          the document, as in other browsers.
     case ContentInjectionTime::DocumentStart:
-        return true;
+        return document.ready_to_run_scripts() || document.document_element() || document.readiness() != HTML::DocumentReadyState::Loading;
     case ContentInjectionTime::DocumentEnd:
         return document.readiness() != HTML::DocumentReadyState::Loading;
     case ContentInjectionTime::DocumentIdle:
@@ -389,6 +465,7 @@ static void run_declared_content_scripts_whose_time_came(DOM::Document& document
                 .document_start_scripts = take_if(ran == Ran::Nothing, scripts.document_start_scripts),
                 .document_end_scripts = take_if(ran == Ran::DocumentStart, scripts.document_end_scripts),
                 .document_idle_scripts = take_if(ran == Ran::DocumentEnd, scripts.document_idle_scripts),
+                .user_script_api_script = scripts.user_script_api_script,
             });
         }
         if (ran == Ran::DocumentEnd)

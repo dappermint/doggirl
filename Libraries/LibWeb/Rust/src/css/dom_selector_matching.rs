@@ -12,12 +12,12 @@
 //! it and the style engine is not consulted. Every fact a selector tests is asked of the DOM through the callbacks the
 //! host passes in.
 //!
-//! A query borrows the nodes it reads for as long as it runs, which the DOM must not change for, see Node. Before an
-//! element's attributes are read, though, the style attribute of the element is written where script changed its inline
+//! A query borrows the nodes it reads for as long as it runs, which the DOM must not change for, see Node. Before a
+//! query can read an element's style attribute, it must be written back if script has changed the element's inline
 //! style since, which changes the element's attribute list. So the query never writes it: it stops where it would have
 //! to, which ends every borrow of a node, and the entry point writes the attribute and runs the query again from the
 //! element it was matching, see synchronize_style_attribute(). The elements before that one matched without reading
-//! that element's attributes, so their answers stand.
+//! that element's style attribute, so their answers stand.
 
 use crate::css::ffi_support::OwnedBox;
 use std::ffi::c_void;
@@ -327,6 +327,8 @@ pub struct DomSelectorProgram {
     required_attribute_names: Box<[usize]>,
     /// The raw identity of every attribute local name the selectors compare, sorted.
     attribute_names: Box<[usize]>,
+    /// Whether any attribute selector can read the element's inline style.
+    reads_style_attribute: bool,
     /// Whether the local name and first class tests cover the entire query.
     covered_by_walk: bool,
     /// Whether matching one element can ask the same question twice, which is only worth remembering answers for.
@@ -631,6 +633,11 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         lone_match_repeats_questions,
         descendant_lists,
     } = collect_query_names(&selectors);
+    // The list includes both the written and the ASCII-lowercase names, even in nested selectors.
+    let reads_style_attribute = attribute_names.iter().any(|raw| {
+        // SAFETY: The process atoms keep the names collected from the selectors alive.
+        *raw != 0 && crate::dom::strings::units_equal_ascii(unsafe { ak::utf16_string_units(raw) }, "style")
+    });
     attribute_names.sort_unstable();
     attribute_names.dedup();
     let subject = subject_requirements(&selectors);
@@ -669,6 +676,7 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         names_in_the_tree,
         required_attribute_names: subject.attribute_names.into_boxed_slice(),
         attribute_names: attribute_names.into_boxed_slice(),
+        reads_style_attribute,
         lone_match_repeats_questions,
         descendant_lists: descendant_lists.into_boxed_slice(),
         id_lookup,
@@ -872,7 +880,7 @@ struct DomSubject<'q> {
     attributes: SmallVec<[&'q Attribute; 4]>,
 }
 
-/// Why a query stopped: a test was to read the attributes of `element`, whose style attribute waits to be written, which
+/// A query that can read the style attribute reached `element`, whose style attribute waits to be written, which
 /// the query cannot do while it borrows nodes. It holds the element's cell, which outlives the query's borrows, rather
 /// than a node.
 #[derive(Clone, Copy)]
@@ -1062,7 +1070,7 @@ impl<'q> SelectorSubject for DomSubject<'q> {
         = DomFeatures<'s, 'q>
     where
         Self: 's;
-    /// A query stops before it reads the attributes of an element whose style attribute waits to be written.
+    /// Queries that can read the style attribute stop to synchronize it as needed.
     type Incomplete = StyleAttributeIsDirty;
 
     #[inline]
@@ -1080,7 +1088,7 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     #[inline]
     fn read_attributes(&mut self, element: Element<'q>) -> Result<(), StyleAttributeIsDirty> {
-        if element.core().style_attribute_is_dirty() {
+        if self.query.reads_style_attribute && element.core().style_attribute_is_dirty() {
             return Err(StyleAttributeIsDirty {
                 element: NonNull::from(element.node().cell()),
             });
@@ -1233,7 +1241,7 @@ impl<'q> SelectorSubject for DomSubject<'q> {
     }
 
     #[inline]
-    fn remembers_of_indices(&self) -> bool {
+    fn remembers_of_indices(&self, _bindings: &SelectorBindings<Self::Node>) -> bool {
         self.remembers_answers
     }
 
@@ -1713,7 +1721,7 @@ fn next_element_in_subtree<'q>(
     while let Some(current) = next {
         if let Some(element) = current.as_element() {
             // No element of this subtree has every name, so skip past it.
-            if element.subtree_name_filter() & names != names {
+            if names != 0 && element.subtree_name_filter() & names != names {
                 next = current.next_after_subtree(root);
                 continue;
             }
@@ -1728,8 +1736,11 @@ fn next_element_in_subtree<'q>(
             {
                 return Some(element);
             }
+            next = current.next_in_subtree(root);
+        } else {
+            // Of a root's descendants only elements can themselves have children.
+            next = current.next_after_subtree(root);
         }
-        next = current.next_in_subtree(root);
     }
     None
 }

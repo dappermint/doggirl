@@ -39,6 +39,8 @@ struct NavigationRequestSites {
 struct NavigationFrame {
     u64 frame_id { 0 };
     i64 parent_frame_id { -1 };
+
+    bool operator==(NavigationFrame const&) const = default;
 };
 
 // One RequestServer process. The UI process speaks its control endpoint and holds a data client of its own on it, and
@@ -65,6 +67,7 @@ public:
 
     // Whether the client is one this RequestServer handed out for a navigation that the UI process fetches.
     bool has_navigation_client(int client_id) const { return m_navigation_clients.contains(client_id); }
+    bool navigation_client_matches(int client_id, Optional<u64> performance_owner, Optional<NavigationFrame>) const;
     Optional<u64> navigation_client_performance_owner(int client_id) const;
     Optional<NavigationFrame> navigation_client_frame(int client_id) const;
     // A navigation's client uses the cookies of its own top-level site alone.
@@ -141,6 +144,8 @@ public:
 
     NonnullRefPtr<Core::Promise<Requests::CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
     NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    // Clears what the disk cache keeps of the documents whose top-level site is the one given.
+    void clear_cache_of_site(Utf16String const& site);
 
     bool uses_site_request_servers() const { return m_maximum_site_instances > 0; }
 
@@ -173,6 +178,7 @@ private:
         u64 size { 0 };
     };
     HashMap<ByteString, DormantSiteCache>& dormant_site_caches();
+    static DormantSiteCache measure_site_cache(ByteString const& path);
 
     Vector<NonnullRefPtr<RequestServerInstance>> m_instances;
     size_t m_maximum_site_instances { 0 };

@@ -205,6 +205,7 @@ pub enum NodeKind {
     FrameSetBox = 39,
     /// A `<wbr>`, which gives the line a soft wrap opportunity.
     WordBreakOpportunityNode = 40,
+    SVGMarkerBox = 41,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,6 +275,7 @@ impl NodeFlag {
 pub(crate) enum ElementFact {
     IsHtmlSelectElement = 1 << 0,
     IsDropDownSelectElement = 1 << 1,
+    RendersFieldsetLegend = 1 << 2,
 }
 
 /// Facts a node takes from its ancestors. They are derived when the node is attached or its
@@ -294,6 +296,8 @@ pub(crate) enum AncestorFact {
     ParentLaysOutInColumns = 1 << 5,
     /// The parent lays out its children with a MathML layout algorithm.
     ParentUsesMathLayout = 1 << 6,
+    /// An ancestor establishes a multi-column container.
+    InsideMulticolContainer = 1 << 7,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +411,10 @@ pub(crate) struct UnpublishedNodeFactsMut<'a> {
 }
 
 impl NodeData {
+    pub(crate) fn is_rendered_legend(&self) -> bool {
+        self.element_facts.get() & ElementFact::RendersFieldsetLegend as u8 != 0
+    }
+
     pub(super) fn unpublished_facts_mut(&mut self) -> UnpublishedNodeFactsMut<'_> {
         UnpublishedNodeFactsMut {
             fragment_cache_epoch: &mut self.fragment_cache_epoch,
@@ -421,6 +429,7 @@ impl NodeData {
 #[derive(Clone, PartialEq)]
 pub(crate) struct PaintNode {
     pub(crate) generation: u8,
+    pub(crate) is_rendered_legend: bool,
     pub(crate) kind: NodeKind,
     pub(crate) generated_for: u8,
     pub(crate) dom_paint_facts: u8,
@@ -444,6 +453,7 @@ impl Default for PaintNode {
     fn default() -> Self {
         Self {
             generation: 0,
+            is_rendered_legend: false,
             kind: NodeKind::Unset,
             generated_for: 0,
             dom_paint_facts: 0,
@@ -473,6 +483,7 @@ impl PaintNode {
     ) -> Self {
         Self {
             generation: data.slot_generation.get(),
+            is_rendered_legend: data.is_rendered_legend(),
             kind: data.kind.get(),
             generated_for: data.generated_for.get(),
             dom_paint_facts: data.dom_paint_facts.get(),

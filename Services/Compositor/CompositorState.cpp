@@ -115,7 +115,7 @@ NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendCo
 CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
     : m_skia_backend_context(move(skia_backend_context))
     , m_client_work_queue_wake(make_ref_counted<ClientWorkQueueWake>(*this))
-    , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), m_client_work_queue_wake->to_ffi_with_one_reference(), scrollbars_always_shown, gpu_backend(m_skia_backend_context)))
+    , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), m_client_work_queue_wake->to_ffi_with_one_reference(), scrollbars_always_shown, m_skia_backend_context != nullptr))
 {
 #ifdef USE_DIRECTX
     if (m_skia_backend_context) {
@@ -128,21 +128,6 @@ CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_co
             m_gpu_completion_fence = fence.release_value();
     }
 #endif
-}
-
-RustFFI::GpuBackend CompositorState::gpu_backend([[maybe_unused]] RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
-{
-    RustFFI::GpuBackend backend {
-        .has_gpu = skia_backend_context != nullptr,
-        .shared_stores_need_the_same_adapter = false,
-        .adapter_luid = 0,
-    };
-#ifdef USE_DIRECTX
-    backend.shared_stores_need_the_same_adapter = true;
-    if (skia_backend_context)
-        backend.adapter_luid = skia_backend_context->direct3d_context().adapter_luid();
-#endif
-    return backend;
 }
 
 static bool prepares_web_content_message(i32 message_id)
@@ -1127,7 +1112,7 @@ static Compositing::RustFFI::CanvasAtStart canvas_at_start_of(RustFFI::TargetSta
     matrix[1, 1] = state.scale_y;
     matrix[0, 3] = state.translate_x;
     matrix[1, 3] = state.translate_y;
-    return { .matrix = matrix, .clip_bounds = state.device_clip };
+    return { .matrix = matrix, .clip_bounds = state.device_clip, .allows_lcd_text = false };
 }
 
 Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::TargetState const& target_state, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
@@ -1142,7 +1127,9 @@ Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::Comp
         }
         VERIFY_NOT_REACHED();
     }();
-    auto painter = make<SkiaPainter>(surface, canvas_at_start_of(target_state), painter_resources, PainterOptions { .allows_lcd_text = allows_lcd_text, .gain_map_headroom = gain_map_headroom });
+    auto canvas_at_start = canvas_at_start_of(target_state);
+    canvas_at_start.allows_lcd_text = allows_lcd_text && surface.canvas().getTopProps().pixelGeometry() != kUnknown_SkPixelGeometry;
+    auto painter = make<SkiaPainter>(surface, canvas_at_start, painter_resources, PainterOptions { .gain_map_headroom = gain_map_headroom });
     auto raster_painter = painter->raster_painter();
     // The painter lives until the core ends the painting.
     (void)painter.leak_ptr();
@@ -1231,7 +1218,6 @@ void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, R
     raster_targets.retain_only_image_frames(resources.image_frame_ids);
     if (raster_targets.set_drawn_video_sinks(resources.video_sink_handles, resources.previous_video_sink_handles))
         update_unpainted_video_update_scheduling();
-    raster_targets.raster_cache().forget_vector_images_other_than(resources.vector_image_ids);
     raster_targets.raster_cache().keep_only_clip_paths(resources.clip_path_identities);
     raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
 }
@@ -1352,8 +1338,8 @@ bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 
             return this->current_video_frame(web_content_client, handle);
         };
     }
-    Compositing::RustFFI::CanvasAtStart whole_surface_as_it_is { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = rasterization->target_surface->rect() };
-    rasterization->painter = make<SkiaPainter>(*rasterization->target_surface, whole_surface_as_it_is, *rasterization->painter_resources, PainterOptions { .allows_lcd_text = false, .gain_map_headroom = 1.f });
+    Compositing::RustFFI::CanvasAtStart whole_surface_as_it_is { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = rasterization->target_surface->rect(), .allows_lcd_text = false };
+    rasterization->painter = make<SkiaPainter>(*rasterization->target_surface, whole_surface_as_it_is, *rasterization->painter_resources, PainterOptions { .gain_map_headroom = 1.f });
     painter = rasterization->painter->raster_painter();
     return true;
 }
@@ -1592,6 +1578,12 @@ VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> displ
     });
 }
 
+void CompositorState::did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval)
+{
+    if (auto scheduler = m_vsync_schedulers_by_display.get(display_id); scheduler.has_value())
+        (*scheduler)->did_refresh_display(refresh_time, refresh_interval);
+}
+
 namespace {
 
 struct ImageForRust {
@@ -1720,17 +1712,13 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
             SkiaPainter::start_canvas(canvas, canvas_at_start_of(*target_state));
             canvas.clear(Gfx::to_skia_color(color)); },
         .surface_draw_surface = [](Gfx::PaintingSurface const* target, RustFFI::TargetState const* target_state, Gfx::PaintingSurface const* source, Gfx::IntRect source_rect, Gfx::IntRect target_rect, RustFFI::SurfaceBlend blend, RustFFI::SurfaceSampling sampling) {
-            auto image = source->sk_image_snapshot<sk_sp<SkImage>>();
-            if (!image)
-                return false;
             auto& canvas = canvas_of(target);
             SkAutoCanvasRestore restore_canvas_when_drawn { &canvas, true };
             SkiaPainter::start_canvas(canvas, canvas_at_start_of(*target_state));
             SkPaint paint;
             paint.setBlendMode(blend == RustFFI::SurfaceBlend::Source ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
             // Only tiles are drawn filtered.
-            Gfx::draw_tile_image_rect(canvas, *image, Gfx::to_skia_rect(source_rect), Gfx::to_skia_rect(target_rect), sampling == RustFFI::SurfaceSampling::Linear, paint);
-            return true; },
+            return source->draw_into(canvas, source_rect, target_rect, sampling == RustFFI::SurfaceSampling::Linear, paint); },
         .flush_surface = [](Gfx::PaintingSurface const* surface) { mutable_surface(surface).flush_and_submit(); },
         .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::TargetState const* target_state, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), *target_state, resources, allows_lcd_text, gain_map_headroom); },
         .end_painting = [](void* painter) { end_painting(painter); },

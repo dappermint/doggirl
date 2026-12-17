@@ -325,12 +325,12 @@ static void log_failure(Fetch::Engine::NetworkLoadRequest const& request, ErrorT
 }
 
 // What kind of resource a blocked request was for, as the browser names it to the user.
-static StringView blocked_resource_kind(Fetch::Engine::NetworkLoadRequest const& request)
+static StringView blocked_resource_kind(Optional<Fetch::Infrastructure::Request::Destination> const& destination)
 {
     using Destination = Fetch::Infrastructure::Request::Destination;
-    if (!request.destination().has_value())
+    if (!destination.has_value())
         return "Request"sv;
-    switch (*request.destination()) {
+    switch (*destination) {
     case Destination::Script:
     case Destination::AudioWorklet:
     case Destination::PaintWorklet:
@@ -383,11 +383,11 @@ static bool should_block_request(Fetch::Engine::NetworkLoadRequest const& reques
         return true;
     }
 
-    if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
+    if (!page || (!url.scheme().is_one_of("http"sv, "https"sv) && page->content_blocking_enabled_for_url(request.top_level_creation_url()))) {
         auto source_url = request.source_url().value_or(url);
-        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode())) {
+        if (ContentBlocker::the().is_filtered(url, source_url, request.destination(), request.initiator_type(), request.request_mode(), request.method())) {
             if (page)
-                page->client().page_did_block_resource(url, blocked_resource_kind(request));
+                page->client().page_did_block_resource(url, blocked_resource_kind(request.destination()));
             return true;
         }
     }
@@ -571,7 +571,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
             return nullptr;
         }
         auto callbacks = make_ref_counted<LocalLoadCallbacks>(move(on_headers_received), move(on_data_received), move(on_complete));
-        page->client().request_extension_resource(url, request.method(), request.client_document_id(), request.web_request_document_url(), request.url_that_redirected(), request.web_request_type(), [callbacks, request](Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) {
+        page->client().request_extension_resource(url, request.method(), request.client_document_id(), request.has_origin_of_url_unlike_client(), request.web_request_document_url(), request.url_that_redirected(), request.web_request_type(), [callbacks, request](Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers) {
             if (!data.has_value()) {
                 auto error = "The extension has no such file"sv;
                 log_failure(request, error);
@@ -663,7 +663,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
         : Requests::RequestClient::CacheMissNotification::No;
     auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
     auto headers = request.headers().with_normalized_values();
-    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id());
+    auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), request.web_request_type(), request.web_request_document_url(), request.client_document_id().map([](auto id) { return id.namespace_id; }), request.client_document_id().map([](auto id) { return id.local_id; }), request.redirect_chain_id(), request.allows_http_authentication());
     if (!protocol_request) {
         log_failure(request, "Failed to initiate load"sv);
         return nullptr;
@@ -687,6 +687,16 @@ NonnullRefPtr<PageNetworkLoader> PageNetworkLoader::create(Page& page)
 PageNetworkLoader::PageNetworkLoader(Page& page)
     : m_page(page)
 {
+}
+
+bool PageNetworkLoader::content_blocking_enabled_for_url(Optional<URL::URL> const& url) const
+{
+    return m_page->content_blocking_enabled_for_url(url);
+}
+
+void PageNetworkLoader::did_block_resource(URL::URL const& url, Optional<Fetch::Infrastructure::Request::Destination> const& destination)
+{
+    m_page->client().page_did_block_resource(url, blocked_resource_kind(destination));
 }
 
 bool PageNetworkLoader::can_load() const
